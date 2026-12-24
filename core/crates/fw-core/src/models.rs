@@ -544,7 +544,38 @@ impl VaultItem {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct CollectionInfo {
-    pub(crate) read_only: bool,
+/// Decrypted folder metadata returned by `VaultCore`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderItem {
+    pub id: String,
+    pub name: String,
+    pub revision_date: Option<String>,
+}
+
+/// Organization collection metadata with permissions and decrypted name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionSummary {
+    pub id: String,
+    pub organization_id: String,
+    pub name: String,
+    pub read_only: bool,
+    pub hide_passwords: bool,
+    pub manage: bool,
+}
+
+/// Organization metadata including its detected encryption profile (`V1` / `V2` / `Unknown`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrganizationSummary {
+    pub id: String,
+    pub name: String,
+    pub profile: EncryptionProfile,
+    pub enabled: bool,
+}
+
+/// Per-account biometric quick-unlock opt-in state backed by `SecretStore`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BiometricStatus {
+    pub available: bool,
+    pub enabled_by_user: bool,
+    pub account_id: Option<String>,
 }

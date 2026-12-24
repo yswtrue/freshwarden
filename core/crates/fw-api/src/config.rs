@@ -206,6 +206,14 @@ impl BitwardenApiClient {
         &self.endpoints
     }
 
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
     pub(crate) fn api_url_for(&self, segments: &[&str]) -> Result<Url, ApiError> {
         build_url(self.endpoints.api_url(), segments)
     }

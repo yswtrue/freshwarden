@@ -16,8 +16,9 @@ pub use error::CoreError;
 pub use generator::{PassphraseGenOptions, PasswordGenOptions, UsernameGenOptions, WORDLIST};
 pub use lock_policy::LockPolicy;
 pub use models::{
-    AttachmentMeta, CardData, CipherType, CustomField, Fido2Credential, IdentityData, LoginData,
-    LoginUri, NewVaultItem, SecureNoteData, SshKeyData, UriMatchType, VaultItem, VaultItemData,
+    AttachmentMeta, BiometricStatus, CardData, CipherType, CollectionSummary, CustomField,
+    Fido2Credential, FolderItem, IdentityData, LoginData, LoginUri, NewVaultItem,
+    OrganizationSummary, SecureNoteData, SshKeyData, UriMatchType, VaultItem, VaultItemData,
     VaultItemSummary,
 };
 pub use passkey::{

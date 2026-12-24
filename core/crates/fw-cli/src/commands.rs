@@ -7,7 +7,9 @@ use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand};
-use fw_agent::{AgentClient, AgentError, AgentRequest, AgentResponse, AGENT_PROTOCOL_VERSION};
+use fw_agent::{
+    AgentClient, AgentError, AgentRequest, AgentResponse, TwoFactorDto, AGENT_PROTOCOL_VERSION,
+};
 use serde_json::{json, Map, Value};
 use zeroize::Zeroizing;
 
@@ -93,12 +95,33 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct LoginArgs {
+    /// Account email address (required for master password login)
     #[arg(long)]
     pub email: Option<String>,
+    /// Authenticate using a personal API key instead of master password
     #[arg(long)]
     pub api_key: bool,
+    /// Personal API key client ID (required with --api-key)
+    #[arg(long)]
+    pub client_id: Option<String>,
+    /// Self-hosted Bitwarden / Vaultwarden base URL
     #[arg(long)]
     pub server_url: Option<String>,
+    /// Two-factor verification code
+    #[arg(long)]
+    pub two_factor: Option<String>,
+    /// Bitwarden two-factor provider code (0=Authenticator, 1=Email, ...)
+    #[arg(long, default_value_t = 0)]
+    pub two_factor_provider: u8,
+    /// Remember two-factor device
+    #[arg(long)]
+    pub two_factor_remember: bool,
+    /// New-device verification OTP code
+    #[arg(long)]
+    pub new_device_otp: Option<String>,
+    /// Read master password (or API client secret) from stdin
+    #[arg(long)]
+    pub password_stdin: bool,
 }
 
 #[derive(Debug, Args)]
@@ -238,16 +261,11 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
             let primary = cli.socket.unwrap_or_else(|| defaults.primary.clone());
             run_agent_subcommand(json_mode, action, &primary, custom_socket, &defaults.nm).await
         }
-        Command::Login(_args) => handle_login().await,
-        Command::Logout => {
+        Command::Login(args) => {
+            validate_login_args(&args)?;
             let primary = cli.socket.unwrap_or_else(|| defaults.primary.clone());
-            if let Ok(mut client) = AgentClient::connect(&primary).await {
-                let _ = call_agent(&mut client, AgentRequest::Lock).await;
-            }
-            Err(CliError::NotImplemented(
-                "remote logout over fw-agent IPC is not implemented in this milestone (vault locked if running)"
-                    .into(),
-            ))
+            let mut client = connect_client(&primary, !custom_socket, Some(&defaults.nm)).await?;
+            run_vault_command(json_mode, &mut client, Command::Login(args)).await
         }
         other => {
             let primary = cli.socket.unwrap_or_else(|| defaults.primary.clone());
@@ -257,11 +275,36 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
     }
 }
 
-async fn handle_login() -> Result<(), CliError> {
-    Err(CliError::NotImplemented(
-        "online login over fw-agent IPC is not implemented in this milestone; use `fw unlock <account_id>` for synced vaults"
-            .into(),
-    ))
+fn validate_login_args(args: &LoginArgs) -> Result<(), CliError> {
+    if args.api_key {
+        if args
+            .client_id
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(CliError::InvalidInput(
+                "`--client-id` is required when using `--api-key`".into(),
+            ));
+        }
+        if args.two_factor.is_some() || args.new_device_otp.is_some() {
+            return Err(CliError::InvalidInput(
+                "`--two-factor` and `--new-device-otp` cannot be used with `--api-key`".into(),
+            ));
+        }
+        return Ok(());
+    }
+    if args.email.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        return Err(CliError::InvalidInput(
+            "`--email` is required for master password login".into(),
+        ));
+    }
+    if args.two_factor_provider > 7 {
+        return Err(CliError::InvalidInput(format!(
+            "unsupported `--two-factor-provider` value: {}",
+            args.two_factor_provider
+        )));
+    }
+    Ok(())
 }
 
 async fn run_agent_subcommand(
@@ -356,6 +399,48 @@ async fn run_vault_command(
     command: Command,
 ) -> Result<(), CliError> {
     match command {
+        Command::Login(args) => {
+            let server_url = args.server_url.unwrap_or_default();
+            let req = if args.api_key {
+                let client_id = args.client_id.ok_or_else(|| {
+                    CliError::InvalidInput(
+                        "`--client-id` is required when using `--api-key`".into(),
+                    )
+                })?;
+                let client_secret =
+                    read_password_secure("API client secret: ", args.password_stdin)?;
+                AgentRequest::LoginApiKey {
+                    server_url,
+                    custom_ca_pem: None,
+                    client_id,
+                    client_secret,
+                }
+            } else {
+                let email = args.email.ok_or_else(|| {
+                    CliError::InvalidInput("`--email` is required for master password login".into())
+                })?;
+                let password = read_password_secure("Master password: ", args.password_stdin)?;
+                let two_factor = args.two_factor.map(|code| TwoFactorDto {
+                    provider: args.two_factor_provider,
+                    token: Zeroizing::new(code),
+                    remember: args.two_factor_remember,
+                });
+                AgentRequest::LoginPassword {
+                    server_url,
+                    custom_ca_pem: None,
+                    email,
+                    password,
+                    two_factor,
+                    new_device_otp: args.new_device_otp,
+                }
+            };
+            let val = call_agent(client, req).await?;
+            print_output(json_mode, OutputKind::Login, &val)
+        }
+        Command::Logout => {
+            let val = call_agent(client, AgentRequest::Logout).await?;
+            print_output(json_mode, OutputKind::Logout, &val)
+        }
         Command::Unlock(args) => {
             let account_id = args.account.or(args.account_flag).ok_or_else(|| {
                 CliError::InvalidInput("account ID is required for unlock".into())
@@ -426,10 +511,7 @@ async fn run_vault_command(
             let val = call_agent(client, AgentRequest::GeneratePassword { opts }).await?;
             print_output(json_mode, OutputKind::GeneratePassword, &val)
         }
-        Command::Login(_)
-        | Command::Logout
-        | Command::Agent { .. }
-        | Command::NativeMessaging { .. } => {
+        Command::Agent { .. } | Command::NativeMessaging { .. } => {
             unreachable!("handled before run_vault_command")
         }
     }

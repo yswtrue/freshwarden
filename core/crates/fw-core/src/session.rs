@@ -3,11 +3,13 @@ use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use fw_api::{
-    BitwardenApiClient, PreloginResponse, RawCipherJson, SyncResponse, TwoFactorSubmission,
+    BitwardenApiClient, PreloginResponse, RawCipherJson, ServerEndpoints, SyncResponse,
+    TwoFactorSubmission,
 };
 use fw_crypto::{
-    detect_profile, ContainerKey, CryptoEngine, CryptoError, DecryptContext, EncryptedBlob,
-    EncryptionProfile, KdfConfig, MasterKey, OrgKey, SigningKeyHandle, UserKey, VerifyingKeyHandle,
+    detect_profile, generate_xaes256_gcm_key, ContainerKey, CryptoEngine, CryptoError,
+    DecryptContext, EncryptContext, EncryptedBlob, EncryptionProfile, KdfConfig, MasterKey, OrgKey,
+    SigningKeyHandle, UserKey, VerifyingKeyHandle,
 };
 use fw_storage::{AccountId, SecretStore, StoredAccountProfile, SyncSnapshot, VaultStore};
 use serde_json::Value;
@@ -18,7 +20,10 @@ use crate::crud;
 use crate::error::{map_write_api_error, CoreError};
 use crate::generator::{self, PassphraseGenOptions, PasswordGenOptions, UsernameGenOptions};
 use crate::lock_policy::LockPolicy;
-use crate::models::{CollectionInfo, Fido2Credential, VaultItem, VaultItemData, VaultItemSummary};
+use crate::models::{
+    BiometricStatus, CollectionSummary, Fido2Credential, FolderItem, OrganizationSummary,
+    VaultItem, VaultItemData, VaultItemSummary,
+};
 use crate::passkey::{
     self, PasskeyAssertionRequest, PasskeyAssertionResponse, PasskeyCreateRequest,
     PasskeyCreateResponse,
@@ -30,6 +35,9 @@ const SECRET_ACCESS_TOKEN: &str = "access_token";
 const SECRET_REFRESH_TOKEN: &str = "refresh_token";
 const SECRET_SIGNING_KEY: &str = "signing_key";
 const SECRET_VERIFYING_KEY: &str = "verifying_key";
+const SECRET_BIOMETRIC_ENABLED: &str = "biometric_enabled";
+const SECRET_BIOMETRIC_USER_KEY: &str = "biometric_user_key";
+const SECRET_BIOMETRIC_WRAP_KEY: &str = "biometric_wrap_key";
 
 pub(crate) struct UnlockedSession {
     pub(crate) account_id: AccountId,
@@ -41,7 +49,9 @@ pub(crate) struct UnlockedSession {
     pub(crate) org_keys: HashMap<String, OrgKey>,
     pub(crate) org_profiles: HashMap<String, EncryptionProfile>,
     pub(crate) org_verifying_keys: HashMap<String, VerifyingKeyHandle>,
-    pub(crate) collections: HashMap<String, CollectionInfo>,
+    pub(crate) organizations: HashMap<String, OrganizationSummary>,
+    pub(crate) collections: HashMap<String, CollectionSummary>,
+    pub(crate) folders: HashMap<String, FolderItem>,
     pub(crate) access_token: Option<Zeroizing<String>>,
     pub(crate) refresh_token: Option<Zeroizing<String>>,
     pub(crate) online: bool,
@@ -71,6 +81,7 @@ pub struct VaultCore {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) lock_policy: LockPolicy,
     pub(crate) session: Option<UnlockedSession>,
+    last_account_id: Option<AccountId>,
     extra_equivalent_domains: Vec<Vec<String>>,
 }
 
@@ -92,8 +103,55 @@ impl VaultCore {
             clock,
             lock_policy: LockPolicy::new(idle_timeout_secs),
             session: None,
+            last_account_id: None,
             extra_equivalent_domains: Vec::new(),
         }
+    }
+
+    /// Reconfigures the remote Bitwarden/Vaultwarden endpoints while preserving device metadata.
+    ///
+    /// If the target endpoints differ from the active client, any unlocked session is locked first
+    /// so bearer tokens are never sent to a different server.
+    pub fn configure_server(
+        &mut self,
+        server_url: &str,
+        custom_ca_pem: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let trimmed = server_url.trim().trim_end_matches('/');
+        let endpoints = if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("https://vault.bitwarden.com")
+            || trimmed.eq_ignore_ascii_case("https://bitwarden.com")
+        {
+            if custom_ca_pem.is_some() {
+                return Err(CoreError::InvalidInput(
+                    "custom CA PEM is only supported for self-hosted server URLs".into(),
+                ));
+            }
+            ServerEndpoints::official_us()
+        } else if trimmed.eq_ignore_ascii_case("https://vault.bitwarden.eu")
+            || trimmed.eq_ignore_ascii_case("https://bitwarden.eu")
+        {
+            if custom_ca_pem.is_some() {
+                return Err(CoreError::InvalidInput(
+                    "custom CA PEM is only supported for self-hosted server URLs".into(),
+                ));
+            }
+            ServerEndpoints::official_eu()
+        } else {
+            ServerEndpoints::self_hosted(trimmed, custom_ca_pem.map(str::as_bytes))?
+        };
+
+        let new_api = BitwardenApiClient::new(
+            endpoints.clone(),
+            self.api.device_id().to_string(),
+            self.api.device_name().to_string(),
+        )?;
+        if self.api.endpoints() != &endpoints {
+            self.lock();
+            self.last_account_id = None;
+        }
+        self.api = new_api;
+        Ok(())
     }
 
     /// Configures additional user-defined equivalent domain groups for `BaseDomain` URI matching.
@@ -151,6 +209,7 @@ impl VaultCore {
         session.online = true;
 
         self.session = Some(session);
+        self.last_account_id = Some(account_id.clone());
         self.lock_policy.touch(self.clock.as_ref());
         Ok(account_id)
     }
@@ -185,19 +244,39 @@ impl VaultCore {
         }
 
         self.lock();
+        self.last_account_id = Some(account_id.clone());
         Ok(account_id)
     }
 
-    /// Clears stored auth tokens for the active account and locks the vault, zeroizing keys.
+    /// Clears stored auth tokens and biometric unlock material, then locks the vault.
+    ///
+    /// Works identically in both unlocked and locked states (including after API key login
+    /// or daemon restart).
     pub fn logout(&mut self) {
-        if let Some(ref session) = self.session {
+        let targets: Vec<AccountId> = if let Some(ref session) = self.session {
+            vec![session.account_id.clone()]
+        } else if let Some(ref id) = self.last_account_id {
+            vec![id.clone()]
+        } else {
+            self.store.list_account_ids().unwrap_or_default()
+        };
+
+        for account_id in targets {
+            let _ = self.secrets.delete_secret(&account_id, SECRET_ACCESS_TOKEN);
             let _ = self
                 .secrets
-                .delete_secret(&session.account_id, SECRET_ACCESS_TOKEN);
+                .delete_secret(&account_id, SECRET_REFRESH_TOKEN);
             let _ = self
                 .secrets
-                .delete_secret(&session.account_id, SECRET_REFRESH_TOKEN);
+                .delete_secret(&account_id, SECRET_BIOMETRIC_ENABLED);
+            let _ = self
+                .secrets
+                .delete_secret(&account_id, SECRET_BIOMETRIC_USER_KEY);
+            let _ = self
+                .secrets
+                .delete_secret(&account_id, SECRET_BIOMETRIC_WRAP_KEY);
         }
+        self.last_account_id = None;
         self.lock();
     }
 
@@ -220,6 +299,268 @@ impl VaultCore {
 
         let session = self.open_session_with_master_key(&profile, &master_key)?;
         self.session = Some(session);
+        self.last_account_id = Some(account_id.clone());
+        self.lock_policy.touch(self.clock.as_ref());
+        Ok(())
+    }
+
+    /// Returns whether `SecretStore` is reachable and biometric quick-unlock is opted in.
+    pub fn biometric_status(&self) -> BiometricStatus {
+        let account_id = self
+            .session
+            .as_ref()
+            .map(|s| s.account_id.clone())
+            .or_else(|| self.last_account_id.clone())
+            .or_else(|| {
+                self.store
+                    .list_account_ids()
+                    .ok()
+                    .and_then(|mut ids| (ids.len() == 1).then(|| ids.pop()).flatten())
+            });
+
+        let Some(account_id) = account_id else {
+            let available = self
+                .secrets
+                .get_secret(
+                    &AccountId("__biometric_probe__".to_string()),
+                    SECRET_BIOMETRIC_ENABLED,
+                )
+                .is_ok();
+            return BiometricStatus {
+                available,
+                enabled_by_user: false,
+                account_id: None,
+            };
+        };
+
+        let enabled = match self
+            .secrets
+            .get_secret(&account_id, SECRET_BIOMETRIC_ENABLED)
+        {
+            Ok(Some(flag)) => flag.as_slice() == b"1",
+            Ok(None) => false,
+            Err(_) => {
+                return BiometricStatus {
+                    available: false,
+                    enabled_by_user: false,
+                    account_id: Some(account_id.0),
+                };
+            }
+        };
+        let has_key = match self
+            .secrets
+            .get_secret(&account_id, SECRET_BIOMETRIC_USER_KEY)
+        {
+            Ok(val) => val.is_some(),
+            Err(_) => {
+                return BiometricStatus {
+                    available: false,
+                    enabled_by_user: false,
+                    account_id: Some(account_id.0),
+                };
+            }
+        };
+        let has_wrap = match self
+            .secrets
+            .get_secret(&account_id, SECRET_BIOMETRIC_WRAP_KEY)
+        {
+            Ok(val) => val.is_some(),
+            Err(_) => {
+                return BiometricStatus {
+                    available: false,
+                    enabled_by_user: false,
+                    account_id: Some(account_id.0),
+                };
+            }
+        };
+
+        BiometricStatus {
+            available: true,
+            enabled_by_user: enabled && has_key && has_wrap,
+            account_id: Some(account_id.0),
+        }
+    }
+
+    /// Enables or disables per-account biometric quick-unlock via `SecretStore`.
+    ///
+    /// Enabling requires an unlocked session and fails closed if `SecretStore` is unavailable.
+    pub fn set_biometric_unlock(&mut self, enabled: bool) -> Result<BiometricStatus, CoreError> {
+        if !enabled {
+            let targets: Vec<AccountId> = if let Some(ref session) = self.session {
+                vec![session.account_id.clone()]
+            } else if let Some(ref id) = self.last_account_id {
+                vec![id.clone()]
+            } else {
+                self.store.list_account_ids()?
+            };
+            for account_id in targets {
+                self.secrets
+                    .delete_secret(&account_id, SECRET_BIOMETRIC_ENABLED)?;
+                self.secrets
+                    .delete_secret(&account_id, SECRET_BIOMETRIC_USER_KEY)?;
+                self.secrets
+                    .delete_secret(&account_id, SECRET_BIOMETRIC_WRAP_KEY)?;
+            }
+            return Ok(self.biometric_status());
+        }
+
+        let (account_id, user_profile, user_key_bytes) = {
+            let session = self.require_unlocked()?;
+            (
+                session.account_id.clone(),
+                session.user_profile.clone(),
+                Zeroizing::new(session.user_key.as_bytes().to_vec()),
+            )
+        };
+        let profile_tag = match user_profile {
+            EncryptionProfile::V1 => "v1",
+            EncryptionProfile::V2 => "v2",
+            EncryptionProfile::Unknown(ref tag) => {
+                return Err(CoreError::Crypto(
+                    CryptoError::UnsupportedEncryptionVersion(tag.clone()),
+                ));
+            }
+        };
+
+        let wrap_cipher_key = generate_xaes256_gcm_key();
+        let wrap_user_key = UserKey::new(wrap_cipher_key.as_bytes().to_vec());
+        let wrapped = self.crypto.encrypt_for_container(
+            user_key_bytes.as_slice(),
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::User(&wrap_user_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )?;
+        let envelope = Zeroizing::new(
+            serde_json::json!({
+                "v": 1,
+                "profile": profile_tag,
+                "blob": wrapped.0,
+            })
+            .to_string(),
+        );
+
+        let write_res = self
+            .secrets
+            .set_secret(
+                &account_id,
+                SECRET_BIOMETRIC_WRAP_KEY,
+                wrap_user_key.as_bytes(),
+            )
+            .and_then(|()| {
+                self.secrets
+                    .set_secret(&account_id, SECRET_BIOMETRIC_USER_KEY, envelope.as_bytes())
+            })
+            .and_then(|()| {
+                self.secrets
+                    .set_secret(&account_id, SECRET_BIOMETRIC_ENABLED, b"1")
+            });
+        if let Err(err) = write_res {
+            let _ = self
+                .secrets
+                .delete_secret(&account_id, SECRET_BIOMETRIC_ENABLED);
+            let _ = self
+                .secrets
+                .delete_secret(&account_id, SECRET_BIOMETRIC_USER_KEY);
+            let _ = self
+                .secrets
+                .delete_secret(&account_id, SECRET_BIOMETRIC_WRAP_KEY);
+            return Err(CoreError::Storage(err));
+        }
+
+        Ok(BiometricStatus {
+            available: true,
+            enabled_by_user: true,
+            account_id: Some(account_id.0),
+        })
+    }
+
+    /// Unlocks an account offline in read-only mode using a user-opted-in `SecretStore` key.
+    pub fn unlock_with_biometrics(&mut self, account_id: &AccountId) -> Result<(), CoreError> {
+        let enabled = self
+            .secrets
+            .get_secret(account_id, SECRET_BIOMETRIC_ENABLED)?;
+        if enabled.as_deref() != Some(b"1") {
+            return Err(CoreError::InvalidInput(
+                "biometric unlock is not enabled for this account".into(),
+            ));
+        }
+
+        let wrap_bytes = Zeroizing::new(
+            self.secrets
+                .get_secret(account_id, SECRET_BIOMETRIC_WRAP_KEY)?
+                .ok_or_else(|| {
+                    CoreError::InvalidInput(
+                        "biometric wrap key is missing from secret store".into(),
+                    )
+                })?,
+        );
+        let env_bytes = Zeroizing::new(
+            self.secrets
+                .get_secret(account_id, SECRET_BIOMETRIC_USER_KEY)?
+                .ok_or_else(|| {
+                    CoreError::InvalidInput(
+                        "biometric user key is missing from secret store".into(),
+                    )
+                })?,
+        );
+
+        let profile_row = self
+            .store
+            .get_account_profile(account_id)?
+            .ok_or(CoreError::NotFound)?;
+        let expected_profile = resolve_user_profile(
+            &profile_row.encryption_profile_hint,
+            &profile_row.encrypted_profile_key,
+        )?;
+
+        let val: Value = serde_json::from_slice(env_bytes.as_slice())
+            .map_err(|_| CoreError::InvalidInput("invalid biometric key envelope".into()))?;
+        let obj = val.as_object().ok_or_else(|| {
+            CoreError::InvalidInput("biometric key envelope must be an object".into())
+        })?;
+        if obj.get("v").and_then(Value::as_u64) != Some(1) {
+            return Err(CoreError::InvalidInput(
+                "unsupported biometric key envelope version".into(),
+            ));
+        }
+        let stored_profile_str = obj
+            .get("profile")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CoreError::InvalidInput("biometric envelope missing profile".into()))?;
+        let stored_profile = parse_profile_hint(stored_profile_str).ok_or_else(|| {
+            CoreError::InvalidInput("invalid profile in biometric envelope".into())
+        })?;
+        if stored_profile != expected_profile {
+            return Err(CoreError::Crypto(CryptoError::DowngradeBlocked));
+        }
+        let blob_str = obj
+            .get("blob")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CoreError::InvalidInput("biometric envelope missing blob".into()))?;
+
+        let wrap_key = UserKey::new(wrap_bytes.to_vec());
+        let dec = self.crypto.decrypt_auto(
+            &EncryptedBlob(blob_str.to_string()),
+            &DecryptContext {
+                container_key: ContainerKey::User(&wrap_key),
+                cipher_key: None,
+                verifying_key: None,
+                require_signature_if_present: false,
+            },
+        )?;
+        if matches!(dec.signature, fw_crypto::SignatureStatus::Invalid(_)) {
+            return Err(CoreError::SignatureInvalid);
+        }
+
+        let user_key = UserKey::new(dec.plaintext.to_vec());
+        let session = self.open_session_with_user_key(&profile_row, user_key, expected_profile)?;
+        self.session = Some(session);
+        self.last_account_id = Some(account_id.clone());
         self.lock_policy.touch(self.clock.as_ref());
         Ok(())
     }
@@ -287,6 +628,7 @@ impl VaultCore {
                 session,
                 snapshot.organizations.iter().map(|(_, v)| v.as_str()),
                 snapshot.collections.iter().map(|(_, v)| v.as_str()),
+                snapshot.folders.iter().map(|(_, v)| v.as_str()),
                 snapshot.ciphers.iter().map(|(_, v)| v.as_str()),
             )?
         };
@@ -546,7 +888,6 @@ impl VaultCore {
         profile: &StoredAccountProfile,
         master_key: &MasterKey,
     ) -> Result<UnlockedSession, CoreError> {
-        let signing_key = load_signing_key(self.secrets.as_ref(), &profile.account_id)?;
         let verifying_key = load_verifying_key(
             self.secrets.as_ref(),
             &profile.account_id,
@@ -580,6 +921,22 @@ impl VaultCore {
             }
         };
 
+        self.open_session_with_user_key(profile, user_key, user_profile)
+    }
+
+    fn open_session_with_user_key(
+        &self,
+        profile: &StoredAccountProfile,
+        user_key: UserKey,
+        user_profile: EncryptionProfile,
+    ) -> Result<UnlockedSession, CoreError> {
+        let signing_key = load_signing_key(self.secrets.as_ref(), &profile.account_id)?;
+        let verifying_key = load_verifying_key(
+            self.secrets.as_ref(),
+            &profile.account_id,
+            profile.user_decryption_options_json.as_deref(),
+        )?;
+
         let private_key = if let Some(ref enc_priv) = profile.encrypted_private_key {
             let dec = self.crypto.decrypt_auto(
                 &EncryptedBlob(enc_priv.clone()),
@@ -608,7 +965,9 @@ impl VaultCore {
             org_keys: HashMap::new(),
             org_profiles: HashMap::new(),
             org_verifying_keys: HashMap::new(),
+            organizations: HashMap::new(),
             collections: HashMap::new(),
+            folders: HashMap::new(),
             access_token: None,
             refresh_token: None,
             online: false,
@@ -619,12 +978,14 @@ impl VaultCore {
 
         let raw_orgs = self.store.list_raw_organizations(&profile.account_id)?;
         let raw_cols = self.store.list_raw_collections(&profile.account_id)?;
+        let raw_folders = self.store.list_raw_folders(&profile.account_id)?;
         let raw_ciphers = self.store.list_raw_ciphers(&profile.account_id)?;
         let staged = build_session_from_snapshot(
             self.crypto.as_ref(),
             &session,
             raw_orgs.iter().map(String::as_str),
             raw_cols.iter().map(String::as_str),
+            raw_folders.iter().map(String::as_str),
             raw_ciphers.iter().map(String::as_str),
         )?;
         staged.apply_to(&mut session);
@@ -712,7 +1073,9 @@ struct StagedVaultState {
     org_keys: HashMap<String, OrgKey>,
     org_profiles: HashMap<String, EncryptionProfile>,
     org_verifying_keys: HashMap<String, VerifyingKeyHandle>,
-    collections: HashMap<String, CollectionInfo>,
+    organizations: HashMap<String, OrganizationSummary>,
+    collections: HashMap<String, CollectionSummary>,
+    folders: HashMap<String, FolderItem>,
     raw_ciphers: HashMap<String, RawCipherJson>,
     items: HashMap<String, VaultItem>,
 }
@@ -731,7 +1094,9 @@ impl StagedVaultState {
         session.org_keys = std::mem::take(&mut self.org_keys);
         session.org_profiles = std::mem::take(&mut self.org_profiles);
         session.org_verifying_keys = std::mem::take(&mut self.org_verifying_keys);
+        session.organizations = std::mem::take(&mut self.organizations);
         session.collections = std::mem::take(&mut self.collections);
+        session.folders = std::mem::take(&mut self.folders);
         session.raw_ciphers = std::mem::take(&mut self.raw_ciphers);
         let mut old_items = std::mem::replace(&mut session.items, std::mem::take(&mut self.items));
         for item in old_items.values_mut() {
@@ -745,12 +1110,15 @@ fn build_session_from_snapshot<'a>(
     session: &UnlockedSession,
     raw_organizations: impl IntoIterator<Item = &'a str>,
     raw_collections: impl IntoIterator<Item = &'a str>,
+    raw_folders: impl IntoIterator<Item = &'a str>,
     raw_ciphers: impl IntoIterator<Item = &'a str>,
 ) -> Result<StagedVaultState, CoreError> {
     let mut new_org_keys = HashMap::new();
     let mut new_org_profiles = HashMap::new();
     let mut new_org_verifying_keys = HashMap::new();
+    let mut new_organizations = HashMap::new();
     let mut new_collections = HashMap::new();
+    let mut new_folders = HashMap::new();
     let mut new_raw_ciphers = HashMap::new();
     let mut new_items = HashMap::new();
 
@@ -761,6 +1129,11 @@ fn build_session_from_snapshot<'a>(
         let obj = val.as_object();
         let org_id = get_json_str(obj, &["id", "Id"])
             .ok_or_else(|| CoreError::InvalidInput("organization missing id".into()))?;
+        let org_name = get_json_str(obj, &["name", "Name"]).unwrap_or_default();
+        let org_enabled = obj
+            .and_then(|o| o.get("enabled").or_else(|| o.get("Enabled")))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         if let Some(vk_val) =
             obj.and_then(|o| o.get("verifyingKey").or_else(|| o.get("VerifyingKey")))
         {
@@ -775,6 +1148,15 @@ fn build_session_from_snapshot<'a>(
             }
         }
         let Some(enc_org_key) = get_json_str(obj, &["key", "Key"]) else {
+            new_organizations.insert(
+                org_id.clone(),
+                OrganizationSummary {
+                    id: org_id,
+                    name: org_name,
+                    profile: EncryptionProfile::Unknown("missing-key".to_string()),
+                    enabled: org_enabled,
+                },
+            );
             continue;
         };
         let detected = detect_profile(&enc_org_key);
@@ -819,13 +1201,31 @@ fn build_session_from_snapshot<'a>(
                 key
             }
             EncryptionProfile::Unknown(ref tag) => {
-                new_org_profiles.insert(org_id, EncryptionProfile::Unknown(tag.clone()));
+                new_org_profiles.insert(org_id.clone(), EncryptionProfile::Unknown(tag.clone()));
+                new_organizations.insert(
+                    org_id.clone(),
+                    OrganizationSummary {
+                        id: org_id,
+                        name: org_name,
+                        profile: EncryptionProfile::Unknown(tag.clone()),
+                        enabled: org_enabled,
+                    },
+                );
                 continue;
             }
         };
 
         new_org_keys.insert(org_id.clone(), org_key);
-        new_org_profiles.insert(org_id, detected);
+        new_org_profiles.insert(org_id.clone(), detected.clone());
+        new_organizations.insert(
+            org_id.clone(),
+            OrganizationSummary {
+                id: org_id,
+                name: org_name,
+                profile: detected,
+                enabled: org_enabled,
+            },
+        );
     }
 
     for raw_col in raw_collections {
@@ -835,6 +1235,8 @@ fn build_session_from_snapshot<'a>(
         let obj = val.as_object();
         let col_id = get_json_str(obj, &["id", "Id"])
             .ok_or_else(|| CoreError::InvalidInput("collection missing id".into()))?;
+        let organization_id =
+            get_json_str(obj, &["organizationId", "OrganizationId"]).unwrap_or_default();
         let read_only = match obj.and_then(|o| o.get("readOnly").or_else(|| o.get("ReadOnly"))) {
             None | Some(Value::Null) => false,
             Some(Value::Bool(b)) => *b,
@@ -844,7 +1246,66 @@ fn build_session_from_snapshot<'a>(
                 ));
             }
         };
-        new_collections.insert(col_id, CollectionInfo { read_only });
+        let hide_passwords = obj
+            .and_then(|o| o.get("hidePasswords").or_else(|| o.get("HidePasswords")))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let manage = obj
+            .and_then(|o| o.get("manage").or_else(|| o.get("Manage")))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let name = match get_json_str(obj, &["name", "Name"]) {
+            None => String::new(),
+            Some(raw_name) => match new_org_keys.get(&organization_id) {
+                Some(org_key) => match detect_profile(&raw_name) {
+                    EncryptionProfile::V1 | EncryptionProfile::V2 => {
+                        let vk = new_org_verifying_keys
+                            .get(&organization_id)
+                            .or(session.verifying_key.as_ref());
+                        let dec = crypto.decrypt_auto(
+                            &EncryptedBlob(raw_name),
+                            &DecryptContext {
+                                container_key: ContainerKey::Org(org_key),
+                                cipher_key: None,
+                                verifying_key: vk,
+                                require_signature_if_present: false,
+                            },
+                        )?;
+                        if matches!(dec.signature, fw_crypto::SignatureStatus::Invalid(_)) {
+                            return Err(CoreError::SignatureInvalid);
+                        }
+                        String::from_utf8(dec.plaintext.to_vec()).map_err(|_| {
+                            CoreError::InvalidInput("collection name is not valid UTF-8".into())
+                        })?
+                    }
+                    EncryptionProfile::Unknown(_) => raw_name,
+                },
+                None => raw_name,
+            },
+        };
+        new_collections.insert(
+            col_id.clone(),
+            CollectionSummary {
+                id: col_id,
+                organization_id,
+                name,
+                read_only,
+                hide_passwords,
+                manage,
+            },
+        );
+    }
+
+    for raw_folder in raw_folders {
+        let val: Value = serde_json::from_str(raw_folder)
+            .map_err(|err| CoreError::InvalidInput(format!("corrupt stored folder JSON: {err}")))?;
+        let folder = crud::decrypt_folder_value(
+            crypto,
+            &session.user_key,
+            session.verifying_key.as_ref(),
+            &val,
+        )?;
+        new_folders.insert(folder.id.clone(), folder);
     }
 
     let mut staging = UnlockedSession {
@@ -857,7 +1318,9 @@ fn build_session_from_snapshot<'a>(
         org_keys: new_org_keys,
         org_profiles: new_org_profiles,
         org_verifying_keys: new_org_verifying_keys,
+        organizations: new_organizations,
         collections: new_collections,
+        folders: new_folders,
         access_token: None,
         refresh_token: None,
         online: session.online,
@@ -878,7 +1341,9 @@ fn build_session_from_snapshot<'a>(
     let org_keys = std::mem::take(&mut staging.org_keys);
     let org_profiles = std::mem::take(&mut staging.org_profiles);
     let org_verifying_keys = std::mem::take(&mut staging.org_verifying_keys);
+    let organizations = std::mem::take(&mut staging.organizations);
     let collections = std::mem::take(&mut staging.collections);
+    let folders = std::mem::take(&mut staging.folders);
     // Clear staging's temporary key copy explicitly on drop (already ZeroizeOnDrop).
     drop(staging);
 
@@ -886,7 +1351,9 @@ fn build_session_from_snapshot<'a>(
         org_keys,
         org_profiles,
         org_verifying_keys,
+        organizations,
         collections,
+        folders,
         raw_ciphers: new_raw_ciphers,
         items: new_items,
     })

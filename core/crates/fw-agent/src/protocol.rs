@@ -1,12 +1,14 @@
 use std::fmt;
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
+use fw_api::{ApiError, TwoFactorProvider, TwoFactorSubmission};
 use fw_core::{
-    AttachmentMeta, CardData, CipherType, CoreError, CustomField, Fido2Credential, IdentityData,
-    LoginData, LoginUri, NewVaultItem, PasskeyAssertionRequest, PasskeyAssertionResponse,
-    PasskeyCreateRequest, PasskeyCreateResponse, PasswordGenOptions, SecureNoteData, SshKeyData,
-    TotpCode, UriMatchType, VaultItem, VaultItemData, VaultItemSummary,
+    AttachmentMeta, BiometricStatus, CardData, CipherType, CollectionSummary, CoreError,
+    CustomField, Fido2Credential, FolderItem, IdentityData, LoginData, LoginUri, NewVaultItem,
+    OrganizationSummary, PasskeyAssertionRequest, PasskeyAssertionResponse, PasskeyCreateRequest,
+    PasskeyCreateResponse, PasswordGenOptions, SecureNoteData, SshKeyData, TotpCode, UriMatchType,
+    VaultItem, VaultItemData, VaultItemSummary,
 };
 use fw_crypto::{EncryptionProfile, SignatureStatus};
 use serde::de::DeserializeOwned;
@@ -21,6 +23,43 @@ pub const AGENT_PROTOCOL_VERSION: u32 = 1;
 
 /// Maximum permitted length of a single JSON IPC frame payload (16 MiB).
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+
+/// Maximum decoded attachment payload size permitted over local IPC (10 MiB).
+pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+
+/// Maximum standard base64 string length for an attachment upload (`ceil(10 MiB / 3) * 4`).
+const MAX_ATTACHMENT_BASE64_LEN: usize = MAX_ATTACHMENT_BYTES.div_ceil(3) * 4;
+
+/// Two-factor verification payload carried over `fw-agent` IPC.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwoFactorDto {
+    pub provider: u8,
+    pub token: Zeroizing<String>,
+    #[serde(default)]
+    pub remember: bool,
+}
+
+impl Zeroize for TwoFactorDto {
+    fn zeroize(&mut self) {
+        self.token.zeroize();
+    }
+}
+
+impl Drop for TwoFactorDto {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl fmt::Debug for TwoFactorDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TwoFactorDto")
+            .field("provider", &self.provider)
+            .field("token", &"[REDACTED]")
+            .field("remember", &self.remember)
+            .finish()
+    }
+}
 
 /// Security boundary classification for the two `fw-agent` IPC endpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -43,6 +82,21 @@ pub struct AgentFrame<T> {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentRequest {
     Status,
+    LoginPassword {
+        server_url: String,
+        custom_ca_pem: Option<String>,
+        email: String,
+        password: Zeroizing<String>,
+        two_factor: Option<TwoFactorDto>,
+        new_device_otp: Option<String>,
+    },
+    LoginApiKey {
+        server_url: String,
+        custom_ca_pem: Option<String>,
+        client_id: String,
+        client_secret: Zeroizing<String>,
+    },
+    Logout,
     Unlock {
         account_id: String,
         password: String,
@@ -81,6 +135,35 @@ pub enum AgentRequest {
     Delete {
         id: String,
     },
+    ListFolders,
+    CreateFolder {
+        name: String,
+    },
+    UpdateFolder {
+        id: String,
+        name: String,
+    },
+    DeleteFolder {
+        id: String,
+    },
+    ListCollections,
+    ListOrganizations,
+    UploadAttachment {
+        cipher_id: String,
+        file_name: String,
+        bytes_base64: String,
+    },
+    DownloadAttachment {
+        cipher_id: String,
+        attachment_id: String,
+    },
+    BiometricStatus,
+    SetBiometricUnlock {
+        enabled: bool,
+    },
+    UnlockWithBiometrics {
+        account_id: String,
+    },
     Totp {
         secret_or_uri: String,
     },
@@ -107,6 +190,9 @@ impl AgentRequest {
     pub fn kind_name(&self) -> &'static str {
         match self {
             Self::Status => "Status",
+            Self::LoginPassword { .. } => "LoginPassword",
+            Self::LoginApiKey { .. } => "LoginApiKey",
+            Self::Logout => "Logout",
             Self::Unlock { .. } => "Unlock",
             Self::Lock => "Lock",
             Self::Sync => "Sync",
@@ -120,6 +206,17 @@ impl AgentRequest {
             Self::Trash { .. } => "Trash",
             Self::Restore { .. } => "Restore",
             Self::Delete { .. } => "Delete",
+            Self::ListFolders => "ListFolders",
+            Self::CreateFolder { .. } => "CreateFolder",
+            Self::UpdateFolder { .. } => "UpdateFolder",
+            Self::DeleteFolder { .. } => "DeleteFolder",
+            Self::ListCollections => "ListCollections",
+            Self::ListOrganizations => "ListOrganizations",
+            Self::UploadAttachment { .. } => "UploadAttachment",
+            Self::DownloadAttachment { .. } => "DownloadAttachment",
+            Self::BiometricStatus => "BiometricStatus",
+            Self::SetBiometricUnlock { .. } => "SetBiometricUnlock",
+            Self::UnlockWithBiometrics { .. } => "UnlockWithBiometrics",
             Self::Totp { .. } => "Totp",
             Self::GeneratePassword { .. } => "GeneratePassword",
             Self::PasskeyCreate { .. } => "PasskeyCreate",
@@ -136,7 +233,19 @@ impl AgentRequest {
 impl Drop for AgentRequest {
     fn drop(&mut self) {
         match self {
+            Self::LoginPassword {
+                password,
+                two_factor,
+                new_device_otp,
+                ..
+            } => {
+                password.zeroize();
+                two_factor.zeroize();
+                new_device_otp.zeroize();
+            }
+            Self::LoginApiKey { client_secret, .. } => client_secret.zeroize(),
             Self::Unlock { password, .. } => password.zeroize(),
+            Self::UploadAttachment { bytes_base64, .. } => bytes_base64.zeroize(),
             Self::Totp { secret_or_uri } => secret_or_uri.zeroize(),
             _ => {}
         }
@@ -147,6 +256,44 @@ impl fmt::Debug for AgentRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Status => f.write_str("Status"),
+            Self::LoginPassword {
+                server_url,
+                custom_ca_pem,
+                email,
+                two_factor,
+                new_device_otp,
+                ..
+            } => f
+                .debug_struct("LoginPassword")
+                .field("server_url", server_url)
+                .field(
+                    "custom_ca_pem",
+                    &custom_ca_pem.as_ref().map(|_| "[PRESENT]"),
+                )
+                .field("email", email)
+                .field("password", &"[REDACTED]")
+                .field("two_factor", two_factor)
+                .field(
+                    "new_device_otp",
+                    &new_device_otp.as_ref().map(|_| "[REDACTED]"),
+                )
+                .finish(),
+            Self::LoginApiKey {
+                server_url,
+                custom_ca_pem,
+                client_id,
+                ..
+            } => f
+                .debug_struct("LoginApiKey")
+                .field("server_url", server_url)
+                .field(
+                    "custom_ca_pem",
+                    &custom_ca_pem.as_ref().map(|_| "[PRESENT]"),
+                )
+                .field("client_id", client_id)
+                .field("client_secret", &"[REDACTED]")
+                .finish(),
+            Self::Logout => f.write_str("Logout"),
             Self::Unlock { account_id, .. } => f
                 .debug_struct("Unlock")
                 .field("account_id", account_id)
@@ -182,6 +329,45 @@ impl fmt::Debug for AgentRequest {
             Self::Trash { id } => f.debug_struct("Trash").field("id", id).finish(),
             Self::Restore { id } => f.debug_struct("Restore").field("id", id).finish(),
             Self::Delete { id } => f.debug_struct("Delete").field("id", id).finish(),
+            Self::ListFolders => f.write_str("ListFolders"),
+            Self::CreateFolder { name } => {
+                f.debug_struct("CreateFolder").field("name", name).finish()
+            }
+            Self::UpdateFolder { id, name } => f
+                .debug_struct("UpdateFolder")
+                .field("id", id)
+                .field("name", name)
+                .finish(),
+            Self::DeleteFolder { id } => f.debug_struct("DeleteFolder").field("id", id).finish(),
+            Self::ListCollections => f.write_str("ListCollections"),
+            Self::ListOrganizations => f.write_str("ListOrganizations"),
+            Self::UploadAttachment {
+                cipher_id,
+                file_name,
+                ..
+            } => f
+                .debug_struct("UploadAttachment")
+                .field("cipher_id", cipher_id)
+                .field("file_name", file_name)
+                .field("bytes_base64", &"[REDACTED]")
+                .finish(),
+            Self::DownloadAttachment {
+                cipher_id,
+                attachment_id,
+            } => f
+                .debug_struct("DownloadAttachment")
+                .field("cipher_id", cipher_id)
+                .field("attachment_id", attachment_id)
+                .finish(),
+            Self::BiometricStatus => f.write_str("BiometricStatus"),
+            Self::SetBiometricUnlock { enabled } => f
+                .debug_struct("SetBiometricUnlock")
+                .field("enabled", enabled)
+                .finish(),
+            Self::UnlockWithBiometrics { account_id } => f
+                .debug_struct("UnlockWithBiometrics")
+                .field("account_id", account_id)
+                .finish(),
             Self::Totp { .. } => f
                 .debug_struct("Totp")
                 .field("secret_or_uri", &"[REDACTED]")
@@ -380,6 +566,25 @@ pub fn core_error_to_response(err: CoreError) -> AgentResponse {
         CoreError::NotFound => ("NOT_FOUND", "item not found".to_string()),
         CoreError::InvalidInput(msg) => ("INVALID_INPUT", msg),
         CoreError::Crypto(e) => ("CRYPTO_ERROR", e.to_string()),
+        CoreError::Api(ApiError::TwoFactorRequired(providers)) => {
+            let names: Vec<String> = providers
+                .iter()
+                .map(|p| format!("{p:?} ({})", *p as u8))
+                .collect();
+            let detail = if names.is_empty() {
+                "two-factor authentication required".to_string()
+            } else {
+                format!(
+                    "two-factor authentication required; providers: {}",
+                    names.join(", ")
+                )
+            };
+            ("TWO_FACTOR_REQUIRED", detail)
+        }
+        CoreError::Api(ApiError::NewDeviceVerificationRequired) => (
+            "NEW_DEVICE_OTP_REQUIRED",
+            "new device verification required; supply a new-device OTP".to_string(),
+        ),
         CoreError::Api(e) => ("API_ERROR", e.to_string()),
         CoreError::Storage(e) => ("STORAGE_ERROR", e.to_string()),
     };
@@ -390,6 +595,95 @@ pub fn core_error_to_response(err: CoreError) -> AgentResponse {
 }
 
 // ---------- Wire DTO conversions for fw-core types ----------
+
+pub(crate) fn parse_two_factor_dto(dto: &TwoFactorDto) -> Result<TwoFactorSubmission, CoreError> {
+    let provider = TwoFactorProvider::from_u8(dto.provider).ok_or_else(|| {
+        CoreError::InvalidInput(format!(
+            "unsupported two-factor provider code: {}",
+            dto.provider
+        ))
+    })?;
+    if dto.token.trim().is_empty() {
+        return Err(CoreError::InvalidInput(
+            "two-factor token cannot be empty".into(),
+        ));
+    }
+    Ok(TwoFactorSubmission {
+        provider,
+        token: dto.token.as_str().to_string(),
+        remember: dto.remember,
+    })
+}
+
+pub(crate) fn decode_attachment_base64(input: &str) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    if input.len() > MAX_ATTACHMENT_BASE64_LEN {
+        return Err(CoreError::InvalidInput(format!(
+            "attachment base64 length exceeds maximum allowed size ({MAX_ATTACHMENT_BYTES} bytes decoded)"
+        )));
+    }
+    if !input.len().is_multiple_of(4) {
+        return Err(CoreError::InvalidInput(
+            "invalid base64 length in `bytes_base64`".into(),
+        ));
+    }
+    let decoded = STANDARD
+        .decode(input.as_bytes())
+        .map_err(|_| CoreError::InvalidInput("invalid base64 encoding in `bytes_base64`".into()))?;
+    let decoded = Zeroizing::new(decoded);
+    if decoded.len() > MAX_ATTACHMENT_BYTES {
+        return Err(CoreError::InvalidInput(format!(
+            "attachment exceeds maximum allowed size ({MAX_ATTACHMENT_BYTES} bytes)"
+        )));
+    }
+    Ok(decoded)
+}
+
+pub(crate) fn encode_attachment_base64(bytes: &[u8]) -> Result<Zeroizing<String>, AgentResponse> {
+    let estimated = bytes.len().div_ceil(3).saturating_mul(4);
+    if estimated > MAX_FRAME_LEN.saturating_sub(4096) {
+        return Err(AgentResponse::Err {
+            code: "FRAME_TOO_LARGE".to_string(),
+            message: format!("encoded attachment size ({estimated} bytes) exceeds IPC frame limit"),
+        });
+    }
+    Ok(Zeroizing::new(STANDARD.encode(bytes)))
+}
+
+pub(crate) fn folder_to_json(folder: &FolderItem) -> Value {
+    json!({
+        "id": folder.id,
+        "name": folder.name,
+        "revision_date": folder.revision_date,
+    })
+}
+
+pub(crate) fn collection_to_json(col: &CollectionSummary) -> Value {
+    json!({
+        "id": col.id,
+        "organization_id": col.organization_id,
+        "name": col.name,
+        "read_only": col.read_only,
+        "hide_passwords": col.hide_passwords,
+        "manage": col.manage,
+    })
+}
+
+pub(crate) fn organization_to_json(org: &OrganizationSummary) -> Value {
+    json!({
+        "id": org.id,
+        "name": org.name,
+        "profile": profile_to_json(&org.profile),
+        "enabled": org.enabled,
+    })
+}
+
+pub(crate) fn biometric_status_to_json(status: &BiometricStatus) -> Value {
+    json!({
+        "available": status.available,
+        "enabled_by_user": status.enabled_by_user,
+        "account_id": status.account_id,
+    })
+}
 
 fn encode_b64(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)

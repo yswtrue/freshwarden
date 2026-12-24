@@ -54,4 +54,13 @@ impl CliError {
             Self::NotImplemented(_) => "NOT_IMPLEMENTED",
         }
     }
+
+    /// Returns a stable process exit code for interactive and scripted CLI callers.
+    pub fn exit_code(&self) -> u8 {
+        match self.code() {
+            "TWO_FACTOR_REQUIRED" => 10,
+            "NEW_DEVICE_OTP_REQUIRED" => 11,
+            _ => 1,
+        }
+    }
 }

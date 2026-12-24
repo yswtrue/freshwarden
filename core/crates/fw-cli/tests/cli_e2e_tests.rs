@@ -18,11 +18,15 @@ use fw_crypto::{
     generate_xaes256_gcm_key, wrap_user_key_v2, ContainerKey, CryptoEngine, DefaultCryptoEngine,
     EncryptContext, EncryptionProfile, KdfConfig, UserKey,
 };
-use fw_storage::{AccountId, InMemorySecretStore, StoredAccountProfile, SyncSnapshot, VaultStore};
+use fw_storage::{
+    AccountId, InMemorySecretStore, SecretStore, StoredAccountProfile, SyncSnapshot, VaultStore,
+};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
+use wiremock::matchers::{body_string_contains, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const TEST_EMAIL: &str = "cli-test@example.com";
 const TEST_PASSWORD: &str = "Correct-Horse-Battery-Staple-42!";
@@ -785,24 +789,282 @@ async fn test_cli_auto_spawn_agent_and_agent_stop() {
     assert_eq!(stop_json["stopped"], json!(true));
 }
 
+fn spawn_empty_test_server(
+    dir: &TempEndpointDir,
+) -> (
+    Arc<AgentServer>,
+    tokio::task::JoinHandle<()>,
+    Arc<InMemorySecretStore>,
+) {
+    let store = VaultStore::open(Path::new(":memory:")).expect("open in-memory store");
+    let endpoints = ServerEndpoints::self_hosted("http://127.0.0.1:9", None).expect("endpoints");
+    let api = BitwardenApiClient::new(
+        endpoints,
+        "dev-cli-login".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .expect("api client");
+    let clock = Arc::new(MockClock::new(1_700_000_000));
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let core = Arc::new(Mutex::new(VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        store,
+        secrets.clone(),
+        api,
+        clock,
+        900,
+    )));
+    let server = Arc::new(
+        AgentServer::bind(
+            AgentConfig {
+                primary_endpoint: dir.primary(),
+                nm_endpoint: dir.nm(),
+                lock_check_interval_ms: 50,
+            },
+            core,
+        )
+        .expect("bind test AgentServer"),
+    );
+    let task = tokio::spawn({
+        let s = server.clone();
+        async move {
+            s.run().await.expect("AgentServer::run");
+        }
+    });
+    (server, task, secrets)
+}
+
 #[tokio::test]
-async fn test_cli_login_returns_not_implemented_without_reading_stdin() {
+async fn test_cli_login_and_logout_via_agent() {
+    let dir = TempEndpointDir::new("fw-cli-login");
+    let (server, task, secrets) = spawn_empty_test_server(&dir);
+    let sock = dir.primary().to_string_lossy().into_owned();
+    let mock = MockServer::start().await;
+    let mock_url = mock.uri();
+
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let master_key = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .expect("derive master key");
+    let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let enc_user_key = wrap_user_key_v2(&master_key, &user_key, None)
+        .expect("wrap user key v2")
+        .0;
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .and(body_string_contains("grant_type=password"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "invalid_grant",
+            "error_description": "Two factor required.",
+            "TwoFactorProviders": ["0"]
+        })))
+        .with_priority(3)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .and(body_string_contains("twoFactorToken=123456"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "invalid_grant",
+            "error_description": "new device verification required"
+        })))
+        .with_priority(2)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .and(body_string_contains("twoFactorToken=123456"))
+        .and(body_string_contains("newDeviceOtp=654321"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "cli-access-tok",
+            "refresh_token": "cli-refresh-tok",
+            "expires_in": 3600,
+            "Key": enc_user_key,
+            "Kdf": 0,
+            "KdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .and(body_string_contains("grant_type=client_credentials"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "cli-api-access",
+            "refresh_token": "cli-api-refresh",
+            "expires_in": 3600,
+            "Key": enc_user_key,
+            "Kdf": 0,
+            "KdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": TEST_ACCOUNT_ID,
+                "email": TEST_EMAIL,
+                "key": enc_user_key
+            },
+            "ciphers": [],
+            "folders": [],
+            "collections": [],
+            "organizations": []
+        })))
+        .mount(&mock)
+        .await;
+
+    // 1. Password login without 2FA returns exit code 10 and TWO_FACTOR_REQUIRED without echoing secret.
     let out = run_fw_blocking(
         vec![
             "--json".into(),
+            "--socket".into(),
+            sock.clone(),
             "login".into(),
             "--email".into(),
-            "user@example.com".into(),
+            TEST_EMAIL.into(),
+            "--server-url".into(),
+            mock_url.clone(),
+        ],
+        Some(format!("{TEST_PASSWORD}\n")),
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(10), "expected 2FA exit code 10");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(TEST_PASSWORD));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(TEST_PASSWORD));
+    let err_json: Value = serde_json::from_slice(&out.stderr).expect("2fa error json");
+    assert_eq!(err_json["error"]["code"], json!("TWO_FACTOR_REQUIRED"));
+
+    // 2. Password login with 2FA but no OTP returns exit code 11 and NEW_DEVICE_OTP_REQUIRED.
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock.clone(),
+            "login".into(),
+            "--email".into(),
+            TEST_EMAIL.into(),
+            "--server-url".into(),
+            mock_url.clone(),
+            "--two-factor".into(),
+            "123456".into(),
+        ],
+        Some(format!("{TEST_PASSWORD}\n")),
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(11), "expected OTP exit code 11");
+    let err_json: Value = serde_json::from_slice(&out.stderr).expect("otp error json");
+    assert_eq!(err_json["error"]["code"], json!("NEW_DEVICE_OTP_REQUIRED"));
+
+    // 3. Password login with 2FA and OTP succeeds and unlocks vault.
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock.clone(),
+            "login".into(),
+            "--email".into(),
+            TEST_EMAIL.into(),
+            "--server-url".into(),
+            mock_url.clone(),
+            "--two-factor".into(),
+            "123456".into(),
+            "--new-device-otp".into(),
+            "654321".into(),
+        ],
+        Some(format!("{TEST_PASSWORD}\n")),
+    )
+    .await;
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(TEST_PASSWORD));
+    let login_json = parse_json_stdout(&out);
+    assert_eq!(login_json["account_id"], json!(TEST_ACCOUNT_ID));
+    assert_eq!(login_json["unlocked"], json!(true));
+    assert!(secrets
+        .get_secret(&AccountId(TEST_ACCOUNT_ID.to_string()), "access_token")
+        .expect("read access_token")
+        .is_some());
+
+    // 4. Logout while unlocked locks vault and clears tokens.
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock.clone(),
+            "logout".into(),
         ],
         None,
     )
     .await;
-    assert!(
-        !out.status.success(),
-        "login should fail with NotImplemented"
-    );
-    let err_json: Value =
-        serde_json::from_slice(&out.stderr).expect("parse structured JSON error from stderr");
-    assert_eq!(err_json["ok"], json!(false));
-    assert_eq!(err_json["error"]["code"], json!("NOT_IMPLEMENTED"));
+    let logout_json = parse_json_stdout(&out);
+    assert_eq!(logout_json["logged_out"], json!(true));
+    assert_eq!(logout_json["unlocked"], json!(false));
+    assert!(secrets
+        .get_secret(&AccountId(TEST_ACCOUNT_ID.to_string()), "access_token")
+        .expect("read access_token after logout")
+        .is_none());
+
+    // 5. API key login keeps vault locked while storing tokens, and logout while LOCKED clears them.
+    let secret = "my-api-client-secret";
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock.clone(),
+            "login".into(),
+            "--api-key".into(),
+            "--client-id".into(),
+            "user.cli".into(),
+            "--server-url".into(),
+            mock_url,
+        ],
+        Some(format!("{secret}\n")),
+    )
+    .await;
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(secret));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(secret));
+    let api_login_json = parse_json_stdout(&out);
+    assert_eq!(api_login_json["account_id"], json!(TEST_ACCOUNT_ID));
+    assert_eq!(api_login_json["unlocked"], json!(false));
+    assert!(secrets
+        .get_secret(&AccountId(TEST_ACCOUNT_ID.to_string()), "access_token")
+        .expect("read api access_token")
+        .is_some());
+
+    let out = run_fw_blocking(
+        vec!["--json".into(), "--socket".into(), sock, "logout".into()],
+        None,
+    )
+    .await;
+    let logout_locked = parse_json_stdout(&out);
+    assert_eq!(logout_locked["logged_out"], json!(true));
+    assert_eq!(logout_locked["unlocked"], json!(false));
+    assert!(secrets
+        .get_secret(&AccountId(TEST_ACCOUNT_ID.to_string()), "access_token")
+        .expect("read api access_token after locked logout")
+        .is_none());
+    assert!(secrets
+        .get_secret(&AccountId(TEST_ACCOUNT_ID.to_string()), "refresh_token")
+        .expect("read api refresh_token after locked logout")
+        .is_none());
+
+    server.shutdown();
+    let _ = task.await;
 }

@@ -10,11 +10,13 @@ use tokio::task::JoinSet;
 
 use crate::nm_scope::{check_request_scope, is_event_allowed};
 use crate::protocol::{
-    core_error_to_response, parse_new_vault_item, parse_passkey_assertion_request,
-    parse_passkey_create_request, parse_password_gen_options, parse_vault_item,
-    passkey_assertion_response_to_json, passkey_create_response_to_json, read_frame,
-    summary_to_json, totp_to_json, vault_item_to_json, write_frame, AgentError, AgentEvent,
-    AgentFrame, AgentRequest, AgentResponse, EndpointKind, AGENT_PROTOCOL_VERSION,
+    biometric_status_to_json, collection_to_json, core_error_to_response, decode_attachment_base64,
+    encode_attachment_base64, folder_to_json, organization_to_json, parse_new_vault_item,
+    parse_passkey_assertion_request, parse_passkey_create_request, parse_password_gen_options,
+    parse_two_factor_dto, parse_vault_item, passkey_assertion_response_to_json,
+    passkey_create_response_to_json, read_frame, summary_to_json, totp_to_json, vault_item_to_json,
+    write_frame, AgentError, AgentEvent, AgentFrame, AgentRequest, AgentResponse, EndpointKind,
+    AGENT_PROTOCOL_VERSION,
 };
 use crate::transport::{self, LocalListener, LocalStream};
 
@@ -391,6 +393,89 @@ async fn dispatch_request(
                 "protocol_version": AGENT_PROTOCOL_VERSION,
             }))
         }
+        AgentRequest::LoginPassword {
+            server_url,
+            custom_ca_pem,
+            email,
+            password,
+            two_factor,
+            new_device_otp,
+        } => {
+            let tf = match two_factor.as_ref().map(parse_two_factor_dto).transpose() {
+                Ok(v) => v,
+                Err(err) => return core_error_to_response(err),
+            };
+            let result = {
+                let mut guard = core.lock().await;
+                if let Err(err) = guard.configure_server(server_url, custom_ca_pem.as_deref()) {
+                    return core_error_to_response(err);
+                }
+                let res = guard
+                    .login_password(email, password.as_str(), tf, new_device_otp.as_deref())
+                    .await;
+                if res.is_ok() {
+                    session_state.lock().await.ephemeral_passkeys_created = 0;
+                }
+                res
+            };
+            match result {
+                Ok(account_id) => {
+                    let _ = events_tx.send(AgentEvent::Unlocked);
+                    AgentResponse::Ok(json!({
+                        "account_id": account_id.0,
+                        "unlocked": true,
+                    }))
+                }
+                Err(err) => core_error_to_response(err),
+            }
+        }
+        AgentRequest::LoginApiKey {
+            server_url,
+            custom_ca_pem,
+            client_id,
+            client_secret,
+        } => {
+            let (was_unlocked, result) = {
+                let mut guard = core.lock().await;
+                let was_unlocked = guard.is_unlocked();
+                if let Err(err) = guard.configure_server(server_url, custom_ca_pem.as_deref()) {
+                    return core_error_to_response(err);
+                }
+                let res = guard.login_api_key(client_id, client_secret.as_str()).await;
+                if res.is_ok() {
+                    session_state.lock().await.ephemeral_passkeys_created = 0;
+                }
+                (was_unlocked, res)
+            };
+            match result {
+                Ok(account_id) => {
+                    if was_unlocked {
+                        let _ = events_tx.send(AgentEvent::Locked);
+                    }
+                    AgentResponse::Ok(json!({
+                        "account_id": account_id.0,
+                        "unlocked": false,
+                    }))
+                }
+                Err(err) => core_error_to_response(err),
+            }
+        }
+        AgentRequest::Logout => {
+            let was_unlocked = {
+                let mut guard = core.lock().await;
+                let was_unlocked = guard.is_unlocked();
+                guard.logout();
+                session_state.lock().await.ephemeral_passkeys_created = 0;
+                was_unlocked
+            };
+            if was_unlocked {
+                let _ = events_tx.send(AgentEvent::Locked);
+            }
+            AgentResponse::Ok(json!({
+                "logged_out": true,
+                "unlocked": false,
+            }))
+        }
         AgentRequest::Unlock {
             account_id,
             password,
@@ -559,6 +644,150 @@ async fn dispatch_request(
             };
             match result {
                 Ok(()) => AgentResponse::Ok(json!({ "deleted": true, "id": id })),
+                Err(err) => core_error_to_response(err),
+            }
+        }
+        AgentRequest::ListFolders => {
+            let result = {
+                let guard = core.lock().await;
+                guard.list_folders()
+            };
+            match result {
+                Ok(folders) => {
+                    AgentResponse::Ok(Value::Array(folders.iter().map(folder_to_json).collect()))
+                }
+                Err(err) => core_error_to_response(err),
+            }
+        }
+        AgentRequest::CreateFolder { name } => {
+            let result = {
+                let mut guard = core.lock().await;
+                guard.create_folder(name).await
+            };
+            match result {
+                Ok(folder) => AgentResponse::Ok(folder_to_json(&folder)),
+                Err(err) => core_error_to_response(err),
+            }
+        }
+        AgentRequest::UpdateFolder { id, name } => {
+            let result = {
+                let mut guard = core.lock().await;
+                guard.update_folder(id, name).await
+            };
+            match result {
+                Ok(folder) => AgentResponse::Ok(folder_to_json(&folder)),
+                Err(err) => core_error_to_response(err),
+            }
+        }
+        AgentRequest::DeleteFolder { id } => {
+            let result = {
+                let mut guard = core.lock().await;
+                guard.delete_folder(id).await
+            };
+            match result {
+                Ok(()) => AgentResponse::Ok(json!({ "deleted": true, "id": id })),
+                Err(err) => core_error_to_response(err),
+            }
+        }
+        AgentRequest::ListCollections => {
+            let result = {
+                let guard = core.lock().await;
+                guard.list_collections()
+            };
+            match result {
+                Ok(cols) => {
+                    AgentResponse::Ok(Value::Array(cols.iter().map(collection_to_json).collect()))
+                }
+                Err(err) => core_error_to_response(err),
+            }
+        }
+        AgentRequest::ListOrganizations => {
+            let result = {
+                let guard = core.lock().await;
+                guard.list_organizations()
+            };
+            match result {
+                Ok(orgs) => AgentResponse::Ok(Value::Array(
+                    orgs.iter().map(organization_to_json).collect(),
+                )),
+                Err(err) => core_error_to_response(err),
+            }
+        }
+        AgentRequest::UploadAttachment {
+            cipher_id,
+            file_name,
+            bytes_base64,
+        } => {
+            let decoded = match decode_attachment_base64(bytes_base64) {
+                Ok(b) => b,
+                Err(err) => return core_error_to_response(err),
+            };
+            let result = {
+                let mut guard = core.lock().await;
+                guard
+                    .upload_attachment(cipher_id, file_name, decoded.as_slice())
+                    .await
+            };
+            match result {
+                Ok(updated) => AgentResponse::Ok(vault_item_to_json(&updated)),
+                Err(err) => core_error_to_response(err),
+            }
+        }
+        AgentRequest::DownloadAttachment {
+            cipher_id,
+            attachment_id,
+        } => {
+            let result = {
+                let mut guard = core.lock().await;
+                guard.download_attachment(cipher_id, attachment_id).await
+            };
+            match result {
+                Ok(bytes) => match encode_attachment_base64(bytes.as_slice()) {
+                    Ok(encoded) => AgentResponse::Ok(json!({
+                        "cipher_id": cipher_id,
+                        "attachment_id": attachment_id,
+                        "bytes_base64": encoded.as_str(),
+                        "size": bytes.len(),
+                    })),
+                    Err(resp) => resp,
+                },
+                Err(err) => core_error_to_response(err),
+            }
+        }
+        AgentRequest::BiometricStatus => {
+            let status = {
+                let guard = core.lock().await;
+                guard.biometric_status()
+            };
+            AgentResponse::Ok(biometric_status_to_json(&status))
+        }
+        AgentRequest::SetBiometricUnlock { enabled } => {
+            let result = {
+                let mut guard = core.lock().await;
+                guard.set_biometric_unlock(*enabled)
+            };
+            match result {
+                Ok(status) => AgentResponse::Ok(biometric_status_to_json(&status)),
+                Err(err) => core_error_to_response(err),
+            }
+        }
+        AgentRequest::UnlockWithBiometrics { account_id } => {
+            let result = {
+                let mut guard = core.lock().await;
+                let res = guard.unlock_with_biometrics(&AccountId(account_id.clone()));
+                if res.is_ok() {
+                    session_state.lock().await.ephemeral_passkeys_created = 0;
+                }
+                res
+            };
+            match result {
+                Ok(()) => {
+                    let _ = events_tx.send(AgentEvent::Unlocked);
+                    AgentResponse::Ok(json!({
+                        "unlocked": true,
+                        "account_id": account_id,
+                    }))
+                }
                 Err(err) => core_error_to_response(err),
             }
         }

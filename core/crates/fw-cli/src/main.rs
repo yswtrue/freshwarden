@@ -12,7 +12,7 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             print_error(json_mode, &err);
-            ExitCode::FAILURE
+            ExitCode::from(err.exit_code())
         }
     }
 }

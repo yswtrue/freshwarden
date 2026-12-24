@@ -8,6 +8,8 @@ use crate::CliError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputKind {
     Status,
+    Login,
+    Logout,
     Unlock,
     Lock,
     Sync,
@@ -37,6 +39,20 @@ pub fn print_output(json_mode: bool, kind: OutputKind, value: &Value) -> Result<
             let version = value["protocol_version"].as_u64().unwrap_or(0);
             let state = if unlocked { "unlocked" } else { "locked" };
             writeln!(stdout, "Vault: {state} (agent protocol v{version})")?;
+        }
+        OutputKind::Login => {
+            let account_id = value["account_id"].as_str().unwrap_or("-");
+            if value["unlocked"].as_bool().unwrap_or(false) {
+                writeln!(stdout, "Logged in and unlocked account {account_id}.")?;
+            } else {
+                writeln!(
+                    stdout,
+                    "Logged in with API key for account {account_id} (vault locked; run `fw unlock {account_id}`)."
+                )?;
+            }
+        }
+        OutputKind::Logout => {
+            writeln!(stdout, "Logged out.")?;
         }
         OutputKind::Unlock => {
             writeln!(stdout, "Vault unlocked.")?;
@@ -131,5 +147,17 @@ pub fn print_error(json_mode: bool, err: &CliError) {
         let _ = writeln!(stderr, "{payload}");
     } else {
         let _ = writeln!(stderr, "error: {err}");
+        match err.code() {
+            "TWO_FACTOR_REQUIRED" => {
+                let _ = writeln!(
+                    stderr,
+                    "hint: retry with --two-factor <CODE> [--two-factor-provider <ID>]"
+                );
+            }
+            "NEW_DEVICE_OTP_REQUIRED" => {
+                let _ = writeln!(stderr, "hint: retry with --new-device-otp <OTP>");
+            }
+            _ => {}
+        }
     }
 }

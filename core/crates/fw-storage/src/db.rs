@@ -224,12 +224,54 @@ impl VaultStore {
         Ok(())
     }
 
+    /// Lists all stored account IDs in deterministic ascending order.
+    pub fn list_account_ids(&self) -> Result<Vec<AccountId>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT account_id FROM accounts ORDER BY account_id ASC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(AccountId(row?));
+        }
+        Ok(ids)
+    }
+
     /// Lists raw ciphertext JSON payloads for all folders belonging to `account_id`.
     pub fn list_raw_folders(&self, account_id: &AccountId) -> Result<Vec<String>, StorageError> {
         self.list_raw_by_sql(
             "SELECT raw_json FROM folders WHERE account_id = ?1 ORDER BY folder_id ASC",
             account_id,
         )
+    }
+
+    /// Inserts or updates a single ciphertext folder JSON record for `account_id`.
+    pub fn upsert_raw_folder(
+        &self,
+        account_id: &AccountId,
+        folder_id: &str,
+        raw_json: &str,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO folders (account_id, folder_id, raw_json)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(account_id, folder_id) DO UPDATE SET raw_json = excluded.raw_json",
+            params![account_id.0, folder_id, raw_json],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes a single folder record scoped to `account_id`.
+    pub fn delete_raw_folder(
+        &self,
+        account_id: &AccountId,
+        folder_id: &str,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "DELETE FROM folders WHERE account_id = ?1 AND folder_id = ?2",
+            params![account_id.0, folder_id],
+        )?;
+        Ok(())
     }
 
     /// Lists raw ciphertext JSON payloads for all collections belonging to `account_id`.

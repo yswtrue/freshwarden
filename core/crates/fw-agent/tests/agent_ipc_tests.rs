@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use fw_agent::nm_scope::is_request_allowed;
 use fw_agent::transport;
 use fw_agent::{
     AgentClient, AgentConfig, AgentEvent, AgentFrame, AgentRequest, AgentResponse, AgentServer,
-    EndpointKind, AGENT_PROTOCOL_VERSION, MAX_FRAME_LEN,
+    EndpointKind, TwoFactorDto, AGENT_PROTOCOL_VERSION, MAX_FRAME_LEN,
 };
 use fw_api::{BitwardenApiClient, ServerEndpoints};
 use fw_core::{MockClock, VaultCore};
@@ -21,11 +21,16 @@ use fw_crypto::{
     generate_xaes256_gcm_key, wrap_user_key_v2, ContainerKey, CryptoEngine, DefaultCryptoEngine,
     EncryptContext, EncryptionProfile, KdfConfig, UserKey,
 };
-use fw_storage::{AccountId, InMemorySecretStore, StoredAccountProfile, SyncSnapshot, VaultStore};
+use fw_storage::{
+    AccountId, InMemorySecretStore, SecretStore, StoredAccountProfile, SyncSnapshot, VaultStore,
+};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
+use wiremock::matchers::{body_string_contains, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+use zeroize::Zeroizing;
 
 const TEST_EMAIL: &str = "agent-test@example.com";
 const TEST_PASSWORD: &str = "Correct-Horse-Battery-Staple-42!";
@@ -840,4 +845,761 @@ async fn test_nm_ephemeral_passkey_creation_is_capped() {
         .await
         .expect("server join timeout")
         .expect("server join");
+}
+
+fn spawn_server_with_secrets(
+    dir: &TempEndpointDir,
+    idle_timeout_secs: u64,
+    lock_check_interval_ms: u64,
+) -> (
+    Arc<AgentServer>,
+    tokio::task::JoinHandle<()>,
+    Arc<InMemorySecretStore>,
+) {
+    let store = VaultStore::open(Path::new(":memory:")).expect("open in-memory store");
+    let endpoints = ServerEndpoints::self_hosted("http://127.0.0.1:9", None).expect("endpoints");
+    let api = BitwardenApiClient::new(
+        endpoints,
+        "dev-agent-login".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .expect("api client");
+    let clock = Arc::new(MockClock::new(1_700_000_000));
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let core = Arc::new(Mutex::new(VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        store,
+        secrets.clone(),
+        api,
+        clock,
+        idle_timeout_secs,
+    )));
+    let server = Arc::new(
+        AgentServer::bind(
+            AgentConfig {
+                primary_endpoint: dir.primary(),
+                nm_endpoint: dir.nm(),
+                lock_check_interval_ms,
+            },
+            core,
+        )
+        .expect("bind agent server"),
+    );
+    let handle = tokio::spawn({
+        let server = server.clone();
+        async move {
+            server.run().await.expect("agent server run");
+        }
+    });
+    (server, handle, secrets)
+}
+
+#[tokio::test]
+async fn test_restricted_nm_endpoint_rejects_all_new_privileged_requests() {
+    let dir = TempEndpointDir::new("fw-agent-nm-new");
+    let (server, handle, _) = spawn_server(&dir, 300, 100).await;
+    let mut nm = AgentClient::connect(&dir.nm()).await.expect("connect nm");
+
+    let forbidden = vec![
+        AgentRequest::LoginPassword {
+            server_url: "https://vault.example.com".to_string(),
+            custom_ca_pem: None,
+            email: TEST_EMAIL.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
+            two_factor: Some(TwoFactorDto {
+                provider: 0,
+                token: Zeroizing::new("123456".to_string()),
+                remember: false,
+            }),
+            new_device_otp: Some("654321".to_string()),
+        },
+        AgentRequest::LoginApiKey {
+            server_url: "https://vault.example.com".to_string(),
+            custom_ca_pem: None,
+            client_id: "user.123".to_string(),
+            client_secret: Zeroizing::new("super-secret-api-key".to_string()),
+        },
+        AgentRequest::Logout,
+        AgentRequest::ListFolders,
+        AgentRequest::CreateFolder {
+            name: "Work".to_string(),
+        },
+        AgentRequest::UpdateFolder {
+            id: "folder-1".to_string(),
+            name: "Personal".to_string(),
+        },
+        AgentRequest::DeleteFolder {
+            id: "folder-1".to_string(),
+        },
+        AgentRequest::ListCollections,
+        AgentRequest::ListOrganizations,
+        AgentRequest::UploadAttachment {
+            cipher_id: TEST_CIPHER_ID.to_string(),
+            file_name: "notes.txt".to_string(),
+            bytes_base64: STANDARD.encode(b"hello"),
+        },
+        AgentRequest::DownloadAttachment {
+            cipher_id: TEST_CIPHER_ID.to_string(),
+            attachment_id: "att-1".to_string(),
+        },
+        AgentRequest::BiometricStatus,
+        AgentRequest::SetBiometricUnlock { enabled: true },
+        AgentRequest::UnlockWithBiometrics {
+            account_id: TEST_ACCOUNT_ID.to_string(),
+        },
+    ];
+
+    for req in forbidden {
+        assert!(
+            !is_request_allowed(EndpointKind::RestrictedNativeMessaging, &req),
+            "nm_scope must deny {:?}",
+            req.kind_name()
+        );
+        let resp = nm.call(req).await.expect("send new forbidden req");
+        assert!(
+            matches!(resp, AgentResponse::Err { ref code, .. } if code == "FORBIDDEN_SCOPE"),
+            "expected FORBIDDEN_SCOPE, got {resp:?}"
+        );
+    }
+
+    server.shutdown();
+    handle.await.expect("server join");
+}
+
+#[tokio::test]
+async fn test_agent_login_logout_folder_and_attachment_ipc() {
+    let dir = TempEndpointDir::new("fw-agent-full-ipc");
+    let (server, handle, secrets) = spawn_server_with_secrets(&dir, 300, 100);
+    let mock = MockServer::start().await;
+    let mock_url = mock.uri();
+
+    // Redaction checks for new sensitive IPC variants.
+    let login_dbg = format!(
+        "{:?}",
+        AgentRequest::LoginPassword {
+            server_url: mock_url.clone(),
+            custom_ca_pem: Some("PEM-DATA".to_string()),
+            email: TEST_EMAIL.to_string(),
+            password: Zeroizing::new("ultra-secret-login-pw".to_string()),
+            two_factor: Some(TwoFactorDto {
+                provider: 0,
+                token: Zeroizing::new("987654".to_string()),
+                remember: false,
+            }),
+            new_device_otp: Some("112233".to_string()),
+        }
+    );
+    assert!(!login_dbg.contains("ultra-secret-login-pw"));
+    assert!(!login_dbg.contains("987654"));
+    assert!(!login_dbg.contains("112233"));
+
+    let apikey_dbg = format!(
+        "{:?}",
+        AgentRequest::LoginApiKey {
+            server_url: mock_url.clone(),
+            custom_ca_pem: None,
+            client_id: "user.abc".to_string(),
+            client_secret: Zeroizing::new("ultra-secret-client-secret".to_string()),
+        }
+    );
+    assert!(!apikey_dbg.contains("ultra-secret-client-secret"));
+
+    let att_dbg = format!(
+        "{:?}",
+        AgentRequest::UploadAttachment {
+            cipher_id: TEST_CIPHER_ID.to_string(),
+            file_name: "secret.bin".to_string(),
+            bytes_base64: STANDARD.encode(b"top-secret-attachment-bytes"),
+        }
+    );
+    assert!(!att_dbg.contains(&STANDARD.encode(b"top-secret-attachment-bytes")));
+
+    // Prepare crypto fixtures matching the mock server responses.
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let master_key = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .expect("derive master key");
+    let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let enc_user_key = wrap_user_key_v2(&master_key, &user_key, None)
+        .expect("wrap user key v2")
+        .0;
+    let enc = |pt: &str| {
+        engine
+            .encrypt_for_container(
+                pt.as_bytes(),
+                &EncryptContext {
+                    container_profile: EncryptionProfile::V2,
+                    container_key: ContainerKey::User(&user_key),
+                    existing_item_profile: None,
+                    cipher_key: None,
+                    signing_key: None,
+                    allow_explicit_org_v1_downgrade: false,
+                },
+            )
+            .expect("encrypt v2")
+            .0
+    };
+    let cipher_key = engine
+        .generate_cipher_key(&EncryptionProfile::V2)
+        .expect("generate cipher key");
+    let enc_cipher_key = engine
+        .encrypt_for_container(
+            cipher_key.as_bytes(),
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::User(&user_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .expect("wrap cipher key")
+        .0;
+    let enc_cipher_name = engine
+        .encrypt_for_container(
+            b"Attachment Host",
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::User(&user_key),
+                existing_item_profile: None,
+                cipher_key: Some(&cipher_key),
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .expect("encrypt cipher name")
+        .0;
+    let enc_folder_name = enc("Initial Folder");
+    let org_id = "org-v2-1";
+    let org_key = fw_crypto::OrgKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let enc_org_key = fw_crypto::wrap_org_key_v2(&user_key, &org_key, None)
+        .expect("wrap org key v2")
+        .0;
+    let enc_col_name = engine
+        .encrypt_for_container(
+            b"Read Only Col",
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::Org(&org_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .expect("encrypt col name")
+        .0;
+
+    let base_cipher = json!({
+        "id": TEST_CIPHER_ID,
+        "type": 1,
+        "name": enc_cipher_name,
+        "key": enc_cipher_key,
+        "revisionDate": "2026-12-24T00:00:00.000Z",
+        "favorite": false,
+        "collectionIds": [],
+        "login": { "uris": [] }
+    });
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&mock)
+        .await;
+
+    // Step 1: 2FA required challenge (matches when neither twoFactorToken nor newDeviceOtp sent).
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .and(body_string_contains("grant_type=password"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "invalid_grant",
+            "error_description": "Two factor required.",
+            "TwoFactorProviders": ["0"]
+        })))
+        .with_priority(3)
+        .mount(&mock)
+        .await;
+
+    // Step 2: New device OTP challenge (when twoFactorToken present but newDeviceOtp missing).
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .and(body_string_contains("twoFactorToken=123456"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "invalid_grant",
+            "error_description": "new device verification required"
+        })))
+        .with_priority(2)
+        .mount(&mock)
+        .await;
+
+    // Step 3: Successful password login with both 2FA and newDeviceOtp.
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .and(body_string_contains("twoFactorToken=123456"))
+        .and(body_string_contains("newDeviceOtp=654321"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-access-1",
+            "refresh_token": "tok-refresh-1",
+            "expires_in": 3600,
+            "Key": enc_user_key,
+            "Kdf": 0,
+            "KdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+
+    // API key login mock.
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .and(body_string_contains("grant_type=client_credentials"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-api-access",
+            "refresh_token": "tok-api-refresh",
+            "expires_in": 3600,
+            "Key": enc_user_key,
+            "Kdf": 0,
+            "KdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": TEST_ACCOUNT_ID,
+                "email": TEST_EMAIL,
+                "key": enc_user_key
+            },
+            "ciphers": [base_cipher],
+            "folders": [
+                { "id": "folder-init", "name": enc_folder_name }
+            ],
+            "collections": [
+                {
+                    "id": "col-ro-1",
+                    "organizationId": org_id,
+                    "name": enc_col_name,
+                    "readOnly": true,
+                    "hidePasswords": true,
+                    "manage": false
+                }
+            ],
+            "organizations": [
+                {
+                    "id": org_id,
+                    "name": "Team V2",
+                    "key": enc_org_key,
+                    "enabled": true
+                }
+            ]
+        })))
+        .mount(&mock)
+        .await;
+
+    // Folder CRUD mocks (echo back encrypted name submitted by core).
+    Mock::given(method("POST"))
+        .and(path("/api/folders"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).expect("folder json");
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": "folder-new-1",
+                "name": body["name"],
+                "revisionDate": "2026-12-24T01:00:00.000Z"
+            }))
+        })
+        .mount(&mock)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/api/folders/folder-new-1"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).expect("folder json");
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": "folder-new-1",
+                "name": body["name"],
+                "revisionDate": "2026-12-24T02:00:00.000Z"
+            }))
+        })
+        .mount(&mock)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/folders/folder-new-1"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&mock)
+        .await;
+
+    // Attachment upload mocks (direct upload type 0).
+    let uploaded_ciphertext = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    Mock::given(method("POST"))
+        .and(path(format!("/api/ciphers/{TEST_CIPHER_ID}/attachment/v2")))
+        .respond_with({
+            let base_cipher = base_cipher.clone();
+            let mock_url = mock_url.clone();
+            move |req: &wiremock::Request| {
+                let meta: serde_json::Value = serde_json::from_slice(&req.body).expect("init json");
+                let mut c = base_cipher.clone();
+                c["attachments"] = json!([{
+                    "id": "att-1",
+                    "fileName": meta["fileName"],
+                    "key": meta["key"],
+                    "size": meta["fileSize"]
+                }]);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "url": format!("{mock_url}/api/upload/att-1"),
+                    "fileUploadType": 0,
+                    "cipherResponse": c
+                }))
+            }
+        })
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/upload/att-1"))
+        .respond_with({
+            let uploaded_ciphertext = uploaded_ciphertext.clone();
+            move |req: &wiremock::Request| {
+                *uploaded_ciphertext.lock().unwrap() = req.body.clone();
+                ResponseTemplate::new(200)
+            }
+        })
+        .mount(&mock)
+        .await;
+    let mut client = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect primary");
+
+    // 1. Login without 2FA -> TWO_FACTOR_REQUIRED
+    let tf_err = client
+        .call(AgentRequest::LoginPassword {
+            server_url: mock_url.clone(),
+            custom_ca_pem: None,
+            email: TEST_EMAIL.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
+            two_factor: None,
+            new_device_otp: None,
+        })
+        .await
+        .expect("login 2fa challenge");
+    assert!(
+        matches!(tf_err, AgentResponse::Err { ref code, .. } if code == "TWO_FACTOR_REQUIRED"),
+        "expected TWO_FACTOR_REQUIRED, got {tf_err:?}"
+    );
+
+    // 2. Login with 2FA but no OTP -> NEW_DEVICE_OTP_REQUIRED
+    let otp_err = client
+        .call(AgentRequest::LoginPassword {
+            server_url: mock_url.clone(),
+            custom_ca_pem: None,
+            email: TEST_EMAIL.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
+            two_factor: Some(TwoFactorDto {
+                provider: 0,
+                token: Zeroizing::new("123456".to_string()),
+                remember: false,
+            }),
+            new_device_otp: None,
+        })
+        .await
+        .expect("login otp challenge");
+    assert!(
+        matches!(otp_err, AgentResponse::Err { ref code, .. } if code == "NEW_DEVICE_OTP_REQUIRED"),
+        "expected NEW_DEVICE_OTP_REQUIRED, got {otp_err:?}"
+    );
+
+    // 3. Login with both 2FA and new device OTP -> Ok & unlocked
+    let login_ok = client
+        .call(AgentRequest::LoginPassword {
+            server_url: mock_url.clone(),
+            custom_ca_pem: None,
+            email: TEST_EMAIL.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
+            two_factor: Some(TwoFactorDto {
+                provider: 0,
+                token: Zeroizing::new("123456".to_string()),
+                remember: false,
+            }),
+            new_device_otp: Some("654321".to_string()),
+        })
+        .await
+        .expect("login success");
+    match login_ok {
+        AgentResponse::Ok(v) => {
+            assert_eq!(v["account_id"], json!(TEST_ACCOUNT_ID));
+            assert_eq!(v["unlocked"], json!(true));
+        }
+        other => panic!("expected Ok on login, got {other:?}"),
+    }
+
+    // 4. ListOrganizations & ListCollections
+    match client
+        .call(AgentRequest::ListOrganizations)
+        .await
+        .expect("list orgs")
+    {
+        AgentResponse::Ok(v) => {
+            let arr = v.as_array().expect("orgs array");
+            assert_eq!(arr.len(), 1);
+            assert_eq!(arr[0]["id"], json!(org_id));
+            assert_eq!(arr[0]["name"], json!("Team V2"));
+            assert_eq!(arr[0]["profile"], json!("v2"));
+        }
+        other => panic!("unexpected list orgs response: {other:?}"),
+    }
+    match client
+        .call(AgentRequest::ListCollections)
+        .await
+        .expect("list cols")
+    {
+        AgentResponse::Ok(v) => {
+            let arr = v.as_array().expect("cols array");
+            assert_eq!(arr.len(), 1);
+            assert_eq!(arr[0]["id"], json!("col-ro-1"));
+            assert_eq!(arr[0]["name"], json!("Read Only Col"));
+            assert_eq!(arr[0]["read_only"], json!(true));
+            assert_eq!(arr[0]["hide_passwords"], json!(true));
+        }
+        other => panic!("unexpected list cols response: {other:?}"),
+    }
+
+    // 5. Folder CRUD
+    match client
+        .call(AgentRequest::ListFolders)
+        .await
+        .expect("list folders")
+    {
+        AgentResponse::Ok(v) => {
+            let arr = v.as_array().expect("folders array");
+            assert_eq!(arr.len(), 1);
+            assert_eq!(arr[0]["name"], json!("Initial Folder"));
+        }
+        other => panic!("unexpected list folders response: {other:?}"),
+    }
+    match client
+        .call(AgentRequest::CreateFolder {
+            name: "Work".to_string(),
+        })
+        .await
+        .expect("create folder")
+    {
+        AgentResponse::Ok(v) => {
+            assert_eq!(v["id"], json!("folder-new-1"));
+            assert_eq!(v["name"], json!("Work"));
+        }
+        other => panic!("unexpected create folder response: {other:?}"),
+    }
+    match client
+        .call(AgentRequest::UpdateFolder {
+            id: "folder-new-1".to_string(),
+            name: "Work Updated".to_string(),
+        })
+        .await
+        .expect("update folder")
+    {
+        AgentResponse::Ok(v) => {
+            assert_eq!(v["id"], json!("folder-new-1"));
+            assert_eq!(v["name"], json!("Work Updated"));
+        }
+        other => panic!("unexpected update folder response: {other:?}"),
+    }
+    match client
+        .call(AgentRequest::DeleteFolder {
+            id: "folder-new-1".to_string(),
+        })
+        .await
+        .expect("delete folder")
+    {
+        AgentResponse::Ok(v) => assert_eq!(v["deleted"], json!(true)),
+        other => panic!("unexpected delete folder response: {other:?}"),
+    }
+    match client
+        .call(AgentRequest::ListFolders)
+        .await
+        .expect("list folders after delete")
+    {
+        AgentResponse::Ok(v) => {
+            assert_eq!(v.as_array().map(Vec::len), Some(1));
+        }
+        other => panic!("unexpected list folders after delete: {other:?}"),
+    }
+
+    // 6. Attachment validation (invalid base64 & oversized base64) + real upload/download
+    let bad_b64 = client
+        .call(AgentRequest::UploadAttachment {
+            cipher_id: TEST_CIPHER_ID.to_string(),
+            file_name: "bad.txt".to_string(),
+            bytes_base64: "!!!not-base64!!!".to_string(),
+        })
+        .await
+        .expect("invalid base64 upload");
+    assert!(
+        matches!(bad_b64, AgentResponse::Err { ref code, .. } if code == "INVALID_INPUT"),
+        "expected INVALID_INPUT for bad base64, got {bad_b64:?}"
+    );
+
+    let oversized = client
+        .call(AgentRequest::UploadAttachment {
+            cipher_id: TEST_CIPHER_ID.to_string(),
+            file_name: "huge.bin".to_string(),
+            bytes_base64: "A".repeat(14 * 1024 * 1024),
+        })
+        .await
+        .expect("oversized base64 upload");
+    assert!(
+        matches!(oversized, AgentResponse::Err { ref code, .. } if code == "INVALID_INPUT"),
+        "expected INVALID_INPUT for oversized attachment, got {oversized:?}"
+    );
+
+    let attachment_plaintext = b"freshwarden-attachment-secret-payload";
+    let uploaded = client
+        .call(AgentRequest::UploadAttachment {
+            cipher_id: TEST_CIPHER_ID.to_string(),
+            file_name: "recovery.txt".to_string(),
+            bytes_base64: STANDARD.encode(attachment_plaintext),
+        })
+        .await
+        .expect("upload attachment");
+    {
+        let raw_upload = uploaded_ciphertext.lock().unwrap();
+        assert!(
+            !raw_upload.is_empty(),
+            "expected multipart ciphertext upload"
+        );
+        assert!(
+            !raw_upload
+                .windows(attachment_plaintext.len())
+                .any(|w| w == attachment_plaintext),
+            "uploaded attachment must be encrypted, never plaintext"
+        );
+    }
+    match uploaded {
+        AgentResponse::Ok(v) => {
+            let atts = v["attachments"].as_array().expect("attachments array");
+            assert_eq!(atts.len(), 1);
+            assert_eq!(atts[0]["id"], json!("att-1"));
+            assert_eq!(atts[0]["file_name"], json!("recovery.txt"));
+        }
+        other => panic!("unexpected upload attachment response: {other:?}"),
+    }
+
+    let downloaded = client
+        .call(AgentRequest::DownloadAttachment {
+            cipher_id: TEST_CIPHER_ID.to_string(),
+            attachment_id: "att-1".to_string(),
+        })
+        .await
+        .expect("download attachment");
+    match downloaded {
+        AgentResponse::Ok(v) => {
+            let b64 = v["bytes_base64"].as_str().expect("bytes_base64 string");
+            assert_eq!(
+                STANDARD.decode(b64).expect("decode downloaded attachment"),
+                attachment_plaintext
+            );
+        }
+        other => panic!("unexpected download attachment response: {other:?}"),
+    }
+
+    // 7. Biometric opt-in (default false -> enable -> lock -> unlock with biometrics -> disable)
+    match client
+        .call(AgentRequest::BiometricStatus)
+        .await
+        .expect("bio status default")
+    {
+        AgentResponse::Ok(v) => {
+            assert_eq!(v["available"], json!(true));
+            assert_eq!(v["enabled_by_user"], json!(false));
+        }
+        other => panic!("unexpected bio status: {other:?}"),
+    }
+    let bio_denied = client
+        .call(AgentRequest::UnlockWithBiometrics {
+            account_id: TEST_ACCOUNT_ID.to_string(),
+        })
+        .await
+        .expect("bio unlock before opt-in");
+    assert!(matches!(bio_denied, AgentResponse::Err { .. }));
+
+    match client
+        .call(AgentRequest::SetBiometricUnlock { enabled: true })
+        .await
+        .expect("enable bio")
+    {
+        AgentResponse::Ok(v) => assert_eq!(v["enabled_by_user"], json!(true)),
+        other => panic!("unexpected set bio response: {other:?}"),
+    }
+    assert!(matches!(
+        client.call(AgentRequest::Lock).await.expect("lock"),
+        AgentResponse::Ok(_)
+    ));
+    match client
+        .call(AgentRequest::UnlockWithBiometrics {
+            account_id: TEST_ACCOUNT_ID.to_string(),
+        })
+        .await
+        .expect("bio unlock after opt-in")
+    {
+        AgentResponse::Ok(v) => assert_eq!(v["unlocked"], json!(true)),
+        other => panic!("unexpected bio unlock response: {other:?}"),
+    }
+    match client
+        .call(AgentRequest::SetBiometricUnlock { enabled: false })
+        .await
+        .expect("disable bio")
+    {
+        AgentResponse::Ok(v) => assert_eq!(v["enabled_by_user"], json!(false)),
+        other => panic!("unexpected disable bio response: {other:?}"),
+    }
+
+    // 8. API key login leaves vault locked while storing token; Logout while LOCKED clears token.
+    match client
+        .call(AgentRequest::LoginApiKey {
+            server_url: mock_url.clone(),
+            custom_ca_pem: None,
+            client_id: "user.api".to_string(),
+            client_secret: Zeroizing::new("api-secret".to_string()),
+        })
+        .await
+        .expect("api key login")
+    {
+        AgentResponse::Ok(v) => {
+            assert_eq!(v["account_id"], json!(TEST_ACCOUNT_ID));
+            assert_eq!(v["unlocked"], json!(false));
+        }
+        other => panic!("unexpected api key login response: {other:?}"),
+    }
+    assert!(secrets
+        .get_secret(&AccountId(TEST_ACCOUNT_ID.to_string()), "access_token")
+        .expect("get access_token")
+        .is_some());
+
+    match client
+        .call(AgentRequest::Logout)
+        .await
+        .expect("logout locked")
+    {
+        AgentResponse::Ok(v) => {
+            assert_eq!(v["logged_out"], json!(true));
+            assert_eq!(v["unlocked"], json!(false));
+        }
+        other => panic!("unexpected logout response: {other:?}"),
+    }
+    assert!(secrets
+        .get_secret(&AccountId(TEST_ACCOUNT_ID.to_string()), "access_token")
+        .expect("get access_token after logout")
+        .is_none());
+    assert!(secrets
+        .get_secret(&AccountId(TEST_ACCOUNT_ID.to_string()), "refresh_token")
+        .expect("get refresh_token after logout")
+        .is_none());
+
+    server.shutdown();
+    handle.await.expect("server join");
 }
