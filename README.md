@@ -164,7 +164,7 @@ devenv shell -- bash -c 'cd app && mise exec -- flutter run -d linux'
 devenv shell -- bash -c 'cd app && mise exec -- flutter build linux --release'
 ```
 
-> **排错提示（`invalid_client_version`）**：若升级代码后登录 Vaultwarden 报 `invalid_client_version` / `"Please update your app to continue using Bitwarden"`，通常是后台残留了旧版 `fw-agent` 进程（未带 `Bitwarden-Client-Version: 2026.6.0` 请求头）。执行 `pkill -x fw-agent` 后重新启动应用即可。
+> **排错提示（`invalid_client_version`）**：若登录 Vaultwarden 报 `invalid_client_version` / `"Please update your app to continue using Bitwarden"`，通常是后台残留了旧版 `fw-agent` 进程或服务端要求更高的 `Bitwarden-Client-Version` 请求头（默认已设为 `2026.12.0`，也可用环境变量 `FW_BITWARDEN_CLIENT_VERSION` 临时覆盖）。执行 `pkill -x fw-agent` 后重新启动应用即可。
 
 ### 5. Android 真机测试（arm64）
 

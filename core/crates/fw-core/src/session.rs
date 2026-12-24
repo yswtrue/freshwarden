@@ -7,9 +7,9 @@ use fw_api::{
     TwoFactorSubmission,
 };
 use fw_crypto::{
-    detect_profile, generate_xaes256_gcm_key, ContainerKey, CryptoEngine, CryptoError,
-    DecryptContext, EncryptContext, EncryptedBlob, EncryptionProfile, KdfConfig, MasterKey, OrgKey,
-    SigningKeyHandle, UserKey, VerifyingKeyHandle,
+    classify_symmetric_key, detect_profile, generate_xaes256_gcm_key, ContainerKey, CryptoEngine,
+    CryptoError, DecryptContext, EncryptContext, EncryptedBlob, EncryptionProfile, KdfConfig,
+    MasterKey, OrgKey, SigningKeyHandle, UserKey, VerifyingKeyHandle,
 };
 use fw_storage::{AccountId, SecretStore, StoredAccountProfile, SyncSnapshot, VaultStore};
 use serde_json::Value;
@@ -549,7 +549,7 @@ impl VaultCore {
             .store
             .get_account_profile(account_id)?
             .ok_or(CoreError::NotFound)?;
-        let expected_profile = resolve_user_profile(
+        let outer_profile = validate_outer_envelope_profile(
             &profile_row.encryption_profile_hint,
             &profile_row.encrypted_profile_key,
         )?;
@@ -571,9 +571,6 @@ impl VaultCore {
         let stored_profile = parse_profile_hint(stored_profile_str).ok_or_else(|| {
             CoreError::InvalidInput("invalid profile in biometric envelope".into())
         })?;
-        if stored_profile != expected_profile {
-            return Err(CoreError::Crypto(CryptoError::DowngradeBlocked));
-        }
         let blob_str = obj
             .get("blob")
             .and_then(Value::as_str)
@@ -594,6 +591,14 @@ impl VaultCore {
         }
 
         let user_key = UserKey::new(dec.plaintext.to_vec());
+        let expected_profile = finalize_user_profile(
+            &profile_row.encryption_profile_hint,
+            &outer_profile,
+            &user_key,
+        )?;
+        if stored_profile != expected_profile {
+            return Err(CoreError::Crypto(CryptoError::DowngradeBlocked));
+        }
         let session = self.open_session_with_user_key(&profile_row, user_key, expected_profile)?;
         self.session = Some(session);
         self.last_account_id = Some(account_id.clone());
@@ -941,11 +946,11 @@ impl VaultCore {
             profile.user_decryption_options_json.as_deref(),
         )?;
 
-        let user_profile = resolve_user_profile(
+        let outer_profile = validate_outer_envelope_profile(
             &profile.encryption_profile_hint,
             &profile.encrypted_profile_key,
         )?;
-        let user_key = match user_profile {
+        let user_key = match outer_profile {
             EncryptionProfile::V2 => {
                 let (key, sig_status) = self.crypto.unwrap_user_key_v2(
                     master_key,
@@ -967,6 +972,8 @@ impl VaultCore {
                 ));
             }
         };
+        let user_profile =
+            finalize_user_profile(&profile.encryption_profile_hint, &outer_profile, &user_key)?;
 
         self.open_session_with_user_key(profile, user_key, user_profile)
     }
@@ -1074,10 +1081,20 @@ impl VaultCore {
             profile_obj,
             &["encryptionProfileHint", "EncryptionProfileHint"],
         )
-        .unwrap_or_else(|| match detect_profile(&encrypted_profile_key) {
-            EncryptionProfile::V2 => "v2".to_string(),
-            EncryptionProfile::V1 => "v1".to_string(),
-            EncryptionProfile::Unknown(tag) => tag,
+        .unwrap_or_else(|| {
+            let outer_key_profile = detect_profile(&encrypted_profile_key);
+            if outer_key_profile == EncryptionProfile::V2
+                || encrypted_private_key.as_deref().map(detect_profile)
+                    == Some(EncryptionProfile::V2)
+            {
+                "v2".to_string()
+            } else {
+                match outer_key_profile {
+                    EncryptionProfile::V2 => "v2".to_string(),
+                    EncryptionProfile::V1 => "v1".to_string(),
+                    EncryptionProfile::Unknown(tag) => tag,
+                }
+            }
         });
 
         let ciphers = sync
@@ -1406,7 +1423,7 @@ pub(crate) fn build_session_from_snapshot<'a>(
     })
 }
 
-pub(crate) fn resolve_user_profile(
+pub(crate) fn validate_outer_envelope_profile(
     hint: &str,
     encrypted_key: &str,
 ) -> Result<EncryptionProfile, CoreError> {
@@ -1416,19 +1433,34 @@ pub(crate) fn resolve_user_profile(
             CryptoError::UnsupportedEncryptionVersion(tag.clone()),
         ));
     }
-    if let Some(hint_profile) = parse_profile_hint(hint) {
-        if hint_profile != detected {
-            if hint_profile == EncryptionProfile::V2 && detected == EncryptionProfile::V1 {
-                return Err(CoreError::Crypto(CryptoError::DowngradeBlocked));
-            }
-            return Err(CoreError::Crypto(
-                CryptoError::UnsupportedEncryptionVersion(format!(
-                    "profile hint mismatch: hint={hint_profile:?}, detected={detected:?}"
-                )),
-            ));
-        }
+    if parse_profile_hint(hint) == Some(EncryptionProfile::V1) && detected == EncryptionProfile::V2
+    {
+        return Err(CoreError::Crypto(
+            CryptoError::UnsupportedEncryptionVersion(format!(
+                "profile hint mismatch: hint={:?}, detected={detected:?}",
+                EncryptionProfile::V1
+            )),
+        ));
     }
     Ok(detected)
+}
+
+pub(crate) fn finalize_user_profile(
+    hint: &str,
+    outer_profile: &EncryptionProfile,
+    user_key: &UserKey,
+) -> Result<EncryptionProfile, CoreError> {
+    let actual = classify_symmetric_key(user_key.as_bytes());
+    if matches!(actual, EncryptionProfile::Unknown(_)) {
+        return Err(CoreError::Crypto(CryptoError::InvalidKey));
+    }
+    if actual == EncryptionProfile::V1
+        && (parse_profile_hint(hint) == Some(EncryptionProfile::V2)
+            || *outer_profile == EncryptionProfile::V2)
+    {
+        return Err(CoreError::Crypto(CryptoError::DowngradeBlocked));
+    }
+    Ok(actual)
 }
 
 fn parse_profile_hint(hint: &str) -> Option<EncryptionProfile> {

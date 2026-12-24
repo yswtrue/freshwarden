@@ -16,8 +16,9 @@ use crate::error::CoreError;
 use crate::models::{VaultItem, VaultItemData, VaultItemSummary};
 use crate::passkey::{self, PasskeyAssertionRequest, PasskeyAssertionResponse};
 use crate::session::{
-    build_session_from_snapshot, find_matching_passkey, find_matching_passkey_by_rp,
-    load_verifying_key_from_options, resolve_user_profile, UnlockedSession,
+    build_session_from_snapshot, finalize_user_profile, find_matching_passkey,
+    find_matching_passkey_by_rp, load_verifying_key_from_options, validate_outer_envelope_profile,
+    UnlockedSession,
 };
 use crate::uri_match;
 
@@ -52,10 +53,12 @@ impl ReadOnlyVaultSession {
         let profile = store
             .get_account_profile(account_id)?
             .ok_or(CoreError::NotFound)?;
-        let user_profile = resolve_user_profile(
+        let outer_profile = validate_outer_envelope_profile(
             &profile.encryption_profile_hint,
             &profile.encrypted_profile_key,
         )?;
+        let user_profile =
+            finalize_user_profile(&profile.encryption_profile_hint, &outer_profile, &user_key)?;
         let verifying_key =
             load_verifying_key_from_options(profile.user_decryption_options_json.as_deref())?;
 

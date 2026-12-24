@@ -13,7 +13,7 @@ Authoritative guidance for coding agents working in `/home/yswtrue/Codes/freshwa
 | Path | Ownership & Rules |
 | --- | --- |
 | `core/crates/fw-crypto/` | **Only** crate allowed to import `bitwarden/sdk-internal` (`bitwarden-crypto`, `bitwarden-crypto-primitives`, etc.). |
-| `core/crates/fw-api/` | HTTP & Identity API client (`Bitwarden-Client-Name` / `Bitwarden-Client-Version: 2026.6.0` headers; watch root-slash URL resolution in `config.rs`). |
+| `core/crates/fw-api/` | HTTP & Identity API client (`Bitwarden-Client-Name` / `Bitwarden-Client-Version: 2026.12.0` headers; optional `FW_BITWARDEN_CLIENT_VERSION` override; watch root-slash URL resolution in `config.rs`). |
 | `core/crates/fw-storage/` | SQLite encrypted mirror and offline cache. |
 | `core/crates/fw-core/` | Business orchestration: v1/v2 routing, sync, CRUD, TOTP, attachments, offline read-only (`CoreError::NetworkRequired`). |
 | `core/crates/fw-agent/` | Local background daemon & IPC server (binary crate; `eprintln!` allowed only in `main.rs` startup/fatal errors). |

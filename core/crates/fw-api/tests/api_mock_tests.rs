@@ -748,7 +748,7 @@ async fn test_default_bitwarden_client_headers_sent() {
     Mock::given(method("POST"))
         .and(path("/identity/accounts/prelogin"))
         .and(header("Bitwarden-Client-Name", "desktop"))
-        .and(header("Bitwarden-Client-Version", "2026.6.0"))
+        .and(header("Bitwarden-Client-Version", "2026.12.0"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "kdf": 0,
             "kdfIterations": 600000

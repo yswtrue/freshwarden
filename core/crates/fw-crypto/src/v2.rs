@@ -127,6 +127,21 @@ fn attach_optional_signature(
     }
 }
 
+/// Classifies decrypted symmetric key bytes (`UserKey` / `OrgKey` / `CipherKey`) into
+/// `EncryptionProfile::V1` (64-byte legacy AES-CBC-HMAC) or `EncryptionProfile::V2`
+/// (COSE XAES-256-GCM / XChaCha20-Poly1305).
+pub fn classify_symmetric_key(key: &[u8]) -> EncryptionProfile {
+    match SymmetricCryptoKey::try_from(&BitwardenLegacyKeyBytes::from(key)) {
+        Ok(SymmetricCryptoKey::Aes256CbcHmacKey(_)) => EncryptionProfile::V1,
+        Ok(SymmetricCryptoKey::XAes256GcmKey(_) | SymmetricCryptoKey::XChaCha20Poly1305Key(_)) => {
+            EncryptionProfile::V2
+        }
+        Ok(SymmetricCryptoKey::Aes256CbcKey(_) | SymmetricCryptoKey::Aes256GcmKey(_)) | Err(_) => {
+            EncryptionProfile::Unknown("invalid-key".to_string())
+        }
+    }
+}
+
 fn symmetric_key_from_v2_bytes(key: &[u8]) -> Result<SymmetricCryptoKey, CryptoError> {
     let parsed = symmetric_key_from_any_bytes(key)?;
     match parsed {

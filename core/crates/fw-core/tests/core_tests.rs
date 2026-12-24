@@ -2723,3 +2723,228 @@ async fn test_configure_server_empty_preserves_self_hosted_endpoint() {
         .expect("switch to official US");
     assert!(core.configure_server("", Some("dummy")).is_err());
 }
+
+struct OuterV1EnvelopeCrypto {
+    inner: DefaultCryptoEngine,
+    unwrapped_user_key: Vec<u8>,
+}
+
+impl CryptoEngine for OuterV1EnvelopeCrypto {
+    fn derive_master_key(
+        &self,
+        email: &str,
+        password: &str,
+        kdf: &KdfConfig,
+    ) -> Result<fw_crypto::MasterKey, CryptoError> {
+        self.inner.derive_master_key(email, password, kdf)
+    }
+
+    fn hash_master_password(
+        &self,
+        password: &str,
+        master_key: &fw_crypto::MasterKey,
+    ) -> Result<String, CryptoError> {
+        self.inner.hash_master_password(password, master_key)
+    }
+
+    fn unwrap_user_key(
+        &self,
+        _master_key: &fw_crypto::MasterKey,
+        _encrypted_key: &EncryptedBlob,
+    ) -> Result<UserKey, CryptoError> {
+        Ok(UserKey::new(self.unwrapped_user_key.clone()))
+    }
+
+    fn unwrap_org_key_rsa(
+        &self,
+        private_key_der: &[u8],
+        encrypted_org_key: &EncryptedBlob,
+    ) -> Result<OrgKey, CryptoError> {
+        self.inner
+            .unwrap_org_key_rsa(private_key_der, encrypted_org_key)
+    }
+
+    fn encrypt_v1(&self, plaintext: &[u8], key: &[u8]) -> Result<EncryptedBlob, CryptoError> {
+        self.inner.encrypt_v1(plaintext, key)
+    }
+
+    fn decrypt_v1(
+        &self,
+        blob: &EncryptedBlob,
+        key: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
+        self.inner.decrypt_v1(blob, key)
+    }
+
+    fn encrypt_attachment_v1(&self, data: &[u8], key: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        self.inner.encrypt_attachment_v1(data, key)
+    }
+
+    fn decrypt_attachment_v1(
+        &self,
+        data: &[u8],
+        key: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
+        self.inner.decrypt_attachment_v1(data, key)
+    }
+
+    fn unwrap_user_key_v2(
+        &self,
+        master_key: &fw_crypto::MasterKey,
+        encrypted_key: &EncryptedBlob,
+        verifying_key: Option<&fw_crypto::VerifyingKeyHandle>,
+    ) -> Result<(UserKey, fw_crypto::SignatureStatus), CryptoError> {
+        self.inner
+            .unwrap_user_key_v2(master_key, encrypted_key, verifying_key)
+    }
+
+    fn unwrap_org_key_v2(
+        &self,
+        user_key: &UserKey,
+        private_key_bytes: &[u8],
+        encrypted_org_key: &EncryptedBlob,
+        verifying_key: Option<&fw_crypto::VerifyingKeyHandle>,
+    ) -> Result<(OrgKey, fw_crypto::SignatureStatus), CryptoError> {
+        self.inner.unwrap_org_key_v2(
+            user_key,
+            private_key_bytes,
+            encrypted_org_key,
+            verifying_key,
+        )
+    }
+
+    fn encrypt_for_container(
+        &self,
+        plaintext: &[u8],
+        ctx: &EncryptContext<'_>,
+    ) -> Result<EncryptedBlob, CryptoError> {
+        self.inner.encrypt_for_container(plaintext, ctx)
+    }
+
+    fn decrypt_auto(
+        &self,
+        blob: &EncryptedBlob,
+        ctx: &fw_crypto::DecryptContext<'_>,
+    ) -> Result<fw_crypto::DecryptedPayload, CryptoError> {
+        self.inner.decrypt_auto(blob, ctx)
+    }
+
+    fn generate_cipher_key(
+        &self,
+        profile: &EncryptionProfile,
+    ) -> Result<fw_crypto::CipherKey, CryptoError> {
+        self.inner.generate_cipher_key(profile)
+    }
+
+    fn encrypt_attachment_auto(
+        &self,
+        data: &[u8],
+        ctx: &EncryptContext<'_>,
+    ) -> Result<Vec<u8>, CryptoError> {
+        self.inner.encrypt_attachment_auto(data, ctx)
+    }
+
+    fn decrypt_attachment_auto(
+        &self,
+        data: &[u8],
+        profile: &EncryptionProfile,
+        ctx: &fw_crypto::DecryptContext<'_>,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
+        self.inner.decrypt_attachment_auto(data, profile, ctx)
+    }
+}
+
+#[tokio::test]
+async fn test_v2_user_key_inside_v1_outer_envelope_and_downgrade_guard() {
+    let fixtures = V2TestFixtures::new();
+    let v2_outer_v1_acct = AccountId("acct-v2-in-2-dot".to_string());
+    let mut store = VaultStore::open(Path::new(":memory:")).unwrap();
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: v2_outer_v1_acct.clone(),
+                server_url: "http://127.0.0.1:9".to_string(),
+                identity_url: "http://127.0.0.1:9/identity".to_string(),
+                email: TEST_EMAIL.to_string(),
+                kdf_json: fixtures.kdf_json.clone(),
+                encrypted_profile_key: "2.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|BBBB|CCCC".to_string(),
+                encrypted_private_key: Some(fixtures.enc_private_key.clone()),
+                user_decryption_options_json: None,
+                account_revision: None,
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: None,
+            },
+            ciphers: vec![],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .unwrap();
+
+    let api = BitwardenApiClient::new(
+        ServerEndpoints::self_hosted("http://127.0.0.1:9", None).unwrap(),
+        "dev-1".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .unwrap();
+    let mut core = VaultCore::new(
+        Arc::new(OuterV1EnvelopeCrypto {
+            inner: DefaultCryptoEngine,
+            unwrapped_user_key: fixtures.user_key.as_bytes().to_vec(),
+        }),
+        store,
+        Arc::new(InMemorySecretStore::new()),
+        api,
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.unlock_with_password(&v2_outer_v1_acct, TEST_PASSWORD)
+        .expect("2.-wrapped COSE v2 user key must unlock cleanly");
+    assert!(core.is_unlocked());
+
+    // A "2." outer envelope claiming hint="v2" whose decrypted key is actually V1 must fail closed.
+    let mut dg_store = VaultStore::open(Path::new(":memory:")).unwrap();
+    let dg_acct = AccountId("acct-v1-in-2-dot-downgrade".to_string());
+    dg_store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: dg_acct.clone(),
+                server_url: "http://127.0.0.1:9".to_string(),
+                identity_url: "http://127.0.0.1:9/identity".to_string(),
+                email: TEST_EMAIL.to_string(),
+                kdf_json: fixtures.kdf_json.clone(),
+                encrypted_profile_key: "2.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|BBBB|CCCC".to_string(),
+                encrypted_private_key: None,
+                user_decryption_options_json: None,
+                account_revision: None,
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: None,
+            },
+            ciphers: vec![],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .unwrap();
+    let dg_api = BitwardenApiClient::new(
+        ServerEndpoints::self_hosted("http://127.0.0.1:9", None).unwrap(),
+        "dev-1".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .unwrap();
+    let mut dg_core = VaultCore::new(
+        Arc::new(OuterV1EnvelopeCrypto {
+            inner: DefaultCryptoEngine,
+            unwrapped_user_key: vec![0x42u8; 64],
+        }),
+        dg_store,
+        Arc::new(InMemorySecretStore::new()),
+        dg_api,
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    assert_eq!(
+        dg_core.unlock_with_password(&dg_acct, TEST_PASSWORD),
+        Err(CoreError::Crypto(CryptoError::DowngradeBlocked))
+    );
+}

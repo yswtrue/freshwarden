@@ -19,6 +19,6 @@ pub use types::{
 };
 pub use v1::{CryptoEngine, DefaultCryptoEngine};
 pub use v2::{
-    encapsulate_org_key_v2, generate_org_keypair_v2, generate_xaes256_gcm_key,
-    generate_xchacha20_poly1305_key, wrap_org_key_v2, wrap_user_key_v2,
+    classify_symmetric_key, encapsulate_org_key_v2, generate_org_keypair_v2,
+    generate_xaes256_gcm_key, generate_xchacha20_poly1305_key, wrap_org_key_v2, wrap_user_key_v2,
 };

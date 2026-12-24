@@ -12,7 +12,19 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_USER_AGENT: &str = "FreshWarden/0.1";
 const DEFAULT_CLIENT_NAME: &str = "desktop";
 /// Advertised Bitwarden API client compatibility version required by Vaultwarden 2026+ and Bitwarden cloud.
-const DEFAULT_CLIENT_VERSION: &str = "2026.6.0";
+const DEFAULT_CLIENT_VERSION: &str = "2026.12.0";
+
+fn resolved_client_version() -> reqwest::header::HeaderValue {
+    if let Ok(raw) = std::env::var("FW_BITWARDEN_CLIENT_VERSION") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if let Ok(val) = reqwest::header::HeaderValue::from_str(trimmed) {
+                return val;
+            }
+        }
+    }
+    reqwest::header::HeaderValue::from_static(DEFAULT_CLIENT_VERSION)
+}
 
 /// Endpoint configuration for official Bitwarden cloud regions or self-hosted servers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,7 +121,7 @@ impl ServerEndpoints {
         );
         headers.insert(
             reqwest::header::HeaderName::from_static("bitwarden-client-version"),
-            reqwest::header::HeaderValue::from_static(DEFAULT_CLIENT_VERSION),
+            resolved_client_version(),
         );
 
         let mut builder = reqwest::Client::builder()

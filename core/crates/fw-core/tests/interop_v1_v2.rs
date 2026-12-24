@@ -285,10 +285,13 @@ async fn run_vaultwarden_v1_interop(
         .map_err(|err| format!("create_item failed: {err}"))?;
     created_ids.push(created.id.clone());
 
-    if created.profile != EncryptionProfile::V1 {
+    let account_profile = created.profile.clone();
+    if !matches!(
+        account_profile,
+        EncryptionProfile::V1 | EncryptionProfile::V2
+    ) {
         return Err(format!(
-            "expected Vaultwarden item profile V1, got {:?}",
-            created.profile
+            "expected Vaultwarden item profile V1 or V2, got {account_profile:?}"
         ));
     }
 
@@ -328,9 +331,9 @@ async fn run_vaultwarden_v1_interop(
         .update_item(&created.id, patched)
         .await
         .map_err(|err| format!("update_item failed: {err}"))?;
-    if updated.profile != EncryptionProfile::V1 || updated.name != updated_name {
+    if updated.profile != account_profile || updated.name != updated_name {
         return Err(format!(
-            "unexpected updated item state: profile={:?}, name={}",
+            "unexpected updated item state: expected profile={account_profile:?}, got profile={:?}, name={}",
             updated.profile, updated.name
         ));
     }
@@ -344,6 +347,12 @@ async fn run_vaultwarden_v1_interop(
         .attachments
         .first()
         .ok_or("upload_attachment response missing attachment metadata")?;
+    if att_meta.profile != account_profile {
+        return Err(format!(
+            "attachment profile mismatch: expected {account_profile:?}, got {:?}",
+            att_meta.profile
+        ));
+    }
     if att_meta.file_name != "vw-interop.txt" {
         return Err(format!(
             "attachment filename mismatch: expected 'vw-interop.txt', got '{}'",

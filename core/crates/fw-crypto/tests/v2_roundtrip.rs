@@ -619,3 +619,33 @@ fn test_v2_invalid_signature_flags_and_blocks_overwrite() {
         CryptoError::UnsupportedEncryptionVersion("v1-signature".to_string())
     );
 }
+
+#[test]
+fn test_classify_symmetric_key_distinguishes_v1_v2_and_invalid() {
+    let v1_key = make_v1_user_key();
+    assert_eq!(
+        fw_crypto::classify_symmetric_key(v1_key.as_bytes()),
+        EncryptionProfile::V1
+    );
+
+    let xaes_key = fw_crypto::generate_xaes256_gcm_key();
+    assert_eq!(
+        fw_crypto::classify_symmetric_key(xaes_key.as_bytes()),
+        EncryptionProfile::V2
+    );
+
+    let xchacha_key = fw_crypto::generate_xchacha20_poly1305_key();
+    assert_eq!(
+        fw_crypto::classify_symmetric_key(xchacha_key.as_bytes()),
+        EncryptionProfile::V2
+    );
+
+    assert!(matches!(
+        fw_crypto::classify_symmetric_key(&[0u8; 32]),
+        EncryptionProfile::Unknown(_)
+    ));
+    assert!(matches!(
+        fw_crypto::classify_symmetric_key(&[]),
+        EncryptionProfile::Unknown(_)
+    ));
+}
