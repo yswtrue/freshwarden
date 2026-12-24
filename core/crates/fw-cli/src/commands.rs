@@ -105,9 +105,12 @@ pub enum NativeMessagingSubcommand {
         /// Target browser (chrome, chromium, edge, brave, firefox, or all)
         #[arg(long, value_enum)]
         browser: BrowserTarget,
-        /// Browser extension ID (Chromium ID or Firefox add-on ID)
+        /// Browser extension ID (32-char Chromium ID for Chromium browsers / `all`, or Gecko ID for `firefox`)
         #[arg(long)]
         extension_id: String,
+        /// Optional Firefox Gecko add-on ID when using `--browser all`
+        #[arg(long)]
+        firefox_extension_id: Option<String>,
         /// Override the manifest output directory
         #[arg(long, value_name = "DIR")]
         output_dir: Option<PathBuf>,
@@ -277,6 +280,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
                 Some(NativeMessagingSubcommand::InstallManifest {
                     browser,
                     extension_id,
+                    firefox_extension_id,
                     output_dir,
                     dry_run,
                 }),
@@ -285,6 +289,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
             let payload = nm_manifest::install_manifests(
                 browser,
                 &extension_id,
+                firefox_extension_id.as_deref(),
                 output_dir.as_deref(),
                 dry_run,
             )?;
@@ -354,21 +359,48 @@ fn load_custom_ca_pem(path: Option<&Path>) -> Result<Option<String>, CliError> {
     let Some(path) = path else {
         return Ok(None);
     };
-    let meta = fs::metadata(path).map_err(|err| {
+    let file = fs::File::open(path).map_err(|err| {
         CliError::InvalidInput(format!(
             "failed to read --ca-cert '{}': {err}",
             path.display()
         ))
     })?;
+    let meta = file.metadata().map_err(|err| {
+        CliError::InvalidInput(format!(
+            "failed to inspect --ca-cert '{}': {err}",
+            path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(CliError::InvalidInput(format!(
+            "--ca-cert '{}' must be a regular file",
+            path.display()
+        )));
+    }
     if meta.len() > MAX_CA_CERT_BYTES {
         return Err(CliError::InvalidInput(format!(
             "--ca-cert '{}' exceeds maximum size ({MAX_CA_CERT_BYTES} bytes)",
             path.display()
         )));
     }
-    let pem = fs::read_to_string(path).map_err(|err| {
+    let mut bytes = Vec::new();
+    file.take(MAX_CA_CERT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            CliError::InvalidInput(format!(
+                "failed to read --ca-cert '{}': {err}",
+                path.display()
+            ))
+        })?;
+    if (bytes.len() as u64) > MAX_CA_CERT_BYTES {
+        return Err(CliError::InvalidInput(format!(
+            "--ca-cert '{}' exceeds maximum size ({MAX_CA_CERT_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    let pem = String::from_utf8(bytes).map_err(|_| {
         CliError::InvalidInput(format!(
-            "failed to read --ca-cert '{}': {err}",
+            "--ca-cert '{}' must contain valid UTF-8 PEM data",
             path.display()
         ))
     })?;
@@ -1114,9 +1146,22 @@ pub(crate) async fn spawn_and_wait_agent(
         if now >= deadline {
             let _ = child.kill();
             let _ = child.wait();
+            let mut missing = Vec::new();
+            if !primary_ready {
+                missing.push(format!("primary ({})", primary.display()));
+            }
+            if let Some(nm_path) = nm {
+                if !nm_ready {
+                    missing.push(format!("nm ({})", nm_path.display()));
+                }
+            }
+            let detail = if missing.is_empty() {
+                primary.display().to_string()
+            } else {
+                missing.join(", ")
+            };
             return Err(CliError::Protocol(format!(
-                "timed out waiting for fw-agent to listen at {}",
-                primary.display()
+                "timed out waiting for fw-agent to listen at {detail}"
             )));
         }
         tokio::time::sleep(delay.min(deadline - now)).await;

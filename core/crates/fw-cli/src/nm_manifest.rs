@@ -137,22 +137,85 @@ fn expand_browsers(target: BrowserTarget) -> &'static [SingleBrowser] {
     }
 }
 
-fn validate_extension_id(browser: SingleBrowser, extension_id: &str) -> Result<(), CliError> {
+const MAX_EXTENSION_ID_LEN: usize = 256;
+
+fn is_valid_chromium_extension_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'a'..=b'p'))
+}
+
+fn is_valid_gecko_uuid(id: &str) -> bool {
+    let Some(inner) = id.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return false;
+    };
+    let parts: Vec<&str> = inner.split('-').collect();
+    if parts.len() != 5 {
+        return false;
+    }
+    let expected_lens = [8, 4, 4, 4, 12];
+    parts
+        .iter()
+        .zip(expected_lens)
+        .all(|(part, len)| part.len() == len && part.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn is_valid_gecko_email_id(id: &str) -> bool {
+    let Some((local, domain)) = id.split_once('@') else {
+        return false;
+    };
+    if domain.contains('@')
+        || local.is_empty()
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || !local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+    {
+        return false;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    labels.iter().all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+pub fn validate_extension_id(browser: SingleBrowser, extension_id: &str) -> Result<(), CliError> {
     if extension_id.is_empty() {
         return Err(CliError::InvalidInput(
             "`--extension-id` must not be empty".into(),
         ));
     }
-    let valid_char = |c: char| {
-        if browser.is_firefox() {
-            c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '_' | '-' | '{' | '}')
-        } else {
-            c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
-        }
-    };
-    if !extension_id.chars().all(valid_char) {
+    if extension_id.len() > MAX_EXTENSION_ID_LEN {
         return Err(CliError::InvalidInput(format!(
-            "invalid `--extension-id` for {}: contains disallowed characters",
+            "`--extension-id` exceeds maximum length ({MAX_EXTENSION_ID_LEN} bytes)"
+        )));
+    }
+    if extension_id == "." || extension_id == ".." || extension_id.contains("..") {
+        return Err(CliError::InvalidInput(
+            "`--extension-id` must not contain dot segments or `..`".into(),
+        ));
+    }
+    let valid = if browser.is_firefox() {
+        is_valid_gecko_uuid(extension_id) || is_valid_gecko_email_id(extension_id)
+    } else {
+        is_valid_chromium_extension_id(extension_id)
+    };
+    if !valid {
+        let expected = if browser.is_firefox() {
+            "a Gecko add-on ID (`name@domain.tld` or `{UUID}`)"
+        } else {
+            "a 32-character lowercase Chromium extension ID (`a`–`p`)"
+        };
+        return Err(CliError::InvalidInput(format!(
+            "invalid `--extension-id` `{extension_id}` for {}: expected {expected}",
             browser.as_str()
         )));
     }
@@ -230,13 +293,37 @@ pub fn build_manifest(browser: SingleBrowser, wrapper_path: &Path, extension_id:
 pub fn install_manifests(
     target: BrowserTarget,
     extension_id: &str,
+    firefox_extension_id: Option<&str>,
     output_dir: Option<&Path>,
     dry_run: bool,
 ) -> Result<Value, CliError> {
+    if target != BrowserTarget::All && firefox_extension_id.is_some() {
+        return Err(CliError::InvalidInput(
+            "`--firefox-extension-id` is only valid with `--browser all`".into(),
+        ));
+    }
+
     let browsers = expand_browsers(target);
     let extension_id = extension_id.trim();
+    let firefox_id = firefox_extension_id.map(str::trim);
     for &browser in browsers {
-        validate_extension_id(browser, extension_id)?;
+        let effective_id = if browser.is_firefox() && target == BrowserTarget::All {
+            match firefox_id {
+                Some(id) => id,
+                None => {
+                    validate_extension_id(browser, extension_id).map_err(|_| {
+                        CliError::InvalidInput(
+                            "`--browser all` requires `--firefox-extension-id` when `--extension-id` is not a valid Gecko add-on ID"
+                                .into(),
+                        )
+                    })?;
+                    extension_id
+                }
+            }
+        } else {
+            extension_id
+        };
+        validate_extension_id(browser, effective_id)?;
     }
 
     let fw_exe = env::current_exe()?;
@@ -244,6 +331,11 @@ pub fn install_manifests(
     let mut entries = Vec::with_capacity(browsers.len());
 
     for &browser in browsers {
+        let effective_id = if browser.is_firefox() && target == BrowserTarget::All {
+            firefox_id.unwrap_or(extension_id)
+        } else {
+            extension_id
+        };
         let base_dir = match output_dir {
             Some(custom) => {
                 let abs = absolutize(custom)?;
@@ -257,7 +349,7 @@ pub fn install_manifests(
         };
         let wrapper_path = base_dir.join(wrapper_filename());
         let manifest_path = base_dir.join(NM_MANIFEST_FILE);
-        let manifest = build_manifest(browser, &wrapper_path, extension_id);
+        let manifest = build_manifest(browser, &wrapper_path, effective_id);
 
         if !dry_run {
             fs::create_dir_all(&base_dir)?;

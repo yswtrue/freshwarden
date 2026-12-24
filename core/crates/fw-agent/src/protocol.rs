@@ -1397,11 +1397,28 @@ pub(crate) struct ParsedPasskeyCreateRequest {
     pub(crate) user_verification: Option<String>,
 }
 
+fn validate_user_verification(uv: Option<&str>) -> Result<(), CoreError> {
+    match uv {
+        None => Ok(()),
+        Some(v)
+            if v.eq_ignore_ascii_case("required")
+                || v.eq_ignore_ascii_case("preferred")
+                || v.eq_ignore_ascii_case("discouraged") =>
+        {
+            Ok(())
+        }
+        Some(other) => Err(CoreError::InvalidInput(format!(
+            "invalid user_verification value `{other}` (expected required, preferred, or discouraged)"
+        ))),
+    }
+}
+
 pub(crate) fn parse_passkey_create_request(
     value: Value,
 ) -> Result<ParsedPasskeyCreateRequest, CoreError> {
     let dto: PasskeyCreateRequestDto = serde_json::from_value(value)
         .map_err(|e| CoreError::InvalidInput(format!("invalid passkey create request: {e}")))?;
+    validate_user_verification(dto.user_verification.as_deref())?;
     Ok(ParsedPasskeyCreateRequest {
         request: PasskeyCreateRequest {
             rp_id: dto.rp_id,
@@ -1442,6 +1459,7 @@ pub(crate) fn parse_passkey_assertion_request(
 ) -> Result<ParsedPasskeyAssertionRequest, CoreError> {
     let dto: PasskeyAssertionRequestDto = serde_json::from_value(value)
         .map_err(|e| CoreError::InvalidInput(format!("invalid passkey assertion request: {e}")))?;
+    validate_user_verification(dto.user_verification.as_deref())?;
     Ok(ParsedPasskeyAssertionRequest {
         request: PasskeyAssertionRequest {
             rp_id: dto.rp_id,

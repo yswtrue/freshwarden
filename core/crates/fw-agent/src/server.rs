@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use fw_core::{CoreError, VaultCore};
 use fw_storage::AccountId;
 use serde_json::{json, Value};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{broadcast, oneshot, watch, Mutex};
 use tokio::task::JoinSet;
 
@@ -29,6 +30,7 @@ const PASSKEY_UV_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_PENDING_UV_APPROVALS: usize = 16;
 const DESKTOP_EDIT_TTL: Duration = Duration::from_secs(120);
 const MAX_PENDING_DESKTOP_EDITS: usize = 16;
+const MAX_DESKTOP_EDIT_BYTES: usize = 64 * 1024;
 
 struct PasskeyUvDecision {
     approved: bool,
@@ -404,6 +406,7 @@ async fn handle_connection(
         }
 
         let payload = dispatch_request(
+            &mut stream,
             endpoint,
             &core,
             &session_state,
@@ -454,6 +457,7 @@ async fn stream_events(
 }
 
 async fn dispatch_request(
+    stream: &mut LocalStream,
     endpoint: EndpointKind,
     core: &Arc<Mutex<VaultCore>>,
     session_state: &Arc<Mutex<SessionGuardState>>,
@@ -950,7 +954,12 @@ async fn dispatch_request(
                 parsed.request.uv_verified = false;
             }
             let is_ephemeral = parsed.request.cipher_id.is_none();
-            if let Some(err_resp) = check_locked_for_passkey(core, session_state, events_tx).await {
+            if let Some(err_resp) =
+                check_passkey_preconditions(core, session_state, events_tx, |guard| {
+                    guard.check_passkey_create_preconditions(&parsed.request)
+                })
+                .await
+            {
                 return err_resp;
             }
             if is_ephemeral
@@ -969,6 +978,7 @@ async fn dispatch_request(
                     || !parsed.request.uv_verified)
             {
                 if let Err(err_resp) = await_passkey_uv(
+                    stream,
                     session_state,
                     events_tx,
                     shutdown_rx,
@@ -1014,7 +1024,12 @@ async fn dispatch_request(
             if endpoint == EndpointKind::RestrictedNativeMessaging {
                 parsed.request.uv_verified = false;
             }
-            if let Some(err_resp) = check_locked_for_passkey(core, session_state, events_tx).await {
+            if let Some(err_resp) =
+                check_passkey_preconditions(core, session_state, events_tx, |guard| {
+                    guard.check_passkey_assert_preconditions(&parsed.request)
+                })
+                .await
+            {
                 return err_resp;
             }
             if requires_uv(parsed.user_verification.as_deref())
@@ -1022,6 +1037,7 @@ async fn dispatch_request(
                     || !parsed.request.uv_verified)
             {
                 if let Err(err_resp) = await_passkey_uv(
+                    stream,
                     session_state,
                     events_tx,
                     shutdown_rx,
@@ -1078,6 +1094,14 @@ async fn dispatch_request(
             }
         }
         AgentRequest::RequestDesktopEdit { draft } => {
+            if json_exceeds_limit(draft, MAX_DESKTOP_EDIT_BYTES) {
+                return AgentResponse::Err {
+                    code: "DRAFT_TOO_LARGE".to_string(),
+                    message: format!(
+                        "desktop edit draft exceeds maximum size ({MAX_DESKTOP_EDIT_BYTES} bytes)"
+                    ),
+                };
+            }
             let should_launch = {
                 let mut state = session_state.lock().await;
                 if state.primary_subscribers == 0 {
@@ -1135,30 +1159,88 @@ fn requires_uv(user_verification: Option<&str>) -> bool {
     user_verification.is_some_and(|v| v.eq_ignore_ascii_case("required"))
 }
 
-async fn check_locked_for_passkey(
+struct CountingLimitWriter {
+    remaining: usize,
+}
+
+impl std::io::Write for CountingLimitWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.remaining {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "json byte limit exceeded",
+            ));
+        }
+        self.remaining -= buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_exceeds_limit(value: &Value, max_bytes: usize) -> bool {
+    let mut writer = CountingLimitWriter {
+        remaining: max_bytes,
+    };
+    serde_json::to_writer(&mut writer, value).is_err()
+}
+
+struct PendingUvGuard {
+    session_state: Arc<Mutex<SessionGuardState>>,
+    request_id: String,
+    armed: bool,
+}
+
+impl Drop for PendingUvGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let request_id = std::mem::take(&mut self.request_id);
+        if let Ok(mut state) = self.session_state.try_lock() {
+            state.pending_uv_approvals.remove(&request_id);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let session_state = self.session_state.clone();
+            handle.spawn(async move {
+                session_state
+                    .lock()
+                    .await
+                    .pending_uv_approvals
+                    .remove(&request_id);
+            });
+        }
+    }
+}
+
+async fn check_passkey_preconditions(
     core: &Arc<Mutex<VaultCore>>,
     session_state: &Arc<Mutex<SessionGuardState>>,
     events_tx: &broadcast::Sender<AgentEvent>,
+    check: impl FnOnce(&VaultCore) -> Result<(), CoreError>,
 ) -> Option<AgentResponse> {
-    let (unlocked, newly_locked) = {
+    let (res, newly_locked) = {
         let mut guard = core.lock().await;
         let newly_locked = guard.check_idle_timeout();
         if newly_locked {
             session_state.lock().await.reset_on_lock();
         }
-        (guard.is_unlocked(), newly_locked)
+        let res = if newly_locked {
+            Err(CoreError::Locked)
+        } else {
+            check(&guard)
+        };
+        (res, newly_locked)
     };
     if newly_locked {
         let _ = events_tx.send(AgentEvent::Locked);
     }
-    if unlocked {
-        None
-    } else {
-        Some(core_error_to_response(CoreError::Locked))
-    }
+    res.err().map(core_error_to_response)
 }
 
 async fn await_passkey_uv(
+    stream: &mut LocalStream,
     session_state: &Arc<Mutex<SessionGuardState>>,
     events_tx: &broadcast::Sender<AgentEvent>,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -1169,6 +1251,12 @@ async fn await_passkey_uv(
     let (tx, mut rx) = oneshot::channel();
     let request_id = {
         let mut state = session_state.lock().await;
+        if state.primary_subscribers == 0 {
+            return Err(AgentResponse::Err {
+                code: "NO_APPROVER".to_string(),
+                message: "no desktop client connected to perform user verification".to_string(),
+            });
+        }
         if state.pending_uv_approvals.len() >= MAX_PENDING_UV_APPROVALS {
             return Err(AgentResponse::Err {
                 code: "RATE_LIMITED".to_string(),
@@ -1186,22 +1274,46 @@ async fn await_passkey_uv(
         });
         id
     };
+    let mut guard = PendingUvGuard {
+        session_state: session_state.clone(),
+        request_id: request_id.clone(),
+        armed: true,
+    };
+    let mut probe = [0u8; 1];
 
     tokio::select! {
-        res = &mut rx => match res {
-            Ok(PasskeyUvDecision { approved: false, .. }) => Err(AgentResponse::Err {
-                code: "USER_CANCELLED".to_string(),
-                message: "passkey user verification was cancelled".to_string(),
-            }),
-            Ok(PasskeyUvDecision { approved: true, uv_verified: false }) => Err(AgentResponse::Err {
-                code: "UV_REQUIRED".to_string(),
-                message: "passkey operation requires completed user verification".to_string(),
-            }),
-            Ok(PasskeyUvDecision { approved: true, uv_verified: true }) => Ok(()),
-            Err(_) => Err(core_error_to_response(CoreError::Locked)),
-        },
+        res = &mut rx => {
+            guard.armed = false;
+            match res {
+                Ok(PasskeyUvDecision { approved: false, .. }) => Err(AgentResponse::Err {
+                    code: "USER_CANCELLED".to_string(),
+                    message: "passkey user verification was cancelled".to_string(),
+                }),
+                Ok(PasskeyUvDecision { approved: true, uv_verified: false }) => Err(AgentResponse::Err {
+                    code: "UV_REQUIRED".to_string(),
+                    message: "passkey operation requires completed user verification".to_string(),
+                }),
+                Ok(PasskeyUvDecision { approved: true, uv_verified: true }) => Ok(()),
+                Err(_) => Err(core_error_to_response(CoreError::Locked)),
+            }
+        }
+        read_res = stream.read(&mut probe) => {
+            session_state.lock().await.pending_uv_approvals.remove(&request_id);
+            guard.armed = false;
+            match read_res {
+                Ok(0) | Err(_) => Err(AgentResponse::Err {
+                    code: "CLIENT_DISCONNECTED".to_string(),
+                    message: "caller disconnected while awaiting passkey user verification".to_string(),
+                }),
+                Ok(_) => Err(AgentResponse::Err {
+                    code: "INVALID_REQUEST".to_string(),
+                    message: "unexpected data received while awaiting passkey user verification".to_string(),
+                }),
+            }
+        }
         _ = tokio::time::sleep(PASSKEY_UV_TIMEOUT) => {
             session_state.lock().await.pending_uv_approvals.remove(&request_id);
+            guard.armed = false;
             Err(AgentResponse::Err {
                 code: "UV_TIMEOUT".to_string(),
                 message: "timed out awaiting passkey user verification".to_string(),
@@ -1209,6 +1321,7 @@ async fn await_passkey_uv(
         }
         _ = shutdown_rx.changed() => {
             session_state.lock().await.pending_uv_approvals.remove(&request_id);
+            guard.armed = false;
             Err(AgentResponse::Err {
                 code: "LOCKED".to_string(),
                 message: "agent is shutting down".to_string(),

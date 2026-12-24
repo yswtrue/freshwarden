@@ -233,7 +233,10 @@ pub(crate) fn sign_assertion(
     })
 }
 
-fn validate_rp_and_origin(raw_rp_id: &str, raw_origin: &str) -> Result<String, CoreError> {
+pub(crate) fn validate_rp_and_origin(
+    raw_rp_id: &str,
+    raw_origin: &str,
+) -> Result<String, CoreError> {
     let rp_id = raw_rp_id.trim().to_ascii_lowercase();
     if rp_id.is_empty()
         || rp_id.starts_with('.')

@@ -822,6 +822,32 @@ impl VaultCore {
 
     /// Creates a new ES256 WebAuthn passkey in the unlocked session.
     ///
+    /// Validates lock state, RP/origin binding, and target item guards before prompting for UV.
+    pub fn check_passkey_create_preconditions(
+        &self,
+        req: &PasskeyCreateRequest,
+    ) -> Result<(), CoreError> {
+        let session = self.require_unlocked()?;
+        passkey::validate_rp_and_origin(&req.rp_id, &req.origin)?;
+        if let Some(ref cipher_id) = req.cipher_id {
+            check_passkey_target_item(session, cipher_id)?;
+        }
+        Ok(())
+    }
+
+    /// Validates lock state, RP/origin binding, and matching credential existence before UV prompt.
+    pub fn check_passkey_assert_preconditions(
+        &self,
+        req: &PasskeyAssertionRequest,
+    ) -> Result<(), CoreError> {
+        let session = self.require_unlocked()?;
+        passkey::validate_rp_and_origin(&req.rp_id, &req.origin)?;
+        let _ = find_matching_passkey(session, req)?;
+        Ok(())
+    }
+
+    /// Creates a WebAuthn ES256 passkey credential inside the unlocked session.
+    ///
     /// When `cipher_id` is `None`, stores the passkey in `session.ephemeral_passkeys` (never
     /// polluting `list_items()`/`get_item()` or writing to SQLite; persist via `create_item` or
     /// `update_item`). When `cipher_id` is `Some`, verifies the item exists, has no invalid
@@ -833,20 +859,7 @@ impl VaultCore {
         {
             let session = self.require_unlocked_mut()?;
             if let Some(ref cipher_id) = req.cipher_id {
-                let item = session.items.get(cipher_id).ok_or(CoreError::NotFound)?;
-                if matches!(item.signature, fw_crypto::SignatureStatus::Invalid(_)) {
-                    return Err(CoreError::SignatureInvalid);
-                }
-                crud::check_collections_writable(
-                    session,
-                    item.organization_id.as_deref(),
-                    &item.collection_ids,
-                )?;
-                if !matches!(item.data, VaultItemData::Login(_)) {
-                    return Err(CoreError::InvalidInput(
-                        "passkeys can only attach to Login items".into(),
-                    ));
-                }
+                check_passkey_target_item(session, cipher_id)?;
             }
         }
 
@@ -882,32 +895,8 @@ impl VaultCore {
         req: PasskeyAssertionRequest,
     ) -> Result<PasskeyAssertionResponse, CoreError> {
         let session = self.require_unlocked()?;
-        for item in session.items.values() {
-            if item.deleted_date.is_some() {
-                continue;
-            }
-            if let VaultItemData::Login(login) = &item.data {
-                for cred in &login.fido2_credentials {
-                    let id_matches = req
-                        .credential_id
-                        .as_deref()
-                        .is_none_or(|wanted| wanted == cred.credential_id);
-                    if id_matches && cred.rp_id.eq_ignore_ascii_case(&req.rp_id) {
-                        return passkey::sign_assertion(cred, &req);
-                    }
-                }
-            }
-        }
-        for cred in &session.ephemeral_passkeys {
-            let id_matches = req
-                .credential_id
-                .as_deref()
-                .is_none_or(|wanted| wanted == cred.credential_id);
-            if id_matches && cred.rp_id.eq_ignore_ascii_case(&req.rp_id) {
-                return passkey::sign_assertion(cred, &req);
-            }
-        }
-        Err(CoreError::NotFound)
+        let cred = find_matching_passkey(session, &req)?;
+        passkey::sign_assertion(cred, &req)
     }
 
     pub(crate) fn require_unlocked(&self) -> Result<&UnlockedSession, CoreError> {
@@ -1567,4 +1556,54 @@ fn index_json_objects(items: &[Value], id_keys: &[&str]) -> Vec<(String, String)
             Some((id, item.to_string()))
         })
         .collect()
+}
+
+fn check_passkey_target_item(session: &UnlockedSession, cipher_id: &str) -> Result<(), CoreError> {
+    let item = session.items.get(cipher_id).ok_or(CoreError::NotFound)?;
+    if matches!(item.signature, fw_crypto::SignatureStatus::Invalid(_)) {
+        return Err(CoreError::SignatureInvalid);
+    }
+    crud::check_collections_writable(
+        session,
+        item.organization_id.as_deref(),
+        &item.collection_ids,
+    )?;
+    if !matches!(item.data, VaultItemData::Login(_)) {
+        return Err(CoreError::InvalidInput(
+            "passkeys can only attach to Login items".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn find_matching_passkey<'a>(
+    session: &'a UnlockedSession,
+    req: &PasskeyAssertionRequest,
+) -> Result<&'a Fido2Credential, CoreError> {
+    for item in session.items.values() {
+        if item.deleted_date.is_some() {
+            continue;
+        }
+        if let VaultItemData::Login(login) = &item.data {
+            for cred in &login.fido2_credentials {
+                let id_matches = req
+                    .credential_id
+                    .as_deref()
+                    .is_none_or(|wanted| wanted == cred.credential_id);
+                if id_matches && cred.rp_id.eq_ignore_ascii_case(&req.rp_id) {
+                    return Ok(cred);
+                }
+            }
+        }
+    }
+    for cred in &session.ephemeral_passkeys {
+        let id_matches = req
+            .credential_id
+            .as_deref()
+            .is_none_or(|wanted| wanted == cred.credential_id);
+        if id_matches && cred.rp_id.eq_ignore_ascii_case(&req.rp_id) {
+            return Ok(cred);
+        }
+    }
+    Err(CoreError::NotFound)
 }

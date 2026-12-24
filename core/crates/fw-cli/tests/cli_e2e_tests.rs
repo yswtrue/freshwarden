@@ -1172,7 +1172,7 @@ async fn test_nm_manifest_install_chrome_and_firefox_dry_run_and_write() {
     assert_eq!(firefox_manifest["allowed_extensions"], json!([firefox_id]));
     assert!(firefox_manifest.get("allowed_origins").is_none());
 
-    // Write all browsers under per-browser subdirectories.
+    // Write all browsers under per-browser subdirectories with separate Firefox ID.
     let all_out = run_fw_blocking(
         vec![
             "--json".into(),
@@ -1182,6 +1182,8 @@ async fn test_nm_manifest_install_chrome_and_firefox_dry_run_and_write() {
             "all".into(),
             "--extension-id".into(),
             chrome_id.into(),
+            "--firefox-extension-id".into(),
+            firefox_id.into(),
             "--output-dir".into(),
             all_dir.to_string_lossy().into_owned(),
             "--dry-run".into(),
@@ -1190,9 +1192,129 @@ async fn test_nm_manifest_install_chrome_and_firefox_dry_run_and_write() {
     )
     .await;
     let all_json = parse_json_stdout(&all_out);
+    let manifests = all_json["manifests"].as_array().expect("manifests");
+    assert_eq!(manifests.len(), 5);
     assert_eq!(
-        all_json["manifests"].as_array().expect("manifests").len(),
-        5
+        manifests[0]["manifest"]["allowed_origins"],
+        json!([format!("chrome-extension://{chrome_id}/")])
+    );
+    assert_eq!(
+        manifests[4]["manifest"]["allowed_extensions"],
+        json!([firefox_id])
+    );
+}
+
+#[tokio::test]
+async fn test_nm_manifest_install_validates_extension_ids() {
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let out_dir = temp.path().to_string_lossy().into_owned();
+    let chrome_id = "abcdefghijklmnopabcdefghijklmnop";
+
+    let invalid_cases = vec![
+        vec!["chrome", "."],
+        vec!["chrome", ".."],
+        vec!["chrome", "short"],
+        vec!["chrome", "abcdefghijklmnopabcdefghijklmnoq"],
+        vec!["chrome", "ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOP"],
+        vec!["firefox", "."],
+        vec!["firefox", ".."],
+        vec!["firefox", "not-an-id"],
+        vec!["firefox", "a b@example.org"],
+        vec!["firefox", "bad..local@example.org"],
+        vec!["firefox", "bad@domain"],
+        vec!["all", chrome_id],
+    ];
+    for case in invalid_cases {
+        let out = run_fw_blocking(
+            vec![
+                "--json".into(),
+                "native-messaging".into(),
+                "install-manifest".into(),
+                "--browser".into(),
+                case[0].into(),
+                "--extension-id".into(),
+                case[1].into(),
+                "--output-dir".into(),
+                out_dir.clone(),
+                "--dry-run".into(),
+            ],
+            None,
+        )
+        .await;
+        assert!(
+            !out.status.success(),
+            "expected failure for browser={} id={}",
+            case[0],
+            case[1]
+        );
+    }
+
+    // Overlength Firefox ID (> 256 bytes) rejected.
+    let long_ff = format!("{}@example.org", "a".repeat(250));
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "native-messaging".into(),
+            "install-manifest".into(),
+            "--browser".into(),
+            "firefox".into(),
+            "--extension-id".into(),
+            long_ff,
+            "--output-dir".into(),
+            out_dir.clone(),
+            "--dry-run".into(),
+        ],
+        None,
+    )
+    .await;
+    assert!(!out.status.success(), "expected failure for overlength ID");
+
+    // --firefox-extension-id rejected for single browser target.
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "native-messaging".into(),
+            "install-manifest".into(),
+            "--browser".into(),
+            "chrome".into(),
+            "--extension-id".into(),
+            chrome_id.into(),
+            "--firefox-extension-id".into(),
+            "freshwarden@example.org".into(),
+            "--output-dir".into(),
+            out_dir.clone(),
+            "--dry-run".into(),
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !out.status.success(),
+        "expected failure for --firefox-extension-id with single browser"
+    );
+
+    // Braced Gecko UUID accepted for Firefox.
+    let uuid_id = "{12345678-1234-1234-1234-123456789abc}";
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "native-messaging".into(),
+            "install-manifest".into(),
+            "--browser".into(),
+            "firefox".into(),
+            "--extension-id".into(),
+            uuid_id.into(),
+            "--output-dir".into(),
+            out_dir,
+            "--dry-run".into(),
+        ],
+        None,
+    )
+    .await;
+    let parsed = parse_json_stdout(&out);
+    assert_eq!(
+        parsed["manifests"][0]["manifest"]["allowed_extensions"],
+        json!([uuid_id])
     );
 }
 

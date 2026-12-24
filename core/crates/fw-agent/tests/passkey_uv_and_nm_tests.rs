@@ -671,3 +671,251 @@ async fn test_pending_desktop_edit_replayed_to_first_primary_subscriber() {
     server.shutdown();
     handle.await.expect("server join");
 }
+
+#[tokio::test]
+async fn test_passkey_uv_fast_fails_without_approver_and_validates_preconditions() {
+    let dir = TempEndpointDir::new("fw-agent-uv-pre");
+    let (server, handle) = spawn_server(&dir).await;
+
+    let mut primary = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect primary");
+    let mut nm = AgentClient::connect(&dir.nm()).await.expect("connect nm");
+
+    assert!(matches!(
+        primary
+            .call(AgentRequest::Unlock {
+                account_id: TEST_ACCOUNT_ID.to_string(),
+                password: TEST_PASSWORD.to_string(),
+            })
+            .await
+            .expect("unlock"),
+        AgentResponse::Ok(_)
+    ));
+
+    let make_create =
+        |origin: &str, uv: &str, cipher_id: Option<&str>| AgentRequest::PasskeyCreate {
+            req: json!({
+                "rp_id": "example.com",
+                "rp_name": "Example",
+                "user_id": URL_SAFE_NO_PAD.encode(b"user-pre"),
+                "user_name": "alice@example.com",
+                "user_display_name": "Alice",
+                "challenge": URL_SAFE_NO_PAD.encode(b"challenge-pre"),
+                "origin": origin,
+                "cipher_id": cipher_id,
+                "user_verification": uv
+            }),
+        };
+
+    // 1. Typo / unknown user_verification value rejected with INVALID_INPUT.
+    let bad_uv = nm
+        .call(make_create("https://example.com", "requried", None))
+        .await
+        .expect("bad uv");
+    assert!(
+        matches!(bad_uv, AgentResponse::Err { ref code, .. } if code == "INVALID_INPUT"),
+        "expected INVALID_INPUT for bad user_verification, got {bad_uv:?}"
+    );
+
+    // 2. No PrimaryUser subscriber connected -> fast-fail NO_APPROVER (< 200ms).
+    let start = Instant::now();
+    let no_approver = nm
+        .call(make_create("https://example.com", "required", None))
+        .await
+        .expect("no approver");
+    assert!(start.elapsed() < Duration::from_millis(200));
+    assert!(
+        matches!(no_approver, AgentResponse::Err { ref code, .. } if code == "NO_APPROVER"),
+        "expected NO_APPROVER, got {no_approver:?}"
+    );
+
+    // Subscribe primary and verify invalid preconditions fail BEFORE emitting PasskeyUvRequested.
+    let mut primary_events = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect primary events")
+        .subscribe_events()
+        .await
+        .expect("subscribe primary events");
+
+    let bad_origin = nm
+        .call(make_create("https://evil.com", "required", None))
+        .await
+        .expect("bad origin");
+    assert!(
+        matches!(bad_origin, AgentResponse::Err { ref code, .. } if code == "INVALID_INPUT"),
+        "expected INVALID_INPUT for mismatched origin, got {bad_origin:?}"
+    );
+
+    let missing_cipher = primary
+        .call(make_create(
+            "https://example.com",
+            "required",
+            Some("missing-cipher-id"),
+        ))
+        .await
+        .expect("missing cipher");
+    assert!(
+        matches!(missing_cipher, AgentResponse::Err { ref code, .. } if code == "NOT_FOUND"),
+        "expected NOT_FOUND for missing cipher_id, got {missing_cipher:?}"
+    );
+
+    let missing_cred = nm
+        .call(AgentRequest::PasskeyAssert {
+            req: json!({
+                "rp_id": "example.com",
+                "challenge": URL_SAFE_NO_PAD.encode(b"assert-missing"),
+                "origin": "https://example.com",
+                "credential_id": "nonexistent-cred",
+                "user_verification": "required"
+            }),
+        })
+        .await
+        .expect("missing cred");
+    assert!(
+        matches!(missing_cred, AgentResponse::Err { ref code, .. } if code == "NOT_FOUND"),
+        "expected NOT_FOUND for missing credential, got {missing_cred:?}"
+    );
+
+    assert!(
+        timeout(Duration::from_millis(60), primary_events.next())
+            .await
+            .is_err(),
+        "invalid preconditions must not emit PasskeyUvRequested"
+    );
+
+    server.shutdown();
+    handle.await.expect("server join");
+}
+
+#[tokio::test]
+async fn test_passkey_uv_disconnect_releases_pending_slots_and_draft_size_is_capped() {
+    let dir = TempEndpointDir::new("fw-agent-uv-drop");
+    let (server, handle) = spawn_server(&dir).await;
+
+    let mut primary = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect primary");
+    let mut primary_events = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect primary events")
+        .subscribe_events()
+        .await
+        .expect("subscribe primary events");
+    let mut nm = AgentClient::connect(&dir.nm()).await.expect("connect nm");
+
+    assert!(matches!(
+        primary
+            .call(AgentRequest::Unlock {
+                account_id: TEST_ACCOUNT_ID.to_string(),
+                password: TEST_PASSWORD.to_string(),
+            })
+            .await
+            .expect("unlock"),
+        AgentResponse::Ok(_)
+    ));
+    assert_eq!(
+        timeout(Duration::from_secs(2), primary_events.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        AgentEvent::Unlocked
+    );
+
+    let make_req = || AgentRequest::PasskeyCreate {
+        req: json!({
+            "rp_id": "example.com",
+            "rp_name": "Example",
+            "user_id": URL_SAFE_NO_PAD.encode(b"user-drop"),
+            "user_name": "alice@example.com",
+            "user_display_name": "Alice",
+            "challenge": URL_SAFE_NO_PAD.encode(b"challenge-drop"),
+            "origin": "https://example.com",
+            "user_verification": "required"
+        }),
+    };
+
+    // Open and abruptly drop 16 pending UV requests; none may remain pinned.
+    for i in 0..16 {
+        let nm_endpoint = dir.nm();
+        let req_task = tokio::spawn(async move {
+            let mut c = AgentClient::connect(&nm_endpoint)
+                .await
+                .expect("connect nm");
+            let _ = timeout(Duration::from_millis(20), c.call(make_req())).await;
+            drop(c);
+        });
+        let req_id = match timeout(Duration::from_secs(2), primary_events.next())
+            .await
+            .expect("uv event timeout")
+            .unwrap()
+            .unwrap()
+        {
+            AgentEvent::PasskeyUvRequested { request_id, .. } => request_id,
+            other => panic!("expected PasskeyUvRequested #{i}, got {other:?}"),
+        };
+        req_task.await.expect("drop task");
+        // Allow server EOF handler to detect client disconnect and evict the slot.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let resp = primary
+            .call(AgentRequest::RespondPasskeyUv {
+                request_id: req_id.clone(),
+                approved: false,
+                uv_verified: false,
+            })
+            .await
+            .expect("probe stale uv");
+        assert!(
+            matches!(resp, AgentResponse::Err { ref code, .. } if code == "NOT_FOUND"),
+            "disconnected UV request #{i} ({req_id}) was not evicted: {resp:?}"
+        );
+    }
+
+    // A 17th live UV request succeeds (slots were released, not exhausted).
+    let nm_endpoint = dir.nm();
+    let live_task = tokio::spawn(async move {
+        let mut c = AgentClient::connect(&nm_endpoint)
+            .await
+            .expect("connect nm");
+        c.call(make_req()).await.expect("17th create")
+    });
+    let req_id = match timeout(Duration::from_secs(2), primary_events.next())
+        .await
+        .expect("17th uv event timeout")
+        .unwrap()
+        .unwrap()
+    {
+        AgentEvent::PasskeyUvRequested { request_id, .. } => request_id,
+        other => panic!("expected PasskeyUvRequested #17, got {other:?}"),
+    };
+    let _ = primary
+        .call(AgentRequest::RespondPasskeyUv {
+            request_id: req_id,
+            approved: true,
+            uv_verified: true,
+        })
+        .await
+        .expect("approve 17th");
+    assert!(matches!(
+        timeout(Duration::from_secs(2), live_task)
+            .await
+            .unwrap()
+            .unwrap(),
+        AgentResponse::Ok(_)
+    ));
+
+    // RequestDesktopEdit draft > 64 KiB rejected with DRAFT_TOO_LARGE.
+    let huge = json!({ "notes": "x".repeat(65 * 1024) });
+    let resp = nm
+        .call(AgentRequest::RequestDesktopEdit { draft: huge })
+        .await
+        .expect("huge draft");
+    assert!(
+        matches!(resp, AgentResponse::Err { ref code, .. } if code == "DRAFT_TOO_LARGE"),
+        "expected DRAFT_TOO_LARGE, got {resp:?}"
+    );
+
+    server.shutdown();
+    handle.await.expect("server join");
+}
