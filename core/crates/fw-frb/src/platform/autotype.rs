@@ -467,7 +467,7 @@ fn run_macos_osascript_sequence(
     submit: bool,
 ) -> Result<(), AutoTypeError> {
     use std::io::Write;
-    use std::process::Stdio;
+    use std::process::{Command, Stdio};
     use zeroize::Zeroizing;
 
     // Pass the script over stdin so neither username nor password ever appears in argv or env.
