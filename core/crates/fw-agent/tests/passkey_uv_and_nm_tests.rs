@@ -919,3 +919,83 @@ async fn test_passkey_uv_disconnect_releases_pending_slots_and_draft_size_is_cap
     server.shutdown();
     handle.await.expect("server join");
 }
+
+#[tokio::test]
+async fn test_logout_clears_pending_desktop_edits_before_next_subscriber() {
+    let dir = TempEndpointDir::new("fw-agent-logout-drafts");
+    let (server, handle) = spawn_server(&dir).await;
+    let mut primary = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect primary");
+    let mut nm = AgentClient::connect(&dir.nm()).await.expect("connect nm");
+
+    // Queue a desktop edit draft while no primary subscriber is attached.
+    let resp = nm
+        .call(AgentRequest::RequestDesktopEdit {
+            draft: json!({ "origin": "https://example.com", "username": "prior-user" }),
+        })
+        .await
+        .expect("queue desktop edit");
+    assert!(matches!(resp, AgentResponse::Ok(_)), "got {resp:?}");
+
+    // Logout must clear pending_desktop_edits so a subsequent subscriber never
+    // receives the prior account's draft.
+    let resp = primary.call(AgentRequest::Logout).await.expect("logout");
+    assert!(matches!(resp, AgentResponse::Ok(_)), "got {resp:?}");
+
+    let mut events = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect events")
+        .subscribe_events()
+        .await
+        .expect("subscribe events");
+    let replayed = timeout(Duration::from_millis(120), events.next()).await;
+    assert!(
+        replayed.is_err(),
+        "expected no replayed draft after Logout, got {replayed:?}"
+    );
+
+    server.shutdown();
+    handle.await.expect("server join");
+
+    // Verify Lock (same-user) still preserves pending_desktop_edits replay.
+    let lock_dir = TempEndpointDir::new("fw-agent-lock-drafts");
+    let (lock_server, lock_handle) = spawn_server(&lock_dir).await;
+    let mut lock_primary = AgentClient::connect(&lock_dir.primary())
+        .await
+        .expect("connect lock primary");
+    let mut lock_nm = AgentClient::connect(&lock_dir.nm())
+        .await
+        .expect("connect lock nm");
+
+    let resp = lock_nm
+        .call(AgentRequest::RequestDesktopEdit {
+            draft: json!({ "origin": "https://example.com", "username": "same-user" }),
+        })
+        .await
+        .expect("queue desktop edit on lock server");
+    assert!(matches!(resp, AgentResponse::Ok(_)), "got {resp:?}");
+    let resp = lock_primary.call(AgentRequest::Lock).await.expect("lock");
+    assert!(matches!(resp, AgentResponse::Ok(_)), "got {resp:?}");
+
+    let mut lock_events = AgentClient::connect(&lock_dir.primary())
+        .await
+        .expect("connect lock events")
+        .subscribe_events()
+        .await
+        .expect("subscribe lock events");
+    let ev = timeout(Duration::from_secs(2), lock_events.next())
+        .await
+        .expect("expected replayed draft after Lock")
+        .unwrap()
+        .unwrap();
+    match ev {
+        AgentEvent::DesktopEditRequested { draft } => {
+            assert_eq!(draft["username"], "same-user");
+        }
+        other => panic!("expected DesktopEditRequested, got {other:?}"),
+    }
+
+    lock_server.shutdown();
+    lock_handle.await.expect("lock server join");
+}

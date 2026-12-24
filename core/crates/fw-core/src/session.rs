@@ -180,6 +180,11 @@ impl VaultCore {
         Ok(locked_active)
     }
 
+    /// Returns the currently configured server endpoints.
+    pub fn endpoints(&self) -> &ServerEndpoints {
+        self.api.endpoints()
+    }
+
     /// Configures additional user-defined equivalent domain groups for `BaseDomain` URI matching.
     pub fn set_equivalent_domains(&mut self, groups: Vec<Vec<String>>) {
         self.extra_equivalent_domains = groups;
@@ -1600,6 +1605,9 @@ pub(crate) fn find_matching_passkey<'a>(
                     .as_deref()
                     .is_none_or(|wanted| wanted == cred.credential_id);
                 if id_matches && cred.rp_id.eq_ignore_ascii_case(&req.rp_id) {
+                    if matches!(item.signature, fw_crypto::SignatureStatus::Invalid(_)) {
+                        return Err(CoreError::SignatureInvalid);
+                    }
                     return Ok((cred, Some(item)));
                 }
             }

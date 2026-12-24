@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   BROWSER_PROTOCOL_VERSION,
   ERROR_CODES,
+  NATIVE_HOST_NAME,
   base64UrlToBytes,
   buildRequest,
   bytesToBase64Url,
@@ -14,6 +15,7 @@ import {
 } from "../src/protocol.mjs";
 
 test("buildRequest formats native messaging envelope with BROWSER_PROTOCOL_VERSION = 1", () => {
+  assert.equal(NATIVE_HOST_NAME, "com.freshwarden.nm");
   assert.equal(BROWSER_PROTOCOL_VERSION, 1);
 
   assert.deepEqual(buildRequest(1, requests.status()), {

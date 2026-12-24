@@ -16,8 +16,9 @@ Future<void> showPasskeyUvDialog(
   );
 }
 
-/// Prompts explicit user verification (OS biometrics when enabled, otherwise an
-/// explicit unchecked confirmation gate) before responding to `PasskeyUvRequested`.
+/// Prompts explicit user verification using OS biometrics when available and
+/// enabled. Otherwise fails closed with an honest notice and never forges
+/// `uvVerified: true` before responding to `PasskeyUvRequested`.
 class PasskeyUvDialog extends ConsumerStatefulWidget {
   const PasskeyUvDialog({
     super.key,
@@ -33,7 +34,6 @@ class PasskeyUvDialog extends ConsumerStatefulWidget {
 class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
   BiometricCapabilityDto? _bioCapability;
   bool _loadingCapability = true;
-  bool _confirmed = false;
   bool _busy = false;
   String? _errorMessage;
 
@@ -104,9 +104,9 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
     await _sendResponse(approved: true, uvVerified: true);
   }
 
-  Future<void> _approveConfirmed() async {
-    if (_busy || !_confirmed) return;
-    await _sendResponse(approved: true, uvVerified: true);
+  Future<void> _continueWithoutUv() async {
+    if (_busy) return;
+    await _sendResponse(approved: true, uvVerified: false);
   }
 
   Future<void> _deny() async {
@@ -207,31 +207,14 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
                 ),
             ] else ...[
               Container(
+                key: const Key('passkey_uv_unavailable_notice'),
                 padding: const EdgeInsets.all(10),
                 decoration: BoxDecoration(
                   color: scheme.surfaceContainerHighest,
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Text(
-                  'Biometric verification is not enabled. Enable biometrics in Settings for OS biometric UV prompts, or confirm explicitly below to verify this passkey request.',
-                  style: textTheme.bodySmall,
-                ),
-              ),
-              const SizedBox(height: 8),
-              CheckboxListTile(
-                key: const Key('passkey_uv_confirm_checkbox'),
-                contentPadding: EdgeInsets.zero,
-                controlAffinity: ListTileControlAffinity.leading,
-                value: _confirmed,
-                onChanged: _busy
-                    ? null
-                    : (value) {
-                        setState(() {
-                          _confirmed = value ?? false;
-                        });
-                      },
-                title: Text(
-                  'I confirm this passkey ${widget.event.action} request for ${widget.event.rpId}',
+                  'Genuine user verification requires OS biometric unlock, which is currently unavailable or disabled in Settings. Master-password verification (VerifyPassword IPC) is not yet implemented. Continuing without UV will not verify this request and the agent will reject UV-required operations.',
                   style: textTheme.bodySmall,
                 ),
               ),
@@ -266,10 +249,10 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
             label: const Text('Verify with Biometrics'),
           )
         else if (!_loadingCapability)
-          FilledButton(
-            key: const Key('passkey_uv_approve_button'),
-            onPressed: (_busy || !_confirmed) ? null : _approveConfirmed,
-            child: const Text('Approve'),
+          OutlinedButton(
+            key: const Key('passkey_uv_continue_without_uv_button'),
+            onPressed: _busy ? null : _continueWithoutUv,
+            child: const Text('Continue without UV'),
           ),
       ],
     );

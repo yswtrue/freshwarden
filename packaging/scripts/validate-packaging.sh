@@ -222,6 +222,28 @@ for name in ("manifest.chrome.json", "manifest.firefox.json"):
     except Exception as exc:
         fail(f"JSON parse error in {rel}: {exc}")
 
+# Cross-layer Native Messaging host name parity (browser JS vs fw-cli Rust)
+browser_proto = root / "browser" / "src" / "protocol.mjs"
+rust_nm_manifest = root / "core" / "crates" / "fw-cli" / "src" / "nm_manifest.rs"
+if browser_proto.is_file() and rust_nm_manifest.is_file():
+    js_match = re.search(r'export const NATIVE_HOST_NAME = "([^"]+)";', browser_proto.read_text(encoding="utf-8"))
+    rs_host_match = re.search(r'pub const NM_HOST_NAME: &str = "([^"]+)";', rust_nm_manifest.read_text(encoding="utf-8"))
+    rs_file_match = re.search(r'pub const NM_MANIFEST_FILE: &str = "([^"]+)";', rust_nm_manifest.read_text(encoding="utf-8"))
+    if not js_match or not rs_host_match or not rs_file_match:
+        fail("Native Messaging host name constants missing in protocol.mjs or nm_manifest.rs")
+    elif js_match.group(1) != rs_host_match.group(1):
+        fail(
+            f"Native Messaging host name mismatch: browser/src/protocol.mjs={js_match.group(1)!r} "
+            f"vs fw-cli/src/nm_manifest.rs={rs_host_match.group(1)!r}"
+        )
+    elif rs_file_match.group(1) != f"{rs_host_match.group(1)}.json":
+        fail(
+            f"NM_MANIFEST_FILE mismatch: expected {rs_host_match.group(1) + '.json'!r}, "
+            f"got {rs_file_match.group(1)!r}"
+        )
+    else:
+        ok(f"Native Messaging host name parity: {js_match.group(1)} ({rs_file_match.group(1)})")
+
 # Windows XML (.wxs and AppxManifest.xml)
 win_binaries = ("freshwarden_app.exe", "fw-agent.exe", "fw.exe", "fw_frb.dll")
 for rel_str in ("packaging/windows/freshwarden.wxs", "packaging/windows/AppxManifest.xml"):

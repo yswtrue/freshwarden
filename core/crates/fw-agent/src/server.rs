@@ -66,6 +66,10 @@ impl SessionGuardState {
         self.ssh_grace_until.clear();
     }
 
+    pub(crate) fn clear_desktop_edits(&mut self) {
+        self.pending_desktop_edits.clear();
+    }
+
     fn prune_expired_desktop_edits(&mut self) {
         while let Some(front) = self.pending_desktop_edits.front() {
             if front.queued_at.elapsed() >= DESKTOP_EDIT_TTL {
@@ -612,20 +616,38 @@ async fn dispatch_request(
             };
             let (online, result) = {
                 let mut guard = core.lock().await;
+                let prev_endpoints = guard.endpoints().clone();
+                let prev_account = guard.active_account_id();
                 let locked_on_switch =
                     match guard.configure_server(server_url, custom_ca_pem.as_deref()) {
                         Ok(locked) => locked,
                         Err(err) => return core_error_to_response(err),
                     };
+                let server_switched = guard.endpoints() != &prev_endpoints;
+                if locked_on_switch || server_switched {
+                    let mut state = session_state.lock().await;
+                    if locked_on_switch {
+                        state.reset_on_lock();
+                    }
+                    if server_switched {
+                        state.clear_desktop_edits();
+                    }
+                }
                 if locked_on_switch {
-                    session_state.lock().await.reset_on_lock();
                     let _ = events_tx.send(AgentEvent::Locked);
                 }
                 let res = guard
                     .login_password(email, password.as_str(), tf, new_device_otp.as_deref())
                     .await;
-                if res.is_ok() {
-                    session_state.lock().await.reset_on_lock();
+                if let Ok(ref new_account) = res {
+                    let mut state = session_state.lock().await;
+                    state.reset_on_lock();
+                    if prev_account
+                        .as_ref()
+                        .is_some_and(|prev| prev != new_account)
+                    {
+                        state.clear_desktop_edits();
+                    }
                 }
                 (guard.is_online(), res)
             };
@@ -649,19 +671,37 @@ async fn dispatch_request(
         } => {
             let (was_unlocked, online, result) = {
                 let mut guard = core.lock().await;
+                let prev_endpoints = guard.endpoints().clone();
+                let prev_account = guard.active_account_id();
                 let locked_on_switch =
                     match guard.configure_server(server_url, custom_ca_pem.as_deref()) {
                         Ok(locked) => locked,
                         Err(err) => return core_error_to_response(err),
                     };
+                let server_switched = guard.endpoints() != &prev_endpoints;
+                if locked_on_switch || server_switched {
+                    let mut state = session_state.lock().await;
+                    if locked_on_switch {
+                        state.reset_on_lock();
+                    }
+                    if server_switched {
+                        state.clear_desktop_edits();
+                    }
+                }
                 if locked_on_switch {
-                    session_state.lock().await.reset_on_lock();
                     let _ = events_tx.send(AgentEvent::Locked);
                 }
                 let was_unlocked = guard.is_unlocked();
                 let res = guard.login_api_key(client_id, client_secret.as_str()).await;
-                if res.is_ok() {
-                    session_state.lock().await.reset_on_lock();
+                if let Ok(ref new_account) = res {
+                    let mut state = session_state.lock().await;
+                    state.reset_on_lock();
+                    if prev_account
+                        .as_ref()
+                        .is_some_and(|prev| prev != new_account)
+                    {
+                        state.clear_desktop_edits();
+                    }
                 }
                 (was_unlocked, guard.is_online(), res)
             };
@@ -684,7 +724,9 @@ async fn dispatch_request(
                 let mut guard = core.lock().await;
                 let was_unlocked = guard.is_unlocked();
                 guard.logout();
-                session_state.lock().await.reset_on_lock();
+                let mut state = session_state.lock().await;
+                state.reset_on_lock();
+                state.clear_desktop_edits();
                 was_unlocked
             };
             if was_unlocked {
@@ -1062,14 +1104,15 @@ async fn dispatch_request(
                 parsed.request.uv_verified = false;
             }
             let is_ephemeral = parsed.request.cipher_id.is_none();
-            if let Some(err_resp) =
-                check_passkey_preconditions(core, session_state, events_tx, |guard| {
+            let captured_epoch =
+                match check_passkey_preconditions(core, session_state, events_tx, |guard| {
                     guard.check_passkey_create_preconditions(&parsed.request)
                 })
                 .await
-            {
-                return err_resp;
-            }
+                {
+                    Ok(epoch) => epoch,
+                    Err(err_resp) => return err_resp,
+                };
             if is_ephemeral
                 && session_state.lock().await.ephemeral_passkeys_created
                     >= MAX_EPHEMERAL_PASSKEYS_PER_SESSION
@@ -1100,10 +1143,16 @@ async fn dispatch_request(
                 }
                 parsed.request.uv_verified = true;
             }
-            let result = {
+            let (result, newly_locked) = {
                 let mut guard = core.lock().await;
+                let newly_locked = guard.check_idle_timeout();
                 let mut state = session_state.lock().await;
-                if is_ephemeral
+                if newly_locked {
+                    state.reset_on_lock();
+                    (Err(CoreError::Locked), true)
+                } else if state.session_epoch != captured_epoch || !guard.is_unlocked() {
+                    (Err(CoreError::Locked), false)
+                } else if is_ephemeral
                     && state.ephemeral_passkeys_created >= MAX_EPHEMERAL_PASSKEYS_PER_SESSION
                 {
                     return AgentResponse::Err {
@@ -1112,13 +1161,17 @@ async fn dispatch_request(
                             "ephemeral passkey creation limit ({MAX_EPHEMERAL_PASSKEYS_PER_SESSION}) reached for this session"
                         ),
                     };
+                } else {
+                    let res = guard.passkey_create(parsed.request);
+                    if res.is_ok() && is_ephemeral {
+                        state.ephemeral_passkeys_created += 1;
+                    }
+                    (res, false)
                 }
-                let res = guard.passkey_create(parsed.request);
-                if res.is_ok() && is_ephemeral {
-                    state.ephemeral_passkeys_created += 1;
-                }
-                res
             };
+            if newly_locked {
+                let _ = events_tx.send(AgentEvent::Locked);
+            }
             match result {
                 Ok(resp) => AgentResponse::Ok(passkey_create_response_to_json(&resp)),
                 Err(err) => core_error_to_response(err),
@@ -1132,14 +1185,15 @@ async fn dispatch_request(
             if endpoint == EndpointKind::RestrictedNativeMessaging {
                 parsed.request.uv_verified = false;
             }
-            if let Some(err_resp) =
-                check_passkey_preconditions(core, session_state, events_tx, |guard| {
+            let captured_epoch =
+                match check_passkey_preconditions(core, session_state, events_tx, |guard| {
                     guard.check_passkey_assert_preconditions(&parsed.request)
                 })
                 .await
-            {
-                return err_resp;
-            }
+                {
+                    Ok(epoch) => epoch,
+                    Err(err_resp) => return err_resp,
+                };
             if requires_uv(parsed.user_verification.as_deref())
                 && (endpoint == EndpointKind::RestrictedNativeMessaging
                     || !parsed.request.uv_verified)
@@ -1159,10 +1213,22 @@ async fn dispatch_request(
                 }
                 parsed.request.uv_verified = true;
             }
-            let result = {
-                let guard = core.lock().await;
-                guard.passkey_get_assertion(parsed.request)
+            let (result, newly_locked) = {
+                let mut guard = core.lock().await;
+                let newly_locked = guard.check_idle_timeout();
+                let mut state = session_state.lock().await;
+                if newly_locked {
+                    state.reset_on_lock();
+                    (Err(CoreError::Locked), true)
+                } else if state.session_epoch != captured_epoch || !guard.is_unlocked() {
+                    (Err(CoreError::Locked), false)
+                } else {
+                    (guard.passkey_get_assertion(parsed.request), false)
+                }
             };
+            if newly_locked {
+                let _ = events_tx.send(AgentEvent::Locked);
+            }
             match result {
                 Ok(resp) => AgentResponse::Ok(passkey_assertion_response_to_json(&resp)),
                 Err(err) => core_error_to_response(err),
@@ -1398,24 +1464,23 @@ async fn check_passkey_preconditions(
     session_state: &Arc<Mutex<SessionGuardState>>,
     events_tx: &broadcast::Sender<AgentEvent>,
     check: impl FnOnce(&VaultCore) -> Result<(), CoreError>,
-) -> Option<AgentResponse> {
+) -> Result<u64, AgentResponse> {
     let (res, newly_locked) = {
         let mut guard = core.lock().await;
         let newly_locked = guard.check_idle_timeout();
+        let mut state = session_state.lock().await;
         if newly_locked {
-            session_state.lock().await.reset_on_lock();
-        }
-        let res = if newly_locked {
-            Err(CoreError::Locked)
+            state.reset_on_lock();
+            (Err(CoreError::Locked), true)
         } else {
-            check(&guard)
-        };
-        (res, newly_locked)
+            let res = check(&guard).map(|()| state.session_epoch);
+            (res, false)
+        }
     };
     if newly_locked {
         let _ = events_tx.send(AgentEvent::Locked);
     }
-    res.err().map(core_error_to_response)
+    res.map_err(core_error_to_response)
 }
 
 async fn await_passkey_uv(

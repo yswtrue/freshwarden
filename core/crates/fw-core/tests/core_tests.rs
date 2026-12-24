@@ -1967,6 +1967,108 @@ fn test_passkey_create_enforces_locked_signature_and_readonly_guards() {
     );
 }
 
+#[test]
+fn test_passkey_assert_rejects_tampered_signature_before_uv_and_on_assertion() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ring::rand::SystemRandom;
+    use ring::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+
+    let fixtures = V2TestFixtures::new();
+    let (sk, vk) = generate_signing_keypair();
+    let account_id = AccountId("acct-pk-assert-sig".to_string());
+    let mut store = VaultStore::open(Path::new(":memory:")).unwrap();
+
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new())
+        .unwrap();
+    let cred_id = URL_SAFE_NO_PAD.encode(b"tampered-item-cred-id-0123456789");
+    let key_value_b64 = URL_SAFE_NO_PAD.encode(pkcs8.as_ref());
+
+    let signed_name = fixtures.enc_v2_signed("TamperedPasskeyLogin", Some(&sk));
+    let (base, sig_b64) = signed_name.split_once('|').unwrap();
+    let mut sig_bytes = STANDARD.decode(sig_b64).unwrap();
+    let last = sig_bytes.len() - 1;
+    sig_bytes[last] ^= 0x01;
+    let bad_sig = STANDARD.encode(sig_bytes);
+
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: account_id.clone(),
+                server_url: "http://127.0.0.1:9".to_string(),
+                identity_url: "http://127.0.0.1:9/identity".to_string(),
+                email: TEST_EMAIL.to_string(),
+                kdf_json: fixtures.kdf_json.clone(),
+                encrypted_profile_key: fixtures.enc_user_key.clone(),
+                encrypted_private_key: Some(fixtures.enc_private_key.clone()),
+                user_decryption_options_json: Some(
+                    json!({ "verifyingKey": STANDARD.encode(vk.as_bytes()) }).to_string(),
+                ),
+                account_revision: None,
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: None,
+            },
+            ciphers: vec![(
+                "bad-sig-pk".to_string(),
+                json!({
+                    "id": "bad-sig-pk",
+                    "type": 1,
+                    "name": base,
+                    "favorite": false,
+                    "collectionIds": [],
+                    "fwSignatures": { "name": bad_sig },
+                    "login": {
+                        "username": fixtures.enc_v2("alice"),
+                        "uris": [],
+                        "fido2Credentials": [{
+                            "credentialId": cred_id,
+                            "keyType": "public-key",
+                            "keyAlgorithm": "ECDSA",
+                            "keyCurve": "P-256",
+                            "keyValue": fixtures.enc_v2(&key_value_b64),
+                            "rpId": "example.com",
+                            "userHandle": URL_SAFE_NO_PAD.encode(b"user-handle"),
+                            "counter": 0,
+                            "discoverable": true,
+                            "creationDate": "2026-12-24T00:00:00.000Z"
+                        }]
+                    }
+                })
+                .to_string(),
+            )],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .unwrap();
+
+    let mut core = make_core(
+        ServerEndpoints::self_hosted("http://127.0.0.1:9", None).unwrap(),
+        store,
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.unlock_with_password(&account_id, TEST_PASSWORD)
+        .unwrap();
+
+    let req = PasskeyAssertionRequest {
+        rp_id: "example.com".to_string(),
+        challenge: b"challenge-bytes".to_vec(),
+        origin: "https://example.com".to_string(),
+        credential_id: Some(cred_id),
+        uv_verified: true,
+    };
+
+    assert_eq!(
+        core.check_passkey_assert_preconditions(&req).unwrap_err(),
+        CoreError::SignatureInvalid
+    );
+    assert_eq!(
+        core.passkey_get_assertion(req).unwrap_err(),
+        CoreError::SignatureInvalid
+    );
+}
+
 #[tokio::test]
 async fn test_move_item_rejects_legacy_keyless_attachment_and_matches_by_id() {
     let fixtures = V2TestFixtures::new();

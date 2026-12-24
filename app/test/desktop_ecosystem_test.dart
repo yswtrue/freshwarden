@@ -235,7 +235,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Path A: Biometrics disabled -> explicit confirmation checkbox gates approval.
+      // Path A: Biometrics disabled -> fails closed with honest notice and never sends uvVerified: true.
       bridge.emitEvent(
         const VaultUiEvent.passkeyUvRequested(
           requestId: 'pk-uv-1',
@@ -251,21 +251,43 @@ void main() {
       expect(find.textContaining('github.com'), findsWidgets);
       expect(find.textContaining('https://github.com'), findsOneWidget);
       expect(find.textContaining('assert'), findsWidgets);
-
-      final approveButton = find.byKey(const Key('passkey_uv_approve_button'));
-      expect(tester.widget<FilledButton>(approveButton).onPressed, isNull);
+      expect(find.byKey(const Key('passkey_uv_unavailable_notice')), findsOneWidget);
+      expect(find.textContaining('VerifyPassword IPC'), findsOneWidget);
+      expect(find.byKey(const Key('passkey_uv_confirm_checkbox')), findsNothing);
       expect(bridge.passkeyUvResponses, isEmpty);
 
-      // Explicitly check confirmation box then approve.
-      await tester.tap(find.byKey(const Key('passkey_uv_confirm_checkbox')));
-      await tester.pumpAndSettle();
-      expect(tester.widget<FilledButton>(approveButton).onPressed, isNotNull);
-
-      await tester.tap(approveButton);
+      final continueWithoutUvButton =
+          find.byKey(const Key('passkey_uv_continue_without_uv_button'));
+      await tester.tap(continueWithoutUvButton);
       await tester.pumpAndSettle();
       expect(
         bridge.passkeyUvResponses.last,
-        (requestId: 'pk-uv-1', approved: true, uvVerified: true),
+        (requestId: 'pk-uv-1', approved: true, uvVerified: false),
+      );
+
+      // Path A2: Biometrics unavailable -> also never sends uvVerified: true.
+      bridge.setBiometricCapability(
+        const BiometricCapabilityDto(
+          available: false,
+          enabledByUser: true,
+          assurance: BiometricAssurance.unavailable,
+        ),
+      );
+      bridge.emitEvent(
+        const VaultUiEvent.passkeyUvRequested(
+          requestId: 'pk-uv-1b',
+          rpId: 'gitlab.com',
+          origin: 'https://gitlab.com',
+          action: 'assert',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('passkey_uv_confirm_checkbox')), findsNothing);
+      await tester.tap(continueWithoutUvButton);
+      await tester.pumpAndSettle();
+      expect(
+        bridge.passkeyUvResponses.last,
+        (requestId: 'pk-uv-1b', approved: true, uvVerified: false),
       );
 
       // Path B: Deny never sends uvVerified: true.

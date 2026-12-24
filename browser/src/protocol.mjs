@@ -3,7 +3,7 @@
  * Mirrors `fw native-messaging` (`BROWSER_PROTOCOL_VERSION = 1`).
  */
 
-export const NATIVE_HOST_NAME = "com.freshwarden.host";
+export const NATIVE_HOST_NAME = "com.freshwarden.nm";
 export const BROWSER_PROTOCOL_VERSION = 1;
 
 export const ERROR_CODES = Object.freeze({
