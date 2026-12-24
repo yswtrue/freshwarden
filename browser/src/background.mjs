@@ -17,6 +17,10 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 70000;
 const CONTENT_SCRIPT_ALLOWED_TYPES = new Set([
   "freshwarden:inline-matches",
   "freshwarden:inline-fill",
+  "freshwarden:capture-login",
+  "freshwarden:get-pending-save",
+  "freshwarden:confirm-pending-save",
+  "freshwarden:dismiss-pending-save",
   "freshwarden:passkey-create",
   "freshwarden:passkey-assert",
   "freshwarden:request-desktop-unlock",
@@ -63,6 +67,50 @@ function extractSenderOrigin(sender) {
     }
   }
   return null;
+}
+
+function safeHostFromOrigin(origin) {
+  try {
+    return new URL(origin).host;
+  } catch {
+    return origin || "站点";
+  }
+}
+
+function isIpLiteral(hostname) {
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) || hostname.includes(":");
+}
+
+function isSameSiteOrigin(originA, originB) {
+  if (!isUsableHttpOrigin(originA) || !isUsableHttpOrigin(originB)) {
+    return false;
+  }
+  if (originA === originB) {
+    return true;
+  }
+  try {
+    const a = new URL(originA);
+    const b = new URL(originB);
+    if (a.protocol !== b.protocol) {
+      return false;
+    }
+    const ha = a.hostname.toLowerCase();
+    const hb = b.hostname.toLowerCase();
+    if (ha === hb) {
+      return true;
+    }
+    if (isIpLiteral(ha) || isIpLiteral(hb)) {
+      return false;
+    }
+    const pa = ha.split(".");
+    const pb = hb.split(".");
+    if (pa.length < 2 || pb.length < 2) {
+      return false;
+    }
+    return pa.slice(-2).join(".") === pb.slice(-2).join(".");
+  } catch {
+    return false;
+  }
 }
 
 function extractSenderUrl(sender) {
@@ -289,9 +337,53 @@ function forbidden(message) {
   };
 }
 
-export function createMessageRouter({ bridge, extensionId }) {
+export function createMessageRouter({
+  bridge,
+  extensionId,
+  pendingSaveTtlMs = 60000,
+  setTimeoutFn = globalThis.setTimeout?.bind(globalThis),
+  clearTimeoutFn = globalThis.clearTimeout?.bind(globalThis),
+}) {
   if (!bridge || typeof bridge.send !== "function") {
     throw new TypeError("bridge with send() is required");
+  }
+
+  // Strictly ephemeral tab-scoped memory; wiped on confirm, dismiss, tab close, or TTL expiry.
+  const pendingSaves = new Map();
+  let nextPendingToken = 1;
+
+  function clearPendingSave(tabKey) {
+    const entry = pendingSaves.get(tabKey);
+    if (!entry) return;
+    if (entry.timer !== null && clearTimeoutFn) {
+      clearTimeoutFn(entry.timer);
+    }
+    entry.password = "";
+    pendingSaves.delete(tabKey);
+  }
+
+  function clearTabPendingSave(tabId) {
+    if (tabId === undefined || tabId === null) return;
+    clearPendingSave(tabId);
+  }
+
+  function publicPendingSummary(entry) {
+    return {
+      token: entry.token,
+      action: entry.action,
+      mode: entry.action,
+      origin: entry.origin,
+      url: entry.url,
+      title: entry.title,
+      username: entry.username,
+      itemId: entry.itemId,
+      itemName: entry.itemName,
+      has_password: true,
+    };
+  }
+
+  function tabKeyFor(sender) {
+    return sender?.tab?.id ?? "__default__";
   }
 
   async function handleMessage(message, sender) {
@@ -449,6 +541,159 @@ export function createMessageRouter({ bridge, extensionId }) {
         return bridge.send(requests.getFillCredentials(message.id, targetUrl));
       }
 
+      case "freshwarden:capture-login": {
+        const senderLoc = isContentScript ? extractSenderUrl(sender) : null;
+        if (isContentScript && !senderLoc) {
+          return forbidden("missing or opaque sender origin for login capture");
+        }
+        const targetUrl = senderLoc
+          ? senderLoc.url
+          : typeof message.url === "string"
+            ? message.url
+            : "";
+        const targetOrigin = senderLoc
+          ? senderLoc.origin
+          : (() => {
+              try {
+                const parsed = new URL(targetUrl);
+                return isUsableHttpOrigin(parsed.origin) ? parsed.origin : "";
+              } catch {
+                return "";
+              }
+            })();
+        if (!targetUrl || !targetOrigin) {
+          return {
+            ok: false,
+            error: classifyError({
+              code: ERROR_CODES.INVALID_REQUEST,
+              message: "valid http/https url is required for login capture",
+            }),
+          };
+        }
+        if (typeof message.password !== "string" || message.password.length === 0) {
+          return { ok: true, data: { action: "ignore" } };
+        }
+        const username = typeof message.username === "string" ? message.username.trim() : "";
+        const title = typeof message.title === "string" ? message.title : "";
+        const tabKey = tabKeyFor(sender);
+
+        const checkResp = await bridge.send(
+          requests.checkCredentialSave(targetUrl, username, message.password),
+        );
+        if (!checkResp?.ok) {
+          if (checkResp?.error?.code === ERROR_CODES.LOCKED) {
+            return { ok: true, data: { action: "locked", origin: targetOrigin } };
+          }
+          return checkResp;
+        }
+        const action = checkResp.data?.action;
+        if (action === "unchanged") {
+          clearPendingSave(tabKey);
+          return { ok: true, data: { action: "unchanged" } };
+        }
+        const normalizedAction = action === "update" ? "update" : "save";
+        clearPendingSave(tabKey);
+        const token = `fw-save-${nextPendingToken++}`;
+        const timer =
+          pendingSaveTtlMs > 0 && setTimeoutFn
+            ? setTimeoutFn(() => clearPendingSave(tabKey), pendingSaveTtlMs)
+            : null;
+        const entry = {
+          token,
+          action: normalizedAction,
+          origin: targetOrigin,
+          url: targetUrl,
+          title,
+          username: username || checkResp.data?.existing_username || "",
+          password: message.password,
+          itemId: checkResp.data?.item_id ?? null,
+          itemName: checkResp.data?.item_name ?? null,
+          timer,
+        };
+        pendingSaves.set(tabKey, entry);
+        return { ok: true, data: publicPendingSummary(entry) };
+      }
+
+      case "freshwarden:get-pending-save": {
+        const senderLoc = isContentScript ? extractSenderUrl(sender) : null;
+        if (isContentScript && !senderLoc) {
+          return forbidden("missing or opaque sender origin for pending save lookup");
+        }
+        const targetOrigin = senderLoc
+          ? senderLoc.origin
+          : (() => {
+              try {
+                const parsed = new URL(String(message.origin || message.url || ""));
+                return isUsableHttpOrigin(parsed.origin) ? parsed.origin : "";
+              } catch {
+                return "";
+              }
+            })();
+        const entry = pendingSaves.get(tabKeyFor(sender));
+        if (!entry || !targetOrigin || !isSameSiteOrigin(entry.origin, targetOrigin)) {
+          return { ok: true, data: null };
+        }
+        return { ok: true, data: publicPendingSummary(entry) };
+      }
+
+      case "freshwarden:confirm-pending-save": {
+        const senderLoc = isContentScript ? extractSenderUrl(sender) : null;
+        if (isContentScript && !senderLoc) {
+          return forbidden("missing or opaque sender origin for pending save confirm");
+        }
+        const targetOrigin = senderLoc
+          ? senderLoc.origin
+          : (() => {
+              try {
+                const parsed = new URL(String(message.origin || message.url || ""));
+                return isUsableHttpOrigin(parsed.origin) ? parsed.origin : "";
+              } catch {
+                return "";
+              }
+            })();
+        const tabKey = tabKeyFor(sender);
+        const entry = pendingSaves.get(tabKey);
+        if (
+          !entry ||
+          typeof message.token !== "string" ||
+          entry.token !== message.token ||
+          !targetOrigin ||
+          !isSameSiteOrigin(entry.origin, targetOrigin)
+        ) {
+          return forbidden("no matching pending save for tab/origin");
+        }
+        const snapshot = { ...entry };
+        clearPendingSave(tabKey);
+        const mode =
+          message.mode === "update"
+            ? "update"
+            : message.mode === "save"
+              ? "save"
+              : snapshot.action;
+        const desktopDraft = {
+          mode,
+          ...(mode === "update" && snapshot.itemId ? { id: snapshot.itemId } : {}),
+          name:
+            (mode === "update" && snapshot.itemName) ||
+            snapshot.title ||
+            safeHostFromOrigin(snapshot.origin),
+          title: snapshot.title,
+          url: snapshot.url,
+          uri: snapshot.url,
+          origin: snapshot.origin,
+          username: snapshot.username,
+          password: snapshot.password,
+          has_password: true,
+        };
+        snapshot.password = "";
+        return bridge.send(requests.requestDesktopEdit(desktopDraft));
+      }
+
+      case "freshwarden:dismiss-pending-save": {
+        clearPendingSave(tabKeyFor(sender));
+        return { ok: true, data: { dismissed: true } };
+      }
+
       case "freshwarden:totp":
         if (
           typeof message.secret_or_uri !== "string" ||
@@ -566,7 +811,7 @@ export function createMessageRouter({ bridge, extensionId }) {
     }
   }
 
-  return { handleMessage };
+  return { handleMessage, clearTabPendingSave };
 }
 
 export function setupContextMenus(ext) {
@@ -666,6 +911,10 @@ export function initBackground(ext = globalThis.chrome ?? globalThis.browser) {
       setupContextMenus(ext);
     });
   }
+
+  ext.tabs?.onRemoved?.addListener?.((tabId) => {
+    router.clearTabPendingSave(tabId);
+  });
 
   return { bridge, router };
 }

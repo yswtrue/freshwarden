@@ -402,6 +402,10 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
           Future.microtask(() => _handleDesktopUnlockRequested(unlockReason)),
         );
       }
+      final editDraft = next.pendingDesktopEditDraftJson;
+      if (editDraft != null && editDraft != prev?.pendingDesktopEditDraftJson) {
+        unawaited(Future.microtask(_showMainWindow));
+      }
     });
 
     final themeMode = switch (settings.themeMode) {

@@ -73,7 +73,7 @@ DesktopEditDraft? parseDesktopEditDraft(String draftJson) {
   return DesktopEditDraft(
     id: _asString(decoded['id']),
     cipherType: cipherType,
-    name: _asString(decoded['name']) ?? '',
+    name: _asString(decoded['name'] ?? decoded['title']) ?? '',
     notes: _asString(decoded['notes']),
     folderId: _asString(decoded['folderId'] ?? decoded['folder_id']),
     favorite: decoded['favorite'] == true,
@@ -176,7 +176,7 @@ LoginData _parseLoginData(Map<String, dynamic> root) {
       }
     }
   } else {
-    final singleUri = _asString(section['uri'] ?? root['uri']);
+    final singleUri = _asString(section['uri'] ?? root['uri'] ?? section['url'] ?? root['url']);
     if (singleUri != null && singleUri.isNotEmpty) {
       uris.add(LoginUri(uri: singleUri));
     }

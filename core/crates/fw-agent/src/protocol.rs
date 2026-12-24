@@ -114,6 +114,11 @@ pub enum AgentRequest {
         id: String,
         url: String,
     },
+    CheckCredentialSave {
+        url: String,
+        username: String,
+        password: Zeroizing<String>,
+    },
     Get {
         id: String,
     },
@@ -246,6 +251,7 @@ impl AgentRequest {
             Self::Search { .. } => "Search",
             Self::MatchUris { .. } => "MatchUris",
             Self::GetFillCredentials { .. } => "GetFillCredentials",
+            Self::CheckCredentialSave { .. } => "CheckCredentialSave",
             Self::Get { .. } => "Get",
             Self::Create { .. } => "Create",
             Self::Update { .. } => "Update",
@@ -300,6 +306,7 @@ impl Drop for AgentRequest {
             }
             Self::LoginApiKey { client_secret, .. } => client_secret.zeroize(),
             Self::Unlock { password, .. } => password.zeroize(),
+            Self::CheckCredentialSave { password, .. } => password.zeroize(),
             Self::UploadAttachment { bytes_base64, .. } => bytes_base64.zeroize(),
             Self::Totp { secret_or_uri } => secret_or_uri.zeroize(),
             Self::ExportVault {
@@ -381,6 +388,12 @@ impl fmt::Debug for AgentRequest {
                 .debug_struct("GetFillCredentials")
                 .field("id", id)
                 .field("url", url)
+                .finish(),
+            Self::CheckCredentialSave { url, username, .. } => f
+                .debug_struct("CheckCredentialSave")
+                .field("url", url)
+                .field("username", username)
+                .field("password", &"[REDACTED]")
                 .finish(),
             Self::Get { id } => f.debug_struct("Get").field("id", id).finish(),
             Self::Create { .. } => f

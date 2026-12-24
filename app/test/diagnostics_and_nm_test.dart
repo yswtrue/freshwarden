@@ -4,6 +4,7 @@ import 'package:freshwarden_app/bridge/fake_bridge.dart';
 import 'package:freshwarden_app/bridge/frb_bridge.dart';
 import 'package:freshwarden_app/bridge/models.dart';
 import 'package:freshwarden_app/features/desktop/settings_screen.dart';
+import 'package:freshwarden_app/features/editor/item_editor_pane.dart';
 import 'package:freshwarden_app/l10n/app_localizations.dart';
 import 'package:freshwarden_app/state/providers.dart';
 import 'package:material_ui/material_ui.dart';
@@ -88,5 +89,18 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Diagnostic logs cleared.'), findsOneWidget);
+  });
+
+  test('parseDesktopEditDraft reads title, url, username, password, and id', () {
+    final draft = parseDesktopEditDraft(
+      '{"mode":"update","id":"item-1","title":"Example Login","url":"https://auth.example.com/login","username":"alice@example.com","password":"new-secret-value"}',
+    );
+    expect(draft, isNotNull);
+    expect(draft!.id, 'item-1');
+    expect(draft.name, 'Example Login');
+    final login = draft.data as LoginData;
+    expect(login.username, 'alice@example.com');
+    expect(login.password, 'new-secret-value');
+    expect(login.uris.single.uri, 'https://auth.example.com/login');
   });
 }

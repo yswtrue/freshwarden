@@ -509,8 +509,9 @@ test("origin boundary rejects forged req.origin and opaque null origins", async 
     },
   });
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(relayed.length, 1);
-  assert.equal(relayed[0].req.origin, "https://real.example");
+  const passkeyRelayed = relayed.filter((m) => m.type === "freshwarden:passkey-assert");
+  assert.equal(passkeyRelayed.length, 1);
+  assert.equal(passkeyRelayed[0].req.origin, "https://real.example");
   assert.equal(postedToWin[0].targetOrigin, "https://real.example");
 
   // webauthn_page rejects "null" origin and uses random hex request IDs
@@ -1013,4 +1014,199 @@ test("inline autofill picker supports click, keyboard navigation, Escape, locked
   );
   assert.deepEqual(singleRes, { filledUsername: true, filledPassword: false, filledTotp: false });
   assert.equal(singleUser.value, "solo@example.com");
+});
+
+test("post-login pending save/update survives navigation, checks same-site, dedupes unchanged, and sends password once on confirm", async () => {
+  const sentToAgent = [];
+  let checkAction = "unchanged";
+  const bridge = {
+    async send(req) {
+      sentToAgent.push(req);
+      if (req.CheckCredentialSave) {
+        if (checkAction === "unchanged") {
+          return { ok: true, data: { action: "unchanged", item_id: "item-1", item_name: "Example" } };
+        }
+        if (checkAction === "update") {
+          return {
+            ok: true,
+            data: {
+              action: "update",
+              item_id: "item-1",
+              item_name: "Example",
+              existing_username: "alice@example.com",
+            },
+          };
+        }
+        return { ok: true, data: { action: "save", item_id: null, item_name: null } };
+      }
+      if (req.RequestDesktopEdit) {
+        return { ok: true, data: { accepted: true } };
+      }
+      return { ok: false, error: { code: "UNKNOWN_ERROR", message: "unexpected" } };
+    },
+  };
+
+  let ttlCallback = null;
+  const router = createMessageRouter({
+    bridge,
+    extensionId: "ext-freshwarden",
+    pendingSaveTtlMs: 60000,
+    setTimeoutFn: (fn) => {
+      ttlCallback = fn;
+      return 99;
+    },
+    clearTimeoutFn: () => {},
+  });
+
+  // 1. Unchanged credential does not create a pending save
+  const unchanged = await router.handleMessage(
+    { type: "freshwarden:capture-login", username: "alice@example.com", password: "same-pw", title: "Login" },
+    { id: "ext-freshwarden", tab: { id: 7 }, origin: "https://auth.example.com", url: "https://auth.example.com/login" },
+  );
+  assert.equal(unchanged.ok, true);
+  assert.equal(unchanged.data.action, "unchanged");
+  const afterUnchanged = await router.handleMessage(
+    { type: "freshwarden:get-pending-save" },
+    { id: "ext-freshwarden", tab: { id: 7 }, origin: "https://auth.example.com", url: "https://auth.example.com/home" },
+  );
+  assert.equal(afterUnchanged.data, null);
+
+  // 2. Updated credential is stored ephemerally without returning password to content scripts
+  checkAction = "update";
+  const captured = await router.handleMessage(
+    { type: "freshwarden:capture-login", username: "alice@example.com", password: "new-pw-value", title: "Example Sign In" },
+    { id: "ext-freshwarden", tab: { id: 7 }, origin: "https://auth.example.com", url: "https://auth.example.com/login" },
+  );
+  assert.equal(captured.ok, true);
+  assert.equal(captured.data.action, "update");
+  assert.equal("password" in captured.data, false);
+  assert.ok(captured.data.token);
+
+  // Cross-site origin cannot read or confirm pending save
+  const crossSite = await router.handleMessage(
+    { type: "freshwarden:get-pending-save" },
+    { id: "ext-freshwarden", tab: { id: 7 }, origin: "https://evil.org", url: "https://evil.org/steal" },
+  );
+  assert.equal(crossSite.data, null);
+
+  // Same-site subdomain redirect restores the pending save bar summary
+  const restored = await router.handleMessage(
+    { type: "freshwarden:get-pending-save" },
+    { id: "ext-freshwarden", tab: { id: 7 }, origin: "https://app.example.com", url: "https://app.example.com/dashboard" },
+  );
+  assert.equal(restored.data.token, captured.data.token);
+  assert.equal("password" in restored.data, false);
+
+  // Confirming forwards id + password + url to RequestDesktopEdit once and wipes memory
+  const confirmed = await router.handleMessage(
+    { type: "freshwarden:confirm-pending-save", token: captured.data.token, mode: "update" },
+    { id: "ext-freshwarden", tab: { id: 7 }, origin: "https://app.example.com", url: "https://app.example.com/dashboard" },
+  );
+  assert.equal(confirmed.ok, true);
+  const editReq = sentToAgent.find((r) => Boolean(r.RequestDesktopEdit));
+  assert.ok(editReq);
+  assert.equal(editReq.RequestDesktopEdit.draft.id, "item-1");
+  assert.equal(editReq.RequestDesktopEdit.draft.password, "new-pw-value");
+  assert.equal(editReq.RequestDesktopEdit.draft.url, "https://auth.example.com/login");
+
+  const replay = await router.handleMessage(
+    { type: "freshwarden:confirm-pending-save", token: captured.data.token, mode: "update" },
+    { id: "ext-freshwarden", tab: { id: 7 }, origin: "https://app.example.com", url: "https://app.example.com/dashboard" },
+  );
+  assert.equal(replay.ok, false);
+  assert.equal(replay.error.code, "FORBIDDEN_SCOPE");
+
+  // 3. TTL expiry wipes pending save cleanly
+  checkAction = "save";
+  await router.handleMessage(
+    { type: "freshwarden:capture-login", username: "bob@example.com", password: "pw", title: "New" },
+    { id: "ext-freshwarden", tab: { id: 9 }, origin: "https://example.com", url: "https://example.com/login" },
+  );
+  assert.equal(typeof ttlCallback, "function");
+  ttlCallback();
+  const afterTtl = await router.handleMessage(
+    { type: "freshwarden:get-pending-save" },
+    { id: "ext-freshwarden", tab: { id: 9 }, origin: "https://example.com", url: "https://example.com/home" },
+  );
+  assert.equal(afterTtl.data, null);
+
+  // 4. Content controller SPA click capture + post-navigation restore
+  const doc = createMockDocument();
+  const win = {
+    location: { origin: "https://app.example.com", href: "https://app.example.com/dashboard" },
+    addEventListener() {},
+    postMessage() {},
+  };
+  const confirmedCalls = [];
+  const runtime = {
+    sendMessage(msg, cb) {
+      if (msg.type === "freshwarden:get-pending-save") {
+        cb({
+          ok: true,
+          data: {
+            token: "fw-save-42",
+            action: "save",
+            mode: "save",
+            origin: "https://auth.example.com",
+            url: "https://auth.example.com/login",
+            title: "Example",
+            username: "bob@example.com",
+            has_password: true,
+          },
+        });
+        return;
+      }
+      if (msg.type === "freshwarden:capture-login") {
+        cb({
+          ok: true,
+          data: {
+            token: "fw-save-43",
+            action: "save",
+            mode: "save",
+            origin: "https://app.example.com",
+            url: "https://app.example.com/login",
+            title: "SPA Login",
+            username: "spa@example.com",
+            has_password: true,
+          },
+        });
+        return;
+      }
+      if (msg.type === "freshwarden:confirm-pending-save") {
+        confirmedCalls.push(msg);
+        cb({ ok: true, data: { accepted: true } });
+        return;
+      }
+      cb({ ok: true, data: {} });
+    },
+  };
+  const controller = createContentController({ doc, win, runtime });
+  controller.start();
+  await new Promise((r) => setTimeout(r, 15));
+  const restoredBar = doc.getElementById("freshwarden-save-update-bar");
+  assert.ok(restoredBar, "pending save bar must restore after navigation");
+  const saveBtn = restoredBar.querySelectorAll("button").find((b) => b.textContent === "保存");
+  saveBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(confirmedCalls.length, 1);
+  assert.equal(confirmedCalls[0].token, "fw-save-42");
+
+  // SPA click capture without form submit
+  const spaUser = new MockElement("input");
+  spaUser.type = "email";
+  spaUser.value = "spa@example.com";
+  const spaPw = new MockElement("input");
+  spaPw.type = "password";
+  spaPw.value = "spa-secret-pw";
+  doc.querySelectorAll = (sel) => (sel === 'input[type="password"]' ? [spaPw] : sel === 'input[type="email"]' ? [spaUser] : []);
+  const spaBtn = new MockElement("button");
+  spaBtn.type = "button";
+  spaBtn.textContent = "Sign in";
+  controller.handleTrackedInput({ target: spaUser });
+  controller.handleTrackedInput({ target: spaPw });
+  controller.handleSpaSubmitClick({ target: spaBtn });
+  await new Promise((r) => setTimeout(r, 15));
+  const spaBar = doc.getElementById("freshwarden-save-update-bar");
+  assert.ok(spaBar, "SPA login button click must show save/update bar");
+  assert.match(spaBar.children[0].children[0].textContent, /spa@example\.com/);
 });

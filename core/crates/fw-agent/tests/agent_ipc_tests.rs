@@ -504,6 +504,57 @@ async fn test_restricted_nm_endpoint_rejects_privileged_requests() {
         "expected FORBIDDEN_SCOPE for mismatched url, got {fill_mismatch:?}"
     );
 
+    // CheckCredentialSave classifies unchanged / update / save without exposing stored passwords
+    let check_unchanged = nm
+        .call(AgentRequest::CheckCredentialSave {
+            url: "https://example.com/login".to_string(),
+            username: "  ALICE ".to_string(),
+            password: zeroize::Zeroizing::new("s3cr3t-password".to_string()),
+        })
+        .await
+        .expect("nm check_credential_save unchanged");
+    match check_unchanged {
+        AgentResponse::Ok(v) => {
+            assert_eq!(v["action"], json!("unchanged"));
+            assert_eq!(v["item_id"], json!(TEST_CIPHER_ID));
+            assert!(v.get("password").is_none());
+        }
+        other => panic!("unexpected check_credential_save unchanged response: {other:?}"),
+    }
+
+    let check_update = nm
+        .call(AgentRequest::CheckCredentialSave {
+            url: "https://example.com/login".to_string(),
+            username: "alice".to_string(),
+            password: zeroize::Zeroizing::new("rotated-pw".to_string()),
+        })
+        .await
+        .expect("nm check_credential_save update");
+    match check_update {
+        AgentResponse::Ok(v) => {
+            assert_eq!(v["action"], json!("update"));
+            assert_eq!(v["item_id"], json!(TEST_CIPHER_ID));
+            assert!(v.get("password").is_none());
+        }
+        other => panic!("unexpected check_credential_save update response: {other:?}"),
+    }
+
+    let check_save = nm
+        .call(AgentRequest::CheckCredentialSave {
+            url: "https://example.com/login".to_string(),
+            username: "new-user@example.com".to_string(),
+            password: zeroize::Zeroizing::new("brand-new-pw".to_string()),
+        })
+        .await
+        .expect("nm check_credential_save save");
+    match check_save {
+        AgentResponse::Ok(v) => {
+            assert_eq!(v["action"], json!("save"));
+            assert!(v["item_id"].is_null());
+        }
+        other => panic!("unexpected check_credential_save save response: {other:?}"),
+    }
+
     // NM PasskeyCreate with cipher_id: Some(..) must be rejected with FORBIDDEN_SCOPE.
     let challenge = URL_SAFE_NO_PAD.encode(b"test-challenge-bytes");
     let existing_req = json!({
@@ -614,6 +665,19 @@ async fn test_restricted_nm_endpoint_rejects_privileged_requests() {
     assert!(
         matches!(fill_locked, AgentResponse::Err { ref code, .. } if code == "LOCKED"),
         "expected LOCKED for get_fill_credentials while locked, got {fill_locked:?}"
+    );
+
+    let check_locked = nm
+        .call(AgentRequest::CheckCredentialSave {
+            url: "https://example.com/login".to_string(),
+            username: "alice@example.com".to_string(),
+            password: zeroize::Zeroizing::new("secret-pw".to_string()),
+        })
+        .await
+        .expect("nm check_credential_save while locked");
+    assert!(
+        matches!(check_locked, AgentResponse::Err { ref code, .. } if code == "LOCKED"),
+        "expected LOCKED for check_credential_save while locked, got {check_locked:?}"
     );
 
     server.shutdown();

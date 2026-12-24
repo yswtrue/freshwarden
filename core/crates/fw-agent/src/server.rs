@@ -994,6 +994,87 @@ async fn dispatch_request_inner(
                 Err(Some(err)) => core_error_to_response(err),
             }
         }
+        AgentRequest::CheckCredentialSave {
+            url,
+            username,
+            password,
+        } => {
+            let result = {
+                let guard = core.lock().await;
+                guard.match_uris(url).map(|matched| {
+                    let req_user = username.trim().to_ascii_lowercase();
+                    let mut login_items = Vec::new();
+                    for summary in matched {
+                        if let Ok(item) = guard.get_item(&summary.id) {
+                            if item.deleted_date.is_some() {
+                                continue;
+                            }
+                            if let VaultItemData::Login(ref login) = item.data {
+                                login_items.push((
+                                    item.id.clone(),
+                                    item.name.clone(),
+                                    login.username.clone(),
+                                    login.password.clone(),
+                                ));
+                            }
+                        }
+                    }
+
+                    // 1. Exact unchanged check (same user case-insensitively, or empty user with exact matching password)
+                    for (id, name, existing_user, existing_pw) in &login_items {
+                        let norm_existing = existing_user
+                            .as_deref()
+                            .unwrap_or("")
+                            .trim()
+                            .to_ascii_lowercase();
+                        let user_matches = (!req_user.is_empty() && norm_existing == req_user)
+                            || req_user.is_empty();
+                        if user_matches && existing_pw.as_deref() == Some(password.as_str()) {
+                            return json!({
+                                "action": "unchanged",
+                                "item_id": id,
+                                "item_name": name,
+                            });
+                        }
+                    }
+
+                    // 2. Update check (same non-empty username, or empty username with exactly 1 login item)
+                    if !req_user.is_empty() {
+                        if let Some((id, name, existing_user, _)) =
+                            login_items.iter().find(|(_, _, u, _)| {
+                                u.as_deref().unwrap_or("").trim().to_ascii_lowercase() == req_user
+                            })
+                        {
+                            return json!({
+                                "action": "update",
+                                "item_id": id,
+                                "item_name": name,
+                                "existing_username": existing_user,
+                            });
+                        }
+                    } else if login_items.len() == 1 {
+                        let (id, name, existing_user, _) = &login_items[0];
+                        return json!({
+                            "action": "update",
+                            "item_id": id,
+                            "item_name": name,
+                            "existing_username": existing_user,
+                        });
+                    }
+
+                    // 3. Otherwise offer to save a new item
+                    json!({
+                        "action": "save",
+                        "item_id": Value::Null,
+                        "item_name": Value::Null,
+                    })
+                })
+            };
+            match result {
+                Ok(payload) => AgentResponse::Ok(payload),
+                Err(err) => core_error_to_response(err),
+            }
+        }
         AgentRequest::Get { id } => {
             let result = {
                 let guard = core.lock().await;

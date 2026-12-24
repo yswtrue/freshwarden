@@ -63,6 +63,24 @@ test("buildRequest formats native messaging envelope with BROWSER_PROTOCOL_VERSI
     },
   );
 
+  assert.deepEqual(
+    buildRequest(
+      8,
+      requests.checkCredentialSave("https://example.com/login", "alice", "new-pw"),
+    ),
+    {
+      version: 1,
+      request_id: 8,
+      request: {
+        CheckCredentialSave: {
+          url: "https://example.com/login",
+          username: "alice",
+          password: "new-pw",
+        },
+      },
+    },
+  );
+
   assert.throws(() => buildRequest(null, "Status"));
   assert.throws(() => buildRequest(1, null));
   assert.throws(() => buildRequest(1, []));

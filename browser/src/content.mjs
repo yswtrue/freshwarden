@@ -416,16 +416,24 @@ export function renderSaveUpdateBar({
   doc,
   draft,
   onDesktopEdit,
+  onConfirm,
   onDismiss,
 }) {
   const safeDraft = buildDesktopEditDraft({
-    mode: draft?.mode,
+    mode: draft?.mode ?? draft?.action,
     url: draft?.url,
     origin: draft?.origin,
     title: draft?.title,
     username: draft?.username,
     hasPassword: draft?.has_password ?? draft?.hasPassword,
   });
+  const displayItemName =
+    typeof draft?.itemName === "string" && draft.itemName.length > 0
+      ? draft.itemName
+      : typeof draft?.item_name === "string" && draft.item_name.length > 0
+        ? draft.item_name
+        : "";
+  const userSuffix = safeDraft.username ? `（${safeDraft.username}）` : "";
 
   const { host, root } = mountOverlayContainer(doc, SAVE_BAR_ID);
   const card = makeCard(doc);
@@ -433,39 +441,29 @@ export function renderSaveUpdateBar({
   const label = doc.createElement("span");
   label.textContent =
     safeDraft.mode === "update"
-      ? `检测到 ${safeDraft.origin || "当前站点"} 登录信息变更：`
-      : `是否在 FreshWarden 中保存 ${safeDraft.origin || "当前站点"}？`;
+      ? `检测到 ${displayItemName || safeDraft.origin || "当前站点"} 登录信息变更${userSuffix}：`
+      : `是否在 FreshWarden 中保存 ${safeDraft.origin || "当前站点"}${userSuffix}？`;
   card.appendChild(label);
 
+  const triggerAction = (mode) => {
+    if (typeof onConfirm === "function") {
+      onConfirm(mode);
+    } else {
+      onDesktopEdit?.({ ...safeDraft, mode });
+    }
+    host.remove();
+  };
+
   card.appendChild(
-    makeButton(
-      doc,
-      "保存",
-      () => {
-        onDesktopEdit?.({ ...safeDraft, mode: "save" });
-        host.remove();
-      },
-      safeDraft.mode !== "update",
-    ),
+    makeButton(doc, "保存", () => triggerAction("save"), safeDraft.mode !== "update"),
   );
 
   card.appendChild(
-    makeButton(
-      doc,
-      "更新",
-      () => {
-        onDesktopEdit?.({ ...safeDraft, mode: "update" });
-        host.remove();
-      },
-      safeDraft.mode === "update",
-    ),
+    makeButton(doc, "更新", () => triggerAction("update"), safeDraft.mode === "update"),
   );
 
   card.appendChild(
-    makeButton(doc, "在桌面端编辑", () => {
-      onDesktopEdit?.(safeDraft);
-      host.remove();
-    }),
+    makeButton(doc, "在桌面端编辑", () => triggerAction(safeDraft.mode)),
   );
 
   card.appendChild(
@@ -1415,46 +1413,265 @@ export function createContentController({
     sendToBackground,
   });
 
-  function handleFormSubmit(event) {
-    inlineAutofill.hideAll();
+  // Ephemeral in-memory tracker for SPA logins & JS redirects (zero persistent storage).
+  let trackedUsername = "";
+  let trackedPassword = "";
+  let lastCaptureAt = 0;
+  let lastCapturedPassword = "";
+
+  function sendToBackgroundFast(msg, onDone) {
+    let settled = false;
+    const done = (value) => {
+      if (!settled) {
+        settled = true;
+        onDone(value);
+      }
+    };
+    try {
+      const result = runtime.sendMessage(msg, (cbResp) => {
+        done(cbResp);
+      });
+      if (result && typeof result.then === "function") {
+        result.then(done, () =>
+          done({
+            ok: false,
+            error: {
+              code: "NATIVE_HOST_UNAVAILABLE",
+              message: "background unreachable",
+            },
+          }),
+        );
+      }
+    } catch {
+      done({
+        ok: false,
+        error: {
+          code: "NATIVE_HOST_UNAVAILABLE",
+          message: "background unreachable",
+        },
+      });
+    }
+  }
+
+  function renderPendingSaveBar(pending) {
+    renderSaveUpdateBar({
+      doc,
+      draft: pending,
+      onConfirm: (mode) => {
+        void sendToBackground({
+          type: "freshwarden:confirm-pending-save",
+          token: pending.token,
+          mode,
+        });
+      },
+      onDismiss: () => {
+        void sendToBackground({
+          type: "freshwarden:dismiss-pending-save",
+        });
+      },
+    });
+  }
+
+  function captureAndMaybePrompt({ username, password, fallbackMode = "save" }) {
     const pageOrigin = win.location.origin;
     if (!isUsableHttpOrigin(pageOrigin)) return;
-    const form = event?.target;
-    if (!form) return;
+    if (typeof password !== "string" || password.length === 0) return;
+
+    const now = Date.now();
+    if (password === lastCapturedPassword && now - lastCaptureAt < 1500) {
+      return;
+    }
+    lastCaptureAt = now;
+    lastCapturedPassword = password;
+
+    const fallbackDraft = buildDesktopEditDraft({
+      mode: fallbackMode,
+      url: win.location.href,
+      origin: pageOrigin,
+      title: doc.title || "",
+      username: username || "",
+      hasPassword: true,
+    });
+
+    sendToBackgroundFast(
+      {
+        type: "freshwarden:capture-login",
+        username: username || "",
+        password,
+        title: doc.title || "",
+      },
+      (resp) => {
+        if (!resp?.ok) return;
+        const data = resp.data;
+        if (data?.action === "unchanged" || data?.action === "ignore") {
+          const existing = doc.getElementById?.(SAVE_BAR_ID);
+          existing?.remove?.();
+          return;
+        }
+        if (data?.action === "locked") {
+          return;
+        }
+        if ((data?.action === "save" || data?.action === "update") && data?.token) {
+          renderPendingSaveBar(data);
+          return;
+        }
+        // Compatibility fallback for metadata-only responders without CheckCredentialSave.
+        renderSaveUpdateBar({
+          doc,
+          draft: fallbackDraft,
+          onDesktopEdit: (payload) => {
+            void sendToBackground({
+              type: "freshwarden:request-desktop-edit",
+              draft: payload,
+            });
+          },
+        });
+      },
+    );
+  }
+
+  function collectPasswordValueFromForm(form) {
+    if (!form) return { passwordInputs: [], password: "" };
     const passwordInputs =
       typeof form.querySelectorAll === "function"
         ? Array.from(form.querySelectorAll('input[type="password"]'))
         : typeof form.querySelector === "function"
           ? [form.querySelector('input[type="password"]')].filter(Boolean)
           : [];
-    if (!passwordInputs.some((input) => Boolean(input?.value))) return;
+    const nonEmpty = passwordInputs.filter((input) => Boolean(input?.value));
+    if (nonEmpty.length === 0) {
+      return { passwordInputs, password: "" };
+    }
+    // On password-change forms, pick the last non-empty password input (new password).
+    return {
+      passwordInputs,
+      password: String(nonEmpty[nonEmpty.length - 1].value),
+    };
+  }
+
+  function handleTrackedInput(event) {
+    const target = event?.target;
+    if (!target || typeof target.tagName !== "string") return;
+    if (target.tagName.toUpperCase() !== "INPUT") return;
+    const type = (readInputAttr(target, "type") || "text").toLowerCase();
+    if (type === "password") {
+      if (typeof target.value === "string" && target.value.length > 0) {
+        trackedPassword = target.value;
+      }
+      return;
+    }
+    if (isAutofillTargetInput(target) && typeof target.value === "string" && target.value.trim()) {
+      trackedUsername = target.value.trim();
+    }
+  }
+
+  function handleFormSubmit(event) {
+    inlineAutofill.hideAll();
+    const pageOrigin = win.location.origin;
+    if (!isUsableHttpOrigin(pageOrigin)) return;
+    const form = event?.target;
+    if (!form) return;
+    const { passwordInputs, password } = collectPasswordValueFromForm(form);
+    if (!password) return;
 
     const usernameInput = findUsernameInput(form);
+    const username = usernameInput?.value || trackedUsername || "";
     const mode = detectFormEditMode(form, passwordInputs);
-    const draft = buildDesktopEditDraft({
-      mode,
-      url: win.location.href,
-      origin: pageOrigin,
+    captureAndMaybePrompt({ username, password, fallbackMode: mode });
+  }
+
+  function handleSpaSubmitClick(event) {
+    const target = event?.target;
+    if (!target) return;
+    const btn =
+      typeof target.closest === "function"
+        ? target.closest('button, input[type="submit"], [role="button"]')
+        : target.tagName?.toUpperCase?.() === "BUTTON"
+          ? target
+          : null;
+    if (!btn) return;
+    const hostEl = inlineAutofill.getOverlayHost();
+    if (hostEl && (btn === hostEl || (typeof hostEl.contains === "function" && hostEl.contains(btn)))) {
+      return;
+    }
+
+    const form = typeof btn.closest === "function" ? btn.closest("form") : null;
+    const scope = form ?? doc;
+    const { passwordInputs, password: formPassword } = collectPasswordValueFromForm(scope);
+    const password = formPassword || trackedPassword;
+    if (!password) return;
+
+    const btnType = (readInputAttr(btn, "type") || "").toLowerCase();
+    const btnText = (btn.textContent || readInputAttr(btn, "value") || "").toLowerCase();
+    const looksLikeSubmit =
+      btnType === "submit" ||
+      /sign\s*in|log\s*in|login|submit|continue|next|save|update|登录|登陆|提交|保存|更新|继续/.test(
+        btnText,
+      );
+    if (!looksLikeSubmit && !form) return;
+
+    const usernameInput = findUsernameInput(scope);
+    const username = usernameInput?.value || trackedUsername || "";
+    const mode = detectFormEditMode(form, passwordInputs);
+    captureAndMaybePrompt({ username, password, fallbackMode: mode });
+  }
+
+  function handlePasswordEnterKey(event) {
+    if (event?.key !== "Enter") return;
+    if (inlineAutofill.getState().popoverOpen) return;
+    const target = event?.target;
+    if (!target) return;
+    const type = (readInputAttr(target, "type") || "").toLowerCase();
+    if (type !== "password") return;
+    const password = target.value || trackedPassword;
+    if (!password) return;
+
+    const form = typeof target.closest === "function" ? target.closest("form") : null;
+    const scope = form ?? doc;
+    const { passwordInputs } = collectPasswordValueFromForm(scope);
+    const usernameInput = findUsernameInput(scope);
+    const username = usernameInput?.value || trackedUsername || "";
+    const mode = detectFormEditMode(form, passwordInputs);
+    captureAndMaybePrompt({ username, password, fallbackMode: mode });
+  }
+
+  function handlePageHide() {
+    if (!trackedPassword) return;
+    const now = Date.now();
+    if (trackedPassword === lastCapturedPassword && now - lastCaptureAt < 1500) {
+      return;
+    }
+    const pageOrigin = win.location.origin;
+    if (!isUsableHttpOrigin(pageOrigin)) return;
+    void sendToBackground({
+      type: "freshwarden:capture-login",
+      username: trackedUsername || "",
+      password: trackedPassword,
       title: doc.title || "",
-      username: usernameInput?.value || "",
-      hasPassword: true,
     });
-    renderSaveUpdateBar({
-      doc,
-      draft,
-      onDesktopEdit: (payload) => {
-        void sendToBackground({
-          type: "freshwarden:request-desktop-edit",
-          draft: payload,
-        });
-      },
+    lastCapturedPassword = trackedPassword;
+    lastCaptureAt = now;
+  }
+
+  function restorePendingSaveBanner() {
+    if (!isUsableHttpOrigin(win.location.origin)) return;
+    void sendToBackground({ type: "freshwarden:get-pending-save" }).then((resp) => {
+      if (resp?.ok && resp.data?.token) {
+        renderPendingSaveBar(resp.data);
+      }
     });
   }
 
   function start() {
     win.addEventListener("message", handleWindowMessage);
+    win.addEventListener?.("pagehide", handlePageHide);
+    doc.addEventListener?.("input", handleTrackedInput, true);
+    doc.addEventListener?.("change", handleTrackedInput, true);
     doc.addEventListener?.("submit", handleFormSubmit, true);
+    doc.addEventListener?.("click", handleSpaSubmitClick, true);
+    doc.addEventListener?.("keydown", handlePasswordEnterKey, true);
     inlineAutofill.start();
+    restorePendingSaveBanner();
 
     runtime.onMessage?.addListener((message, _sender, sendResponse) => {
       if (message?.type === "freshwarden:fill") {
@@ -1484,7 +1701,16 @@ export function createContentController({
     });
   }
 
-  return { start, handleWindowMessage, handleFormSubmit, inlineAutofill };
+  return {
+    start,
+    handleWindowMessage,
+    handleFormSubmit,
+    handleSpaSubmitClick,
+    handlePasswordEnterKey,
+    handleTrackedInput,
+    restorePendingSaveBanner,
+    inlineAutofill,
+  };
 }
 
 const activeExt =
