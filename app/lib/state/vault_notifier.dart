@@ -137,13 +137,19 @@ class VaultState {
 }
 
 class VaultNotifier extends Notifier<VaultState> {
+  int _epoch = 0;
+
   FreshWardenBridge get _bridge => ref.read(bridgeProvider);
 
   @override
-  VaultState build() => const VaultState();
+  VaultState build() {
+    _epoch++;
+    return const VaultState();
+  }
 
   /// Loads item summaries, folders, collections, and organizations from the bridge.
   Future<void> loadAll() async {
+    final startEpoch = _epoch;
     state = state.copyWith(isLoading: true, clearError: true);
     try {
       final results = await Future.wait([
@@ -152,6 +158,8 @@ class VaultNotifier extends Notifier<VaultState> {
         _bridge.listCollections(),
         _bridge.listOrganizations(),
       ]);
+      if (_epoch != startEpoch) return;
+
       final items = results[0] as List<VaultItemSummary>;
       final folders = results[1] as List<FolderDto>;
       final collections = results[2] as List<CollectionDto>;
@@ -161,6 +169,7 @@ class VaultNotifier extends Notifier<VaultState> {
       var selectedId = state.selectedItemId;
       if (selectedId != null && items.any((i) => i.id == selectedId)) {
         refreshedSelected = await _bridge.getItem(selectedId);
+        if (_epoch != startEpoch) return;
       } else {
         selectedId = null;
       }
@@ -177,6 +186,7 @@ class VaultNotifier extends Notifier<VaultState> {
         isLoading: false,
       );
     } on FreshWardenException catch (e) {
+      if (_epoch != startEpoch) return;
       if (e.code == FreshWardenErrorCode.locked) {
         clear();
         return;
@@ -193,13 +203,16 @@ class VaultNotifier extends Notifier<VaultState> {
       );
       return;
     }
+    final startEpoch = _epoch;
     state = state.copyWith(selectedItemId: id, clearError: true);
     try {
       final detail = await _bridge.getItem(id);
+      if (_epoch != startEpoch) return;
       if (state.selectedItemId == id) {
         state = state.copyWith(selectedItem: detail);
       }
     } on FreshWardenException catch (e) {
+      if (_epoch != startEpoch) return;
       if (e.code == FreshWardenErrorCode.locked) {
         clear();
         return;
@@ -282,8 +295,11 @@ class VaultNotifier extends Notifier<VaultState> {
   }
 
   Future<VaultItem> createItem(NewVaultItem item) async {
+    final startEpoch = _epoch;
     final created = await _bridge.createItem(item);
+    if (_epoch != startEpoch) return created;
     await loadAll();
+    if (_epoch != startEpoch) return created;
     state = state.copyWith(
       selectedItemId: created.id,
       selectedItem: created,
@@ -292,8 +308,11 @@ class VaultNotifier extends Notifier<VaultState> {
   }
 
   Future<VaultItem> updateItem(String id, NewVaultItem item) async {
+    final startEpoch = _epoch;
     final updated = await _bridge.updateItem(id, item);
+    if (_epoch != startEpoch) return updated;
     await loadAll();
+    if (_epoch != startEpoch) return updated;
     state = state.copyWith(
       selectedItemId: updated.id,
       selectedItem: updated,
@@ -307,13 +326,16 @@ class VaultNotifier extends Notifier<VaultState> {
     required List<String> collectionIds,
     bool confirmV1Downgrade = false,
   }) async {
+    final startEpoch = _epoch;
     final moved = await _bridge.moveItemToOrg(
       id: id,
       orgId: orgId,
       collectionIds: collectionIds,
       confirmV1Downgrade: confirmV1Downgrade,
     );
+    if (_epoch != startEpoch) return moved;
     await loadAll();
+    if (_epoch != startEpoch) return moved;
     state = state.copyWith(
       selectedItemId: moved.id,
       selectedItem: moved,
@@ -322,7 +344,9 @@ class VaultNotifier extends Notifier<VaultState> {
   }
 
   Future<void> trashItem(String id) async {
+    final startEpoch = _epoch;
     await _bridge.trashItem(id);
+    if (_epoch != startEpoch) return;
     if (state.selectedItemId == id) {
       state = state.copyWith(
         clearSelectedItemId: true,
@@ -333,8 +357,11 @@ class VaultNotifier extends Notifier<VaultState> {
   }
 
   Future<VaultItem> restoreItem(String id) async {
+    final startEpoch = _epoch;
     final restored = await _bridge.restoreItem(id);
+    if (_epoch != startEpoch) return restored;
     await loadAll();
+    if (_epoch != startEpoch) return restored;
     state = state.copyWith(
       selectedItemId: restored.id,
       selectedItem: restored,
@@ -343,7 +370,9 @@ class VaultNotifier extends Notifier<VaultState> {
   }
 
   Future<void> deleteItem(String id) async {
+    final startEpoch = _epoch;
     await _bridge.deleteItem(id);
+    if (_epoch != startEpoch) return;
     if (state.selectedItemId == id) {
       state = state.copyWith(
         clearSelectedItemId: true,
@@ -366,7 +395,9 @@ class VaultNotifier extends Notifier<VaultState> {
   }
 
   Future<void> deleteFolder(String id) async {
+    final startEpoch = _epoch;
     await _bridge.deleteFolder(id);
+    if (_epoch != startEpoch) return;
     if (state.filter.folderId == id) {
       state = state.copyWith(
         filter: state.filter.copyWith(clearFolderId: true),
@@ -377,6 +408,7 @@ class VaultNotifier extends Notifier<VaultState> {
 
   /// Immediately clears all in-memory decrypted vault items, selected details, and metadata.
   void clear() {
+    _epoch++;
     state = const VaultState();
   }
 }

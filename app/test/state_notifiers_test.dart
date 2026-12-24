@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:freshwarden_app/app.dart';
@@ -210,6 +212,103 @@ void main() {
         ),
       );
     });
+
+    test('updateItem clears nullable fields notes, folderId, and organizationId to null', () async {
+      final fakeBridge = FakeFreshWardenBridge.seeded();
+      final container = ProviderContainer(
+        overrides: [
+          bridgeProvider.overrideWithValue(fakeBridge),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await container.read(sessionProvider.notifier).loginPassword(
+            serverUrl: 'https://vault.example.com',
+            email: 'alice@example.com',
+            password: 'correct-horse-battery-staple',
+          );
+
+      final before = await fakeBridge.getItem('item-github');
+      expect(before.notes, isNotNull);
+      expect(before.folderId, isNotNull);
+
+      final updated = await container.read(vaultProvider.notifier).updateItem(
+            'item-github',
+            const NewVaultItem(
+              name: 'GitHub Cleared',
+              notes: null,
+              folderId: null,
+              organizationId: null,
+              data: LoginData(username: 'alice@example.com'),
+            ),
+          );
+
+      expect(updated.name, 'GitHub Cleared');
+      expect(updated.notes, isNull);
+      expect(updated.folderId, isNull);
+      expect(updated.organizationId, isNull);
+      expect(updated.attachments, hasLength(1));
+      expect(updated.profile, EncryptionProfile.v2);
+      expect(updated.signature, SignatureStatus.verified);
+
+      final refetched = await fakeBridge.getItem('item-github');
+      expect(refetched.notes, isNull);
+      expect(refetched.folderId, isNull);
+      expect(refetched.organizationId, isNull);
+    });
+
+    test('in-flight loadAll and selectItem do not repopulate state after lock clears it', () async {
+      final listGate = Completer<void>();
+      final itemGate = Completer<void>();
+      final delayedBridge = _DelayedReadBridge(
+        listGate: listGate,
+        itemGate: itemGate,
+      );
+      final container = ProviderContainer(
+        overrides: [
+          bridgeProvider.overrideWithValue(delayedBridge),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await delayedBridge.loginPassword(
+        serverUrl: 'https://vault.example.com',
+        email: 'alice@example.com',
+        password: 'correct-horse-battery-staple',
+      );
+      await container.read(sessionProvider.notifier).initialize();
+      expect(container.read(vaultProvider).items, isNotEmpty);
+
+      // Gate subsequent reads to simulate in-flight IPC during lock
+      delayedBridge.gateReads = true;
+
+      final loadFuture = container.read(vaultProvider.notifier).loadAll();
+      final selectFuture = container.read(vaultProvider.notifier).selectItem('item-github');
+
+      // Emit VaultUiEvent.locked while both futures are still awaiting
+      delayedBridge.emitEvent(const VaultUiEvent.locked());
+      await Future<void>.delayed(Duration.zero);
+
+      expect(container.read(sessionProvider).authState, SessionAuthState.locked);
+      expect(container.read(vaultProvider).items, isEmpty);
+      expect(container.read(vaultProvider).selectedItem, isNull);
+      expect(container.read(vaultProvider).selectedItemId, isNull);
+
+      // Now allow the stale in-flight responses to resolve
+      listGate.complete();
+      itemGate.complete();
+      await Future.wait([loadFuture, selectFuture]);
+
+      // Epoch guard must prevent stale writes from repopulating decrypted data
+      final vaultAfterResolve = container.read(vaultProvider);
+      expect(vaultAfterResolve.items, isEmpty);
+      expect(vaultAfterResolve.folders, isEmpty);
+      expect(vaultAfterResolve.organizations, isEmpty);
+      expect(vaultAfterResolve.collections, isEmpty);
+      expect(vaultAfterResolve.selectedItem, isNull);
+      expect(vaultAfterResolve.selectedItemId, isNull);
+      expect(vaultAfterResolve.isLoading, isFalse);
+    });
   });
 
   group('SettingsNotifier & Bridges', () {
@@ -290,4 +389,43 @@ void main() {
       expect(find.text('FreshWarden — Locked'), findsOneWidget);
     });
   });
+}
+
+class _DelayedReadBridge extends FakeFreshWardenBridge {
+  _DelayedReadBridge({
+    required this.listGate,
+    required this.itemGate,
+  }) : super() {
+    seedItem(
+      const VaultItem(
+        id: 'item-github',
+        name: 'GitHub',
+        data: LoginData(username: 'alice@example.com', password: 'secret'),
+        profile: EncryptionProfile.v2,
+        signature: SignatureStatus.verified,
+      ),
+    );
+  }
+
+  final Completer<void> listGate;
+  final Completer<void> itemGate;
+  bool gateReads = false;
+
+  @override
+  Future<List<VaultItemSummary>> listItems() async {
+    final result = await super.listItems();
+    if (gateReads && !listGate.isCompleted) {
+      await listGate.future;
+    }
+    return result;
+  }
+
+  @override
+  Future<VaultItem> getItem(String id) async {
+    final result = await super.getItem(id);
+    if (gateReads && !itemGate.isCompleted) {
+      await itemGate.future;
+    }
+    return result;
+  }
 }

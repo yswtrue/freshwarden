@@ -618,7 +618,8 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
     }
     _requireMutableItem(existing);
 
-    final updated = existing.copyWith(
+    final updated = VaultItem(
+      id: existing.id,
       name: item.name,
       notes: item.notes,
       folderId: item.folderId,
@@ -627,8 +628,13 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
       favorite: item.favorite,
       reprompt: item.reprompt,
       revisionDate: DateTime.now().toUtc().toIso8601String(),
+      deletedDate: existing.deletedDate,
       fields: List.unmodifiable(item.fields),
+      attachments: existing.attachments,
       data: item.data,
+      profile: existing.profile,
+      signature: existing.signature,
+      readOnly: existing.readOnly,
     );
     _items[id] = updated;
     return updated;
