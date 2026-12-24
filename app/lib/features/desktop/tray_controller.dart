@@ -162,8 +162,13 @@ class TrayController {
     required this.onOpenQuickAccess,
     required this.onLockVault,
     required this.onQuitApp,
-    this.iconAssetPath = 'assets/icons/tray_icon.png',
-  });
+    String? iconAssetPath,
+  }) : iconAssetPath = iconAssetPath ?? defaultIconAssetPath;
+
+  static String get defaultIconAssetPath =>
+      defaultTargetPlatform == TargetPlatform.windows
+          ? 'assets/icons/tray_icon.ico'
+          : 'assets/icons/app_icon_256.png';
 
   final TrayHost trayHost;
   final DesktopWindowHost windowHost;
