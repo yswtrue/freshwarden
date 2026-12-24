@@ -164,5 +164,33 @@ fn parse_url_lenient(input: &str) -> Option<Url> {
             return Some(u);
         }
     }
-    Url::parse(&format!("http://{input}")).ok()
+    let scheme = if is_loopback_or_has_explicit_port(input) {
+        "http"
+    } else {
+        "https"
+    };
+    Url::parse(&format!("{scheme}://{input}")).ok()
+}
+
+fn is_loopback_or_has_explicit_port(input: &str) -> bool {
+    let authority = input.split(['/', '?', '#']).next().unwrap_or(input);
+    let lower = authority.to_ascii_lowercase();
+    let is_loopback = lower == "localhost"
+        || lower.starts_with("localhost:")
+        || lower == "127.0.0.1"
+        || lower.starts_with("127.0.0.1:")
+        || lower == "[::1]"
+        || lower.starts_with("[::1]:");
+    if is_loopback {
+        return true;
+    }
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket
+            .split_once(']')
+            .is_some_and(|(_, rest)| rest.starts_with(':'))
+    } else {
+        authority
+            .rsplit_once(':')
+            .is_some_and(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+    }
 }

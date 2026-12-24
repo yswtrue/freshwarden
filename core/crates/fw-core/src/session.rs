@@ -18,7 +18,7 @@ use crate::generator::{
     self, PassphraseGenOptions, PasswordGenOptions, UsernameGenOptions,
 };
 use crate::lock_policy::LockPolicy;
-use crate::models::{CollectionInfo, LoginData, LoginUri, VaultItem, VaultItemData, VaultItemSummary};
+use crate::models::{CollectionInfo, Fido2Credential, VaultItem, VaultItemData, VaultItemSummary};
 use crate::passkey::{
     self, PasskeyAssertionRequest, PasskeyAssertionResponse, PasskeyCreateRequest,
     PasskeyCreateResponse,
@@ -47,6 +47,7 @@ pub(crate) struct UnlockedSession {
     pub(crate) online: bool,
     pub(crate) raw_ciphers: HashMap<String, RawCipherJson>,
     pub(crate) items: HashMap<String, VaultItem>,
+    pub(crate) ephemeral_passkeys: Vec<Fido2Credential>,
 }
 
 impl Drop for UnlockedSession {
@@ -55,6 +56,8 @@ impl Drop for UnlockedSession {
             item.zeroize();
         }
         self.items.clear();
+        self.ephemeral_passkeys.zeroize();
+        self.ephemeral_passkeys.clear();
     }
 }
 
@@ -409,12 +412,12 @@ impl VaultCore {
         generator::generate_username(opts)
     }
 
-    /// Creates a new ES256 WebAuthn passkey and attaches it to an in-memory unlocked login item.
+    /// Creates a new ES256 WebAuthn passkey in the unlocked session.
     ///
-    /// When `cipher_id` is `None`, creates an ephemeral in-memory login draft (never written to
-    /// SQLite; persist online via `create_item`). When `cipher_id` is `Some`, verifies the item
-    /// exists, has no invalid signature, belongs to writable collections, and is a Login item
-    /// before generating key material.
+    /// When `cipher_id` is `None`, stores the passkey in `session.ephemeral_passkeys` (never
+    /// polluting `list_items()`/`get_item()` or writing to SQLite; persist via `create_item` or
+    /// `update_item`). When `cipher_id` is `Some`, verifies the item exists, has no invalid
+    /// signature, belongs to writable collections, and is a Login item before generating key material.
     pub fn passkey_create(
         &mut self,
         req: PasskeyCreateRequest,
@@ -455,34 +458,7 @@ impl VaultCore {
                 }
             }
         } else {
-            let item_id = format!("passkey-{}", response.credential_id);
-            let item = VaultItem {
-                id: item_id.clone(),
-                name: req.rp_name.clone(),
-                notes: None,
-                folder_id: None,
-                organization_id: None,
-                collection_ids: Vec::new(),
-                favorite: false,
-                reprompt: 0,
-                revision_date: None,
-                deleted_date: None,
-                fields: Vec::new(),
-                attachments: Vec::new(),
-                data: VaultItemData::Login(LoginData {
-                    username: Some(req.user_name.clone()),
-                    password: None,
-                    totp: None,
-                    uris: vec![LoginUri {
-                        uri: req.origin.clone(),
-                        match_type: None,
-                    }],
-                    fido2_credentials: vec![response.credential.clone()],
-                }),
-                profile: session.user_profile.clone(),
-                signature: fw_crypto::SignatureStatus::Missing,
-            };
-            session.items.insert(item_id, item);
+            session.ephemeral_passkeys.push(response.credential.clone());
         }
 
         self.lock_policy.touch(self.clock.as_ref());
@@ -509,6 +485,15 @@ impl VaultCore {
                         return passkey::sign_assertion(cred, &req);
                     }
                 }
+            }
+        }
+        for cred in &session.ephemeral_passkeys {
+            let id_matches = req
+                .credential_id
+                .as_deref()
+                .is_none_or(|wanted| wanted == cred.credential_id);
+            if id_matches && cred.rp_id.eq_ignore_ascii_case(&req.rp_id) {
+                return passkey::sign_assertion(cred, &req);
             }
         }
         Err(CoreError::NotFound)
@@ -610,6 +595,7 @@ impl VaultCore {
             online: false,
             raw_ciphers: HashMap::new(),
             items: HashMap::new(),
+            ephemeral_passkeys: Vec::new(),
         };
 
         reload_session_from_store(self.crypto.as_ref(), &self.store, &mut session)?;
@@ -810,6 +796,7 @@ pub(crate) fn reload_session_from_store(
         online: session.online,
         raw_ciphers: HashMap::new(),
         items: HashMap::new(),
+        ephemeral_passkeys: Vec::new(),
     };
 
     for raw_str in store.list_raw_ciphers(&session.account_id)? {

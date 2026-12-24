@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use chrono::{SecondsFormat, Utc};
 use fw_api::RawCipherJson;
 use fw_crypto::{
@@ -1111,15 +1113,30 @@ fn encode_item_into_raw(
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let old_field_raw_indices: Vec<usize> = old_raw_fields
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| v.is_object().then_some(i))
+            .collect();
+        let mut used_field_indices = HashSet::new();
         let mut arr = Vec::with_capacity(item.fields.len());
         for (idx, field) in item.fields.iter().enumerate() {
             let mut obj = old_item
                 .and_then(|old| {
                     old.fields
                         .iter()
-                        .position(|of| of.field_type == field.field_type && of.name == field.name)
+                        .zip(old_field_raw_indices.iter().copied())
+                        .find(|(of, raw_idx)| {
+                            !used_field_indices.contains(raw_idx)
+                                && of.field_type == field.field_type
+                                && of.name == field.name
+                        })
+                        .map(|(_, raw_idx)| raw_idx)
                 })
-                .and_then(|old_idx| old_raw_fields.get(old_idx))
+                .and_then(|raw_idx| {
+                    used_field_indices.insert(raw_idx);
+                    old_raw_fields.get(raw_idx)
+                })
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
@@ -1162,15 +1179,36 @@ fn encode_item_into_raw(
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
+            let old_uri_raw_indices: Vec<usize> = old_raw_uris
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| {
+                    v.as_object()
+                        .and_then(|o| o.get("uri"))
+                        .and_then(Value::as_str)
+                        .map(|_| i)
+                })
+                .collect();
             let old_login_uris = old_item.and_then(|old| match &old.data {
                 VaultItemData::Login(l) => Some(l.uris.as_slice()),
                 _ => None,
             });
+            let mut used_uri_indices = HashSet::new();
             let mut uri_arr = Vec::with_capacity(login.uris.len());
             for (idx, u) in login.uris.iter().enumerate() {
                 let mut uo = old_login_uris
-                    .and_then(|olds| olds.iter().position(|ou| ou.uri == u.uri))
-                    .and_then(|old_idx| old_raw_uris.get(old_idx))
+                    .and_then(|olds| {
+                        olds.iter()
+                            .zip(old_uri_raw_indices.iter().copied())
+                            .find(|(ou, raw_idx)| {
+                                !used_uri_indices.contains(raw_idx) && ou.uri == u.uri
+                            })
+                            .map(|(_, raw_idx)| raw_idx)
+                    })
+                    .and_then(|raw_idx| {
+                        used_uri_indices.insert(raw_idx);
+                        old_raw_uris.get(raw_idx)
+                    })
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();

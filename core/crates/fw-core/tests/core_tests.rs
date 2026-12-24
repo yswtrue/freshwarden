@@ -831,9 +831,13 @@ fn test_uri_matcher_rules_and_equivalent_domains() {
     assert!(!uris_match("https://attacker.googleusercontent.com", "https://google.com", Some(UriMatchType::BaseDomain), &[]));
     // Host match must compare port_or_known_default().
     assert!(!uris_match("http://example.com", "https://example.com", Some(UriMatchType::Host), &[]));
+    assert!(!uris_match("http://example.com/login", "https://example.com/login", Some(UriMatchType::Host), &[]));
     assert!(uris_match("https://example.com:443/login", "https://example.com/other", Some(UriMatchType::Host), &[]));
+    // Scheme-less non-loopback hosts without explicit port default to https (443).
+    assert!(uris_match("https://example.com/login", "example.com", Some(UriMatchType::Host), &[]));
+    assert!(uris_match("https://example.com", "example.com", Some(UriMatchType::Exact), &[]));
     // Bare host:port must parse cleanly instead of treating host as URL scheme.
-    assert!(uris_match("http://localhost:8080/api", "localhost:8080", Some(UriMatchType::Host), &[]));
+    assert!(uris_match("http://localhost:8080/login", "localhost:8080", Some(UriMatchType::Host), &[]));
     assert!(!uris_match("http://localhost:9090/api", "localhost:8080", Some(UriMatchType::Host), &[]));
     let _ = LoginData {
         username: None,
@@ -1036,6 +1040,12 @@ fn test_passkey_create_and_assertion_signature_verifies() {
     assert_eq!(created.public_key_sec1.len(), 65);
     assert_eq!(created.public_key_sec1[0], 0x04);
     assert!(!created.attestation_object.is_empty());
+    // Ephemeral cipher_id: None passkeys must NOT pollute list_items() / get_item().
+    assert!(core.list_items().expect("list_items").is_empty());
+    assert_eq!(
+        core.get_item(&format!("passkey-{}", created.credential_id)),
+        Err(CoreError::NotFound)
+    );
 
     let assertion = core
         .passkey_get_assertion(PasskeyAssertionRequest {
@@ -1830,7 +1840,10 @@ async fn test_update_item_drops_stale_sigs_and_clears_old_type_on_switch() {
                 "username": fixtures.enc_v2("u"),
                 "password": fixtures.enc_v2("p"),
                 "uris": [
+                    { "note": "skipped-raw-uri-without-uri-field" },
                     { "uri": fixtures.enc_v2("https://first.example"), "match": 0, "uriExtra": "first-only" },
+                    { "uri": fixtures.enc_v2("https://dup.example"), "match": 0, "uriExtra": "dup-a" },
+                    { "uri": fixtures.enc_v2("https://dup.example"), "match": 0, "uriExtra": "dup-b" },
                     { "uri": fixtures.enc_v2("https://second.example"), "match": 0, "uriExtra": "second-only" }
                 ]
             }
@@ -1860,7 +1873,8 @@ async fn test_update_item_drops_stale_sigs_and_clears_old_type_on_switch() {
     );
     core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None).await.unwrap();
 
-    // 1. Remove first URI: second URI must keep "second-only", NOT inherit "first-only"; stale sigs dropped.
+    // 1. Remove first URI: duplicates keep their own extras (dup-a / dup-b), skipped raw entry
+    // causes no index shift, and last URI keeps "second-only"; stale sigs are dropped.
     let mut item = core.get_item(cipher_id).unwrap();
     if let VaultItemData::Login(ref mut l) = item.data {
         l.uris.remove(0);
@@ -1868,7 +1882,9 @@ async fn test_update_item_drops_stale_sigs_and_clears_old_type_on_switch() {
     let _ = core.update_item(cipher_id, item).await.unwrap();
     {
         let sent = captured.lock().unwrap();
-        assert_eq!(sent[0]["login"]["uris"][0]["uriExtra"], json!("second-only"));
+        assert_eq!(sent[0]["login"]["uris"][0]["uriExtra"], json!("dup-a"));
+        assert_eq!(sent[0]["login"]["uris"][1]["uriExtra"], json!("dup-b"));
+        assert_eq!(sent[0]["login"]["uris"][2]["uriExtra"], json!("second-only"));
         assert!(sent[0].get("fwSignatures").is_none());
     }
 
