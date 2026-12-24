@@ -166,7 +166,7 @@ impl From<TotpCodeDto> for TotpCodeFfi {
 /// Non-`Drop` FRB v2 wire input for 2FA verification with `Zeroize` impl and redacted `Debug`.
 ///
 /// FRB v2 forbids `Drop` on wire structs; `login_password` immediately moves `token` out
-/// via `std::mem::take` into `Zeroizing<String>` before calling `DesktopAgentClient`.
+/// via `std::mem::take` into `Zeroizing<String>` before calling `CoreClient`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TwoFactorFfi {
     pub provider: u8,

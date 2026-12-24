@@ -2,6 +2,7 @@ use std::fmt;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use fw_agent::AgentError;
+use fw_api::ApiError;
 use fw_core::CoreError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -148,11 +149,30 @@ impl From<CoreError> for FrbError {
                 message: "item signature is invalid".to_string(),
             },
             CoreError::InvalidInput(message) => Self::InvalidInput { message },
-            CoreError::Api(api_err) if api_err.to_string() == "unauthorized" => {
-                Self::Unauthorized {
-                    message: "unauthorized".to_string(),
+            CoreError::Api(ApiError::TwoFactorRequired(providers)) => {
+                let names: Vec<String> = providers
+                    .iter()
+                    .map(|p| format!("{p:?} ({})", *p as u8))
+                    .collect();
+                let message = if names.is_empty() {
+                    "two-factor authentication required".to_string()
+                } else {
+                    format!(
+                        "two-factor authentication required; providers: {}",
+                        names.join(", ")
+                    )
+                };
+                Self::TwoFactorRequired { message }
+            }
+            CoreError::Api(ApiError::NewDeviceVerificationRequired) => {
+                Self::NewDeviceVerificationRequired {
+                    message: "new device verification required; supply a new-device OTP"
+                        .to_string(),
                 }
             }
+            CoreError::Api(ApiError::Unauthorized) => Self::Unauthorized {
+                message: "unauthorized".to_string(),
+            },
             other => Self::Internal {
                 message: other.to_string(),
             },

@@ -218,6 +218,25 @@ impl EmbeddedCoreClient {
             account_id: guard.active_account_id().map(|id| id.0),
         }
     }
+
+    fn emit_if_locked(&self, newly_locked: bool) {
+        if newly_locked {
+            let _ = self.events_tx.send(VaultUiEvent::Locked);
+        }
+    }
+
+    async fn read_with_idle_check<T, F>(&self, f: F) -> Result<T, FrbError>
+    where
+        F: FnOnce(&VaultCore) -> Result<T, CoreError>,
+    {
+        let (result, newly_locked) = {
+            let mut guard = self.core.lock().await;
+            let newly_locked = guard.check_idle_timeout();
+            (f(&guard).map_err(FrbError::from), newly_locked)
+        };
+        self.emit_if_locked(newly_locked);
+        result
+    }
 }
 
 impl Drop for EmbeddedCoreClient {
@@ -364,54 +383,78 @@ impl CoreClient for EmbeddedCoreClient {
     }
 
     async fn sync(&self) -> Result<(), FrbError> {
-        let result = {
+        let (result, newly_locked) = {
             let mut guard = self.core.lock().await;
-            guard.sync().await
+            let was_unlocked = guard.is_unlocked();
+            let res = guard.sync().await;
+            (res, was_unlocked && !guard.is_unlocked())
         };
+        self.emit_if_locked(newly_locked);
         result.map_err(FrbError::from)?;
         let _ = self.events_tx.send(VaultUiEvent::SyncCompleted);
         Ok(())
     }
 
     async fn list_items(&self) -> Result<Vec<VaultItemSummaryDto>, FrbError> {
-        let guard = self.core.lock().await;
-        let items = guard.list_items().map_err(FrbError::from)?;
-        Ok(items.into_iter().map(summary_to_dto).collect())
+        self.read_with_idle_check(|guard| {
+            Ok(guard
+                .list_items()?
+                .into_iter()
+                .map(summary_to_dto)
+                .collect())
+        })
+        .await
     }
 
     async fn search_items(&self, query: &str) -> Result<Vec<VaultItemSummaryDto>, FrbError> {
-        let guard = self.core.lock().await;
-        let items = guard.search_items(query).map_err(FrbError::from)?;
-        Ok(items.into_iter().map(summary_to_dto).collect())
+        self.read_with_idle_check(|guard| {
+            Ok(guard
+                .search_items(query)?
+                .into_iter()
+                .map(summary_to_dto)
+                .collect())
+        })
+        .await
     }
 
     async fn match_uris(&self, url: &str) -> Result<Vec<VaultItemSummaryDto>, FrbError> {
-        let guard = self.core.lock().await;
-        let items = guard.match_uris(url).map_err(FrbError::from)?;
-        Ok(items.into_iter().map(summary_to_dto).collect())
+        self.read_with_idle_check(|guard| {
+            Ok(guard
+                .match_uris(url)?
+                .into_iter()
+                .map(summary_to_dto)
+                .collect())
+        })
+        .await
     }
 
     async fn get_item(&self, id: &str) -> Result<VaultItemDto, FrbError> {
-        let guard = self.core.lock().await;
-        let item = guard.get_item(id).map_err(FrbError::from)?;
-        Ok(item_to_dto(item))
+        self.read_with_idle_check(|guard| Ok(item_to_dto(guard.get_item(id)?)))
+            .await
     }
 
     async fn create_item(&self, item: NewVaultItemDto) -> Result<VaultItemDto, FrbError> {
         let core_item = new_item_from_dto(&item);
-        let mut guard = self.core.lock().await;
-        let created = guard.create_item(core_item).await.map_err(FrbError::from)?;
-        Ok(item_to_dto(created))
+        let (result, newly_locked) = {
+            let mut guard = self.core.lock().await;
+            let was_unlocked = guard.is_unlocked();
+            let res = guard.create_item(core_item).await;
+            (res, was_unlocked && !guard.is_unlocked())
+        };
+        self.emit_if_locked(newly_locked);
+        result.map(item_to_dto).map_err(FrbError::from)
     }
 
     async fn update_item(&self, id: &str, item: VaultItemDto) -> Result<VaultItemDto, FrbError> {
         let core_item = item_from_dto(&item);
-        let mut guard = self.core.lock().await;
-        let updated = guard
-            .update_item(id, core_item)
-            .await
-            .map_err(FrbError::from)?;
-        Ok(item_to_dto(updated))
+        let (result, newly_locked) = {
+            let mut guard = self.core.lock().await;
+            let was_unlocked = guard.is_unlocked();
+            let res = guard.update_item(id, core_item).await;
+            (res, was_unlocked && !guard.is_unlocked())
+        };
+        self.emit_if_locked(newly_locked);
+        result.map(item_to_dto).map_err(FrbError::from)
     }
 
     async fn move_item_to_org(
@@ -421,66 +464,115 @@ impl CoreClient for EmbeddedCoreClient {
         collection_ids: Vec<String>,
         confirm_v1_downgrade: bool,
     ) -> Result<VaultItemDto, FrbError> {
-        let mut guard = self.core.lock().await;
-        let moved = guard
-            .move_item_to_org(id, org_id, collection_ids, confirm_v1_downgrade)
-            .await
-            .map_err(FrbError::from)?;
-        Ok(item_to_dto(moved))
+        let (result, newly_locked) = {
+            let mut guard = self.core.lock().await;
+            let was_unlocked = guard.is_unlocked();
+            let res = guard
+                .move_item_to_org(id, org_id, collection_ids, confirm_v1_downgrade)
+                .await;
+            (res, was_unlocked && !guard.is_unlocked())
+        };
+        self.emit_if_locked(newly_locked);
+        result.map(item_to_dto).map_err(FrbError::from)
     }
 
     async fn trash_item(&self, id: &str) -> Result<(), FrbError> {
-        let mut guard = self.core.lock().await;
-        guard.trash_item(id).await.map_err(FrbError::from)
+        let (result, newly_locked) = {
+            let mut guard = self.core.lock().await;
+            let was_unlocked = guard.is_unlocked();
+            let res = guard.trash_item(id).await;
+            (res, was_unlocked && !guard.is_unlocked())
+        };
+        self.emit_if_locked(newly_locked);
+        result.map_err(FrbError::from)
     }
 
     async fn restore_item(&self, id: &str) -> Result<VaultItemDto, FrbError> {
-        let mut guard = self.core.lock().await;
-        let restored = guard.restore_item(id).await.map_err(FrbError::from)?;
-        Ok(item_to_dto(restored))
+        let (result, newly_locked) = {
+            let mut guard = self.core.lock().await;
+            let was_unlocked = guard.is_unlocked();
+            let res = guard.restore_item(id).await;
+            (res, was_unlocked && !guard.is_unlocked())
+        };
+        self.emit_if_locked(newly_locked);
+        result.map(item_to_dto).map_err(FrbError::from)
     }
 
     async fn delete_item(&self, id: &str) -> Result<(), FrbError> {
-        let mut guard = self.core.lock().await;
-        guard.delete_item(id).await.map_err(FrbError::from)
+        let (result, newly_locked) = {
+            let mut guard = self.core.lock().await;
+            let was_unlocked = guard.is_unlocked();
+            let res = guard.delete_item(id).await;
+            (res, was_unlocked && !guard.is_unlocked())
+        };
+        self.emit_if_locked(newly_locked);
+        result.map_err(FrbError::from)
     }
 
     async fn list_folders(&self) -> Result<Vec<FolderDto>, FrbError> {
-        let guard = self.core.lock().await;
-        let folders = guard.list_folders().map_err(FrbError::from)?;
-        Ok(folders.into_iter().map(folder_to_dto).collect())
+        self.read_with_idle_check(|guard| {
+            Ok(guard
+                .list_folders()?
+                .into_iter()
+                .map(folder_to_dto)
+                .collect())
+        })
+        .await
     }
 
     async fn create_folder(&self, name: &str) -> Result<FolderDto, FrbError> {
-        let mut guard = self.core.lock().await;
-        let folder = guard.create_folder(name).await.map_err(FrbError::from)?;
-        Ok(folder_to_dto(folder))
+        let (result, newly_locked) = {
+            let mut guard = self.core.lock().await;
+            let was_unlocked = guard.is_unlocked();
+            let res = guard.create_folder(name).await;
+            (res, was_unlocked && !guard.is_unlocked())
+        };
+        self.emit_if_locked(newly_locked);
+        result.map(folder_to_dto).map_err(FrbError::from)
     }
 
     async fn update_folder(&self, id: &str, name: &str) -> Result<FolderDto, FrbError> {
-        let mut guard = self.core.lock().await;
-        let folder = guard
-            .update_folder(id, name)
-            .await
-            .map_err(FrbError::from)?;
-        Ok(folder_to_dto(folder))
+        let (result, newly_locked) = {
+            let mut guard = self.core.lock().await;
+            let was_unlocked = guard.is_unlocked();
+            let res = guard.update_folder(id, name).await;
+            (res, was_unlocked && !guard.is_unlocked())
+        };
+        self.emit_if_locked(newly_locked);
+        result.map(folder_to_dto).map_err(FrbError::from)
     }
 
     async fn delete_folder(&self, id: &str) -> Result<(), FrbError> {
-        let mut guard = self.core.lock().await;
-        guard.delete_folder(id).await.map_err(FrbError::from)
+        let (result, newly_locked) = {
+            let mut guard = self.core.lock().await;
+            let was_unlocked = guard.is_unlocked();
+            let res = guard.delete_folder(id).await;
+            (res, was_unlocked && !guard.is_unlocked())
+        };
+        self.emit_if_locked(newly_locked);
+        result.map_err(FrbError::from)
     }
 
     async fn list_collections(&self) -> Result<Vec<CollectionDto>, FrbError> {
-        let guard = self.core.lock().await;
-        let cols = guard.list_collections().map_err(FrbError::from)?;
-        Ok(cols.into_iter().map(collection_to_dto).collect())
+        self.read_with_idle_check(|guard| {
+            Ok(guard
+                .list_collections()?
+                .into_iter()
+                .map(collection_to_dto)
+                .collect())
+        })
+        .await
     }
 
     async fn list_organizations(&self) -> Result<Vec<OrganizationDto>, FrbError> {
-        let guard = self.core.lock().await;
-        let orgs = guard.list_organizations().map_err(FrbError::from)?;
-        Ok(orgs.into_iter().map(org_to_dto).collect())
+        self.read_with_idle_check(|guard| {
+            Ok(guard
+                .list_organizations()?
+                .into_iter()
+                .map(org_to_dto)
+                .collect())
+        })
+        .await
     }
 
     async fn upload_attachment(
@@ -494,12 +586,16 @@ impl CoreClient for EmbeddedCoreClient {
                 ),
             });
         }
-        let mut guard = self.core.lock().await;
-        let updated = guard
-            .upload_attachment(&req.cipher_id, &req.file_name, req.bytes.as_slice())
-            .await
-            .map_err(FrbError::from)?;
-        Ok(item_to_dto(updated))
+        let (result, newly_locked) = {
+            let mut guard = self.core.lock().await;
+            let was_unlocked = guard.is_unlocked();
+            let res = guard
+                .upload_attachment(&req.cipher_id, &req.file_name, req.bytes.as_slice())
+                .await;
+            (res, was_unlocked && !guard.is_unlocked())
+        };
+        self.emit_if_locked(newly_locked);
+        result.map(item_to_dto).map_err(FrbError::from)
     }
 
     async fn download_attachment(
@@ -507,11 +603,14 @@ impl CoreClient for EmbeddedCoreClient {
         cipher_id: &str,
         attachment_id: &str,
     ) -> Result<DownloadedAttachmentDto, FrbError> {
-        let mut guard = self.core.lock().await;
-        let bytes = guard
-            .download_attachment(cipher_id, attachment_id)
-            .await
-            .map_err(FrbError::from)?;
+        let (result, newly_locked) = {
+            let mut guard = self.core.lock().await;
+            let was_unlocked = guard.is_unlocked();
+            let res = guard.download_attachment(cipher_id, attachment_id).await;
+            (res, was_unlocked && !guard.is_unlocked())
+        };
+        self.emit_if_locked(newly_locked);
+        let bytes = result.map_err(FrbError::from)?;
         if bytes.len() > MAX_ATTACHMENT_BYTES {
             return Err(FrbError::InvalidInput {
                 message: format!(
@@ -555,15 +654,15 @@ impl CoreClient for EmbeddedCoreClient {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        let guard = self.core.lock().await;
-        let mut totp: TotpCode = guard
-            .compute_totp(secret_or_uri, now)
-            .map_err(FrbError::from)?;
-        Ok(TotpCodeDto {
-            code: Zeroizing::new(std::mem::take(&mut totp.code)),
-            period: totp.period,
-            remaining_secs: totp.remaining_secs,
+        self.read_with_idle_check(|guard| {
+            let mut totp: TotpCode = guard.compute_totp(secret_or_uri, now)?;
+            Ok(TotpCodeDto {
+                code: Zeroizing::new(std::mem::take(&mut totp.code)),
+                period: totp.period,
+                remaining_secs: totp.remaining_secs,
+            })
         })
+        .await
     }
 
     async fn generate_password(&self, opts: PasswordGenOptionsDto) -> Result<String, FrbError> {
@@ -685,16 +784,19 @@ impl CoreClient for EmbeddedCoreClient {
 
         tokio::spawn(async move {
             loop {
-                match rx.recv().await {
-                    Ok(ev) => {
-                        if tx.send(ev).await.is_err() {
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    received = rx.recv() => match received {
+                        Ok(ev) => {
+                            if tx.send(ev).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => {
+                            let _ = tx.send(VaultUiEvent::Disconnected).await;
                             return;
                         }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => {
-                        let _ = tx.send(VaultUiEvent::Disconnected).await;
-                        return;
                     }
                 }
             }

@@ -381,3 +381,135 @@ async fn test_embedded_core_client_full_lifecycle_and_idle_lock() {
         Err(FrbError::PlatformUnavailable { .. })
     ));
 }
+
+#[test]
+fn test_frb_error_from_core_error_maps_auth_variants() {
+    use fw_api::{ApiError, TwoFactorProvider};
+    use fw_core::CoreError;
+
+    assert_eq!(
+        FrbError::from(CoreError::Api(ApiError::TwoFactorRequired(vec![
+            TwoFactorProvider::Authenticator,
+            TwoFactorProvider::WebAuthn,
+        ]))),
+        FrbError::TwoFactorRequired {
+            message:
+                "two-factor authentication required; providers: Authenticator (0), WebAuthn (7)"
+                    .to_string(),
+        }
+    );
+    assert_eq!(
+        FrbError::from(CoreError::Api(ApiError::TwoFactorRequired(vec![]))),
+        FrbError::TwoFactorRequired {
+            message: "two-factor authentication required".to_string(),
+        }
+    );
+    assert_eq!(
+        FrbError::from(CoreError::Api(ApiError::NewDeviceVerificationRequired)),
+        FrbError::NewDeviceVerificationRequired {
+            message: "new device verification required; supply a new-device OTP".to_string(),
+        }
+    );
+    assert_eq!(
+        FrbError::from(CoreError::Api(ApiError::Unauthorized)),
+        FrbError::Unauthorized {
+            message: "unauthorized".to_string(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn test_embedded_core_read_and_write_idle_timeout_emit_locked() {
+    let dir = TempDir::new("fw-embedded-idle-rw");
+    let mock = mount_mock_server().await;
+    let clock = Arc::new(MockClock::new(1_766_570_000));
+    let secrets = Arc::new(InMemorySecretStore::new());
+
+    // Set a long background interval so assertions verify synchronous read/write expiry handling.
+    let client = EmbeddedCoreClient::open(
+        EmbeddedCoreConfig {
+            db_path: dir.db_path(),
+            server_url: Some(mock.uri()),
+            custom_ca_pem: None,
+            idle_timeout_secs: 60,
+            idle_check_interval: Duration::from_secs(3600),
+            device_id: "test-mobile-rw".to_string(),
+            device_name: "Test Mobile RW".to_string(),
+        },
+        secrets,
+        clock.clone(),
+    )
+    .expect("open EmbeddedCoreClient");
+
+    let mut events = client.subscribe_events().await.expect("subscribe events");
+
+    client
+        .login_password(LoginPasswordRequest {
+            server_url: mock.uri(),
+            custom_ca_pem: None,
+            email: TEST_EMAIL.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
+            two_factor: None,
+            new_device_otp: None,
+        })
+        .await
+        .expect("login");
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("unlocked timeout"),
+        Some(VaultUiEvent::Unlocked)
+    );
+
+    // Expire idle timeout and trigger read path (`list_items`).
+    clock.advance_both(Duration::from_secs(61));
+    assert!(matches!(
+        client.list_items().await,
+        Err(FrbError::Locked { .. })
+    ));
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("read idle-lock event timeout"),
+        Some(VaultUiEvent::Locked)
+    );
+
+    // Unlock offline, expire idle timeout again, and trigger write path (`create_item`).
+    client
+        .unlock(UnlockRequest {
+            account_id: TEST_ACCOUNT_ID.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
+        })
+        .await
+        .expect("offline unlock");
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("re-unlocked timeout"),
+        Some(VaultUiEvent::Unlocked)
+    );
+
+    clock.advance_both(Duration::from_secs(61));
+    assert!(matches!(
+        client
+            .create_item(NewVaultItemDto {
+                name: "Expired Write".to_string(),
+                notes: None,
+                folder_id: None,
+                organization_id: None,
+                collection_ids: Vec::new(),
+                favorite: false,
+                reprompt: 0,
+                fields: Vec::new(),
+                data: VaultItemDataDto::Login(LoginDataDto::default()),
+            })
+            .await,
+        Err(FrbError::Locked { .. })
+    ));
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("write idle-lock event timeout"),
+        Some(VaultUiEvent::Locked)
+    );
+}
