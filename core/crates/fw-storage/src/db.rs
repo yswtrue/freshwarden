@@ -1,0 +1,379 @@
+use crate::error::StorageError;
+use crate::migrations::run_migrations;
+use crate::models::{AccountId, StoredAccountProfile, SyncSnapshot};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use std::path::Path;
+
+const UPSERT_ACCOUNT_SQL: &str = "
+INSERT INTO accounts (
+    account_id,
+    server_url,
+    identity_url,
+    email,
+    kdf_json,
+    encrypted_profile_key,
+    encrypted_private_key,
+    user_decryption_options_json,
+    account_revision,
+    encryption_profile_hint,
+    last_sync_utc
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+ON CONFLICT(account_id) DO UPDATE SET
+    server_url = excluded.server_url,
+    identity_url = excluded.identity_url,
+    email = excluded.email,
+    kdf_json = excluded.kdf_json,
+    encrypted_profile_key = excluded.encrypted_profile_key,
+    encrypted_private_key = excluded.encrypted_private_key,
+    user_decryption_options_json = excluded.user_decryption_options_json,
+    account_revision = excluded.account_revision,
+    encryption_profile_hint = excluded.encryption_profile_hint,
+    last_sync_utc = excluded.last_sync_utc
+";
+
+/// `AccountId`-partitioned SQLite mirror storing ciphertext vault payloads.
+pub struct VaultStore {
+    conn: Connection,
+}
+
+impl VaultStore {
+    /// Opens or creates the SQLite mirror at `path`, enforcing WAL mode, foreign keys,
+    /// and restrictive `0600` file permissions on Unix.
+    pub fn open(path: &Path) -> Result<Self, StorageError> {
+        let is_memory = path == Path::new(":memory:");
+        if !is_memory {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            ensure_secure_file_before_open(path)?;
+        }
+
+        let mut conn = Connection::open(path)?;
+        // WAL + foreign keys must be active before migrations and all queries.
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+        run_migrations(&mut conn)?;
+
+        if !is_memory {
+            enforce_restrictive_permissions(path)?;
+        }
+
+        Ok(Self { conn })
+    }
+
+    /// Returns the active SQLite `PRAGMA journal_mode` value.
+    pub fn journal_mode(&self) -> Result<String, StorageError> {
+        let mode: String = self
+            .conn
+            .query_row("PRAGMA journal_mode;", [], |row| row.get(0))?;
+        Ok(mode)
+    }
+
+    /// Inserts or updates non-secret metadata and encrypted key envelopes for an account.
+    pub fn upsert_account_profile(
+        &self,
+        profile: &StoredAccountProfile,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            UPSERT_ACCOUNT_SQL,
+            params![
+                profile.account_id.0,
+                profile.server_url,
+                profile.identity_url,
+                profile.email,
+                profile.kdf_json,
+                profile.encrypted_profile_key,
+                profile.encrypted_private_key,
+                profile.user_decryption_options_json,
+                profile.account_revision,
+                profile.encryption_profile_hint,
+                profile.last_sync_utc,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fetches the stored profile for `account_id`, if present.
+    pub fn get_account_profile(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<Option<StoredAccountProfile>, StorageError> {
+        let profile = self
+            .conn
+            .query_row(
+                "SELECT account_id, server_url, identity_url, email, kdf_json,
+                        encrypted_profile_key, encrypted_private_key,
+                        user_decryption_options_json, account_revision,
+                        encryption_profile_hint, last_sync_utc
+                 FROM accounts
+                 WHERE account_id = ?1",
+                params![account_id.0],
+                |row| {
+                    Ok(StoredAccountProfile {
+                        account_id: AccountId(row.get(0)?),
+                        server_url: row.get(1)?,
+                        identity_url: row.get(2)?,
+                        email: row.get(3)?,
+                        kdf_json: row.get(4)?,
+                        encrypted_profile_key: row.get(5)?,
+                        encrypted_private_key: row.get(6)?,
+                        user_decryption_options_json: row.get(7)?,
+                        account_revision: row.get(8)?,
+                        encryption_profile_hint: row.get(9)?,
+                        last_sync_utc: row.get(10)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(profile)
+    }
+
+    /// Atomically replaces an account's sync mirror (profile, ciphers, folders,
+    /// collections, organizations) within a single SQLite transaction.
+    pub fn replace_sync_snapshot(&mut self, snapshot: &SyncSnapshot) -> Result<(), StorageError> {
+        let tx = self.conn.transaction()?;
+        let profile = &snapshot.profile;
+
+        // ON CONFLICT DO UPDATE avoids DELETE+INSERT cascade that would wipe attachments.
+        tx.execute(
+            UPSERT_ACCOUNT_SQL,
+            params![
+                profile.account_id.0,
+                profile.server_url,
+                profile.identity_url,
+                profile.email,
+                profile.kdf_json,
+                profile.encrypted_profile_key,
+                profile.encrypted_private_key,
+                profile.user_decryption_options_json,
+                profile.account_revision,
+                profile.encryption_profile_hint,
+                profile.last_sync_utc,
+            ],
+        )?;
+
+        let account_id = &profile.account_id.0;
+        replace_partition_items(
+            &tx,
+            "DELETE FROM ciphers WHERE account_id = ?1",
+            "INSERT INTO ciphers (account_id, cipher_id, raw_json) VALUES (?1, ?2, ?3)",
+            account_id,
+            &snapshot.ciphers,
+        )?;
+        replace_partition_items(
+            &tx,
+            "DELETE FROM folders WHERE account_id = ?1",
+            "INSERT INTO folders (account_id, folder_id, raw_json) VALUES (?1, ?2, ?3)",
+            account_id,
+            &snapshot.folders,
+        )?;
+        replace_partition_items(
+            &tx,
+            "DELETE FROM collections WHERE account_id = ?1",
+            "INSERT INTO collections (account_id, collection_id, raw_json) VALUES (?1, ?2, ?3)",
+            account_id,
+            &snapshot.collections,
+        )?;
+        replace_partition_items(
+            &tx,
+            "DELETE FROM organizations WHERE account_id = ?1",
+            "INSERT INTO organizations (account_id, organization_id, raw_json) VALUES (?1, ?2, ?3)",
+            account_id,
+            &snapshot.organizations,
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Lists raw ciphertext JSON payloads for all ciphers belonging to `account_id`.
+    pub fn list_raw_ciphers(&self, account_id: &AccountId) -> Result<Vec<String>, StorageError> {
+        self.list_raw_by_sql(
+            "SELECT raw_json FROM ciphers WHERE account_id = ?1 ORDER BY cipher_id ASC",
+            account_id,
+        )
+    }
+
+    /// Inserts or updates a single ciphertext cipher JSON record for `account_id`.
+    pub fn upsert_raw_cipher(
+        &self,
+        account_id: &AccountId,
+        cipher_id: &str,
+        raw_json: &str,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO ciphers (account_id, cipher_id, raw_json)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(account_id, cipher_id) DO UPDATE SET raw_json = excluded.raw_json",
+            params![account_id.0, cipher_id, raw_json],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes a single cipher record scoped to `account_id`.
+    pub fn delete_raw_cipher(
+        &self,
+        account_id: &AccountId,
+        cipher_id: &str,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "DELETE FROM ciphers WHERE account_id = ?1 AND cipher_id = ?2",
+            params![account_id.0, cipher_id],
+        )?;
+        Ok(())
+    }
+
+    /// Lists raw ciphertext JSON payloads for all folders belonging to `account_id`.
+    pub fn list_raw_folders(&self, account_id: &AccountId) -> Result<Vec<String>, StorageError> {
+        self.list_raw_by_sql(
+            "SELECT raw_json FROM folders WHERE account_id = ?1 ORDER BY folder_id ASC",
+            account_id,
+        )
+    }
+
+    /// Lists raw ciphertext JSON payloads for all collections belonging to `account_id`.
+    pub fn list_raw_collections(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<Vec<String>, StorageError> {
+        self.list_raw_by_sql(
+            "SELECT raw_json FROM collections WHERE account_id = ?1 ORDER BY collection_id ASC",
+            account_id,
+        )
+    }
+
+    /// Lists raw ciphertext JSON payloads for all organizations belonging to `account_id`.
+    pub fn list_raw_organizations(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<Vec<String>, StorageError> {
+        self.list_raw_by_sql(
+            "SELECT raw_json FROM organizations WHERE account_id = ?1 ORDER BY organization_id ASC",
+            account_id,
+        )
+    }
+
+    /// Stores encrypted attachment bytes scoped to `(account_id, cipher_id, attachment_id)`.
+    pub fn put_encrypted_attachment(
+        &self,
+        account_id: &AccountId,
+        cipher_id: &str,
+        attachment_id: &str,
+        encrypted_bytes: &[u8],
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO encrypted_attachments (account_id, cipher_id, attachment_id, encrypted_bytes)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(account_id, cipher_id, attachment_id) DO UPDATE SET
+                 encrypted_bytes = excluded.encrypted_bytes",
+            params![account_id.0, cipher_id, attachment_id, encrypted_bytes],
+        )?;
+        Ok(())
+    }
+
+    /// Fetches encrypted attachment bytes scoped to `(account_id, cipher_id, attachment_id)`.
+    pub fn get_encrypted_attachment(
+        &self,
+        account_id: &AccountId,
+        cipher_id: &str,
+        attachment_id: &str,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let bytes = self
+            .conn
+            .query_row(
+                "SELECT encrypted_bytes
+                 FROM encrypted_attachments
+                 WHERE account_id = ?1 AND cipher_id = ?2 AND attachment_id = ?3",
+                params![account_id.0, cipher_id, attachment_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(bytes)
+    }
+
+    fn list_raw_by_sql(
+        &self,
+        sql: &str,
+        account_id: &AccountId,
+    ) -> Result<Vec<String>, StorageError> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![account_id.0], |row| row.get::<_, String>(0))?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+}
+
+fn replace_partition_items(
+    tx: &Transaction<'_>,
+    delete_sql: &str,
+    insert_sql: &str,
+    account_id: &str,
+    items: &[(String, String)],
+) -> Result<(), StorageError> {
+    tx.execute(delete_sql, params![account_id])?;
+    if items.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = tx.prepare(insert_sql)?;
+    for (item_id, raw_json) in items {
+        stmt.execute(params![account_id, item_id, raw_json])?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_secure_file_before_open(path: &Path) -> Result<(), StorageError> {
+    use std::fs::OpenOptions;
+    use std::io::ErrorKind;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    match OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(not(unix))]
+fn ensure_secure_file_before_open(_path: &Path) -> Result<(), StorageError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn enforce_restrictive_permissions(path: &Path) -> Result<(), StorageError> {
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    let set_0600 = |p: &Path| -> Result<(), StorageError> {
+        if p.exists() {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    };
+
+    let sidecar_path = |suffix: &str| -> PathBuf {
+        let mut s = OsString::from(path.as_os_str());
+        s.push(suffix);
+        PathBuf::from(s)
+    };
+
+    set_0600(path)?;
+    set_0600(&sidecar_path("-wal"))?;
+    set_0600(&sidecar_path("-shm"))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn enforce_restrictive_permissions(_path: &Path) -> Result<(), StorageError> {
+    Ok(())
+}
