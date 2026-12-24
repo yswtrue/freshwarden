@@ -413,7 +413,7 @@ struct FfiCredential: Decodable, Equatable {
     }
 }
 
-/// User verification level accepted by `fw_ffi_passkey_assert`.
+/// User verification level accepted by `fw_ffi_passkey_assert*`.
 enum FfiUserVerification: String, Encodable {
     case required
     case preferred
@@ -456,6 +456,38 @@ struct FfiPasskeyAssertionRequest: Encodable {
     }
 }
 
+/// Mirrors `PasskeyAssertionHashRequestDto` (`#[serde(deny_unknown_fields)]`) in `fw-ffi/src/lib.rs`.
+struct FfiPasskeyAssertionHashRequest: Encodable {
+    let rpId: String
+    /// Base64url-encoded 32-byte SHA-256 `clientDataHash` without padding (`URL_SAFE_NO_PAD`).
+    let clientDataHash: String
+    let credentialId: String?
+    let userVerification: FfiUserVerification?
+    let uvVerified: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case rpId = "rp_id"
+        case clientDataHash = "client_data_hash"
+        case credentialId = "credential_id"
+        case userVerification = "user_verification"
+        case uvVerified = "uv_verified"
+    }
+
+    init(
+        rpId: String,
+        clientDataHash: Data,
+        credentialId: String? = nil,
+        userVerification: FfiUserVerification? = nil,
+        uvVerified: Bool
+    ) {
+        self.rpId = rpId
+        self.clientDataHash = clientDataHash.base64URLEncodedString()
+        self.credentialId = credentialId
+        self.userVerification = userVerification
+        self.uvVerified = uvVerified
+    }
+}
+
 /// Mirrors `PasskeyAssertionPayload` in `core/crates/fw-ffi/src/lib.rs`.
 /// All binary fields are base64url-encoded without padding (`URL_SAFE_NO_PAD`).
 struct FfiPasskeyAssertionResponse: Decodable, Equatable {
@@ -475,6 +507,7 @@ struct FfiPasskeyAssertionResponse: Decodable, Equatable {
         case publicKeySec1 = "public_key_sec1"
     }
 
+    var credentialIdBytes: Data? { Data(base64URLEncoded: credentialId) }
     var userHandleData: Data? { Data(base64URLEncoded: userHandle) }
     var authenticatorDataBytes: Data? { Data(base64URLEncoded: authenticatorData) }
     var clientDataJSONBytes: Data? { Data(base64URLEncoded: clientDataJson) }
@@ -635,6 +668,39 @@ final class FwFfiBridge {
             encodedBytes.withUnsafeBytes { rawBuf in
                 let cStrPtr = rawBuf.bindMemory(to: CChar.self).baseAddress
                 return fw_ffi_passkey_assert(activeHandle, cStrPtr, outPtr)
+            }
+        }
+    }
+
+    /// Signs a WebAuthn ES256 assertion over a host-provided 32-byte `clientDataHash`
+    /// using `fw_ffi_passkey_assert_client_data_hash`.
+    ///
+    /// Security invariant: rejects `userVerification == .required` when `uvVerified == false`
+    /// and validates that `clientDataHash` decodes to exactly 32 bytes before crossing FFI.
+    func passkeyAssertClientDataHash(
+        request: FfiPasskeyAssertionHashRequest
+    ) throws -> FfiPasskeyAssertionResponse {
+        if request.userVerification == .required && !request.uvVerified {
+            throw FwFfiError.invalidArg("User verification required but LAContext did not verify user.")
+        }
+        guard let decodedHash = Data(base64URLEncoded: request.clientDataHash),
+              decodedHash.count == 32 else {
+            throw FwFfiError.invalidArg("clientDataHash must decode to exactly 32 bytes.")
+        }
+
+        let encoder = JSONEncoder()
+        var encodedBytes = try encoder.encode(request)
+        defer {
+            if !encodedBytes.isEmpty {
+                encodedBytes.resetBytes(in: 0..<encodedBytes.count)
+            }
+        }
+        encodedBytes.append(0)
+
+        return try withDecodedJSON(FfiPasskeyAssertionResponse.self) { activeHandle, outPtr in
+            encodedBytes.withUnsafeBytes { rawBuf in
+                let cStrPtr = rawBuf.bindMemory(to: CChar.self).baseAddress
+                return fw_ffi_passkey_assert_client_data_hash(activeHandle, cStrPtr, outPtr)
             }
         }
     }

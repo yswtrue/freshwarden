@@ -217,20 +217,46 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         }
 
         if let passkeyRequest = credentialRequest as? ASPasskeyCredentialRequest {
+            guard let passkeyIdentity = passkeyRequest.credentialIdentity as? ASPasskeyCredentialIdentity else {
+                extensionContext.cancelRequest(
+                    withError: Self.extensionError(
+                        .failed,
+                        description: "Unexpected credential identity type for passkey request."
+                    )
+                )
+                return
+            }
             // Strictly refuse silent assertion whenever UV is required; never forge UV=1.
             if passkeyRequest.userVerificationPreference == .required {
                 extensionContext.cancelRequest(withError: Self.extensionError(.userInteractionRequired))
                 return
             }
-            // Current `fw_ffi_passkey_assert` ABI expects raw `challenge` + `origin`, whereas
-            // `ASPasskeyCredentialRequest` supplies only `clientDataHash`. Fail closed rather
-            // than synthesizing an invalid clientDataJSON payload.
-            extensionContext.cancelRequest(
-                withError: Self.extensionError(
-                    .failed,
-                    description: "Passkey clientDataHash signing requires fw_ffi_passkey_assert_client_data_hash."
+
+            let silentContext = LAContext()
+            silentContext.interactionNotAllowed = true
+
+            do {
+                let opened = try openAndUnlockBridge(context: silentContext)
+                defer { opened.bridge.lockAndFree() }
+                // No interactive verification occurred in the silent path, so uvVerified MUST be false.
+                let assertion = try resolvePasskeyAssertion(
+                    bridge: opened.bridge,
+                    request: passkeyRequest,
+                    identity: passkeyIdentity,
+                    uvVerified: false
                 )
-            )
+                extensionContext.completeAssertionRequest(using: assertion, completionHandler: nil)
+            } catch KeychainGroupStoreError.interactionRequired,
+                    KeychainGroupStoreError.authFailed,
+                    KeychainGroupStoreError.userCanceled {
+                extensionContext.cancelRequest(withError: Self.extensionError(.userInteractionRequired))
+            } catch KeychainGroupStoreError.keyNotFound, FwFfiError.notFound {
+                extensionContext.cancelRequest(withError: Self.extensionError(.credentialIdentityNotFound))
+            } catch {
+                extensionContext.cancelRequest(
+                    withError: Self.extensionError(.failed, description: error.localizedDescription)
+                )
+            }
             return
         }
 
@@ -427,30 +453,14 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             do {
                 let opened = try self.openAndUnlockBridge(context: keychainContext)
                 defer { opened.bridge.lockAndFree() }
-
-                // Verify the record exists and passes signature verification if mapped.
-                if let recordID = identity.recordIdentifier, !recordID.isEmpty {
-                    let item = try opened.bridge.getCredential(cipherId: recordID)
-                    guard !item.signature.isInvalid else {
-                        throw FwFfiError.signatureInvalid
-                    }
-                }
-
-                // `request.clientDataHash` is SHA-256(clientDataJSON); the raw `challenge` and
-                // `origin` are not exposed by AuthenticationServices on macOS/iOS. Because
-                // `fw_ffi_passkey_assert` (v1) expects raw `challenge` + `origin` rather than
-                // a pre-hashed `clientDataHash`, fail closed instead of inventing dummy inputs.
-                // Once `fw_ffi_passkey_assert_client_data_hash` is added to `fw-ffi`, pass
-                // `request.clientDataHash` and `uvVerified` directly and complete with
-                // `extensionContext.completeAssertionRequest(using: ASPasskeyAssertionCredential(...))`.
-                _ = uvVerified
-                self.cleanupSession()
-                self.extensionContext.cancelRequest(
-                    withError: Self.extensionError(
-                        .failed,
-                        description: "Passkey clientDataHash assertion awaits fw_ffi_passkey_assert_client_data_hash."
-                    )
+                let assertion = try self.resolvePasskeyAssertion(
+                    bridge: opened.bridge,
+                    request: request,
+                    identity: identity,
+                    uvVerified: uvVerified
                 )
+                self.cleanupSession()
+                self.extensionContext.completeAssertionRequest(using: assertion, completionHandler: nil)
             } catch {
                 self.cleanupSession()
                 self.extensionContext.cancelRequest(
@@ -458,6 +468,55 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 )
             }
         }
+    }
+
+    @available(macOS 14.0, *)
+    private func resolvePasskeyAssertion(
+        bridge: FwFfiBridge,
+        request: ASPasskeyCredentialRequest,
+        identity: ASPasskeyCredentialIdentity,
+        uvVerified: Bool
+    ) throws -> ASPasskeyAssertionCredential {
+        guard request.clientDataHash.count == 32 else {
+            throw FwFfiError.invalidArg("clientDataHash must be exactly 32 bytes.")
+        }
+
+        // Verify the backing record exists and passes signature verification if mapped.
+        if let recordID = identity.recordIdentifier, !recordID.isEmpty {
+            let item = try bridge.getCredential(cipherId: recordID)
+            guard !item.signature.isInvalid else {
+                throw FwFfiError.signatureInvalid
+            }
+        }
+
+        let rpID = identity.relyingPartyIdentifier
+        let ffiRequest = FfiPasskeyAssertionHashRequest(
+            rpId: rpID,
+            clientDataHash: request.clientDataHash,
+            credentialId: identity.credentialID.base64URLEncodedString(),
+            userVerification: Self.mapUserVerificationPreference(request.userVerificationPreference),
+            uvVerified: uvVerified
+        )
+        let response = try bridge.passkeyAssertClientDataHash(request: ffiRequest)
+
+        guard let userHandle = response.userHandleData,
+              let authenticatorData = response.authenticatorDataBytes,
+              let signature = response.signatureBytes,
+              let credentialID = response.credentialIdBytes else {
+            throw FwFfiError.decodingFailed("Invalid base64url bytes in passkey assertion response.")
+        }
+        guard credentialID == identity.credentialID else {
+            throw FwFfiError.invalidArg("Passkey assertion credential ID mismatch.")
+        }
+
+        return ASPasskeyAssertionCredential(
+            userHandle: userHandle,
+            relyingParty: rpID,
+            signature: signature,
+            clientDataHash: request.clientDataHash,
+            authenticatorData: authenticatorData,
+            credentialID: credentialID
+        )
     }
 
     private func openAndUnlockBridge(context: LAContext) throws -> (bridge: FwFfiBridge, accountID: String) {
@@ -581,6 +640,20 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         activeBridge?.lockAndFree()
         activeBridge = nil
         currentMatches.removeAll()
+    }
+
+    @available(macOS 14.0, *)
+    private static func mapUserVerificationPreference(
+        _ preference: ASAuthorizationPublicKeyCredentialUserVerificationPreference
+    ) -> FfiUserVerification {
+        switch preference {
+        case .required:
+            return .required
+        case .discouraged:
+            return .discouraged
+        default:
+            return .preferred
+        }
     }
 
     private static func normalizedURL(for serviceIdentifier: ASCredentialServiceIdentifier) -> String {

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Matches AutoFillExtension.entitlements so the host app can enroll credentials and passkeys. -->
+	<key>com.apple.developer.authentication-services.autofill-credential-provider</key>
+	<true/>
+	<!-- Shared WAL-mode SQLite mirror container written exclusively by the iOS host app. -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.freshwarden.shared</string>
+	</array>
+	<!-- Shared Data Protection Keychain Access Group holding the biometric-wrapped UserKey. -->
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)com.freshwarden.shared</string>
+	</array>
+</dict>
+</plist>
