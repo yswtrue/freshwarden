@@ -1,0 +1,414 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../bridge/bridge.dart';
+import '../bridge/models.dart';
+import 'providers.dart';
+
+@immutable
+class VaultFilter {
+  const VaultFilter({
+    this.searchQuery = '',
+    this.cipherType,
+    this.folderId,
+    this.organizationId,
+    this.favoritesOnly = false,
+    this.inTrash = false,
+  });
+
+  final String searchQuery;
+  final CipherType? cipherType;
+  final String? folderId;
+  final String? organizationId;
+  final bool favoritesOnly;
+  final bool inTrash;
+
+  VaultFilter copyWith({
+    String? searchQuery,
+    CipherType? cipherType,
+    bool clearCipherType = false,
+    String? folderId,
+    bool clearFolderId = false,
+    String? organizationId,
+    bool clearOrganizationId = false,
+    bool? favoritesOnly,
+    bool? inTrash,
+  }) {
+    return VaultFilter(
+      searchQuery: searchQuery ?? this.searchQuery,
+      cipherType: clearCipherType ? null : (cipherType ?? this.cipherType),
+      folderId: clearFolderId ? null : (folderId ?? this.folderId),
+      organizationId:
+          clearOrganizationId ? null : (organizationId ?? this.organizationId),
+      favoritesOnly: favoritesOnly ?? this.favoritesOnly,
+      inTrash: inTrash ?? this.inTrash,
+    );
+  }
+}
+
+@immutable
+class VaultState {
+  const VaultState({
+    this.items = const [],
+    this.selectedItemId,
+    this.selectedItem,
+    this.folders = const [],
+    this.collections = const [],
+    this.organizations = const [],
+    this.filter = const VaultFilter(),
+    this.isLoading = false,
+    this.error,
+  });
+
+  final List<VaultItemSummary> items;
+  final String? selectedItemId;
+  final VaultItem? selectedItem;
+  final List<FolderDto> folders;
+  final List<CollectionDto> collections;
+  final List<OrganizationDto> organizations;
+  final VaultFilter filter;
+  final bool isLoading;
+  final String? error;
+
+  List<VaultItemSummary> get filteredItems {
+    final query = filter.searchQuery.trim().toLowerCase();
+    return items.where((item) {
+      if (filter.inTrash) {
+        if (!item.isTrashed) return false;
+      } else {
+        if (item.isTrashed) return false;
+      }
+
+      if (filter.favoritesOnly && !item.favorite) {
+        return false;
+      }
+      if (filter.cipherType != null && item.cipherType != filter.cipherType) {
+        return false;
+      }
+      if (filter.folderId != null && item.folderId != filter.folderId) {
+        return false;
+      }
+      if (filter.organizationId != null &&
+          item.organizationId != filter.organizationId) {
+        return false;
+      }
+      if (query.isNotEmpty) {
+        final nameMatch = item.name.toLowerCase().contains(query);
+        final subtitleMatch =
+            item.subtitle?.toLowerCase().contains(query) ?? false;
+        final uriMatch =
+            item.uris.any((uri) => uri.toLowerCase().contains(query));
+        if (!nameMatch && !subtitleMatch && !uriMatch) {
+          return false;
+        }
+      }
+      return true;
+    }).toList(growable: false);
+  }
+
+  VaultState copyWith({
+    List<VaultItemSummary>? items,
+    String? selectedItemId,
+    bool clearSelectedItemId = false,
+    VaultItem? selectedItem,
+    bool clearSelectedItem = false,
+    List<FolderDto>? folders,
+    List<CollectionDto>? collections,
+    List<OrganizationDto>? organizations,
+    VaultFilter? filter,
+    bool? isLoading,
+    String? error,
+    bool clearError = false,
+  }) {
+    return VaultState(
+      items: items ?? this.items,
+      selectedItemId:
+          clearSelectedItemId ? null : (selectedItemId ?? this.selectedItemId),
+      selectedItem:
+          clearSelectedItem ? null : (selectedItem ?? this.selectedItem),
+      folders: folders ?? this.folders,
+      collections: collections ?? this.collections,
+      organizations: organizations ?? this.organizations,
+      filter: filter ?? this.filter,
+      isLoading: isLoading ?? this.isLoading,
+      error: clearError ? null : (error ?? this.error),
+    );
+  }
+}
+
+class VaultNotifier extends Notifier<VaultState> {
+  int _epoch = 0;
+
+  FreshWardenBridge get _bridge => ref.read(bridgeProvider);
+
+  @override
+  VaultState build() {
+    _epoch++;
+    return const VaultState();
+  }
+
+  /// Loads item summaries, folders, collections, and organizations from the bridge.
+  Future<void> loadAll() async {
+    final startEpoch = _epoch;
+    state = state.copyWith(isLoading: true, clearError: true);
+    try {
+      final results = await Future.wait([
+        _bridge.listItems(),
+        _bridge.listFolders(),
+        _bridge.listCollections(),
+        _bridge.listOrganizations(),
+      ]);
+      if (_epoch != startEpoch) return;
+
+      final items = results[0] as List<VaultItemSummary>;
+      final folders = results[1] as List<FolderDto>;
+      final collections = results[2] as List<CollectionDto>;
+      final organizations = results[3] as List<OrganizationDto>;
+
+      VaultItem? refreshedSelected;
+      var selectedId = state.selectedItemId;
+      if (selectedId != null && items.any((i) => i.id == selectedId)) {
+        refreshedSelected = await _bridge.getItem(selectedId);
+        if (_epoch != startEpoch) return;
+      } else {
+        selectedId = null;
+      }
+
+      state = state.copyWith(
+        items: List.unmodifiable(items),
+        folders: List.unmodifiable(folders),
+        collections: List.unmodifiable(collections),
+        organizations: List.unmodifiable(organizations),
+        selectedItemId: selectedId,
+        clearSelectedItemId: selectedId == null,
+        selectedItem: refreshedSelected,
+        clearSelectedItem: refreshedSelected == null,
+        isLoading: false,
+      );
+    } on FreshWardenException catch (e) {
+      if (_epoch != startEpoch) return;
+      if (e.code == FreshWardenErrorCode.locked) {
+        clear();
+        return;
+      }
+      state = state.copyWith(isLoading: false, error: e.message);
+    }
+  }
+
+  Future<void> selectItem(String? id) async {
+    if (id == null) {
+      state = state.copyWith(
+        clearSelectedItemId: true,
+        clearSelectedItem: true,
+      );
+      return;
+    }
+    final startEpoch = _epoch;
+    state = state.copyWith(selectedItemId: id, clearError: true);
+    try {
+      final detail = await _bridge.getItem(id);
+      if (_epoch != startEpoch) return;
+      if (state.selectedItemId == id) {
+        state = state.copyWith(selectedItem: detail);
+      }
+    } on FreshWardenException catch (e) {
+      if (_epoch != startEpoch) return;
+      if (e.code == FreshWardenErrorCode.locked) {
+        clear();
+        return;
+      }
+      state = state.copyWith(error: e.message);
+    }
+  }
+
+  void setSearchQuery(String query) {
+    state = state.copyWith(
+      filter: state.filter.copyWith(searchQuery: query),
+    );
+  }
+
+  void setCipherTypeFilter(CipherType? type) {
+    state = state.copyWith(
+      filter: state.filter.copyWith(
+        cipherType: type,
+        clearCipherType: type == null,
+        clearFolderId: true,
+        clearOrganizationId: true,
+        favoritesOnly: false,
+        inTrash: false,
+      ),
+    );
+  }
+
+  void setFolderFilter(String? folderId) {
+    state = state.copyWith(
+      filter: state.filter.copyWith(
+        folderId: folderId,
+        clearFolderId: folderId == null,
+        clearCipherType: true,
+        clearOrganizationId: true,
+        favoritesOnly: false,
+        inTrash: false,
+      ),
+    );
+  }
+
+  void setOrganizationFilter(String? orgId) {
+    state = state.copyWith(
+      filter: state.filter.copyWith(
+        organizationId: orgId,
+        clearOrganizationId: orgId == null,
+        clearCipherType: true,
+        clearFolderId: true,
+        favoritesOnly: false,
+        inTrash: false,
+      ),
+    );
+  }
+
+  void setFavoritesOnly(bool favoritesOnly) {
+    state = state.copyWith(
+      filter: state.filter.copyWith(
+        favoritesOnly: favoritesOnly,
+        clearCipherType: true,
+        clearFolderId: true,
+        clearOrganizationId: true,
+        inTrash: false,
+      ),
+    );
+  }
+
+  void setInTrash(bool inTrash) {
+    state = state.copyWith(
+      filter: state.filter.copyWith(
+        inTrash: inTrash,
+        clearCipherType: true,
+        clearFolderId: true,
+        clearOrganizationId: true,
+        favoritesOnly: false,
+      ),
+    );
+  }
+
+  void clearFilters() {
+    state = state.copyWith(filter: const VaultFilter());
+  }
+
+  Future<VaultItem> createItem(NewVaultItem item) async {
+    final startEpoch = _epoch;
+    final created = await _bridge.createItem(item);
+    if (_epoch != startEpoch) return created;
+    await loadAll();
+    if (_epoch != startEpoch) return created;
+    state = state.copyWith(
+      selectedItemId: created.id,
+      selectedItem: created,
+    );
+    return created;
+  }
+
+  Future<VaultItem> updateItem(String id, NewVaultItem item) async {
+    final startEpoch = _epoch;
+    final updated = await _bridge.updateItem(id, item);
+    if (_epoch != startEpoch) return updated;
+    await loadAll();
+    if (_epoch != startEpoch) return updated;
+    state = state.copyWith(
+      selectedItemId: updated.id,
+      selectedItem: updated,
+    );
+    return updated;
+  }
+
+  Future<VaultItem> moveItemToOrg({
+    required String id,
+    required String orgId,
+    required List<String> collectionIds,
+    bool confirmV1Downgrade = false,
+  }) async {
+    final startEpoch = _epoch;
+    final moved = await _bridge.moveItemToOrg(
+      id: id,
+      orgId: orgId,
+      collectionIds: collectionIds,
+      confirmV1Downgrade: confirmV1Downgrade,
+    );
+    if (_epoch != startEpoch) return moved;
+    await loadAll();
+    if (_epoch != startEpoch) return moved;
+    state = state.copyWith(
+      selectedItemId: moved.id,
+      selectedItem: moved,
+    );
+    return moved;
+  }
+
+  Future<void> trashItem(String id) async {
+    final startEpoch = _epoch;
+    await _bridge.trashItem(id);
+    if (_epoch != startEpoch) return;
+    if (state.selectedItemId == id) {
+      state = state.copyWith(
+        clearSelectedItemId: true,
+        clearSelectedItem: true,
+      );
+    }
+    await loadAll();
+  }
+
+  Future<VaultItem> restoreItem(String id) async {
+    final startEpoch = _epoch;
+    final restored = await _bridge.restoreItem(id);
+    if (_epoch != startEpoch) return restored;
+    await loadAll();
+    if (_epoch != startEpoch) return restored;
+    state = state.copyWith(
+      selectedItemId: restored.id,
+      selectedItem: restored,
+    );
+    return restored;
+  }
+
+  Future<void> deleteItem(String id) async {
+    final startEpoch = _epoch;
+    await _bridge.deleteItem(id);
+    if (_epoch != startEpoch) return;
+    if (state.selectedItemId == id) {
+      state = state.copyWith(
+        clearSelectedItemId: true,
+        clearSelectedItem: true,
+      );
+    }
+    await loadAll();
+  }
+
+  Future<FolderDto> createFolder(String name) async {
+    final created = await _bridge.createFolder(name);
+    await loadAll();
+    return created;
+  }
+
+  Future<FolderDto> updateFolder(String id, String name) async {
+    final updated = await _bridge.updateFolder(id, name);
+    await loadAll();
+    return updated;
+  }
+
+  Future<void> deleteFolder(String id) async {
+    final startEpoch = _epoch;
+    await _bridge.deleteFolder(id);
+    if (_epoch != startEpoch) return;
+    if (state.filter.folderId == id) {
+      state = state.copyWith(
+        filter: state.filter.copyWith(clearFolderId: true),
+      );
+    }
+    await loadAll();
+  }
+
+  /// Immediately clears all in-memory decrypted vault items, selected details, and metadata.
+  void clear() {
+    _epoch++;
+    state = const VaultState();
+  }
+}
