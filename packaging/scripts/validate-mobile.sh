@@ -489,6 +489,15 @@ dev_path_patterns = [
     re.compile(r"[A-Za-z]:\\+" + r"Users\\+[A-Za-z0-9._-]+"),
 ]
 
+scan_ignored_names = {
+    "local.properties",
+    "Generated.xcconfig",
+    "flutter_export_environment.sh",
+    "GeneratedPluginRegistrant.java",
+    "GeneratedPluginRegistrant.h",
+    "GeneratedPluginRegistrant.m",
+}
+scan_ignored_dirs = {"ephemeral", ".gradle", ".cxx", "build"}
 scan_targets = []
 for base in (
     root / "packaging/android",
@@ -499,10 +508,16 @@ for base in (
 ):
     if base.exists():
         for p in sorted(base.rglob("*")):
-            if p.is_file() and p.suffix in {
-                ".sh", ".xml", ".kts", ".properties", ".txt", ".c", ".h",
-                ".kt", ".swift", ".plist", ".entitlements", ".md", ".dart",
-            }:
+            if (
+                p.is_file()
+                and p.name not in scan_ignored_names
+                and not any(part in scan_ignored_dirs for part in p.parts)
+                and p.suffix
+                in {
+                    ".sh", ".xml", ".kts", ".properties", ".txt", ".c", ".h",
+                    ".kt", ".swift", ".plist", ".entitlements", ".md", ".dart",
+                }
+            ):
                 scan_targets.append(p)
 for single in (
     root / "docs/mobile-architecture-and-signing.md",
