@@ -381,8 +381,8 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                               autocorrect: false,
                               enableSuggestions: false,
                               keyboardType: TextInputType.emailAddress,
-                              decoration: const InputDecoration(
-                                labelText: 'Email Address',
+                              decoration: InputDecoration(
+                                labelText: l10n.emailAddress,
                                 hintText: 'alice@example.com',
                               ),
                             ),
@@ -395,11 +395,11 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                               enableSuggestions: false,
                               autocorrect: false,
                               decoration: InputDecoration(
-                                labelText: 'Master Password',
+                                labelText: l10n.masterPassword,
                                 suffixIcon: IconButton(
                                   tooltip: _obscurePassword
-                                      ? 'Show password'
-                                      : 'Hide password',
+                                      ? l10n.showPassword
+                                      : l10n.hidePassword,
                                   onPressed: () {
                                     setState(() {
                                       _obscurePassword = !_obscurePassword;

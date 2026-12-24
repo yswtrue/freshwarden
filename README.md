@@ -113,12 +113,12 @@ cargo test -p fw-core --test interop_v1_v2 test_vaultwarden_v1_full_crud_and_off
 
 ```bash
 cargo build -p fw-agent -p fw-cli
-# 使用临时目录与 socket，避免污染真实配置
+# 使用临时目录与 --primary socket，避免污染真实配置
 export XDG_DATA_HOME="/tmp/fw-e2e-xdg/data"
 export XDG_CONFIG_HOME="/tmp/fw-e2e-xdg/config"
 mkdir -p /tmp/fw-e2e-desktop "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
 
-./target/debug/fw-agent --server-url http://127.0.0.1:8222 --socket /tmp/fw-e2e-desktop/agent.sock &
+./target/debug/fw-agent --server-url http://127.0.0.1:8222 --primary /tmp/fw-e2e-desktop/agent.sock &
 FW_AGENT_PID=$!
 
 ./target/debug/fw --socket /tmp/fw-e2e-desktop/agent.sock status
@@ -141,7 +141,16 @@ rm -rf /tmp/fw-vw-e2e-data /tmp/fw-e2e-desktop /tmp/fw-e2e-xdg
 
 官方 Bitwarden v2 与 Vaultwarden v1 的完整双向互操作清单见 [docs/testing/m1-interop-verification.md](./docs/testing/m1-interop-verification.md)。
 
-### 3. Linux 桌面端 GUI 运行（NixOS）
+### 3. 各平台 `flutter run / build` 自动编译 Rust 说明
+
+`flutter run` / `flutter build` 已在四个平台自动触发匹配 `Debug` / `Release` 的 Rust 编译（如需跳过并复用预编译产物，可设环境变量 `FW_SKIP_CARGO_BUILD=1`）：
+
+- **Linux**（[app/linux/CMakeLists.txt](./app/linux/CMakeLists.txt)）：自动编译并打包 `libfw_frb.so` 与 `fw-agent`。
+- **Windows**（[app/windows/CMakeLists.txt](./app/windows/CMakeLists.txt)）：自动编译并打包 `fw_frb.dll` 与 `fw-agent.exe`。
+- **macOS**（[app/macos/Runner/build_rust.sh](./app/macos/Runner/build_rust.sh)）：Xcode 构建阶段自动编译并嵌入 `libfw_frb.dylib` 与 `fw-agent`。
+- **Android**（[app/android/app/build.gradle.kts](./app/android/app/build.gradle.kts)）：Gradle `buildRustLibs<Variant>` 任务自动交叉编译并暂存 `libfw_frb.so` 与 `libfw_ffi.a`（需安装 NDK `28.2.13676358`）。
+
+### 4. Linux 桌面端 GUI 运行（NixOS）
 
 Linux 桌面端依赖 `libepoxy.so.0`、GTK3、`appindicator`、`keybinder3` 与 `libsecret`，请务必在 `devenv shell` 内运行：
 
@@ -155,34 +164,26 @@ devenv shell -- bash -c 'cd app && mise exec -- flutter run -d linux'
 devenv shell -- bash -c 'cd app && mise exec -- flutter build linux --release'
 ```
 
-### 4. Android 真机测试（arm64）
+> **排错提示（`invalid_client_version`）**：若升级代码后登录 Vaultwarden 报 `invalid_client_version` / `"Please update your app to continue using Bitwarden"`，通常是后台残留了旧版 `fw-agent` 进程（未带 `Bitwarden-Client-Version: 2026.6.0` 请求头）。执行 `pkill -x fw-agent` 后重新启动应用即可。
+
+### 5. Android 真机测试（arm64）
+
+现在可直接让 Gradle 自动编译并打包对应的 Rust 库：
 
 ```bash
-# 1) 交叉编译 Rust cdylib（需 NDK 28.2.13676358 + 16 KB page size）
 export ANDROID_NDK_HOME="$HOME/Android/Sdk/ndk/28.2.13676358"
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
-export CC_aarch64_linux_android="$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
-export AR_aarch64_linux_android="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
-cargo build --target aarch64-linux-android -p fw-frb -p fw-ffi --release
-
-# 2) 暂存 .so 到 Android jniLibs / rust-libs（已在 .gitignore 忽略，禁止提交）
-mkdir -p app/android/app/src/main/jniLibs/arm64-v8a app/android/rust-libs/arm64-v8a
-cp target/aarch64-linux-android/release/libfw_frb.so app/android/app/src/main/jniLibs/arm64-v8a/
-cp target/aarch64-linux-android/release/libfw_ffi.so app/android/app/src/main/jniLibs/arm64-v8a/
-cp target/aarch64-linux-android/release/libfw_ffi.so app/android/rust-libs/arm64-v8a/
-
-# 3) 构建并安装 debug APK（debug 网络安全配置仅允许 127.0.0.1 / localhost 明文回环）
 (cd app && mise exec -- flutter build apk --debug --target-platform android-arm64)
 adb reverse tcp:8222 tcp:8222
 adb install -r app/build/app/outputs/flutter-apk/app-debug.apk
 ```
 
-测试完毕后清理端口转发与暂存的预编译 `.so`：
+如需手动预编译并跳过 Gradle 内置 Cargo 构建，可将 `libfw_frb.so` 放入 `app/android/app/src/main/jniLibs/arm64-v8a/`、`libfw_ffi.a` 放入 `app/android/app/src/main/rust-libs/arm64-v8a/`（均已在 `.gitignore` 忽略），再加 `FW_SKIP_CARGO_BUILD=1`。
+
+测试完毕后清理端口转发与暂存的预编译产物：
 
 ```bash
 adb reverse --remove tcp:8222
-rm -rf app/android/app/src/main/jniLibs app/android/rust-libs
+rm -rf app/android/app/src/main/jniLibs app/android/app/src/main/rust-libs
 ```
 
 ## 相关文档
