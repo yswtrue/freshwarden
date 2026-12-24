@@ -1,0 +1,333 @@
+use crate::config::BitwardenApiClient;
+use crate::error::{map_reqwest_error, sanitize_error_body, ApiError, TwoFactorProvider};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::fmt;
+
+const DEFAULT_CLIENT_ID: &str = "desktop";
+/// Bitwarden `DeviceType::LinuxDesktop`.
+const DEFAULT_DEVICE_TYPE: &str = "8";
+
+/// KDF parameters returned by `POST /identity/accounts/prelogin`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreloginResponse {
+    #[serde(rename = "kdf", alias = "Kdf")]
+    pub kdf: u8,
+    #[serde(rename = "kdfIterations", alias = "KdfIterations")]
+    pub kdf_iterations: u32,
+    #[serde(rename = "kdfMemory", alias = "KdfMemory", default)]
+    pub kdf_memory: Option<u32>,
+    #[serde(rename = "kdfParallelism", alias = "KdfParallelism", default)]
+    pub kdf_parallelism: Option<u32>,
+}
+
+/// Two-factor verification payload submitted on retry of `/connect/token`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwoFactorSubmission {
+    pub provider: TwoFactorProvider,
+    pub token: String,
+    pub remember: bool,
+}
+
+impl fmt::Debug for TwoFactorSubmission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TwoFactorSubmission")
+            .field("provider", &self.provider)
+            .field("token", &"[REDACTED]")
+            .field("remember", &self.remember)
+            .finish()
+    }
+}
+
+/// Tokens and encrypted key material returned by Bitwarden Identity `/connect/token`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthTokens {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_in_secs: u64,
+    pub encrypted_key: Option<String>,
+    pub private_key: Option<String>,
+    pub kdf_json: Option<String>,
+}
+
+impl fmt::Debug for AuthTokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthTokens")
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("expires_in_secs", &self.expires_in_secs)
+            .field("encrypted_key", &self.encrypted_key.is_some())
+            .field("private_key", &self.private_key.is_some())
+            .field("kdf_json", &self.kdf_json.is_some())
+            .finish()
+    }
+}
+
+impl BitwardenApiClient {
+    /// Fetches account KDF settings before password hashing.
+    pub async fn prelogin(&self, email: &str) -> Result<PreloginResponse, ApiError> {
+        let url = self.identity_url_for(&["accounts", "prelogin"])?;
+        let req = self
+            .http
+            .post(url)
+            .json(&serde_json::json!({ "email": email }));
+        self.send_json(req).await
+    }
+
+    /// Authenticates using the master password hash, optionally supplying 2FA or new-device OTP.
+    pub async fn login_password(
+        &self,
+        email: &str,
+        password_hash: &str,
+        two_factor: Option<TwoFactorSubmission>,
+        new_device_otp: Option<&str>,
+    ) -> Result<AuthTokens, ApiError> {
+        let mut form: Vec<(&str, String)> = vec![
+            ("grant_type", "password".to_string()),
+            ("username", email.to_string()),
+            ("password", password_hash.to_string()),
+            ("scope", "api offline_access".to_string()),
+            ("client_id", DEFAULT_CLIENT_ID.to_string()),
+            ("deviceType", DEFAULT_DEVICE_TYPE.to_string()),
+            ("deviceIdentifier", self.device_id.clone()),
+            ("deviceName", self.device_name.clone()),
+        ];
+
+        if let Some(tf) = two_factor {
+            form.push(("twoFactorProvider", (tf.provider as u8).to_string()));
+            form.push(("twoFactorToken", tf.token));
+            form.push((
+                "twoFactorRemember",
+                if tf.remember { "1" } else { "0" }.to_string(),
+            ));
+        }
+
+        if let Some(otp) = new_device_otp {
+            form.push(("newDeviceOtp", otp.to_string()));
+        }
+
+        self.post_token_form(&form).await
+    }
+
+    /// Authenticates using personal API key credentials (`grant_type=client_credentials`).
+    pub async fn login_api_key(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+    ) -> Result<AuthTokens, ApiError> {
+        let form: Vec<(&str, String)> = vec![
+            ("grant_type", "client_credentials".to_string()),
+            ("scope", "api".to_string()),
+            ("client_id", client_id.to_string()),
+            ("client_secret", client_secret.to_string()),
+            ("deviceType", DEFAULT_DEVICE_TYPE.to_string()),
+            ("deviceIdentifier", self.device_id.clone()),
+            ("deviceName", self.device_name.clone()),
+        ];
+
+        self.post_token_form(&form).await
+    }
+
+    /// Exchanges a refresh token for a fresh access token.
+    pub async fn refresh_token(&self, refresh_token: &str) -> Result<AuthTokens, ApiError> {
+        let form: Vec<(&str, String)> = vec![
+            ("grant_type", "refresh_token".to_string()),
+            ("refresh_token", refresh_token.to_string()),
+            ("client_id", DEFAULT_CLIENT_ID.to_string()),
+        ];
+
+        self.post_token_form(&form).await
+    }
+
+    async fn post_token_form(&self, form: &[(&str, String)]) -> Result<AuthTokens, ApiError> {
+        let url = self.identity_url_for(&["connect", "token"])?;
+        let resp = self
+            .http
+            .post(url)
+            .form(form)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let status = resp.status();
+        let body = resp.text().await.map_err(map_reqwest_error)?;
+
+        if !status.is_success() {
+            return Err(parse_token_error(status.as_u16(), &body));
+        }
+
+        parse_auth_tokens(&body)
+    }
+}
+
+fn parse_auth_tokens(body: &str) -> Result<AuthTokens, ApiError> {
+    let val: Value = serde_json::from_str(body)
+        .map_err(|err| ApiError::Decode(format!("invalid token JSON: {err}")))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| ApiError::Decode("token response must be a JSON object".to_string()))?;
+
+    let access_token = obj
+        .get("access_token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::Decode("missing access_token in token response".to_string()))?
+        .to_string();
+    let refresh_token = obj
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let expires_in_secs = obj
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| ApiError::Decode("missing expires_in in token response".to_string()))?;
+
+    let encrypted_key = get_str(obj, &["Key", "key"]);
+    let private_key = get_str(obj, &["PrivateKey", "privateKey"]);
+
+    // Preserve KDF and v2 decryption envelope metadata without dropping unknown nested fields.
+    let mut kdf_map = Map::new();
+    for key in [
+        "Kdf",
+        "kdf",
+        "KdfIterations",
+        "kdfIterations",
+        "KdfMemory",
+        "kdfMemory",
+        "KdfParallelism",
+        "kdfParallelism",
+        "UserDecryptionOptions",
+        "userDecryptionOptions",
+        "MasterPasswordPolicy",
+        "masterPasswordPolicy",
+        "AccountKeys",
+        "accountKeys",
+    ] {
+        if let Some(v) = obj.get(key) {
+            kdf_map.insert(key.to_string(), v.clone());
+        }
+    }
+    let kdf_json = if kdf_map.is_empty() {
+        None
+    } else {
+        Some(
+            serde_json::to_string(&Value::Object(kdf_map))
+                .map_err(|err| ApiError::Decode(format!("failed to serialize kdf_json: {err}")))?,
+        )
+    };
+
+    Ok(AuthTokens {
+        access_token,
+        refresh_token,
+        expires_in_secs,
+        encrypted_key,
+        private_key,
+        kdf_json,
+    })
+}
+
+fn parse_token_error(status: u16, body: &str) -> ApiError {
+    match status {
+        401 => return ApiError::Unauthorized,
+        403 => return ApiError::Forbidden,
+        409 => return ApiError::RevisionConflict,
+        _ => {}
+    }
+
+    if let Ok(val) = serde_json::from_str::<Value>(body) {
+        if is_new_device_verification_error(&val) {
+            return ApiError::NewDeviceVerificationRequired;
+        }
+        if let Some(providers) = parse_two_factor_challenge(&val) {
+            return ApiError::TwoFactorRequired(providers);
+        }
+    }
+
+    ApiError::HttpStatus(status, sanitize_error_body(body))
+}
+
+fn is_new_device_verification_error(val: &Value) -> bool {
+    let candidates = [
+        val.get("error").and_then(Value::as_str),
+        val.get("error_description").and_then(Value::as_str),
+        val.get("message").and_then(Value::as_str),
+        val.get("ErrorModel")
+            .and_then(|m| m.get("Message"))
+            .and_then(Value::as_str),
+        val.get("errorModel")
+            .and_then(|m| m.get("message"))
+            .and_then(Value::as_str),
+    ];
+
+    candidates.into_iter().flatten().any(|text| {
+        let lower = text.to_ascii_lowercase();
+        lower.contains("new device verification") || lower.contains("new_device_verification")
+    })
+}
+
+fn parse_two_factor_challenge(val: &Value) -> Option<Vec<TwoFactorProvider>> {
+    let mut providers = Vec::new();
+
+    if let Some(arr) = val
+        .get("TwoFactorProviders")
+        .or_else(|| val.get("twoFactorProviders"))
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            let parsed = item
+                .as_str()
+                .and_then(TwoFactorProvider::parse_code)
+                .or_else(|| item.as_u64().and_then(|n| u8::try_from(n).ok()).and_then(TwoFactorProvider::from_u8));
+            if let Some(provider) = parsed {
+                if !providers.contains(&provider) {
+                    providers.push(provider);
+                }
+            }
+        }
+    }
+
+    if providers.is_empty() {
+        if let Some(map) = val
+            .get("TwoFactorProviders2")
+            .or_else(|| val.get("twoFactorProviders2"))
+            .and_then(Value::as_object)
+        {
+            for key in map.keys() {
+                if let Some(provider) = TwoFactorProvider::parse_code(key) {
+                    if !providers.contains(&provider) {
+                        providers.push(provider);
+                    }
+                }
+            }
+        }
+    }
+
+    if !providers.is_empty() {
+        return Some(providers);
+    }
+
+    let desc_mentions_2fa = [
+        val.get("error").and_then(Value::as_str),
+        val.get("error_description").and_then(Value::as_str),
+        val.get("ErrorModel")
+            .and_then(|m| m.get("Message"))
+            .and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|text| {
+        let lower = text.to_ascii_lowercase();
+        lower.contains("two factor required")
+            || lower.contains("two_factor")
+            || lower.contains("twofactor")
+    });
+
+    desc_mentions_2fa.then_some(providers)
+}
+
+fn get_str(obj: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| obj.get(*key).and_then(Value::as_str))
+        .map(ToOwned::to_owned)
+}
