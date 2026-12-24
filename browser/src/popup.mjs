@@ -179,6 +179,7 @@ export function createPopupController({
     let remaining = Number(totpData.remaining_secs ?? 30);
     els.totpCode.textContent = currentTotpCode;
     els.totpRemaining.textContent = `${remaining}s`;
+    if (els.totpCopyBtn) els.totpCopyBtn.disabled = false;
     els.totpSection.hidden = false;
 
     if (setIntervalFn) {
@@ -186,7 +187,10 @@ export function createPopupController({
         remaining -= 1;
         if (remaining <= 0) {
           stopTotpTimer();
+          currentTotpCode = "";
+          els.totpCode.textContent = "------";
           els.totpRemaining.textContent = "已过期";
+          if (els.totpCopyBtn) els.totpCopyBtn.disabled = true;
           return;
         }
         els.totpRemaining.textContent = `${remaining}s`;
@@ -196,15 +200,24 @@ export function createPopupController({
 
   async function copyText(text) {
     if (!text || !clipboard || typeof clipboard.writeText !== "function") {
+      showError({ code: "CLIPBOARD_ERROR", message: "剪贴板不可用，无法复制。" });
       return false;
     }
-    await clipboard.writeText(text);
-    return true;
+    try {
+      await clipboard.writeText(text);
+      return true;
+    } catch (err) {
+      showError({
+        code: "CLIPBOARD_ERROR",
+        message: err?.message || "复制到剪贴板失败，请重试。",
+      });
+      return false;
+    }
   }
 
   function renderMatches(items) {
     if (!els.matchesList || !els.matchesEmpty) return;
-    els.matchesList.innerHTML = "";
+    els.matchesList.replaceChildren();
     if (!Array.isArray(items) || items.length === 0) {
       els.matchesEmpty.hidden = false;
       return;

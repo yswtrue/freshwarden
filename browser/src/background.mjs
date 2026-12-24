@@ -13,6 +13,55 @@ import {
 } from "./protocol.mjs";
 
 const ALLOWED_PASSKEY_UV = new Set(["required", "preferred", "discouraged"]);
+const DEFAULT_REQUEST_TIMEOUT_MS = 70000;
+const CONTENT_SCRIPT_ALLOWED_TYPES = new Set([
+  "freshwarden:passkey-create",
+  "freshwarden:passkey-assert",
+  "freshwarden:request-desktop-unlock",
+  "freshwarden:request-desktop-edit",
+]);
+const PASSKEY_CREATE_FIELDS = [
+  "rp_id",
+  "rp_name",
+  "user_id",
+  "user_name",
+  "user_display_name",
+  "challenge",
+  "origin",
+];
+const PASSKEY_ASSERT_FIELDS = ["rp_id", "challenge", "origin"];
+
+function isUsableHttpOrigin(origin) {
+  if (typeof origin !== "string" || origin.length === 0 || origin === "null") {
+    return false;
+  }
+  try {
+    const parsed = new URL(origin);
+    return (
+      (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+      parsed.origin === origin
+    );
+  } catch {
+    return false;
+  }
+}
+
+function extractSenderOrigin(sender) {
+  if (sender?.origin !== undefined) {
+    return isUsableHttpOrigin(sender.origin) ? sender.origin : null;
+  }
+  if (typeof sender?.url === "string" && sender.url.length > 0) {
+    try {
+      const parsed = new URL(sender.url);
+      if (isUsableHttpOrigin(parsed.origin)) {
+        return parsed.origin;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
 
 function sanitizeDraftMetadata(raw) {
   const mode = raw?.mode === "update" ? "update" : "save";
@@ -26,19 +75,51 @@ function sanitizeDraftMetadata(raw) {
   };
 }
 
-function sanitizePasskeyPayload(req) {
+export function sanitizePasskeyPayload(req, action = "assert") {
   if (typeof req !== "object" || req === null || Array.isArray(req)) {
     throw new TypeError("passkey request payload must be an object");
   }
-  const out = { ...req };
-  // Never permit the browser extension to attach a passkey directly to an existing item.
-  delete out.cipher_id;
-  if (
-    typeof out.user_verification === "string" &&
-    ALLOWED_PASSKEY_UV.has(out.user_verification)
+  if (action !== "create" && action !== "assert") {
+    throw new TypeError(`unsupported passkey action: ${String(action)}`);
+  }
+
+  const out = {};
+  const fields =
+    action === "create" ? PASSKEY_CREATE_FIELDS : PASSKEY_ASSERT_FIELDS;
+  for (const field of fields) {
+    if (typeof req[field] === "string") {
+      out[field] = req[field];
+    }
+  }
+
+  if (typeof out.rp_id !== "string" || out.rp_id.length === 0) {
+    throw new TypeError("passkey rp_id must be a non-empty string");
+  }
+  if (typeof out.challenge !== "string" || out.challenge.length === 0) {
+    throw new TypeError("passkey challenge must be a non-empty string");
+  }
+  if (action === "create" && (typeof out.user_id !== "string" || out.user_id.length === 0)) {
+    throw new TypeError("passkey user_id must be a non-empty string");
+  }
+
+  if (action === "assert") {
+    out.credential_id =
+      typeof req.credential_id === "string" && req.credential_id.length > 0
+        ? req.credential_id
+        : null;
+  }
+
+  if (req.user_verification === undefined || req.user_verification === null) {
+    out.user_verification = "preferred";
+  } else if (
+    typeof req.user_verification === "string" &&
+    ALLOWED_PASSKEY_UV.has(req.user_verification)
   ) {
     out.user_verification = req.user_verification;
+  } else {
+    throw new TypeError(`invalid user_verification value: ${String(req.user_verification)}`);
   }
+
   return out;
 }
 
@@ -46,6 +127,9 @@ export function createNativeBridge({
   connectNative,
   hostName = NATIVE_HOST_NAME,
   getLastError = () => null,
+  requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+  setTimeoutFn = globalThis.setTimeout?.bind(globalThis),
+  clearTimeoutFn = globalThis.clearTimeout?.bind(globalThis),
 }) {
   if (typeof connectNative !== "function") {
     throw new TypeError("connectNative must be a function");
@@ -57,8 +141,11 @@ export function createNativeBridge({
 
   function failAllPending(code, message) {
     const classified = classifyError({ code, message });
-    for (const [, resolve] of pending) {
-      resolve({ ok: false, version: null, requestId: null, error: classified });
+    for (const [, entry] of pending) {
+      if (entry.timer !== null && clearTimeoutFn) {
+        clearTimeoutFn(entry.timer);
+      }
+      entry.resolve({ ok: false, version: null, requestId: null, error: classified });
     }
     pending.clear();
   }
@@ -70,10 +157,13 @@ export function createNativeBridge({
     const connected = connectNative(hostName);
     connected.onMessage.addListener((rawMsg) => {
       const parsed = parseResponse(rawMsg);
-      const resolve = pending.get(parsed.requestId);
-      if (resolve) {
+      const entry = pending.get(parsed.requestId);
+      if (entry) {
         pending.delete(parsed.requestId);
-        resolve(parsed);
+        if (entry.timer !== null && clearTimeoutFn) {
+          clearTimeoutFn(entry.timer);
+        }
+        entry.resolve(parsed);
       }
     });
     connected.onDisconnect.addListener(() => {
@@ -121,11 +211,31 @@ export function createNativeBridge({
     }
 
     return new Promise((resolve) => {
-      pending.set(requestId, resolve);
+      let timer = null;
+      if (requestTimeoutMs > 0 && setTimeoutFn) {
+        timer = setTimeoutFn(() => {
+          const entry = pending.get(requestId);
+          if (!entry) return;
+          pending.delete(requestId);
+          entry.resolve({
+            ok: false,
+            version: null,
+            requestId,
+            error: classifyError({
+              code: ERROR_CODES.REQUEST_TIMEOUT,
+              message: "native messaging request timed out",
+            }),
+          });
+        }, requestTimeoutMs);
+      }
+      pending.set(requestId, { resolve, timer });
       try {
         activePort.postMessage(envelope);
       } catch (err) {
         pending.delete(requestId);
+        if (timer !== null && clearTimeoutFn) {
+          clearTimeoutFn(timer);
+        }
         resolve({
           ok: false,
           version: null,
@@ -148,15 +258,25 @@ export function createNativeBridge({
     failAllPending(ERROR_CODES.NATIVE_HOST_UNAVAILABLE, "native bridge closed");
   }
 
-  return { send, disconnect };
+  return { send, disconnect, pendingCount: () => pending.size };
 }
 
-export function createMessageRouter({ bridge }) {
+function forbidden(message) {
+  return {
+    ok: false,
+    error: classifyError({
+      code: ERROR_CODES.FORBIDDEN_SCOPE,
+      message,
+    }),
+  };
+}
+
+export function createMessageRouter({ bridge, extensionId }) {
   if (!bridge || typeof bridge.send !== "function") {
     throw new TypeError("bridge with send() is required");
   }
 
-  async function handleMessage(message) {
+  async function handleMessage(message, sender) {
     if (typeof message !== "object" || message === null) {
       return {
         ok: false,
@@ -166,6 +286,19 @@ export function createMessageRouter({ bridge }) {
         }),
       };
     }
+
+    if (sender !== undefined) {
+      if (extensionId !== undefined && sender?.id !== extensionId) {
+        return forbidden("untrusted message sender id");
+      }
+      if (sender?.tab && !CONTENT_SCRIPT_ALLOWED_TYPES.has(message.type)) {
+        return forbidden(
+          `content script is not permitted to invoke ${String(message.type)}`,
+        );
+      }
+    }
+
+    const isContentScript = Boolean(sender?.tab);
 
     switch (message.type) {
       case "freshwarden:status":
@@ -203,7 +336,17 @@ export function createMessageRouter({ bridge }) {
 
       case "freshwarden:passkey-create": {
         try {
-          const payload = sanitizePasskeyPayload(message.req);
+          const payload = sanitizePasskeyPayload(message.req, "create");
+          if (isContentScript) {
+            const senderOrigin = extractSenderOrigin(sender);
+            if (!senderOrigin) {
+              return forbidden("missing or opaque sender origin for passkey create");
+            }
+            if (payload.origin && payload.origin !== senderOrigin) {
+              return forbidden("passkey create origin does not match sender origin");
+            }
+            payload.origin = senderOrigin;
+          }
           // Returns LOCKED / UV_REQUIRED / USER_CANCELLED verbatim without auto-unlock or retry.
           return await bridge.send(requests.passkeyCreate(payload));
         } catch (err) {
@@ -219,7 +362,17 @@ export function createMessageRouter({ bridge }) {
 
       case "freshwarden:passkey-assert": {
         try {
-          const payload = sanitizePasskeyPayload(message.req);
+          const payload = sanitizePasskeyPayload(message.req, "assert");
+          if (isContentScript) {
+            const senderOrigin = extractSenderOrigin(sender);
+            if (!senderOrigin) {
+              return forbidden("missing or opaque sender origin for passkey assert");
+            }
+            if (payload.origin && payload.origin !== senderOrigin) {
+              return forbidden("passkey assert origin does not match sender origin");
+            }
+            payload.origin = senderOrigin;
+          }
           // Returns LOCKED / UV_REQUIRED / USER_CANCELLED verbatim without auto-unlock or retry.
           return await bridge.send(requests.passkeyAssert(payload));
         } catch (err) {
@@ -233,10 +386,32 @@ export function createMessageRouter({ bridge }) {
         }
       }
 
-      case "freshwarden:request-desktop-edit":
-        return bridge.send(
-          requests.requestDesktopEdit(sanitizeDraftMetadata(message.draft)),
-        );
+      case "freshwarden:request-desktop-edit": {
+        const draft = sanitizeDraftMetadata(message.draft);
+        if (isContentScript) {
+          const senderOrigin = extractSenderOrigin(sender);
+          if (!senderOrigin) {
+            return forbidden("missing or opaque sender origin for desktop edit draft");
+          }
+          if (draft.origin && draft.origin !== senderOrigin) {
+            return forbidden("desktop edit draft origin does not match sender origin");
+          }
+          if (draft.url) {
+            try {
+              const parsedUrl = new URL(draft.url);
+              if (parsedUrl.origin !== senderOrigin) {
+                return forbidden("desktop edit draft url does not match sender origin");
+              }
+            } catch {
+              return forbidden("invalid desktop edit draft url");
+            }
+          } else {
+            draft.url = senderOrigin;
+          }
+          draft.origin = senderOrigin;
+        }
+        return bridge.send(requests.requestDesktopEdit(draft));
+      }
 
       case "freshwarden:request-desktop-unlock":
         return bridge.send(
@@ -261,8 +436,8 @@ export function createMessageRouter({ bridge }) {
   return { handleMessage };
 }
 
-export function registerContextMenus(runtime, router) {
-  const menus = runtime?.contextMenus;
+export function setupContextMenus(ext) {
+  const menus = ext?.contextMenus;
   if (!menus || typeof menus.create !== "function") {
     return;
   }
@@ -278,8 +453,14 @@ export function registerContextMenus(runtime, router) {
       contexts: ["page", "editable"],
     });
   });
+}
 
-  menus.onClicked?.addListener((info, tab) => {
+export function registerContextMenuClickListener(ext, router) {
+  const menus = ext?.contextMenus;
+  if (!menus?.onClicked || typeof menus.onClicked.addListener !== "function") {
+    return;
+  }
+  menus.onClicked.addListener((info, tab) => {
     if (info.menuItemId === "freshwarden-unlock") {
       void router.handleMessage({
         type: "freshwarden:request-desktop-unlock",
@@ -290,10 +471,12 @@ export function registerContextMenus(runtime, router) {
     if (info.menuItemId === "freshwarden-edit-desktop" && tab?.url) {
       let origin = "";
       try {
-        origin = new URL(tab.url).origin;
+        const parsed = new URL(tab.url);
+        origin = isUsableHttpOrigin(parsed.origin) ? parsed.origin : "";
       } catch {
         origin = "";
       }
+      if (!origin) return;
       void router.handleMessage({
         type: "freshwarden:request-desktop-edit",
         draft: {
@@ -309,6 +492,11 @@ export function registerContextMenus(runtime, router) {
   });
 }
 
+export function registerContextMenus(ext, router) {
+  setupContextMenus(ext);
+  registerContextMenuClickListener(ext, router);
+}
+
 export function initBackground(ext = globalThis.chrome ?? globalThis.browser) {
   if (!ext?.runtime || typeof ext.runtime.connectNative !== "function") {
     return null;
@@ -317,22 +505,32 @@ export function initBackground(ext = globalThis.chrome ?? globalThis.browser) {
     connectNative: (name) => ext.runtime.connectNative(name),
     getLastError: () => ext.runtime.lastError ?? null,
   });
-  const router = createMessageRouter({ bridge });
+  const router = createMessageRouter({
+    bridge,
+    extensionId: ext.runtime.id,
+  });
 
-  ext.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  // Always register context menu clicks at top-level startup so MV3 wakeups stay wired.
+  registerContextMenuClickListener(ext, router);
+
+  ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (
       typeof message?.type !== "string" ||
       !message.type.startsWith("freshwarden:")
     ) {
       return false;
     }
-    router.handleMessage(message).then(sendResponse);
+    if (!sender || (ext.runtime.id !== undefined && sender.id !== ext.runtime.id)) {
+      sendResponse(forbidden("untrusted message sender"));
+      return false;
+    }
+    router.handleMessage(message, sender).then(sendResponse);
     return true;
   });
 
   if (ext.runtime.onInstalled) {
     ext.runtime.onInstalled.addListener(() => {
-      registerContextMenus(ext, router);
+      setupContextMenus(ext);
     });
   }
 

@@ -19,6 +19,8 @@ const FORBIDDEN_PATTERNS = [
   { name: "caches.", regex: /\bcaches\./ },
   { name: "crypto.subtle", regex: /\bcrypto\.subtle\b/ },
   { name: "SubtleCrypto", regex: /\bSubtleCrypto\b/ },
+  { name: "document.cookie", regex: /\bdocument\.cookie\b/ },
+  { name: "console.", regex: /\bconsole\./ },
   { name: "PEM private key", regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
   { name: "AWS access key", regex: /\bAKIA[0-9A-Z]{16}\b/ },
   { name: "hardcoded secret token", regex: /\b(?:sk_live|ghp|glpat)-[A-Za-z0-9_]{16,}\b/ },

@@ -7,6 +7,85 @@
 export const WEBAUTHN_CHANNEL = "freshwarden-webauthn";
 const UNLOCK_PROMPT_ID = "freshwarden-unlock-prompt";
 const SAVE_BAR_ID = "freshwarden-save-update-bar";
+const USERNAME_SELECTORS = [
+  'input[autocomplete="username"]',
+  'input[type="email"]',
+  'input[name*="user" i]',
+  'input[name*="email" i]',
+  'input[type="text"]',
+];
+
+function isUsableHttpOrigin(origin) {
+  if (typeof origin !== "string" || origin.length === 0 || origin === "null") {
+    return false;
+  }
+  try {
+    const parsed = new URL(origin);
+    return (
+      (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+      parsed.origin === origin
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isUsableInput(el) {
+  if (!el) return false;
+  if (el.disabled || el.readOnly) return false;
+  const type = typeof el.type === "string" ? el.type.toLowerCase() : "";
+  if (type === "hidden") return false;
+  if (typeof el.getAttribute === "function") {
+    if (el.getAttribute("disabled") !== null || el.getAttribute("readonly") !== null) {
+      return false;
+    }
+    const attrType = el.getAttribute("type");
+    if (typeof attrType === "string" && attrType.toLowerCase() === "hidden") {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function findUsernameInput(scope) {
+  if (!scope) return null;
+  for (const selector of USERNAME_SELECTORS) {
+    if (typeof scope.querySelectorAll === "function") {
+      const candidates = Array.from(scope.querySelectorAll(selector));
+      const usable = candidates.find(isUsableInput);
+      if (usable) return usable;
+    } else if (typeof scope.querySelector === "function") {
+      const candidate = scope.querySelector(selector);
+      if (isUsableInput(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+function detectFormEditMode(form, passwordInputs) {
+  if (passwordInputs.length >= 2) {
+    return "update";
+  }
+  let hasNewPassword = false;
+  let hasCurrentPassword = false;
+  for (const input of passwordInputs) {
+    const ac = (
+      (typeof input.autocomplete === "string" ? input.autocomplete : "") ||
+      (typeof input.getAttribute === "function" ? input.getAttribute("autocomplete") || "" : "")
+    )
+      .toLowerCase()
+      .split(/\s+/);
+    if (ac.includes("new-password")) hasNewPassword = true;
+    if (ac.includes("current-password")) hasCurrentPassword = true;
+  }
+  if (hasNewPassword && hasCurrentPassword) {
+    return "update";
+  }
+  if (hasNewPassword && form?.dataset?.fwMode === "update") {
+    return "update";
+  }
+  return "save";
+}
 
 function dispatchInputEvents(el) {
   if (!el || typeof el.dispatchEvent !== "function") return;
@@ -30,12 +109,7 @@ export function findLoginForms(doc) {
         ? passwordInput.closest("form")
         : null;
     const scope = form ?? doc;
-    const usernameInput =
-      typeof scope.querySelector === "function"
-        ? scope.querySelector(
-            'input[autocomplete="username"], input[type="email"], input[name*="user" i], input[name*="email" i], input[type="text"]',
-          )
-        : null;
+    const usernameInput = findUsernameInput(scope);
     const totpInput =
       typeof scope.querySelector === "function"
         ? scope.querySelector(
@@ -165,7 +239,32 @@ export function renderLockedUnlockPrompt({
     doc,
     "解锁 FreshWarden",
     () => {
-      onUnlock?.(reason);
+      if (unlockBtn.disabled) return;
+      unlockBtn.disabled = true;
+      unlockBtn.setAttribute?.("disabled", "");
+      unlockBtn.textContent = "正在请求解锁…";
+      Promise.resolve()
+        .then(() => onUnlock?.(reason))
+        .then(
+          (resp) => {
+            if (resp && resp.ok === false) {
+              unlockBtn.disabled = false;
+              unlockBtn.removeAttribute?.("disabled");
+              unlockBtn.textContent = "解锁 FreshWarden";
+              label.textContent =
+                resp.error?.message || "解锁请求失败，请检查 FreshWarden 桌面端。";
+              return;
+            }
+            label.textContent = "已向 FreshWarden 桌面端发送解锁请求。";
+          },
+          (err) => {
+            unlockBtn.disabled = false;
+            unlockBtn.removeAttribute?.("disabled");
+            unlockBtn.textContent = "解锁 FreshWarden";
+            label.textContent =
+              err?.message || "解锁请求失败，请检查 FreshWarden 桌面端。";
+          },
+        );
     },
     true,
   );
@@ -307,12 +406,9 @@ export function createContentController({
   }
 
   function handleWindowMessage(event) {
-    if (event.source !== win) return;
-    if (
-      win.location.origin &&
-      win.location.origin !== "null" &&
-      event.origin !== win.location.origin
-    ) {
+    const pageOrigin = win.location.origin;
+    if (!isUsableHttpOrigin(pageOrigin)) return;
+    if (event.source !== win || event.origin !== pageOrigin) {
       return;
     }
     const data = event.data;
@@ -323,6 +419,9 @@ export function createContentController({
     ) {
       return;
     }
+    if (typeof data.req !== "object" || data.req === null || Array.isArray(data.req)) {
+      return;
+    }
     const msgType =
       data.action === "create"
         ? "freshwarden:passkey-create"
@@ -331,24 +430,22 @@ export function createContentController({
           : null;
     if (!msgType) return;
 
-    void sendToBackground({ type: msgType, req: data.req }).then((response) => {
+    // Never trust origin supplied by MAIN-world page JS; always overwrite from window.location.origin.
+    const authoritativeReq = { ...data.req, origin: pageOrigin };
+
+    void sendToBackground({ type: msgType, req: authoritativeReq }).then((response) => {
       if (response?.error?.code === "LOCKED") {
         // Render non-focus-stealing unlock trigger instead of auto-requesting desktop unlock.
         renderLockedUnlockPrompt({
           doc,
-          reason: `passkey_${data.action}:${win.location.origin}`,
-          onUnlock: (reason) => {
-            void sendToBackground({
+          reason: `passkey_${data.action}:${pageOrigin}`,
+          onUnlock: (reason) =>
+            sendToBackground({
               type: "freshwarden:request-desktop-unlock",
               reason,
-            });
-          },
+            }),
         });
       }
-      const targetOrigin =
-        win.location.origin && win.location.origin !== "null"
-          ? win.location.origin
-          : "*";
       win.postMessage(
         {
           channel: WEBAUTHN_CHANNEL,
@@ -356,23 +453,30 @@ export function createContentController({
           requestId: data.requestId,
           response,
         },
-        targetOrigin,
+        pageOrigin,
       );
     });
   }
 
   function handleFormSubmit(event) {
+    const pageOrigin = win.location.origin;
+    if (!isUsableHttpOrigin(pageOrigin)) return;
     const form = event?.target;
-    if (!form || typeof form.querySelector !== "function") return;
-    const passwordInput = form.querySelector('input[type="password"]');
-    if (!passwordInput || !passwordInput.value) return;
-    const usernameInput = form.querySelector(
-      'input[autocomplete="username"], input[type="email"], input[name*="user" i], input[name*="email" i], input[type="text"]',
-    );
+    if (!form) return;
+    const passwordInputs =
+      typeof form.querySelectorAll === "function"
+        ? Array.from(form.querySelectorAll('input[type="password"]'))
+        : typeof form.querySelector === "function"
+          ? [form.querySelector('input[type="password"]')].filter(Boolean)
+          : [];
+    if (!passwordInputs.some((input) => Boolean(input?.value))) return;
+
+    const usernameInput = findUsernameInput(form);
+    const mode = detectFormEditMode(form, passwordInputs);
     const draft = buildDesktopEditDraft({
-      mode: "save",
+      mode,
       url: win.location.href,
-      origin: win.location.origin,
+      origin: pageOrigin,
       title: doc.title || "",
       username: usernameInput?.value || "",
       hasPassword: true,

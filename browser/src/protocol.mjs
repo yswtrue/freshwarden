@@ -17,6 +17,7 @@ export const ERROR_CODES = Object.freeze({
   RESPONSE_TOO_LARGE: "RESPONSE_TOO_LARGE",
   INVALID_JSON: "INVALID_JSON",
   INVALID_REQUEST: "INVALID_REQUEST",
+  REQUEST_TIMEOUT: "REQUEST_TIMEOUT",
   UNSUPPORTED_OVER_STDIO_BRIDGE: "UNSUPPORTED_OVER_STDIO_BRIDGE",
   NATIVE_HOST_UNAVAILABLE: "NATIVE_HOST_UNAVAILABLE",
   UNKNOWN_ERROR: "UNKNOWN_ERROR",
@@ -142,6 +143,14 @@ export function classifyError(err) {
         retryable: false,
         userAction: "open_desktop_app",
       };
+    case ERROR_CODES.REQUEST_TIMEOUT:
+      return {
+        code: ERROR_CODES.REQUEST_TIMEOUT,
+        kind: "timeout",
+        message,
+        retryable: true,
+        userAction: "check_desktop_app",
+      };
     case ERROR_CODES.NATIVE_HOST_UNAVAILABLE:
       return {
         code: ERROR_CODES.NATIVE_HOST_UNAVAILABLE,
@@ -174,10 +183,22 @@ export function parseResponse(msg) {
     };
   }
 
-  const version = typeof msg.version === "number" ? msg.version : null;
+  const version = Number.isInteger(msg.version) ? msg.version : null;
   const requestId = msg.request_id ?? msg.requestId ?? null;
 
-  if (version !== null && version !== BROWSER_PROTOCOL_VERSION) {
+  if (version === null) {
+    return {
+      ok: false,
+      version: null,
+      requestId,
+      error: classifyError({
+        code: ERROR_CODES.INVALID_REQUEST,
+        message: "missing or invalid integer protocol version",
+      }),
+    };
+  }
+
+  if (version !== BROWSER_PROTOCOL_VERSION) {
     return {
       ok: false,
       version,

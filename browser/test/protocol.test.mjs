@@ -143,6 +143,34 @@ test("classifyError explicitly maps LOCKED, FORBIDDEN_SCOPE, UV_REQUIRED, and US
   assert.equal(cancelled.silentRetryAllowed, false);
 });
 
+test("parseResponse rejects missing or non-integer protocol version", () => {
+  const missing = parseResponse({
+    request_id: 10,
+    ok: true,
+    data: { unlocked: true },
+  });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error.code, ERROR_CODES.INVALID_REQUEST);
+
+  const nonInteger = parseResponse({
+    version: "1",
+    request_id: 11,
+    ok: true,
+    data: { unlocked: true },
+  });
+  assert.equal(nonInteger.ok, false);
+  assert.equal(nonInteger.error.code, ERROR_CODES.INVALID_REQUEST);
+
+  const floatVer = parseResponse({
+    version: 1.5,
+    request_id: 12,
+    ok: true,
+    data: {},
+  });
+  assert.equal(floatVer.ok, false);
+  assert.equal(floatVer.error.code, ERROR_CODES.INVALID_REQUEST);
+});
+
 test("base64url round-trip matches unpadded RFC 4648 URL-safe encoding", () => {
   const sample = new Uint8Array([0, 251, 255, 16, 32, 64, 128, 254]);
   const encoded = bytesToBase64Url(sample);

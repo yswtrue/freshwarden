@@ -39,6 +39,31 @@ function fromBase64Url(input) {
   return out;
 }
 
+function isUsableHttpOrigin(origin) {
+  if (typeof origin !== "string" || origin.length === 0 || origin === "null") {
+    return false;
+  }
+  try {
+    const parsed = new URL(origin);
+    return (
+      (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+      parsed.origin === origin
+    );
+  } catch {
+    return false;
+  }
+}
+
+function generateRequestId() {
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  let hex = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  return `fw-pk-${hex}`;
+}
+
 function hostnameFromOrigin(origin) {
   try {
     return new URL(origin).hostname;
@@ -213,13 +238,27 @@ export function createWebAuthnInterceptor({
     throw createWebAuthnError(error);
   }
 
-  function handleCreate(options) {
+  async function handleCreate(options) {
     if (!options?.publicKey) {
       return originalCreate
         ? originalCreate(options)
         : Promise.reject(new TypeError("credentials.create unavailable"));
     }
-    const req = serializeCreateOptions(options.publicKey, win.location.origin);
+    if (!isUsableHttpOrigin(win.location.origin)) {
+      throw createWebAuthnError({
+        code: "FORBIDDEN_SCOPE",
+        message: "opaque or unsupported origin for WebAuthn",
+      });
+    }
+    let req;
+    try {
+      req = serializeCreateOptions(options.publicKey, win.location.origin);
+    } catch (err) {
+      throw createWebAuthnError({
+        code: "INVALID_REQUEST",
+        message: err?.message || "invalid WebAuthn create options",
+      });
+    }
     return dispatch(
       "create",
       req,
@@ -229,13 +268,27 @@ export function createWebAuthnInterceptor({
     );
   }
 
-  function handleGet(options) {
+  async function handleGet(options) {
     if (!options?.publicKey) {
       return originalGet
         ? originalGet(options)
         : Promise.reject(new TypeError("credentials.get unavailable"));
     }
-    const req = serializeAssertOptions(options.publicKey, win.location.origin);
+    if (!isUsableHttpOrigin(win.location.origin)) {
+      throw createWebAuthnError({
+        code: "FORBIDDEN_SCOPE",
+        message: "opaque or unsupported origin for WebAuthn",
+      });
+    }
+    let req;
+    try {
+      req = serializeAssertOptions(options.publicKey, win.location.origin);
+    } catch (err) {
+      throw createWebAuthnError({
+        code: "INVALID_REQUEST",
+        message: err?.message || "invalid WebAuthn get options",
+      });
+    }
     return dispatch(
       "assert",
       req,
@@ -266,13 +319,13 @@ export function createWebAuthnInterceptor({
   return { handleCreate, handleGet, install, uninstall };
 }
 
-function createPostMessageTransport(win) {
-  let seq = 1;
+export function createPostMessageTransport(win) {
   const pending = new Map();
 
   win.addEventListener("message", (event) => {
-    if (event.source !== win) return;
-    if (win.location.origin && win.location.origin !== "null" && event.origin !== win.location.origin) {
+    const pageOrigin = win.location.origin;
+    if (!isUsableHttpOrigin(pageOrigin)) return;
+    if (event.source !== win || event.origin !== pageOrigin) {
       return;
     }
     const data = event.data;
@@ -290,10 +343,19 @@ function createPostMessageTransport(win) {
     entry.resolve(data.response);
   });
 
-  return (action, req) =>
-    new Promise((resolve) => {
-      const requestId = `fw-pk-${Date.now()}-${seq}`;
-      seq += 1;
+  return (action, req) => {
+    const pageOrigin = win.location.origin;
+    if (!isUsableHttpOrigin(pageOrigin)) {
+      return Promise.resolve({
+        ok: false,
+        error: {
+          code: "FORBIDDEN_SCOPE",
+          message: "opaque or unsupported origin for WebAuthn",
+        },
+      });
+    }
+    return new Promise((resolve) => {
+      const requestId = generateRequestId();
       const timer = setTimeout(() => {
         pending.delete(requestId);
         resolve({
@@ -305,10 +367,6 @@ function createPostMessageTransport(win) {
         });
       }, WEBAUTHN_REQUEST_TIMEOUT_MS);
       pending.set(requestId, { resolve, timer });
-      const targetOrigin =
-        win.location.origin && win.location.origin !== "null"
-          ? win.location.origin
-          : "*";
       win.postMessage(
         {
           channel: WEBAUTHN_CHANNEL,
@@ -317,9 +375,10 @@ function createPostMessageTransport(win) {
           action,
           req,
         },
-        targetOrigin,
+        pageOrigin,
       );
     });
+  };
 }
 
 if (
