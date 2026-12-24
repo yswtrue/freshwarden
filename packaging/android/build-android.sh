@@ -122,10 +122,12 @@ if [[ "${RELEASE}" -eq 1 ]]; then
   PROFILE_FLAGS+=(--release)
 fi
 
+FRB_RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-Wl,-z,max-page-size=16384"
+
 for abi in "${ABIS[@]}"; do
   rust_target="$(abi_to_rust_target "${abi}")"
   echo "==> Building fw-frb (${PROFILE_DIR}) for ${abi} (${rust_target})"
-  run_cmd cargo ndk -t "${abi}" -o "${JNI_LIBS_DIR}" \
+  run_cmd env "RUSTFLAGS=${FRB_RUSTFLAGS}" cargo ndk -t "${abi}" -o "${JNI_LIBS_DIR}" \
     build --manifest-path "${MANIFEST_PATH}" -p fw-frb "${PROFILE_FLAGS[@]}"
 
   echo "==> Building fw-ffi staticlib (${PROFILE_DIR}) for ${abi} (${rust_target})"

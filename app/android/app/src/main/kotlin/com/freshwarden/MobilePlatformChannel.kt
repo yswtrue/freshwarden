@@ -36,8 +36,6 @@ class MobilePlatformChannel(
     private val keystoreStore: AndroidKeystoreStore = AndroidKeystoreStore(activity),
 ) : MethodChannel.MethodCallHandler {
     private var channel: MethodChannel? = null
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private var pendingClearRunnable: Runnable? = null
 
     /** Optional camera QR scanner launcher wired by `MainActivity`. */
     var onScanQrCode: ((callback: (String?) -> Unit) -> Unit)? = null
@@ -51,8 +49,7 @@ class MobilePlatformChannel(
     fun detach() {
         channel?.setMethodCallHandler(null)
         channel = null
-        pendingClearRunnable?.let(mainHandler::removeCallbacks)
-        pendingClearRunnable = null
+        // Intentionally do NOT cancel pending clipboard auto-clear; it is application-scoped.
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -173,7 +170,8 @@ class MobilePlatformChannel(
             result.error("INVALID_ARG", "text is required", null)
             return
         }
-        val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val appContext = activity.applicationContext
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         if (clipboard == null) {
             result.error("UNAVAILABLE", "ClipboardManager unavailable", null)
             return
@@ -191,29 +189,8 @@ class MobilePlatformChannel(
         clipboard.setPrimaryClip(clip)
 
         val copiedDigest = sha256(text)
-        pendingClearRunnable?.let(mainHandler::removeCallbacks)
-        val clearRunnable = Runnable {
-            try {
-                val currentText = clipboard.primaryClip
-                    ?.takeIf { it.itemCount > 0 }
-                    ?.getItemAt(0)
-                    ?.text
-                    ?.toString()
-                if (currentText != null && MessageDigest.isEqual(sha256(currentText), copiedDigest)) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        clipboard.clearPrimaryClip()
-                    } else {
-                        clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
-                    }
-                }
-            } finally {
-                copiedDigest.fill(0)
-                pendingClearRunnable = null
-            }
-        }
-        pendingClearRunnable = clearRunnable
         val delayMs = ttlSeconds.coerceIn(1, 3600) * 1000L
-        mainHandler.postDelayed(clearRunnable, delayMs)
+        scheduleClipboardClear(appContext, copiedDigest, delayMs)
 
         result.success(null)
     }
@@ -307,5 +284,70 @@ class MobilePlatformChannel(
         const val CHANNEL_NAME = "com.freshwarden/mobile_platform"
         private const val EXTRA_IS_SENSITIVE_COMPAT = "android.content.extra.IS_SENSITIVE"
         private const val ZXING_SCAN_ACTION = "com.google.zxing.client.android.SCAN"
+
+        private val clipboardLock = Any()
+        private val appMainHandler = Handler(Looper.getMainLooper())
+        private var pendingClearRunnable: Runnable? = null
+        private var pendingClearDigest: ByteArray? = null
+
+        private fun scheduleClipboardClear(
+            appContext: Context,
+            copiedDigest: ByteArray,
+            delayMs: Long,
+        ) {
+            synchronized(clipboardLock) {
+                pendingClearRunnable?.let(appMainHandler::removeCallbacks)
+                pendingClearDigest?.fill(0)
+                pendingClearDigest = copiedDigest
+
+                lateinit var clearRunnable: Runnable
+                clearRunnable = Runnable {
+                    try {
+                        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE)
+                            as? ClipboardManager ?: return@Runnable
+                        val primaryClip = clipboard.primaryClip
+                        if (primaryClip == null) {
+                            // Android 10+ blocks background clipboard reads; clear fail-closed.
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                clipboard.clearPrimaryClip()
+                            }
+                            return@Runnable
+                        }
+                        val currentText = primaryClip
+                            .takeIf { it.itemCount > 0 }
+                            ?.getItemAt(0)
+                            ?.text
+                            ?.toString()
+                        val currentDigest = currentText?.let {
+                            MessageDigest.getInstance("SHA-256")
+                                .digest(it.toByteArray(Charsets.UTF_8))
+                        }
+                        try {
+                            if (currentDigest != null &&
+                                MessageDigest.isEqual(currentDigest, copiedDigest)
+                            ) {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                    clipboard.clearPrimaryClip()
+                                } else {
+                                    clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
+                                }
+                            }
+                        } finally {
+                            currentDigest?.fill(0)
+                        }
+                    } finally {
+                        synchronized(clipboardLock) {
+                            copiedDigest.fill(0)
+                            if (pendingClearRunnable === clearRunnable) {
+                                pendingClearRunnable = null
+                                pendingClearDigest = null
+                            }
+                        }
+                    }
+                }
+                pendingClearRunnable = clearRunnable
+                appMainHandler.postDelayed(clearRunnable, delayMs)
+            }
+        }
     }
 }

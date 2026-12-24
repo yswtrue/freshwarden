@@ -73,6 +73,11 @@ class FreshWardenCredentialProviderService : CredentialProviderService() {
                 JSONObject(option.requestJson).optString("rpId").takeIf { it.isNotBlank() }
             }.getOrNull() ?: continue
 
+            // Fail closed unless caller is an allowlisted browser with verified origin matching rpId.
+            if (!TrustedBrowserAllowlist.verifyWebCallerOrigin(this, request.callingAppInfo, rpId)) {
+                continue
+            }
+
             val unlockIntent = Intent(this, CredentialProviderUnlockActivity::class.java).apply {
                 putExtra(EXTRA_ACCOUNT_ID, accountId)
                 putExtra(EXTRA_RP_ID, rpId)
@@ -167,6 +172,24 @@ class CredentialProviderUnlockActivity : FragmentActivity() {
             parseRequestJson(passkeyOption.requestJson)
         } catch (e: Exception) {
             finishWithError(GetCredentialUnknownException(e.message ?: "Invalid WebAuthn request."))
+            return
+        }
+
+        val extraRpId = intent.getStringExtra(FreshWardenCredentialProviderService.EXTRA_RP_ID)
+        if (extraRpId.isNullOrBlank() || !extraRpId.equals(parsedReq.rpId, ignoreCase = true)) {
+            finishWithError(GetCredentialUnknownException("Passkey rpId mismatch."))
+            return
+        }
+
+        if (!TrustedBrowserAllowlist.verifyWebCallerOrigin(
+                context = this,
+                callingAppInfo = providerRequest.callingAppInfo,
+                rpId = parsedReq.rpId,
+            )
+        ) {
+            finishWithError(
+                GetCredentialUnknownException("Caller identity or origin verification failed."),
+            )
             return
         }
 

@@ -26,6 +26,108 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import java.util.Locale
 
+import android.content.Context
+import android.os.Build
+import androidx.annotation.RequiresApi
+import androidx.credentials.provider.CallingAppInfo
+import java.net.URI
+import java.util.Locale
+
+internal object TrustedBrowserAllowlist {
+    /**
+     * Explicit allowlist of trusted Android browsers whose `node.webDomain` (Autofill)
+     * or verified `CallingAppInfo.getOrigin(...)` (Passkeys) may be used for web matching.
+     */
+    val BROWSER_PACKAGES: Set<String> = setOf(
+        "com.android.chrome",
+        "com.chrome.beta",
+        "com.chrome.dev",
+        "com.chrome.canary",
+        "com.microsoft.emmx",
+        "com.microsoft.emmx.beta",
+        "com.microsoft.emmx.canary",
+        "com.microsoft.emmx.dev",
+        "org.mozilla.firefox",
+        "org.mozilla.firefox_beta",
+        "org.mozilla.fenix",
+        "org.mozilla.focus",
+        "com.brave.browser",
+        "com.brave.browser_beta",
+        "com.brave.browser_nightly",
+        "org.chromium.chrome",
+        "com.vivaldi.browser",
+        "com.vivaldi.browser.snapshot",
+        "com.opera.browser",
+        "com.opera.browser.beta",
+        "com.opera.mini.native",
+        "com.opera.touch",
+        "com.duckduckgo.mobile.android",
+        "com.sec.android.app.sbrowser",
+        "com.sec.android.app.sbrowser.beta",
+    )
+
+    private const val PRIVILEGED_ALLOWLIST_ASSET = "privileged_browsers.json"
+    private const val EMPTY_ALLOWLIST_JSON = "{\"apps\":[]}"
+
+    fun isTrustedBrowserPackage(packageName: String?): Boolean =
+        !packageName.isNullOrBlank() && BROWSER_PACKAGES.contains(packageName)
+
+    /**
+     * Loads the release-bundled Credential Manager privileged browser allowlist JSON
+     * (`assets/privileged_browsers.json`). Defaults to an empty allowlist so origin
+     * verification fails closed unless verified browser signing certificates are bundled.
+     */
+    fun loadPrivilegedAllowlistJson(context: Context): String =
+        runCatching {
+            context.assets.open(PRIVILEGED_ALLOWLIST_ASSET).bufferedReader(Charsets.UTF_8).use {
+                it.readText()
+            }
+        }.getOrDefault(EMPTY_ALLOWLIST_JSON)
+
+    /**
+     * Verifies that a Passkey caller is a trusted browser whose signing certificate matches
+     * `privileged_browsers.json` and whose returned HTTPS origin matches `rpId`.
+     * Fails closed for untrusted browsers and native callers (until DAL verification is added).
+     */
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    fun verifyWebCallerOrigin(
+        context: Context,
+        callingAppInfo: CallingAppInfo?,
+        rpId: String,
+    ): Boolean {
+        if (callingAppInfo == null || !isTrustedBrowserPackage(callingAppInfo.packageName)) {
+            return false
+        }
+        val allowlistJson = loadPrivilegedAllowlistJson(context)
+        val origin = try {
+            callingAppInfo.getOrigin(allowlistJson)
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        return isOriginMatchingRpId(origin, rpId)
+    }
+
+    internal fun isOriginMatchingRpId(origin: String, rpId: String): Boolean {
+        val normalizedRp = rpId.trim().lowercase(Locale.ROOT).trimEnd('.')
+        if (normalizedRp.isEmpty() || !normalizedRp.contains('.') || normalizedRp.any { it.isWhitespace() }) {
+            return false
+        }
+        val uri = try {
+            URI(origin.trim())
+        } catch (_: Exception) {
+            return false
+        }
+        if (!"https".equals(uri.scheme, ignoreCase = true) || uri.userInfo != null) {
+            return false
+        }
+        val host = uri.host?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
+        if (host.isEmpty() || host.any { it.isWhitespace() }) {
+            return false
+        }
+        return host == normalizedRp || host.endsWith(".$normalizedRp")
+    }
+}
+
 internal data class AutofillTarget(
     val usernameIds: List<AutofillId>,
     val passwordIds: List<AutofillId>,
@@ -49,8 +151,12 @@ internal object AssistStructureParser {
         var webDomain: String? = null
         var webScheme: String? = null
 
+        val packageName = structure.activityComponent?.packageName?.takeIf { it.isNotBlank() }
+        val trustedBrowser = TrustedBrowserAllowlist.isTrustedBrowserPackage(packageName)
+
         fun visit(node: AssistStructure.ViewNode) {
-            if (webDomain.isNullOrEmpty() && !node.webDomain.isNullOrBlank()) {
+            // Anti-phishing: trust `node.webDomain` ONLY for explicitly allowlisted browsers.
+            if (trustedBrowser && webDomain.isNullOrEmpty() && !node.webDomain.isNullOrBlank()) {
                 webDomain = node.webDomain?.trim()
                 webScheme = node.webScheme?.trim()?.takeIf { it.isNotEmpty() }
             }
@@ -94,12 +200,25 @@ internal object AssistStructureParser {
             visit(structure.getWindowNodeAt(i).rootViewNode)
         }
 
-        val normalizedWebUrl = webDomain?.let { domain ->
-            val scheme = webScheme ?: "https"
-            if (domain.contains("://")) domain else "$scheme://$domain"
+        val normalizedWebUrl = if (trustedBrowser) {
+            webDomain?.let { rawDomain ->
+                val cleanDomain = rawDomain.trim()
+                val rawScheme = (webScheme ?: "https").lowercase(Locale.ROOT)
+                val scheme = if (rawScheme == "http" || rawScheme == "https") rawScheme else "https"
+                if (cleanDomain.isEmpty() || cleanDomain.contains('@') || cleanDomain.any { it.isWhitespace() }) {
+                    null
+                } else if (cleanDomain.contains("://")) {
+                    val lower = cleanDomain.lowercase(Locale.ROOT)
+                    if (lower.startsWith("https://") || lower.startsWith("http://")) cleanDomain else null
+                } else {
+                    "$scheme://$cleanDomain"
+                }
+            }
+        } else {
+            null
         }
-        val packageName = structure.activityComponent?.packageName?.takeIf { it.isNotBlank() }
-        val appUri = packageName?.let { "androidapp://$it" }
+        // For trusted browsers, never fall back to `androidapp://<browser>` to avoid cross-site autofill.
+        val appUri = if (!trustedBrowser) packageName?.let { "androidapp://$it" } else null
 
         return AutofillTarget(
             usernameIds = usernameIds.toList(),

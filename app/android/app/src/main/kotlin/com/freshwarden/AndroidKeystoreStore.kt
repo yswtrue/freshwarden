@@ -10,6 +10,7 @@ import android.util.Base64
 import java.io.File
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.security.ProviderException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -152,12 +153,13 @@ class AndroidKeystoreStore(context: Context) {
     }
 
     /**
-     * Reports whether the biometric wrapping key resides in TEE/StrongBox hardware.
+     * Reports whether an existing biometric wrapping key resides in TEE/StrongBox hardware.
+     * Does not eagerly create a Keystore key during read-only capability queries.
      * Returns `"hardwareBound"`, `"softwareGated"`, or `"unavailable"`.
      */
     fun biometricKeyAssurance(): String {
         return try {
-            val key = getBiometricKey() ?: getOrCreateBiometricKey()
+            val key = getBiometricKey() ?: return "softwareGated"
             val factory = SecretKeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE)
             val keyInfo = factory.getKeySpec(key, KeyInfo::class.java) as KeyInfo
             val hardwareBacked = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -206,6 +208,8 @@ class AndroidKeystoreStore(context: Context) {
                 )
             } catch (_: StrongBoxUnavailableException) {
                 // Fall back to TEE-backed Android Keystore when StrongBox is unavailable.
+            } catch (_: ProviderException) {
+                // Some devices/emulators throw ProviderException instead of StrongBoxUnavailableException.
             }
         }
         return generateKeyWithSpec(

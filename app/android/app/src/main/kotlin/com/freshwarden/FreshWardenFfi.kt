@@ -4,6 +4,7 @@ import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Closeable
+import java.nio.charset.StandardCharsets
 
 /** Matches `FwFfiResult` in `core/crates/fw-ffi/include/freshwarden_ffi.h`. */
 enum class FwFfiResult(val code: Int) {
@@ -125,35 +126,34 @@ class FreshWardenFfi private constructor(
 ) : Closeable {
     private val lock = Any()
 
-    private external fun nativeOpenReadonly(dbPath: String, outHandle: LongArray): Int
+    private external fun nativeOpenReadonly(dbPathUtf8: ByteArray, outHandle: LongArray): Int
     private external fun nativeUnlockWithWrappedKey(
         handle: Long,
-        accountId: String,
+        accountIdUtf8: ByteArray,
         userKey: ByteArray,
     ): Int
-    private external fun nativeSessionStatus(handle: Long, outJson: Array<String?>): Int
+    private external fun nativeSessionStatus(handle: Long, outJson: Array<ByteArray?>): Int
     private external fun nativeMatchDomain(
         handle: Long,
-        url: String,
-        outJson: Array<String?>,
+        urlUtf8: ByteArray,
+        outJson: Array<ByteArray?>,
     ): Int
     private external fun nativeGetCredential(
         handle: Long,
-        cipherId: String,
-        outJson: Array<String?>,
+        cipherIdUtf8: ByteArray,
+        outJson: Array<ByteArray?>,
     ): Int
     private external fun nativePasskeyAssert(
         handle: Long,
-        reqJson: String,
-        outJson: Array<String?>,
+        reqJsonUtf8: ByteArray,
+        outJson: Array<ByteArray?>,
     ): Int
     private external fun nativePasskeyAssertClientDataHash(
         handle: Long,
-        reqJson: String,
-        outJson: Array<String?>,
+        reqJsonUtf8: ByteArray,
+        outJson: Array<ByteArray?>,
     ): Int
     private external fun nativeLockAndFree(handle: Long)
-    private external fun nativeStringFree(strPtr: Long)
 
     fun unlockWithWrappedKey(accountId: String, userKey: ByteArray) {
         if (accountId.isEmpty() || userKey.isEmpty()) {
@@ -161,13 +161,15 @@ class FreshWardenFfi private constructor(
         }
         val keyCopy = userKey.copyOf()
         try {
-            synchronized(lock) {
-                val active = requireActiveHandle()
-                val status = FwFfiResult.fromCode(
-                    nativeUnlockWithWrappedKey(active, accountId, keyCopy),
-                )
-                if (status != FwFfiResult.OK) {
-                    throw FwFfiException(status, "fw_ffi_unlock_with_wrapped_key failed: $status")
+            withUtf8(accountId) { accountBytes ->
+                synchronized(lock) {
+                    val active = requireActiveHandle()
+                    val status = FwFfiResult.fromCode(
+                        nativeUnlockWithWrappedKey(active, accountBytes, keyCopy),
+                    )
+                    if (status != FwFfiResult.OK) {
+                        throw FwFfiException(status, "fw_ffi_unlock_with_wrapped_key failed: $status")
+                    }
                 }
             }
         } finally {
@@ -188,7 +190,9 @@ class FreshWardenFfi private constructor(
     }
 
     fun matchDomain(url: String): List<FfiItemSummary> {
-        val raw = callForJson { active, out -> nativeMatchDomain(active, url, out) }
+        val raw = withUtf8(url) { urlBytes ->
+            callForJson { active, out -> nativeMatchDomain(active, urlBytes, out) }
+        }
         val arr = JSONArray(raw)
         val results = ArrayList<FfiItemSummary>(arr.length())
         for (i in 0 until arr.length()) {
@@ -204,7 +208,9 @@ class FreshWardenFfi private constructor(
         if (cipherId.isEmpty()) {
             throw FwFfiException(FwFfiResult.INVALID_ARG, "cipherId must be non-empty.")
         }
-        val raw = callForJson { active, out -> nativeGetCredential(active, cipherId, out) }
+        val raw = withUtf8(cipherId) { idBytes ->
+            callForJson { active, out -> nativeGetCredential(active, idBytes, out) }
+        }
         val credential = parseCredential(JSONObject(raw))
         if (credential.signature.isInvalid) {
             throw FwFfiException(
@@ -236,8 +242,8 @@ class FreshWardenFfi private constructor(
             }
             put("uv_verified", uvVerified)
         }
-        val raw = callForJson { active, out ->
-            nativePasskeyAssert(active, payload.toString(), out)
+        val raw = withUtf8(payload.toString()) { reqBytes ->
+            callForJson { active, out -> nativePasskeyAssert(active, reqBytes, out) }
         }
         return parseAssertionResponse(JSONObject(raw))
     }
@@ -272,16 +278,12 @@ class FreshWardenFfi private constructor(
             }
             put("uv_verified", uvVerified)
         }
-        val raw = callForJson { active, out ->
-            nativePasskeyAssertClientDataHash(active, payload.toString(), out)
+        val raw = withUtf8(payload.toString()) { reqBytes ->
+            callForJson { active, out ->
+                nativePasskeyAssertClientDataHash(active, reqBytes, out)
+            }
         }
         return parseAssertionResponse(JSONObject(raw))
-    }
-
-    fun freeNativeString(strPtr: Long) {
-        if (strPtr != 0L) {
-            nativeStringFree(strPtr)
-        }
     }
 
     fun lockAndFree() {
@@ -307,19 +309,25 @@ class FreshWardenFfi private constructor(
     }
 
     private inline fun callForJson(
-        invoke: (activeHandle: Long, outJson: Array<String?>) -> Int,
+        invoke: (activeHandle: Long, outJson: Array<ByteArray?>) -> Int,
     ): String {
         synchronized(lock) {
             val active = requireActiveHandle()
-            val out = arrayOfNulls<String>(1)
+            val out = arrayOfNulls<ByteArray>(1)
             val status = FwFfiResult.fromCode(invoke(active, out))
             if (status != FwFfiResult.OK) {
+                out[0]?.fill(0)
                 throw FwFfiException(status, "fw-ffi call failed: $status")
             }
-            return out[0] ?: throw FwFfiException(
+            val bytes = out[0] ?: throw FwFfiException(
                 FwFfiResult.INTERNAL_ERROR,
                 "fw-ffi returned OK with null JSON payload.",
             )
+            return try {
+                String(bytes, StandardCharsets.UTF_8)
+            } finally {
+                bytes.fill(0)
+            }
         }
     }
 
@@ -328,13 +336,24 @@ class FreshWardenFfi private constructor(
             System.loadLibrary("fw_ffi")
         }
 
+        private inline fun <T> withUtf8(value: String, block: (ByteArray) -> T): T {
+            val bytes = value.toByteArray(StandardCharsets.UTF_8)
+            return try {
+                block(bytes)
+            } finally {
+                bytes.fill(0)
+            }
+        }
+
         fun openReadonly(dbPath: String): FreshWardenFfi {
             if (dbPath.isEmpty()) {
                 throw FwFfiException(FwFfiResult.INVALID_ARG, "dbPath must be non-empty.")
             }
             val instance = FreshWardenFfi(0L)
             val outHandle = LongArray(1)
-            val status = FwFfiResult.fromCode(instance.nativeOpenReadonly(dbPath, outHandle))
+            val status = withUtf8(dbPath) { pathBytes ->
+                FwFfiResult.fromCode(instance.nativeOpenReadonly(pathBytes, outHandle))
+            }
             if (status != FwFfiResult.OK || outHandle[0] == 0L) {
                 if (outHandle[0] != 0L) {
                     instance.nativeLockAndFree(outHandle[0])
