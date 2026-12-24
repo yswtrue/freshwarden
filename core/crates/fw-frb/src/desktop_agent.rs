@@ -108,6 +108,7 @@ fn default_endpoint(unix_file: &str, windows_prefix: &str) -> Result<PathBuf, Fr
 pub struct DesktopAgentClient {
     config: DesktopAgentConfig,
     rpc: Mutex<Option<AgentClient>>,
+    spawned_child: Mutex<Option<tokio::process::Child>>,
 }
 
 impl DesktopAgentClient {
@@ -115,6 +116,7 @@ impl DesktopAgentClient {
         Self {
             config,
             rpc: Mutex::new(None),
+            spawned_child: Mutex::new(None),
         }
     }
 
@@ -161,7 +163,7 @@ impl DesktopAgentClient {
                         && is_endpoint_missing_or_refused(&err);
                     if should_spawn {
                         if let Some(binary) = &self.config.agent_binary {
-                            self.spawn_agent(binary)?;
+                            self.spawn_agent(binary).await?;
                             spawned = true;
                         }
                     }
@@ -181,7 +183,7 @@ impl DesktopAgentClient {
             }))
     }
 
-    fn spawn_agent(&self, binary: &std::path::Path) -> Result<(), FrbError> {
+    async fn spawn_agent(&self, binary: &std::path::Path) -> Result<(), FrbError> {
         let mut cmd = Command::new(binary);
         cmd.arg("--primary").arg(&self.config.primary_endpoint);
         if let Some(nm) = &self.config.nm_endpoint {
@@ -196,9 +198,10 @@ impl DesktopAgentClient {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let _child = cmd.spawn().map_err(|err| FrbError::PlatformUnavailable {
+        let child = cmd.spawn().map_err(|err| FrbError::PlatformUnavailable {
             message: format!("failed to spawn fw-agent ({}): {err}", binary.display()),
         })?;
+        *self.spawned_child.lock().await = Some(child);
         Ok(())
     }
 
@@ -352,6 +355,42 @@ impl CoreClient for DesktopAgentClient {
 
     async fn lock(&self) -> Result<(), FrbError> {
         self.request(AgentRequest::Lock).await?;
+        Ok(())
+    }
+
+    async fn shutdown_agent(&self) -> Result<(), FrbError> {
+        let mut rpc_guard = self.rpc.lock().await;
+        let existing = rpc_guard.take();
+        drop(rpc_guard);
+
+        let mut client = match existing {
+            Some(c) => Some(c),
+            None => match tokio::time::timeout(
+                Duration::from_secs(1),
+                AgentClient::connect(&self.config.primary_endpoint),
+            )
+            .await
+            {
+                Ok(Ok(c)) => Some(c),
+                _ => None,
+            },
+        };
+
+        if let Some(mut c) = client.take() {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(2), c.call(AgentRequest::Shutdown)).await;
+        }
+
+        let spawned = self.spawned_child.lock().await.take();
+        if let Some(mut child) = spawned {
+            if tokio::time::timeout(Duration::from_millis(500), child.wait())
+                .await
+                .is_err()
+            {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+        }
         Ok(())
     }
 

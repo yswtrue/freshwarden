@@ -27,6 +27,7 @@ pub trait CoreClient: Send + Sync {
     /// verification (`LocalAuthentication` / Windows Hello / software-gated `fprintd`/Polkit).
     async fn unlock_with_biometrics(&self, account_id: &str) -> Result<SessionStatusDto, FrbError>;
     async fn lock(&self) -> Result<(), FrbError>;
+    async fn shutdown_agent(&self) -> Result<(), FrbError>;
     async fn sync(&self) -> Result<(), FrbError>;
     async fn list_items(&self) -> Result<Vec<VaultItemSummaryDto>, FrbError>;
     async fn search_items(&self, query: &str) -> Result<Vec<VaultItemSummaryDto>, FrbError>;

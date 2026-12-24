@@ -280,6 +280,22 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
       });
 
   @override
+  Future<void> shutdownAgent() async {
+    _itemMetadataCache.clear();
+    final sub = _eventSub;
+    _eventSub = null;
+    try {
+      await sub?.cancel();
+    } catch (_) {}
+    if (!_rustLibInitialized) return;
+    try {
+      await ffi_api.shutdownAgent();
+    } catch (err) {
+      throw _mapError(err);
+    }
+  }
+
+  @override
   Future<SessionStatus> sync() => _guard(() async {
         await ffi_api.syncVault();
         final status = await ffi_api.getStatus();

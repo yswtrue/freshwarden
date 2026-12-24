@@ -190,6 +190,12 @@ class _SpyBridge extends FakeFreshWardenBridge {
   }
 
   @override
+  Future<void> shutdownAgent() async {
+    stopAgentCalls++;
+    await _inner.shutdownAgent();
+  }
+
+  @override
   Future<void> logout() async {
     logoutCalls++;
     await _inner.logout();
@@ -259,7 +265,7 @@ class _SpyBridge extends FakeFreshWardenBridge {
 
 void main() {
   group('Desktop Lifecycle, Tray, Quick Access & Settings', () {
-    test('test_close_hides_to_tray_and_quit_ui_preserves_agent', () async {
+    test('test_close_hides_to_tray_and_quit_stops_agent', () async {
       final windowHost = _FakeDesktopWindowHost();
       final trayHost = _FakeTrayHost();
       final hotkeyHost = _FakeHotkeyHost();
@@ -269,19 +275,24 @@ void main() {
 
       var quickAccessOpened = 0;
       var closeToTray = true;
+      final events = <String>[];
 
       final lifecycle = WindowLifecycleController(
         windowHost: windowHost,
         hotkeyHost: hotkeyHost,
         processExitHost: exitHost,
         closeToTrayReader: () => closeToTray,
+        onShutdownAgent: () async {
+          events.add('shutdownAgent');
+          await bridge.shutdownAgent();
+        },
       );
       final tray = TrayController(
         trayHost: trayHost,
         windowHost: windowHost,
         onOpenQuickAccess: () => quickAccessOpened++,
         onLockVault: () => bridge.lock(),
-        onQuitUiOnly: lifecycle.quitUiOnly,
+        onQuitApp: () => unawaited(lifecycle.quitApp()),
       );
 
       await lifecycle.initialize(globalHotkey: 'Ctrl+Shift+Space', onQuickAccess: () {
@@ -299,7 +310,7 @@ void main() {
         '打开 FreshWarden',
         'Quick Access',
         '立即锁定',
-        '退出界面（仅留 fw-agent）',
+        '退出 FreshWarden',
       ]);
 
       // Clicking window [X] hides to tray without exiting or stopping fw-agent.
@@ -327,15 +338,43 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       expect(bridge.lockCalls, 1);
 
-      // Tray "退出界面（仅留 fw-agent）" exits Flutter UI process only; never stops agent or logs out.
-      trayHost.clickMenuByLabel('退出界面（仅留 fw-agent）');
+      // Tray "退出 FreshWarden" shuts down fw-agent BEFORE exiting Flutter UI, without logging out.
+      trayHost.clickMenuByLabel('退出 FreshWarden');
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(events, ['shutdownAgent']);
+      expect(bridge.stopAgentCalls, 1);
       expect(exitHost.exitCalls, 1);
       expect(exitHost.lastExitCode, 0);
-      expect(bridge.stopAgentCalls, 0);
       expect(bridge.logoutCalls, 0);
 
       await tray.dispose();
       await lifecycle.dispose();
+
+      // Clicking window [X] when closeToTray is disabled also shuts down fw-agent and exits.
+      final windowHost2 = _FakeDesktopWindowHost();
+      final hotkeyHost2 = _FakeHotkeyHost();
+      final exitHost2 = _FakeProcessExitHost();
+      final bridge2 = _SpyBridge.seededUnlocked();
+      addTearDown(bridge2.dispose);
+      closeToTray = false;
+      final lifecycle2 = WindowLifecycleController(
+        windowHost: windowHost2,
+        hotkeyHost: hotkeyHost2,
+        processExitHost: exitHost2,
+        closeToTrayReader: () => closeToTray,
+        onShutdownAgent: () => bridge2.shutdownAgent(),
+      );
+      await lifecycle2.initialize(
+        globalHotkey: 'Ctrl+Shift+Space',
+        onQuickAccess: () {},
+      );
+      windowHost2.simulateCloseButtonClick();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(bridge2.stopAgentCalls, 1);
+      expect(exitHost2.exitCalls, 1);
+      expect(exitHost2.lastExitCode, 0);
+      expect(bridge2.logoutCalls, 0);
+      await lifecycle2.dispose();
     });
 
     testWidgets('test_quick_access_search_and_esc_hide', (tester) async {

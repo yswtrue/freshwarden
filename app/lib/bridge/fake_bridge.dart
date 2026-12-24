@@ -558,6 +558,11 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
   }
 
   @override
+  Future<void> shutdownAgent() async {
+    await lock();
+  }
+
+  @override
   Future<SessionStatus> sync() async {
     _requireUnlocked();
     _requireOnline();

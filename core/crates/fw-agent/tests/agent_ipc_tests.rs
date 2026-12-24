@@ -1756,3 +1756,55 @@ async fn test_server_switch_while_unlocked_emits_locked_and_resets_passkey_count
     server.shutdown();
     handle.await.expect("server join");
 }
+
+#[tokio::test]
+async fn test_shutdown_ipc_denied_on_nm_and_stops_server_on_primary() {
+    let dir = TempEndpointDir::new("fw-agent-shutdown-ipc");
+    let (server, handle, _secrets) = spawn_server_with_secrets(&dir, 300, 100);
+    let mut primary = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect primary");
+    let mut nm = AgentClient::connect(&dir.nm()).await.expect("connect nm");
+
+    assert!(!is_request_allowed(
+        EndpointKind::RestrictedNativeMessaging,
+        &AgentRequest::Shutdown
+    ));
+    let nm_resp = nm
+        .call(AgentRequest::Shutdown)
+        .await
+        .expect("send Shutdown on NM");
+    assert!(
+        matches!(nm_resp, AgentResponse::Err { ref code, .. } if code == "FORBIDDEN_SCOPE"),
+        "expected FORBIDDEN_SCOPE for Shutdown on NM, got {nm_resp:?}"
+    );
+
+    let mut events = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect events")
+        .subscribe_events()
+        .await
+        .expect("subscribe events");
+
+    let primary_resp = primary
+        .call(AgentRequest::Shutdown)
+        .await
+        .expect("send Shutdown on primary");
+    assert_eq!(
+        primary_resp,
+        AgentResponse::Ok(json!({ "shutting_down": true }))
+    );
+
+    let ev = timeout(Duration::from_secs(2), events.next())
+        .await
+        .expect("locked event timeout on shutdown")
+        .expect("event stream item")
+        .expect("event decode");
+    assert_eq!(ev, AgentEvent::Locked);
+
+    timeout(Duration::from_secs(3), handle)
+        .await
+        .expect("server should exit promptly after Shutdown")
+        .expect("server task join");
+    let _ = server;
+}

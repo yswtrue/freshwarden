@@ -132,13 +132,14 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
       hotkeyHost: hotkeyHost,
       processExitHost: exitHost,
       closeToTrayReader: () => ref.read(settingsProvider).closeToTray,
+      onShutdownAgent: () => ref.read(bridgeProvider).shutdownAgent(),
     );
     final tray = TrayController(
       trayHost: trayHost,
       windowHost: windowHost,
       onOpenQuickAccess: _openQuickAccessFromDesktop,
       onLockVault: () => unawaited(ref.read(sessionProvider.notifier).lock()),
-      onQuitUiOnly: lifecycle.quitUiOnly,
+      onQuitApp: () => unawaited(lifecycle.quitApp()),
     );
 
     _lifecycle = lifecycle;

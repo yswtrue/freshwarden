@@ -382,6 +382,16 @@ impl CoreClient for EmbeddedCoreClient {
         Ok(())
     }
 
+    async fn shutdown_agent(&self) -> Result<(), FrbError> {
+        {
+            let mut guard = self.core.lock().await;
+            guard.lock();
+        }
+        let _ = self.events_tx.send(VaultUiEvent::Locked);
+        let _ = self.shutdown_tx.send(true);
+        Ok(())
+    }
+
     async fn sync(&self) -> Result<(), FrbError> {
         let (result, newly_locked) = {
             let mut guard = self.core.lock().await;

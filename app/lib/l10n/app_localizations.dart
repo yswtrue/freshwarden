@@ -259,8 +259,8 @@ class AppLocalizations {
   String get desktopSectionTitle =>
       _t('Desktop Tray, Hotkey & Auto-Type', '桌面托盘、快捷键与自动输入');
   String get closeToTraySubtitle => _t(
-        'Keeps tray icon, global hotkey, Quick Access, and clipboard auto-clear active.',
-        '保持托盘图标、全局快捷键、快速访问与剪贴板自动清空持续生效。',
+        'Hides to tray and keeps hotkey, Quick Access, and clipboard auto-clear active. When off, closing the window exits both the app and fw-agent.',
+        '关闭窗口时隐藏到托盘并保持快捷键、快速访问与剪贴板自动清空生效；关闭此选项后将同时退出客户端与 fw-agent。',
       );
   String get globalHotkeyLabel =>
       _t('Global Quick Access hotkey', '全局快速访问快捷键');
@@ -287,8 +287,7 @@ class AppLocalizations {
   String get trayOpenWindow => _t('Open FreshWarden', '打开 FreshWarden');
   String get trayQuickAccess => _t('Quick Access', '快速访问');
   String get trayLockNow => _t('Lock Now', '立即锁定');
-  String get trayQuitUiOnly =>
-      _t('Quit UI (keep fw-agent)', '退出界面（仅留 fw-agent）');
+  String get trayQuitApp => _t('Quit FreshWarden', '退出 FreshWarden');
 
   // ---------- Approvals & Dialogs ----------
   String get sshApprovalTitle =>

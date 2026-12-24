@@ -78,6 +78,9 @@ Future<SessionStatusDto> unlockWithBiometrics({required String accountId}) =>
 
 Future<void> lockVault() => RustLib.instance.api.crateApiLockVault();
 
+/// Gracefully locks and shuts down the backing `fw-agent` daemon (or stops the embedded core watcher).
+Future<void> shutdownAgent() => RustLib.instance.api.crateApiShutdownAgent();
+
 Future<void> syncVault() => RustLib.instance.api.crateApiSyncVault();
 
 Future<List<VaultItemSummaryDto>> listItems() =>
@@ -346,7 +349,7 @@ class TotpCodeFfi {
 /// Non-`Drop` FRB v2 wire input for 2FA verification with `Zeroize` impl and redacted `Debug`.
 ///
 /// FRB v2 forbids `Drop` on wire structs; `login_password` immediately moves `token` out
-/// via `std::mem::take` into `Zeroizing<String>` before calling `DesktopAgentClient`.
+/// via `std::mem::take` into `Zeroizing<String>` before calling `CoreClient`.
 class TwoFactorFfi {
   final int provider;
   final String token;

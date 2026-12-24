@@ -135,8 +135,10 @@ void main() {
       expect(zh.first.label, '打开 FreshWarden');
       expect(en.first.id, TrayActionId.openWindow);
       expect(en.first.label, 'Open FreshWarden');
-      expect(en.last.id, TrayActionId.quitUiOnly);
-      expect(zh.last.id, TrayActionId.quitUiOnly);
+      expect(en.last.id, TrayActionId.quitApp);
+      expect(zh.last.id, TrayActionId.quitApp);
+      expect(en.last.label, 'Quit FreshWarden');
+      expect(zh.last.label, '退出 FreshWarden');
     });
   });
 

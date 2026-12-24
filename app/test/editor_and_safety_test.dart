@@ -86,6 +86,9 @@ class _SpyBridge implements FreshWardenBridge {
   Future<void> lock() => inner.lock();
 
   @override
+  Future<void> shutdownAgent() => inner.shutdownAgent();
+
+  @override
   Future<SessionStatus> sync() => inner.sync();
 
   @override

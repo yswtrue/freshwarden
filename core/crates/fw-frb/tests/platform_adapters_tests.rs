@@ -446,6 +446,9 @@ impl CoreClient for MockBiometricClient {
     async fn lock(&self) -> Result<(), FrbError> {
         unimplemented!()
     }
+    async fn shutdown_agent(&self) -> Result<(), FrbError> {
+        Ok(())
+    }
     async fn sync(&self) -> Result<(), FrbError> {
         unimplemented!()
     }

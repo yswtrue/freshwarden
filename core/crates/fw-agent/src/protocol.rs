@@ -204,6 +204,7 @@ pub enum AgentRequest {
     ChangeMasterPassword,
     DeleteAccount,
     SubscribeEvents,
+    Shutdown,
 }
 
 impl AgentRequest {
@@ -251,6 +252,7 @@ impl AgentRequest {
             Self::ChangeMasterPassword => "ChangeMasterPassword",
             Self::DeleteAccount => "DeleteAccount",
             Self::SubscribeEvents => "SubscribeEvents",
+            Self::Shutdown => "Shutdown",
         }
     }
 }
@@ -442,6 +444,7 @@ impl fmt::Debug for AgentRequest {
             Self::ChangeMasterPassword => f.write_str("ChangeMasterPassword"),
             Self::DeleteAccount => f.write_str("DeleteAccount"),
             Self::SubscribeEvents => f.write_str("SubscribeEvents"),
+            Self::Shutdown => f.write_str("Shutdown"),
         }
     }
 }

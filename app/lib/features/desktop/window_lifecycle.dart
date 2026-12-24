@@ -28,9 +28,7 @@ abstract class HotkeyHost {
   Future<void> dispose();
 }
 
-/// Thin injectable abstraction for exiting the Flutter UI process ONLY.
-///
-/// Implementations must never send an `agent stop` IPC request to `fw-agent`.
+/// Thin injectable abstraction for exiting the desktop app process.
 abstract class ProcessExitHost {
   void exitUiProcess([int code = 0]);
 }
@@ -286,28 +284,31 @@ class HotkeyManagerHost implements HotkeyHost {
   }
 }
 
-/// Coordinates close-to-tray vs quit-UI-only lifecycle and global Quick Access hotkey.
+/// Coordinates close-to-tray vs full quit (stopping `fw-agent`) and global Quick Access hotkey.
 ///
 /// Security & reliability invariants:
 /// - Clicking window `[X]` hides the window to the system tray by default while
 ///   keeping the Flutter process, tray icon, global hotkey, Quick Access, and
 ///   clipboard auto-clear ownership alive.
-/// - Triggering [quitUiOnly] exits ONLY the Flutter UI process without sending
-///   any stop command to `fw-agent`.
+/// - Triggering [quitApp] (from tray Quit or window `[X]` with close-to-tray disabled)
+///   gracefully locks and shuts down `fw-agent` before exiting the app process.
 class WindowLifecycleController {
   WindowLifecycleController({
     required this.windowHost,
     required this.hotkeyHost,
     required this.processExitHost,
     required this.closeToTrayReader,
+    this.onShutdownAgent,
   });
 
   final DesktopWindowHost windowHost;
   final HotkeyHost hotkeyHost;
   final ProcessExitHost processExitHost;
   final bool Function() closeToTrayReader;
+  final Future<void> Function()? onShutdownAgent;
 
   bool _initialized = false;
+  bool _quitting = false;
   String? _currentHotkey;
   VoidCallback? _onQuickAccess;
 
@@ -358,12 +359,25 @@ class WindowLifecycleController {
     if (closeToTrayReader()) {
       unawaited(windowHost.hideWindow());
     } else {
-      quitUiOnly();
+      unawaited(quitApp());
     }
   }
 
-  /// Exits only the Flutter UI process, leaving `fw-agent` running untouched.
-  void quitUiOnly() {
+  /// Gracefully shuts down `fw-agent` (locking & zeroizing keys) and exits the app process.
+  Future<void> quitApp() async {
+    if (_quitting) return;
+    _quitting = true;
+    try {
+      await onShutdownAgent?.call().timeout(const Duration(seconds: 2));
+    } catch (_) {
+      // Never block app exit if fw-agent is already stopped or unreachable.
+    }
+    try {
+      await hotkeyHost.dispose();
+    } catch (_) {}
+    try {
+      await windowHost.dispose();
+    } catch (_) {}
     processExitHost.exitUiProcess(0);
   }
 

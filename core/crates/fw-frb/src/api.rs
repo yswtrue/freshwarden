@@ -363,6 +363,26 @@ pub async fn lock_vault() -> Result<(), FrbError> {
     get_client().await?.lock().await
 }
 
+/// Gracefully locks and shuts down the backing `fw-agent` daemon (or stops the embedded core watcher).
+pub async fn shutdown_agent() -> Result<(), FrbError> {
+    let existing = {
+        let guard = client_slot().read().await;
+        guard.as_ref().map(Arc::clone)
+    };
+    if let Some(client) = existing {
+        return client.shutdown_agent().await;
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let client = DesktopAgentClient::default_local()?;
+        client.shutdown_agent().await
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        Ok(())
+    }
+}
+
 pub async fn sync_vault() -> Result<(), FrbError> {
     get_client().await?.sync().await
 }

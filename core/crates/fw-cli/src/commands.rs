@@ -493,20 +493,29 @@ async fn run_agent_subcommand(
         }
         AgentSubcommand::Stop => {
             let mut was_running = false;
+            let mut stopped_via_ipc = false;
             if let Ok(mut client) = AgentClient::connect(primary).await {
                 was_running = true;
-                let _ = call_agent(&mut client, AgentRequest::Lock).await;
+                if call_agent(&mut client, AgentRequest::Shutdown)
+                    .await
+                    .is_ok()
+                {
+                    stopped_via_ipc = true;
+                } else {
+                    let _ = call_agent(&mut client, AgentRequest::Lock).await;
+                }
             }
             let stopped_pid = stop_agent_by_pid_file(primary)?;
-            if was_running && !stopped_pid {
+            let stopped = stopped_via_ipc || stopped_pid;
+            if was_running && !stopped {
                 return Err(CliError::InvalidInput(format!(
                     "fw-agent at {} is running without a managed PID file; stop it manually",
                     primary.display()
                 )));
             }
             let payload = json!({
-                "stopped": stopped_pid,
-                "was_running": was_running || stopped_pid,
+                "stopped": stopped,
+                "was_running": was_running || stopped,
                 "endpoint": primary.display().to_string(),
             });
             print_output(json_mode, OutputKind::AgentStop, &payload)

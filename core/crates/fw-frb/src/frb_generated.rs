@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1860976118;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1659661268;
 
 // Section: executor
 
@@ -1499,6 +1499,41 @@ fn wire__crate__api__set_biometric_unlock_impl(
                 transform_result_sse::<_, crate::dto::FrbError>(
                     (move || async move {
                         let output_ok = crate::api::set_biometric_unlock(api_enabled).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__shutdown_agent_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "shutdown_agent",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::dto::FrbError>(
+                    (move || async move {
+                        let output_ok = crate::api::shutdown_agent().await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -3062,15 +3097,16 @@ fn pde_ffi_dispatcher_primary_impl(
         38 => wire__crate__api__scan_qr_from_screenshot_impl(port, ptr, rust_vec_len, data_len),
         39 => wire__crate__api__search_items_impl(port, ptr, rust_vec_len, data_len),
         40 => wire__crate__api__set_biometric_unlock_impl(port, ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__ssh_agent_status_impl(port, ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__subscribe_events_stream_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__sync_vault_impl(port, ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__trash_item_impl(port, ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__unlock_with_biometrics_impl(port, ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__unlock_with_password_impl(port, ptr, rust_vec_len, data_len),
-        47 => wire__crate__api__update_folder_impl(port, ptr, rust_vec_len, data_len),
-        48 => wire__crate__api__update_item_impl(port, ptr, rust_vec_len, data_len),
-        49 => wire__crate__api__upload_attachment_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__shutdown_agent_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__ssh_agent_status_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__subscribe_events_stream_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__sync_vault_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__trash_item_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__unlock_with_biometrics_impl(port, ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__unlock_with_password_impl(port, ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__update_folder_impl(port, ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__update_item_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__upload_attachment_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }

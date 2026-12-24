@@ -43,6 +43,9 @@ abstract class FreshWardenBridge {
   /// Locks the vault and zeroes in-memory secrets inside `fw-agent`.
   Future<void> lock();
 
+  /// Gracefully locks and shuts down the backing `fw-agent` daemon.
+  Future<void> shutdownAgent();
+
   /// Synchronizes encrypted vault state with the server.
   Future<SessionStatus> sync();
 

@@ -8,7 +8,7 @@
 
 - **双版本加密核心（Rust）**：支持 Vaultwarden v1 与官方 Bitwarden v2（`7.` COSE_Encrypt0、per-cipher key、组织只读集合拦截、未知 JSON 字段无损保留、签名校验 fail-closed）。
 - **离线只读模式**：已同步账户断网可解锁查看条目、TOTP 与缓存附件，写操作 fail-closed 返回 `CoreError::NetworkRequired`。
-- **桌面端（Linux / macOS / Windows）**：系统托盘驻留、全局快捷键 Quick Access、Secret Service/系统钥匙串、自动锁定、内置 SSH Agent、Auto-Type。
+- **桌面端（Linux / macOS / Windows）**：系统托盘驻留、全局快捷键 Quick Access、Secret Service/系统钥匙串、自动锁定、内置 SSH Agent、Auto-Type；桌面端启动时自动拉起同级 `fw-agent`，完全退出（托盘退出、关闭「最小化到托盘」后点 `[X]`、或 `SIGINT`/`SIGTERM`）时会先锁定并优雅关闭 `fw-agent`。
 - **CLI 与浏览器扩展**：`fw` CLI + `fw-agent` 守护进程，支持 4 字节小端序 Native Messaging 协议连接 [`browser/`](./browser/) 扩展。
 - **移动端（Android / iOS）**：Android Keystore 经 JNI 同步桥接（秘密不跨 Dart isolate）、AutofillService（兼容 API 26–32 与 API 33+ `Field.Builder`）、CredentialProviderService 与二维码扫描。iOS 侧仍需在 macOS/Xcode 环境补齐对应 Swift `register_mobile_secret_store` 绑定。
 - **多语言与 5 平台文案**：完整支持英文 / 简体中文（`en` / `zh`），并按 `linux` / `macOS` / `windows` / `android` / `iOS` 动态适配平台文案。

@@ -251,6 +251,7 @@ impl AgentServer {
                                 self.session_state.clone(),
                                 self.events_tx.clone(),
                                 self.ssh_info.clone(),
+                                self.shutdown_tx.clone(),
                                 self.shutdown_rx.clone(),
                             );
                         }
@@ -281,6 +282,7 @@ impl AgentServer {
                                 self.session_state.clone(),
                                 self.events_tx.clone(),
                                 self.ssh_info.clone(),
+                                self.shutdown_tx.clone(),
                                 self.shutdown_rx.clone(),
                             );
                         }
@@ -361,6 +363,7 @@ fn spawn_connection(
     session_state: Arc<Mutex<SessionGuardState>>,
     events_tx: broadcast::Sender<AgentEvent>,
     ssh_info: Option<SshEndpointInfo>,
+    shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     if *shutdown_rx.borrow_and_update() {
@@ -374,6 +377,7 @@ fn spawn_connection(
             session_state,
             events_tx,
             ssh_info,
+            shutdown_tx,
             &mut shutdown_rx,
         )
         .await;
@@ -412,6 +416,7 @@ async fn run_idle_lock_watcher(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     mut stream: LocalStream,
     endpoint: EndpointKind,
@@ -419,6 +424,7 @@ async fn handle_connection(
     session_state: Arc<Mutex<SessionGuardState>>,
     events_tx: broadcast::Sender<AgentEvent>,
     ssh_info: Option<SshEndpointInfo>,
+    shutdown_tx: watch::Sender<bool>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), AgentError> {
     loop {
@@ -470,6 +476,23 @@ async fn handle_connection(
             };
             write_frame(&mut stream, &resp_frame).await?;
             continue;
+        }
+
+        if matches!(frame.payload, AgentRequest::Shutdown) {
+            {
+                let mut guard = core.lock().await;
+                guard.lock();
+                session_state.lock().await.reset_on_lock();
+            }
+            let _ = events_tx.send(AgentEvent::Locked);
+            let resp_frame = AgentFrame {
+                protocol_version: AGENT_PROTOCOL_VERSION,
+                request_id,
+                payload: AgentResponse::Ok(json!({ "shutting_down": true })),
+            };
+            let _ = write_frame(&mut stream, &resp_frame).await;
+            let _ = shutdown_tx.send(true);
+            return Ok(());
         }
 
         if matches!(frame.payload, AgentRequest::SubscribeEvents) {
@@ -543,10 +566,11 @@ async fn stream_events(
 ) -> Result<(), AgentError> {
     loop {
         if *shutdown_rx.borrow_and_update() {
+            drain_pending_events(stream, endpoint, request_id, rx).await?;
             return Ok(());
         }
         tokio::select! {
-            _ = shutdown_rx.changed() => return Ok(()),
+            biased;
             event = rx.recv() => match event {
                 Ok(ev) => {
                     if !is_event_allowed(endpoint, &ev) {
@@ -562,6 +586,37 @@ async fn stream_events(
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
             },
+            _ = shutdown_rx.changed() => {
+                drain_pending_events(stream, endpoint, request_id, rx).await?;
+                return Ok(());
+            }
+        }
+    }
+}
+
+async fn drain_pending_events(
+    stream: &mut LocalStream,
+    endpoint: EndpointKind,
+    request_id: u64,
+    rx: &mut broadcast::Receiver<AgentEvent>,
+) -> Result<(), AgentError> {
+    loop {
+        match rx.try_recv() {
+            Ok(ev) => {
+                if !is_event_allowed(endpoint, &ev) {
+                    continue;
+                }
+                let frame = AgentFrame {
+                    protocol_version: AGENT_PROTOCOL_VERSION,
+                    request_id,
+                    payload: AgentResponse::Event(ev),
+                };
+                write_frame(stream, &frame).await?;
+            }
+            Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {
+                return Ok(());
+            }
         }
     }
 }
@@ -1397,6 +1452,7 @@ async fn dispatch_request(
             code: "INVALID_REQUEST".to_string(),
             message: "SubscribeEvents must be handled on the connection loop".to_string(),
         },
+        AgentRequest::Shutdown => AgentResponse::Ok(json!({ "shutting_down": true })),
     }
 }
 

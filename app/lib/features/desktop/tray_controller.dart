@@ -12,7 +12,7 @@ abstract final class TrayActionId {
   static const String openWindow = 'open_window';
   static const String quickAccess = 'quick_access';
   static const String lockNow = 'lock_now';
-  static const String quitUiOnly = 'quit_ui_only';
+  static const String quitApp = 'quit_app';
 }
 
 /// Immutable descriptor for a single system tray context menu item.
@@ -154,15 +154,14 @@ class TrayManagerHost with TrayListener implements TrayHost {
 
 /// Manages the FreshWarden system tray icon and context menu actions.
 ///
-/// The `"退出界面（仅留 fw-agent）"` action terminates only the Flutter UI
-/// process and never stops `fw-agent`.
+/// The `"退出 FreshWarden"` action gracefully stops `fw-agent` and exits the app.
 class TrayController {
   TrayController({
     required this.trayHost,
     required this.windowHost,
     required this.onOpenQuickAccess,
     required this.onLockVault,
-    required this.onQuitUiOnly,
+    required this.onQuitApp,
     this.iconAssetPath = 'assets/icons/tray_icon.png',
   });
 
@@ -170,7 +169,7 @@ class TrayController {
   final DesktopWindowHost windowHost;
   final VoidCallback onOpenQuickAccess;
   final VoidCallback onLockVault;
-  final VoidCallback onQuitUiOnly;
+  final VoidCallback onQuitApp;
   final String iconAssetPath;
 
   static const List<TrayMenuEntry> defaultMenuEntries = [
@@ -179,8 +178,8 @@ class TrayController {
     TrayMenuEntry(id: TrayActionId.lockNow, label: '立即锁定'),
     TrayMenuEntry.separator(),
     TrayMenuEntry(
-      id: TrayActionId.quitUiOnly,
-      label: '退出界面（仅留 fw-agent）',
+      id: TrayActionId.quitApp,
+      label: '退出 FreshWarden',
     ),
   ];
 
@@ -193,7 +192,7 @@ class TrayController {
         ),
         TrayMenuEntry(id: TrayActionId.lockNow, label: l10n.trayLockNow),
         const TrayMenuEntry.separator(),
-        TrayMenuEntry(id: TrayActionId.quitUiOnly, label: l10n.trayQuitUiOnly),
+        TrayMenuEntry(id: TrayActionId.quitApp, label: l10n.trayQuitApp),
       ];
 
   Future<void> initialize() async {
@@ -222,8 +221,8 @@ class TrayController {
         onOpenQuickAccess();
       case TrayActionId.lockNow:
         onLockVault();
-      case TrayActionId.quitUiOnly:
-        onQuitUiOnly();
+      case TrayActionId.quitApp:
+        onQuitApp();
     }
   }
 
