@@ -1812,6 +1812,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "fw-ffi"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "fw-core",
+ "fw-crypto",
+ "fw-storage",
+ "ring",
+ "serde",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
 name = "fw-frb"
 version = "0.1.0"
 dependencies = [

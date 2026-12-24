@@ -1,7 +1,7 @@
 use crate::error::StorageError;
 use crate::migrations::run_migrations;
 use crate::models::{AccountId, StoredAccountProfile, SyncSnapshot};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use std::path::Path;
 
 const UPSERT_ACCOUNT_SQL: &str = "
@@ -60,6 +60,26 @@ impl VaultStore {
         }
 
         Ok(Self { conn })
+    }
+
+    /// Opens an existing SQLite mirror strictly in read-only mode without running
+    /// migrations, creating files, or changing permissions.
+    pub fn open_read_only(path: &Path) -> Result<Self, StorageError> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        // Enforce query_only and busy_timeout for safe concurrent WAL reads alongside a writer.
+        conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")?;
+        Ok(Self { conn })
+    }
+
+    /// Returns whether SQLite `PRAGMA query_only` is enabled on this connection.
+    pub fn is_query_only(&self) -> Result<bool, StorageError> {
+        let flag: i64 = self
+            .conn
+            .query_row("PRAGMA query_only;", [], |row| row.get(0))?;
+        Ok(flag != 0)
     }
 
     /// Returns the active SQLite `PRAGMA journal_mode` value.
