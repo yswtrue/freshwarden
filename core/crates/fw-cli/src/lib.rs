@@ -9,6 +9,7 @@ use thiserror::Error;
 
 pub use commands::{
     parse_cli_from, run_cli, AgentSubcommand, Cli, Command, NativeMessagingSubcommand,
+    SshAgentSubcommand,
 };
 pub use native_messaging::BROWSER_PROTOCOL_VERSION;
 pub use nm_manifest::{BrowserTarget, NM_HOST_NAME, NM_MANIFEST_FILE};

@@ -88,6 +88,11 @@ pub enum Command {
         #[command(subcommand)]
         action: AgentSubcommand,
     },
+    /// Inspect and configure the built-in FreshWarden SSH Agent
+    SshAgent {
+        #[command(subcommand)]
+        action: SshAgentSubcommand,
+    },
     /// Run the browser Native Messaging stdio bridge (4-byte LE framing), or manage NM manifests
     #[command(args_conflicts_with_subcommands = true)]
     NativeMessaging {
@@ -257,6 +262,16 @@ pub enum AgentSubcommand {
     Stop,
     /// Report whether `fw-agent` is running
     Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SshAgentSubcommand {
+    /// Report built-in SSH Agent status, socket/pipe path, and fallback state
+    Status,
+    /// Print shell export command for SSH_AUTH_SOCK
+    Env,
+    /// List public SSH keys currently exposed by the SSH Agent
+    List,
 }
 
 /// Parses CLI arguments from an iterator (useful in tests).
@@ -624,9 +639,68 @@ async fn run_vault_command(
             let val = call_agent(client, AgentRequest::GeneratePassword { opts }).await?;
             print_output(json_mode, OutputKind::GeneratePassword, &val)
         }
+        Command::SshAgent { action } => run_ssh_agent_subcommand(json_mode, client, action).await,
         Command::Agent { .. } | Command::NativeMessaging { .. } => {
             unreachable!("handled before run_vault_command")
         }
+    }
+}
+
+async fn run_ssh_agent_subcommand(
+    json_mode: bool,
+    client: &mut AgentClient,
+    action: SshAgentSubcommand,
+) -> Result<(), CliError> {
+    let status = call_agent(client, AgentRequest::SshAgentStatus).await?;
+    match action {
+        SshAgentSubcommand::Status => print_output(json_mode, OutputKind::SshAgentStatus, &status),
+        SshAgentSubcommand::Env => {
+            let socket_path = require_running_ssh_socket(&status)?;
+            let export = format_ssh_auth_sock_export(socket_path);
+            let payload = json!({
+                "socket_path": socket_path,
+                "using_fallback": status["using_fallback"].as_bool().unwrap_or(false),
+                "export": export,
+            });
+            print_output(json_mode, OutputKind::SshAgentEnv, &payload)
+        }
+        SshAgentSubcommand::List => {
+            let socket_path = require_running_ssh_socket(&status)?;
+            let identities = fw_agent::ssh_agent::list_identities(Path::new(socket_path)).await?;
+            let payload = serde_json::to_value(identities)?;
+            print_output(json_mode, OutputKind::SshAgentList, &payload)
+        }
+    }
+}
+
+fn require_running_ssh_socket(status: &Value) -> Result<&str, CliError> {
+    if !status["enabled"].as_bool().unwrap_or(false) {
+        return Err(CliError::Remote {
+            code: "SSH_AGENT_DISABLED".to_string(),
+            message: "built-in SSH agent is disabled on this fw-agent instance".to_string(),
+        });
+    }
+    if !status["running"].as_bool().unwrap_or(false) {
+        return Err(CliError::Remote {
+            code: "SSH_AGENT_NOT_RUNNING".to_string(),
+            message: "built-in SSH agent is not running".to_string(),
+        });
+    }
+    status["socket_path"].as_str().ok_or_else(|| {
+        CliError::Protocol("SSH agent status did not include a socket_path".to_string())
+    })
+}
+
+fn format_ssh_auth_sock_export(socket_path: &str) -> String {
+    #[cfg(unix)]
+    {
+        let escaped = socket_path.replace('\'', "'\\''");
+        format!("export SSH_AUTH_SOCK='{escaped}'")
+    }
+    #[cfg(windows)]
+    {
+        let escaped = socket_path.replace('\'', "''");
+        format!("$env:SSH_AUTH_SOCK = '{escaped}'")
     }
 }
 

@@ -2,7 +2,7 @@ use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use fw_agent::{AgentConfig, AgentServer};
+use fw_agent::{AgentConfig, AgentServer, SshAgentConfig};
 use fw_api::{BitwardenApiClient, ServerEndpoints};
 use fw_core::{SystemClock, VaultCore};
 use fw_crypto::DefaultCryptoEngine;
@@ -15,6 +15,8 @@ const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 900;
 struct CliArgs {
     primary_endpoint: PathBuf,
     nm_endpoint: PathBuf,
+    ssh_socket: Option<PathBuf>,
+    disable_ssh_agent: bool,
     db_path: PathBuf,
     server_url: Option<String>,
     lock_check_interval_ms: u64,
@@ -68,6 +70,8 @@ fn default_endpoints_and_db() -> Result<(PathBuf, PathBuf, PathBuf), String> {
 
 fn parse_args() -> Result<CliArgs, String> {
     let (mut primary_endpoint, mut nm_endpoint, mut db_path) = default_endpoints_and_db()?;
+    let mut ssh_socket = None;
+    let mut disable_ssh_agent = false;
     let mut server_url = None;
     let mut lock_check_interval_ms = DEFAULT_LOCK_CHECK_INTERVAL_MS;
     let mut idle_timeout_secs = DEFAULT_IDLE_TIMEOUT_SECS;
@@ -86,6 +90,15 @@ fn parse_args() -> Result<CliArgs, String> {
                     args.next()
                         .ok_or_else(|| "--nm requires a path".to_string())?,
                 );
+            }
+            "--ssh-socket" => {
+                ssh_socket = Some(PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| "--ssh-socket requires a path".to_string())?,
+                ));
+            }
+            "--disable-ssh-agent" => {
+                disable_ssh_agent = true;
             }
             "--db" => {
                 db_path = PathBuf::from(
@@ -119,9 +132,15 @@ fn parse_args() -> Result<CliArgs, String> {
         }
     }
 
+    if disable_ssh_agent && ssh_socket.is_some() {
+        return Err("--ssh-socket cannot be combined with --disable-ssh-agent".to_string());
+    }
+
     Ok(CliArgs {
         primary_endpoint,
         nm_endpoint,
+        ssh_socket,
+        disable_ssh_agent,
         db_path,
         server_url,
         lock_check_interval_ms,
@@ -211,12 +230,22 @@ async fn main() {
         args.idle_timeout_secs,
     )));
 
-    let server = match AgentServer::bind(
+    let ssh_config = if args.disable_ssh_agent {
+        None
+    } else {
+        Some(SshAgentConfig {
+            socket_path: args.ssh_socket,
+            ..SshAgentConfig::default()
+        })
+    };
+
+    let server = match AgentServer::bind_with_ssh(
         AgentConfig {
             primary_endpoint: args.primary_endpoint,
             nm_endpoint: args.nm_endpoint,
             lock_check_interval_ms: args.lock_check_interval_ms,
         },
+        ssh_config,
         core,
     ) {
         Ok(s) => Arc::new(s),

@@ -1344,3 +1344,154 @@ async fn test_fw_login_ca_cert_flag_rejects_missing_file() {
         "expected clear error mentioning ca-cert, got: {stderr}"
     );
 }
+
+#[tokio::test]
+async fn test_fw_ssh_agent_cli_subcommands() {
+    // 1. Disabled SSH agent (AgentServer::bind) reports disabled and rejects env/list.
+    let dir_disabled = TempEndpointDir::new("fw-cli-ssh-off");
+    let (server_off, task_off, _) = spawn_empty_test_server(&dir_disabled);
+    let sock_off = dir_disabled.primary().to_string_lossy().into_owned();
+
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock_off.clone(),
+            "ssh-agent".into(),
+            "status".into(),
+        ],
+        None,
+    )
+    .await;
+    let parsed = parse_json_stdout(&out);
+    assert_eq!(parsed["enabled"], json!(false));
+    assert_eq!(parsed["running"], json!(false));
+
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock_off,
+            "ssh-agent".into(),
+            "env".into(),
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !out.status.success(),
+        "expected failure when SSH agent is disabled"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("SSH_AGENT_DISABLED"), "stderr: {stderr}");
+
+    server_off.shutdown();
+    task_off.await.unwrap();
+
+    // 2. Enabled SSH agent reports running socket_path, shell export, and empty key list.
+    let dir = TempEndpointDir::new("fw-cli-ssh-on");
+    let ssh_path = {
+        #[cfg(unix)]
+        {
+            dir.dir.join("ssh-agent.sock")
+        }
+        #[cfg(windows)]
+        {
+            PathBuf::from(format!("{}-ssh", dir.pipe_prefix))
+        }
+    };
+    let store = VaultStore::open(Path::new(":memory:")).expect("open in-memory store");
+    let endpoints = ServerEndpoints::self_hosted("http://127.0.0.1:9", None).expect("endpoints");
+    let api = BitwardenApiClient::new(
+        endpoints,
+        "dev-cli-ssh".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .expect("api client");
+    let core = Arc::new(Mutex::new(VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        store,
+        Arc::new(InMemorySecretStore::new()),
+        api,
+        Arc::new(MockClock::new(1_700_000_000)),
+        900,
+    )));
+    let server = Arc::new(
+        AgentServer::bind_with_ssh(
+            AgentConfig {
+                primary_endpoint: dir.primary(),
+                nm_endpoint: dir.nm(),
+                lock_check_interval_ms: 50,
+            },
+            Some(fw_agent::SshAgentConfig {
+                socket_path: Some(ssh_path.clone()),
+                ..fw_agent::SshAgentConfig::default()
+            }),
+            core,
+        )
+        .expect("bind ssh agent server"),
+    );
+    let task = tokio::spawn({
+        let s = server.clone();
+        async move {
+            s.run().await.expect("AgentServer::run");
+        }
+    });
+    let sock = dir.primary().to_string_lossy().into_owned();
+    let expected_ssh = ssh_path.to_string_lossy().into_owned();
+
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock.clone(),
+            "ssh-agent".into(),
+            "status".into(),
+        ],
+        None,
+    )
+    .await;
+    let status = parse_json_stdout(&out);
+    assert_eq!(status["enabled"], json!(true));
+    assert_eq!(status["running"], json!(true));
+    assert_eq!(status["socket_path"], json!(expected_ssh));
+    assert_eq!(status["using_fallback"], json!(false));
+
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock.clone(),
+            "ssh-agent".into(),
+            "env".into(),
+        ],
+        None,
+    )
+    .await;
+    let env_out = parse_json_stdout(&out);
+    assert_eq!(env_out["socket_path"], json!(expected_ssh));
+    assert!(
+        env_out["export"]
+            .as_str()
+            .unwrap()
+            .contains("SSH_AUTH_SOCK"),
+        "unexpected export: {env_out}"
+    );
+
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock,
+            "ssh-agent".into(),
+            "list".into(),
+        ],
+        None,
+    )
+    .await;
+    let list = parse_json_stdout(&out);
+    assert_eq!(list, json!([]));
+
+    server.shutdown();
+    task.await.unwrap();
+}

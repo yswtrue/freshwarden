@@ -21,7 +21,9 @@ use crate::protocol::{
     write_frame, AgentError, AgentEvent, AgentFrame, AgentRequest, AgentResponse, EndpointKind,
     AGENT_PROTOCOL_VERSION,
 };
-use crate::transport::{self, LocalListener, LocalStream};
+use crate::ssh_agent::{self, SshApprovalDecision};
+use crate::ssh_transport::{self, SshAgentConfig, SshEndpointInfo, DEFAULT_SSH_APPROVAL_TIMEOUT};
+use crate::transport::{self, LocalListener, LocalStream, PeerCredentials};
 
 const EVENT_CHANNEL_CAPACITY: usize = 128;
 const MIN_LOCK_CHECK_INTERVAL_MS: u64 = 10;
@@ -43,18 +45,23 @@ struct PendingDesktopEdit {
 }
 
 #[derive(Default)]
-struct SessionGuardState {
+pub(crate) struct SessionGuardState {
     ephemeral_passkeys_created: usize,
     next_uv_request_id: u64,
     pending_uv_approvals: HashMap<String, oneshot::Sender<PasskeyUvDecision>>,
+    pub(crate) next_ssh_request_id: u64,
+    pub(crate) pending_ssh_approvals: HashMap<String, oneshot::Sender<SshApprovalDecision>>,
+    pub(crate) ssh_grace_until: HashMap<String, Instant>,
     pending_desktop_edits: VecDeque<PendingDesktopEdit>,
-    primary_subscribers: usize,
+    pub(crate) primary_subscribers: usize,
 }
 
 impl SessionGuardState {
-    fn reset_on_lock(&mut self) {
+    pub(crate) fn reset_on_lock(&mut self) {
         self.ephemeral_passkeys_created = 0;
         self.pending_uv_approvals.clear();
+        self.pending_ssh_approvals.clear();
+        self.ssh_grace_until.clear();
     }
 
     fn prune_expired_desktop_edits(&mut self) {
@@ -91,6 +98,9 @@ pub struct AgentConfig {
 pub struct AgentServer {
     primary_listener: LocalListener,
     nm_listener: LocalListener,
+    ssh_listener: Option<LocalListener>,
+    ssh_info: Option<SshEndpointInfo>,
+    ssh_approval_timeout: Duration,
     primary_endpoint: PathBuf,
     nm_endpoint: PathBuf,
     core: Arc<Mutex<VaultCore>>,
@@ -104,11 +114,44 @@ pub struct AgentServer {
 impl AgentServer {
     /// Binds both the primary user endpoint and the restricted Native Messaging endpoint.
     pub fn bind(config: AgentConfig, core: Arc<Mutex<VaultCore>>) -> Result<Self, AgentError> {
+        Self::bind_with_ssh(config, None, core)
+    }
+
+    /// Binds the primary IPC endpoint, the restricted Native Messaging endpoint, and optionally
+    /// the built-in OpenSSH agent listener.
+    pub fn bind_with_ssh(
+        config: AgentConfig,
+        ssh_config: Option<SshAgentConfig>,
+        core: Arc<Mutex<VaultCore>>,
+    ) -> Result<Self, AgentError> {
         if config.primary_endpoint == config.nm_endpoint {
             return Err(AgentError::InsecureEndpoint(
                 "primary and native messaging endpoints must be distinct".into(),
             ));
         }
+
+        let (ssh_listener, ssh_info, ssh_approval_timeout) = match ssh_config {
+            Some(ssh) => {
+                if let Some(ref ssh_path) = ssh.socket_path {
+                    if ssh_path == &config.primary_endpoint || ssh_path == &config.nm_endpoint {
+                        return Err(AgentError::InsecureEndpoint(
+                            "SSH agent endpoint must be distinct from IPC endpoints".into(),
+                        ));
+                    }
+                }
+                let (listener, info) =
+                    ssh_transport::bind_ssh_endpoint(ssh.socket_path.as_deref())?;
+                if info.socket_path == config.primary_endpoint.to_string_lossy()
+                    || info.socket_path == config.nm_endpoint.to_string_lossy()
+                {
+                    return Err(AgentError::InsecureEndpoint(
+                        "SSH agent endpoint must be distinct from IPC endpoints".into(),
+                    ));
+                }
+                (Some(listener), Some(info), ssh.approval_timeout)
+            }
+            None => (None, None, DEFAULT_SSH_APPROVAL_TIMEOUT),
+        };
 
         let primary_listener = transport::bind(&config.primary_endpoint)?;
         let nm_listener = transport::bind(&config.nm_endpoint)?;
@@ -121,6 +164,9 @@ impl AgentServer {
         Ok(Self {
             primary_listener,
             nm_listener,
+            ssh_listener,
+            ssh_info,
+            ssh_approval_timeout,
             primary_endpoint: config.primary_endpoint,
             nm_endpoint: config.nm_endpoint,
             core,
@@ -138,6 +184,10 @@ impl AgentServer {
 
     pub fn nm_endpoint(&self) -> &Path {
         &self.nm_endpoint
+    }
+
+    pub fn ssh_endpoint_info(&self) -> Option<&SshEndpointInfo> {
+        self.ssh_info.as_ref()
     }
 
     /// Signals the accept loops, background idle-lock watcher, and active connections to stop.
@@ -194,6 +244,7 @@ impl AgentServer {
                                 self.core.clone(),
                                 self.session_state.clone(),
                                 self.events_tx.clone(),
+                                self.ssh_info.clone(),
                                 self.shutdown_rx.clone(),
                             );
                         }
@@ -223,8 +274,47 @@ impl AgentServer {
                                 self.core.clone(),
                                 self.session_state.clone(),
                                 self.events_tx.clone(),
+                                self.ssh_info.clone(),
                                 self.shutdown_rx.clone(),
                             );
+                        }
+                        Err(AgentError::PeerVerificationFailed(_)) => {
+                            // Drop unauthorized peer and continue serving legitimate clients.
+                        }
+                        Err(err) => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                            self.shutdown();
+                            while tasks.join_next().await.is_some() {}
+                            return Err(err);
+                        }
+                    }
+                }
+                accepted = accept_optional_ssh(self.ssh_listener.as_ref()) => {
+                    if *shutdown_rx.borrow_and_update() {
+                        break;
+                    }
+                    match accepted {
+                        Ok((stream, _peer)) => {
+                            let core = self.core.clone();
+                            let session_state = self.session_state.clone();
+                            let events_tx = self.events_tx.clone();
+                            let approval_timeout = self.ssh_approval_timeout;
+                            let mut conn_shutdown = self.shutdown_rx.clone();
+                            if !*conn_shutdown.borrow_and_update() {
+                                tasks.spawn(async move {
+                                    let _ = ssh_agent::handle_ssh_connection(
+                                        stream,
+                                        core,
+                                        session_state,
+                                        events_tx,
+                                        approval_timeout,
+                                        &mut conn_shutdown,
+                                    )
+                                    .await;
+                                });
+                            }
                         }
                         Err(AgentError::PeerVerificationFailed(_)) => {
                             // Drop unauthorized peer and continue serving legitimate clients.
@@ -247,6 +337,16 @@ impl AgentServer {
     }
 }
 
+async fn accept_optional_ssh(
+    listener: Option<&LocalListener>,
+) -> Result<(LocalStream, PeerCredentials), AgentError> {
+    match listener {
+        Some(l) => l.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_connection(
     tasks: &mut JoinSet<()>,
     stream: LocalStream,
@@ -254,6 +354,7 @@ fn spawn_connection(
     core: Arc<Mutex<VaultCore>>,
     session_state: Arc<Mutex<SessionGuardState>>,
     events_tx: broadcast::Sender<AgentEvent>,
+    ssh_info: Option<SshEndpointInfo>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     if *shutdown_rx.borrow_and_update() {
@@ -266,6 +367,7 @@ fn spawn_connection(
             core,
             session_state,
             events_tx,
+            ssh_info,
             &mut shutdown_rx,
         )
         .await;
@@ -310,6 +412,7 @@ async fn handle_connection(
     core: Arc<Mutex<VaultCore>>,
     session_state: Arc<Mutex<SessionGuardState>>,
     events_tx: broadcast::Sender<AgentEvent>,
+    ssh_info: Option<SshEndpointInfo>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), AgentError> {
     loop {
@@ -411,6 +514,7 @@ async fn handle_connection(
             &core,
             &session_state,
             &events_tx,
+            ssh_info.as_ref(),
             shutdown_rx,
             &frame.payload,
         )
@@ -456,12 +560,14 @@ async fn stream_events(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_request(
     stream: &mut LocalStream,
     endpoint: EndpointKind,
     core: &Arc<Mutex<VaultCore>>,
     session_state: &Arc<Mutex<SessionGuardState>>,
     events_tx: &broadcast::Sender<AgentEvent>,
+    ssh_info: Option<&SshEndpointInfo>,
     shutdown_rx: &mut watch::Receiver<bool>,
     req: &AgentRequest,
 ) -> AgentResponse {
@@ -1091,6 +1197,77 @@ async fn dispatch_request(
                     code: "NOT_FOUND".to_string(),
                     message: "pending passkey UV request not found or expired".to_string(),
                 },
+            }
+        }
+        AgentRequest::RespondSshApproval {
+            request_id,
+            approved,
+            grace_seconds,
+        } => {
+            let sender = session_state
+                .lock()
+                .await
+                .pending_ssh_approvals
+                .remove(request_id);
+            match sender {
+                Some(tx) => {
+                    if tx
+                        .send(SshApprovalDecision {
+                            approved: *approved,
+                            grace_seconds: *grace_seconds,
+                        })
+                        .is_ok()
+                    {
+                        AgentResponse::Ok(json!({ "accepted": true }))
+                    } else {
+                        AgentResponse::Err {
+                            code: "NOT_FOUND".to_string(),
+                            message: "pending SSH approval request not found or expired"
+                                .to_string(),
+                        }
+                    }
+                }
+                None => AgentResponse::Err {
+                    code: "NOT_FOUND".to_string(),
+                    message: "pending SSH approval request not found or expired".to_string(),
+                },
+            }
+        }
+        AgentRequest::SshAgentStatus => {
+            let (unlocked, keys_count, newly_locked) = {
+                let mut guard = core.lock().await;
+                let newly_locked = guard.check_idle_timeout();
+                if newly_locked {
+                    session_state.lock().await.reset_on_lock();
+                }
+                let unlocked = !newly_locked && guard.is_unlocked();
+                let count = if unlocked && ssh_info.is_some() {
+                    ssh_agent::count_available_ssh_keys(&guard)
+                } else {
+                    0
+                };
+                (unlocked, count, newly_locked)
+            };
+            if newly_locked {
+                let _ = events_tx.send(AgentEvent::Locked);
+            }
+            match ssh_info {
+                Some(info) => AgentResponse::Ok(json!({
+                    "enabled": true,
+                    "running": true,
+                    "socket_path": info.socket_path,
+                    "using_fallback": info.using_fallback,
+                    "unlocked": unlocked,
+                    "keys_count": keys_count,
+                })),
+                None => AgentResponse::Ok(json!({
+                    "enabled": false,
+                    "running": false,
+                    "socket_path": Value::Null,
+                    "using_fallback": false,
+                    "unlocked": unlocked,
+                    "keys_count": 0,
+                })),
             }
         }
         AgentRequest::RequestDesktopEdit { draft } => {

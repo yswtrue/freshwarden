@@ -22,6 +22,9 @@ pub enum OutputKind {
     AgentStatus,
     AgentStart,
     AgentStop,
+    SshAgentStatus,
+    SshAgentEnv,
+    SshAgentList,
     NmManifest,
 }
 
@@ -127,6 +130,53 @@ pub fn print_output(json_mode: bool, kind: OutputKind, value: &Value) -> Result<
                 writeln!(stdout, "fw-agent stopped ({endpoint}).")?;
             } else {
                 writeln!(stdout, "fw-agent is not running ({endpoint}).")?;
+            }
+        }
+        OutputKind::SshAgentStatus => {
+            let enabled = value["enabled"].as_bool().unwrap_or(false);
+            let running = value["running"].as_bool().unwrap_or(false);
+            if !enabled {
+                writeln!(stdout, "SSH Agent: disabled")?;
+            } else if !running {
+                writeln!(stdout, "SSH Agent: not running")?;
+            } else {
+                let socket_path = value["socket_path"].as_str().unwrap_or("-");
+                let fallback = if value["using_fallback"].as_bool().unwrap_or(false) {
+                    "fallback, "
+                } else {
+                    ""
+                };
+                let unlocked = if value["unlocked"].as_bool().unwrap_or(false) {
+                    "unlocked"
+                } else {
+                    "locked"
+                };
+                let keys_count = value["keys_count"].as_u64().unwrap_or(0);
+                writeln!(
+                    stdout,
+                    "SSH Agent: running on {socket_path} ({fallback}{unlocked}, {keys_count} key(s))"
+                )?;
+            }
+        }
+        OutputKind::SshAgentEnv => {
+            let export = value["export"].as_str().unwrap_or("");
+            writeln!(stdout, "{export}")?;
+        }
+        OutputKind::SshAgentList => {
+            let keys = value.as_array().map(Vec::as_slice).unwrap_or(&[]);
+            if keys.is_empty() {
+                writeln!(stdout, "No SSH keys available.")?;
+            } else {
+                for key in keys {
+                    let fp = key["fingerprint"].as_str().unwrap_or("-");
+                    let key_type = key["key_type"].as_str().unwrap_or("-");
+                    let comment = key["comment"].as_str().unwrap_or("");
+                    if comment.is_empty() {
+                        writeln!(stdout, "{fp}\t{key_type}")?;
+                    } else {
+                        writeln!(stdout, "{fp}\t{key_type}\t{comment}")?;
+                    }
+                }
             }
         }
         OutputKind::NmManifest => {

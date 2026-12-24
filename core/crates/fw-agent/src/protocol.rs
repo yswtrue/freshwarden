@@ -194,6 +194,12 @@ pub enum AgentRequest {
         approved: bool,
         uv_verified: bool,
     },
+    RespondSshApproval {
+        request_id: String,
+        approved: bool,
+        grace_seconds: u64,
+    },
+    SshAgentStatus,
     ExportVault,
     ChangeMasterPassword,
     DeleteAccount,
@@ -239,6 +245,8 @@ impl AgentRequest {
             Self::RequestDesktopEdit { .. } => "RequestDesktopEdit",
             Self::RequestDesktopUnlock { .. } => "RequestDesktopUnlock",
             Self::RespondPasskeyUv { .. } => "RespondPasskeyUv",
+            Self::RespondSshApproval { .. } => "RespondSshApproval",
+            Self::SshAgentStatus => "SshAgentStatus",
             Self::ExportVault => "ExportVault",
             Self::ChangeMasterPassword => "ChangeMasterPassword",
             Self::DeleteAccount => "DeleteAccount",
@@ -419,6 +427,17 @@ impl fmt::Debug for AgentRequest {
                 .field("approved", approved)
                 .field("uv_verified", uv_verified)
                 .finish(),
+            Self::RespondSshApproval {
+                request_id,
+                approved,
+                grace_seconds,
+            } => f
+                .debug_struct("RespondSshApproval")
+                .field("request_id", request_id)
+                .field("approved", approved)
+                .field("grace_seconds", grace_seconds)
+                .finish(),
+            Self::SshAgentStatus => f.write_str("SshAgentStatus"),
             Self::ExportVault => f.write_str("ExportVault"),
             Self::ChangeMasterPassword => f.write_str("ChangeMasterPassword"),
             Self::DeleteAccount => f.write_str("DeleteAccount"),
