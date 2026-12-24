@@ -346,7 +346,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                     () {
                       Navigator.of(context).push(
                         MaterialPageRoute<void>(
-                          builder: (_) => const SettingsScreen(),
+                          builder: (_) => const SettingsScreen(isMobile: false),
                         ),
                       );
                     },

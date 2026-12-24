@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../bridge/bridge.dart';
 import '../bridge/frb_bridge.dart';
 import '../bridge/models.dart';
+import '../features/mobile/mobile_platform_channel.dart';
 import 'session_notifier.dart';
 import 'settings_notifier.dart';
 import 'vault_notifier.dart';
@@ -56,3 +57,25 @@ final sshAgentStatusProvider =
   ref.watch(sessionProvider.select((s) => s.isUnlocked));
   return bridge.sshAgentStatus();
 });
+
+/// Provides platform-channel access to native mobile biometrics, sensitive
+/// clipboard, camera QR scanning, and Keystore/Keychain secret storage.
+final mobilePlatformHostProvider = Provider<MobilePlatformHost>(
+  (ref) => const MobilePlatformChannel(),
+);
+
+/// Controls whether the vault locks automatically when the mobile app moves to
+/// the background (`AppLifecycleState.paused` / `hidden`). Defaults to `true`.
+class MobileLockOnBackgroundNotifier extends Notifier<bool> {
+  @override
+  bool build() => true;
+
+  void setEnabled(bool enabled) {
+    state = enabled;
+  }
+}
+
+final mobileLockOnBackgroundProvider =
+    NotifierProvider<MobileLockOnBackgroundNotifier, bool>(
+  MobileLockOnBackgroundNotifier.new,
+);

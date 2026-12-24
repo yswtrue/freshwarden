@@ -7,17 +7,21 @@ import 'package:material_ui/material_ui.dart';
 import '../../bridge/models.dart';
 import '../../state/providers.dart';
 import '../../state/settings_notifier.dart';
+import '../mobile/mobile_platform_channel.dart';
 import 'window_lifecycle.dart';
 
-/// Desktop settings screen for lock/clipboard timeouts, restart-requires-password
-/// policy, opt-in biometrics, tray lifecycle, global hotkey, and Auto-Type status.
+/// Settings screen for lock/clipboard timeouts, restart-requires-password
+/// policy, opt-in biometrics, and (on desktop) tray lifecycle, global hotkey,
+/// Auto-Type status, and SSH Agent.
 class SettingsScreen extends ConsumerStatefulWidget {
   const SettingsScreen({
     super.key,
     this.onHotkeyChanged,
+    this.isMobile,
   });
 
   final ValueChanged<String>? onHotkeyChanged;
+  final bool? isMobile;
 
   @override
   ConsumerState<SettingsScreen> createState() => _SettingsScreenState();
@@ -139,8 +143,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   Widget build(BuildContext context) {
     final settings = ref.watch(settingsProvider);
     final session = ref.watch(sessionProvider);
-    final autoTypeStatus = ref.watch(autoTypeStatusProvider);
-    final sshStatusAsync = ref.watch(sshAgentStatusProvider);
+    final showMobileLayout = widget.isMobile ?? isMobileViewport(context);
+    final lockOnBackground = showMobileLayout
+        ? ref.watch(mobileLockOnBackgroundProvider)
+        : false;
+    final autoTypeStatus =
+        showMobileLayout ? null : ref.watch(autoTypeStatusProvider);
+    final sshStatusAsync =
+        showMobileLayout ? null : ref.watch(sshAgentStatusProvider);
     final bio = session.biometricCapability;
     final scheme = Theme.of(context).colorScheme;
     final isBioAvailable = bio?.available ?? false;
@@ -187,10 +197,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           style: Theme.of(context).textTheme.titleMedium,
                         ),
                         const SizedBox(height: 12),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: TextField(
+                        if (showMobileLayout)
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              TextField(
                                 key: const Key('settings_auto_lock_field'),
                                 controller: _autoLockController,
                                 keyboardType: TextInputType.number,
@@ -199,10 +210,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                   helperText: '30 – 86400 seconds',
                                 ),
                               ),
-                            ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: TextField(
+                              const SizedBox(height: 12),
+                              TextField(
                                 key: const Key('settings_clipboard_clear_field'),
                                 controller: _clipboardClearController,
                                 keyboardType: TextInputType.number,
@@ -211,9 +220,51 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                   helperText: '5 – 300 seconds',
                                 ),
                               ),
-                            ),
-                          ],
-                        ),
+                              const SizedBox(height: 8),
+                              SwitchListTile(
+                                key: const Key(
+                                  'settings_mobile_lock_background_toggle',
+                                ),
+                                contentPadding: EdgeInsets.zero,
+                                title: const Text('Lock vault in background'),
+                                subtitle: const Text(
+                                  'Locks automatically when the app is paused or hidden.',
+                                ),
+                                value: lockOnBackground,
+                                onChanged: (value) => ref
+                                    .read(mobileLockOnBackgroundProvider.notifier)
+                                    .setEnabled(value),
+                              ),
+                            ],
+                          )
+                        else
+                          Row(
+                            children: [
+                              Expanded(
+                                child: TextField(
+                                  key: const Key('settings_auto_lock_field'),
+                                  controller: _autoLockController,
+                                  keyboardType: TextInputType.number,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Auto-lock idle timeout (seconds)',
+                                    helperText: '30 – 86400 seconds',
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: TextField(
+                                  key: const Key('settings_clipboard_clear_field'),
+                                  controller: _clipboardClearController,
+                                  keyboardType: TextInputType.number,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Clipboard auto-clear (seconds)',
+                                    helperText: '5 – 300 seconds',
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
                         const SizedBox(height: 12),
                         Align(
                           alignment: Alignment.centerRight,
@@ -313,274 +364,278 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     ),
                   ),
                 ),
-                const SizedBox(height: 16),
-                Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Text(
-                          'Desktop Tray, Hotkey & Auto-Type',
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                        const SizedBox(height: 8),
-                        SwitchListTile(
-                          key: const Key('settings_close_to_tray_toggle'),
-                          contentPadding: EdgeInsets.zero,
-                          title: const Text('Hide window to tray on close [X]'),
-                          subtitle: const Text(
-                            'Keeps tray icon, global hotkey, Quick Access, and clipboard auto-clear active.',
+                if (!showMobileLayout) ...[
+                  const SizedBox(height: 16),
+                  Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text(
+                            'Desktop Tray, Hotkey & Auto-Type',
+                            style: Theme.of(context).textTheme.titleMedium,
                           ),
-                          value: settings.closeToTray,
-                          onChanged: (value) => ref
-                              .read(settingsProvider.notifier)
-                              .setCloseToTray(value),
-                        ),
-                        const SizedBox(height: 8),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: TextField(
-                                key: const Key('settings_hotkey_field'),
-                                controller: _hotkeyController,
-                                decoration: const InputDecoration(
-                                  labelText: 'Global Quick Access hotkey',
-                                  helperText: 'Example: Ctrl+Shift+Space',
+                          const SizedBox(height: 8),
+                          SwitchListTile(
+                            key: const Key('settings_close_to_tray_toggle'),
+                            contentPadding: EdgeInsets.zero,
+                            title: const Text('Hide window to tray on close [X]'),
+                            subtitle: const Text(
+                              'Keeps tray icon, global hotkey, Quick Access, and clipboard auto-clear active.',
+                            ),
+                            value: settings.closeToTray,
+                            onChanged: (value) => ref
+                                .read(settingsProvider.notifier)
+                                .setCloseToTray(value),
+                          ),
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: TextField(
+                                  key: const Key('settings_hotkey_field'),
+                                  controller: _hotkeyController,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Global Quick Access hotkey',
+                                    helperText: 'Example: Ctrl+Shift+Space',
+                                  ),
                                 ),
                               ),
-                            ),
-                            const SizedBox(width: 12),
-                            FilledButton.tonal(
-                              key: const Key('settings_hotkey_apply_button'),
-                              onPressed: _applyHotkey,
-                              child: const Text('Apply'),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 12),
-                        Container(
-                          key: const Key('settings_autotype_status_card'),
-                          padding: const EdgeInsets.all(12),
-                          decoration: BoxDecoration(
-                            color: autoTypeStatus.available
-                                ? scheme.surfaceContainerHighest
-                                : scheme.tertiaryContainer,
-                            borderRadius: BorderRadius.circular(8),
-                            border: Border.all(
-                              color: autoTypeStatus.available
-                                  ? scheme.outlineVariant
-                                  : scheme.tertiary,
-                            ),
-                          ),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Icon(
-                                autoTypeStatus.available
-                                    ? Icons.keyboard_outlined
-                                    : Icons.warning_amber_rounded,
-                                size: 18,
-                                color: autoTypeStatus.available
-                                    ? scheme.primary
-                                    : scheme.onTertiaryContainer,
+                              const SizedBox(width: 12),
+                              FilledButton.tonal(
+                                key: const Key('settings_hotkey_apply_button'),
+                                onPressed: _applyHotkey,
+                                child: const Text('Apply'),
                               ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      'Auto-Type (${autoTypeStatus.session}) — ${autoTypeStatus.available ? 'Available' : 'Restricted'}',
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .labelLarge
-                                          ?.copyWith(
-                                            fontWeight: FontWeight.w600,
-                                          ),
-                                    ),
-                                    if (autoTypeStatus.notice != null) ...[
-                                      const SizedBox(height: 4),
+                            ],
+                          ),
+                          const SizedBox(height: 12),
+                          Container(
+                            key: const Key('settings_autotype_status_card'),
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: autoTypeStatus!.available
+                                  ? scheme.surfaceContainerHighest
+                                  : scheme.tertiaryContainer,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                color: autoTypeStatus.available
+                                    ? scheme.outlineVariant
+                                    : scheme.tertiary,
+                              ),
+                            ),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Icon(
+                                  autoTypeStatus.available
+                                      ? Icons.keyboard_outlined
+                                      : Icons.warning_amber_rounded,
+                                  size: 18,
+                                  color: autoTypeStatus.available
+                                      ? scheme.primary
+                                      : scheme.onTertiaryContainer,
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
                                       Text(
-                                        autoTypeStatus.notice!,
+                                        'Auto-Type (${autoTypeStatus.session}) — ${autoTypeStatus.available ? 'Available' : 'Restricted'}',
                                         style: Theme.of(context)
                                             .textTheme
-                                            .bodySmall,
+                                            .labelLarge
+                                            ?.copyWith(
+                                              fontWeight: FontWeight.w600,
+                                            ),
                                       ),
+                                      if (autoTypeStatus.notice != null) ...[
+                                        const SizedBox(height: 4),
+                                        Text(
+                                          autoTypeStatus.notice!,
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .bodySmall,
+                                        ),
+                                      ],
                                     ],
-                                  ],
+                                  ),
                                 ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Card(
+                    key: const Key('settings_ssh_agent_card'),
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  'SSH Agent',
+                                  style: Theme.of(context).textTheme.titleMedium,
+                                ),
+                              ),
+                              IconButton(
+                                key: const Key('settings_ssh_refresh_button'),
+                                tooltip: 'Refresh SSH Agent status',
+                                onPressed: () =>
+                                    ref.invalidate(sshAgentStatusProvider),
+                                icon: const Icon(Icons.refresh, size: 18),
                               ),
                             ],
                           ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 16),
-                Card(
-                  key: const Key('settings_ssh_agent_card'),
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                'SSH Agent',
-                                style: Theme.of(context).textTheme.titleMedium,
-                              ),
+                          const SizedBox(height: 8),
+                          sshStatusAsync!.when(
+                            loading: () => const Padding(
+                              padding: EdgeInsets.symmetric(vertical: 8),
+                              child: LinearProgressIndicator(),
                             ),
-                            IconButton(
-                              key: const Key('settings_ssh_refresh_button'),
-                              tooltip: 'Refresh SSH Agent status',
-                              onPressed: () =>
-                                  ref.invalidate(sshAgentStatusProvider),
-                              icon: const Icon(Icons.refresh, size: 18),
+                            error: (err, _) => Text(
+                              'Unable to query SSH Agent status: $err',
+                              style: TextStyle(color: scheme.error),
                             ),
-                          ],
-                        ),
-                        const SizedBox(height: 8),
-                        sshStatusAsync.when(
-                          loading: () => const Padding(
-                            padding: EdgeInsets.symmetric(vertical: 8),
-                            child: LinearProgressIndicator(),
-                          ),
-                          error: (err, _) => Text(
-                            'Unable to query SSH Agent status: $err',
-                            style: TextStyle(color: scheme.error),
-                          ),
-                          data: (ssh) => Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              Row(
-                                children: [
-                                  Icon(
-                                    ssh.running
-                                        ? Icons.terminal_outlined
-                                        : Icons.cancel_outlined,
-                                    size: 18,
-                                    color: ssh.running
-                                        ? scheme.primary
-                                        : scheme.onSurfaceVariant,
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Expanded(
-                                    child: Text(
+                            data: (ssh) => Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Row(
+                                  children: [
+                                    Icon(
                                       ssh.running
-                                          ? 'Status: Running'
-                                          : 'Status: Stopped',
+                                          ? Icons.terminal_outlined
+                                          : Icons.cancel_outlined,
+                                      size: 18,
+                                      color: ssh.running
+                                          ? scheme.primary
+                                          : scheme.onSurfaceVariant,
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        ssh.running
+                                            ? 'Status: Running'
+                                            : 'Status: Stopped',
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .bodyMedium
+                                            ?.copyWith(
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                      ),
+                                    ),
+                                    Text(
+                                      'Keys: ${ssh.keyCount}',
+                                      key: const Key('settings_ssh_key_count'),
                                       style: Theme.of(context)
                                           .textTheme
-                                          .bodyMedium
-                                          ?.copyWith(
-                                            fontWeight: FontWeight.w600,
+                                          .labelMedium,
+                                    ),
+                                  ],
+                                ),
+                                if (ssh.socketPath != null &&
+                                    ssh.socketPath!.isNotEmpty) ...[
+                                  const SizedBox(height: 10),
+                                  Container(
+                                    padding: const EdgeInsets.all(10),
+                                    decoration: BoxDecoration(
+                                      color: scheme.surfaceContainerHighest,
+                                      borderRadius: BorderRadius.circular(8),
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        Expanded(
+                                          child: SelectableText(
+                                            'SSH_AUTH_SOCK=${ssh.socketPath!}',
+                                            key: const Key(
+                                              'settings_ssh_socket_path',
+                                            ),
+                                            style: Theme.of(context)
+                                                .textTheme
+                                                .bodySmall
+                                                ?.copyWith(
+                                                  fontFamily: 'monospace',
+                                                ),
                                           ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        OutlinedButton.icon(
+                                          key: const Key(
+                                            'settings_ssh_copy_socket_button',
+                                          ),
+                                          onPressed: () => unawaited(
+                                            _copySshSocketPath(ssh.socketPath!),
+                                          ),
+                                          icon: const Icon(Icons.copy, size: 16),
+                                          label:
+                                              const Text('Copy SSH_AUTH_SOCK'),
+                                        ),
+                                      ],
                                     ),
                                   ),
+                                ],
+                                if (ssh.usingFallback) ...[
+                                  const SizedBox(height: 10),
+                                  Container(
+                                    key:
+                                        const Key('settings_ssh_fallback_notice'),
+                                    padding: const EdgeInsets.all(12),
+                                    decoration: BoxDecoration(
+                                      color: scheme.tertiaryContainer,
+                                      borderRadius: BorderRadius.circular(8),
+                                      border: Border.all(color: scheme.tertiary),
+                                    ),
+                                    child: Row(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Icon(
+                                          Icons.warning_amber_rounded,
+                                          size: 18,
+                                          color: scheme.onTertiaryContainer,
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: Text(
+                                            ssh.notice ??
+                                                'Default SSH agent socket or pipe is already in use; FreshWarden is using a fallback endpoint.',
+                                            style: Theme.of(context)
+                                                .textTheme
+                                                .bodySmall
+                                                ?.copyWith(
+                                                  color: scheme
+                                                      .onTertiaryContainer,
+                                                ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ] else if (ssh.notice != null &&
+                                    ssh.notice!.isNotEmpty) ...[
+                                  const SizedBox(height: 8),
                                   Text(
-                                    'Keys: ${ssh.keyCount}',
-                                    key: const Key('settings_ssh_key_count'),
-                                    style:
-                                        Theme.of(context).textTheme.labelMedium,
+                                    ssh.notice!,
+                                    style: Theme.of(context).textTheme.bodySmall,
                                   ),
                                 ],
-                              ),
-                              if (ssh.socketPath != null &&
-                                  ssh.socketPath!.isNotEmpty) ...[
-                                const SizedBox(height: 10),
-                                Container(
-                                  padding: const EdgeInsets.all(10),
-                                  decoration: BoxDecoration(
-                                    color: scheme.surfaceContainerHighest,
-                                    borderRadius: BorderRadius.circular(8),
-                                  ),
-                                  child: Row(
-                                    children: [
-                                      Expanded(
-                                        child: SelectableText(
-                                          'SSH_AUTH_SOCK=${ssh.socketPath!}',
-                                          key: const Key(
-                                            'settings_ssh_socket_path',
-                                          ),
-                                          style: Theme.of(context)
-                                              .textTheme
-                                              .bodySmall
-                                              ?.copyWith(
-                                                fontFamily: 'monospace',
-                                              ),
-                                        ),
-                                      ),
-                                      const SizedBox(width: 8),
-                                      OutlinedButton.icon(
-                                        key: const Key(
-                                          'settings_ssh_copy_socket_button',
-                                        ),
-                                        onPressed: () => unawaited(
-                                          _copySshSocketPath(ssh.socketPath!),
-                                        ),
-                                        icon: const Icon(Icons.copy, size: 16),
-                                        label:
-                                            const Text('Copy SSH_AUTH_SOCK'),
-                                      ),
-                                    ],
-                                  ),
-                                ),
                               ],
-                              if (ssh.usingFallback) ...[
-                                const SizedBox(height: 10),
-                                Container(
-                                  key: const Key('settings_ssh_fallback_notice'),
-                                  padding: const EdgeInsets.all(12),
-                                  decoration: BoxDecoration(
-                                    color: scheme.tertiaryContainer,
-                                    borderRadius: BorderRadius.circular(8),
-                                    border: Border.all(color: scheme.tertiary),
-                                  ),
-                                  child: Row(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Icon(
-                                        Icons.warning_amber_rounded,
-                                        size: 18,
-                                        color: scheme.onTertiaryContainer,
-                                      ),
-                                      const SizedBox(width: 8),
-                                      Expanded(
-                                        child: Text(
-                                          ssh.notice ??
-                                              'Default SSH agent socket or pipe is already in use; FreshWarden is using a fallback endpoint.',
-                                          style: Theme.of(context)
-                                              .textTheme
-                                              .bodySmall
-                                              ?.copyWith(
-                                                color:
-                                                    scheme.onTertiaryContainer,
-                                              ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ] else if (ssh.notice != null &&
-                                  ssh.notice!.isNotEmpty) ...[
-                                const SizedBox(height: 8),
-                                Text(
-                                  ssh.notice!,
-                                  style: Theme.of(context).textTheme.bodySmall,
-                                ),
-                              ],
-                            ],
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
-                ),
+                ],
                 const SizedBox(height: 16),
                 Card(
                   child: Padding(

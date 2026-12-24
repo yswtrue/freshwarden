@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'app.dart';
 import 'bridge/frb_bridge.dart';
+import 'features/mobile/mobile_platform_channel.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -14,8 +15,8 @@ Future<void> main() async {
     // Bridge surfaces initialization errors cleanly via FreshWardenException.
   }
   runApp(
-    const ProviderScope(
-      child: FreshWardenApp(enableDesktopHosts: true),
+    ProviderScope(
+      child: FreshWardenApp(enableDesktopHosts: isDesktopPlatform),
     ),
   );
 }
