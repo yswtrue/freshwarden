@@ -110,6 +110,10 @@ pub enum AgentRequest {
     MatchUris {
         url: String,
     },
+    GetFillCredentials {
+        id: String,
+        url: String,
+    },
     Get {
         id: String,
     },
@@ -241,6 +245,7 @@ impl AgentRequest {
             Self::List => "List",
             Self::Search { .. } => "Search",
             Self::MatchUris { .. } => "MatchUris",
+            Self::GetFillCredentials { .. } => "GetFillCredentials",
             Self::Get { .. } => "Get",
             Self::Create { .. } => "Create",
             Self::Update { .. } => "Update",
@@ -372,6 +377,11 @@ impl fmt::Debug for AgentRequest {
             Self::List => f.write_str("List"),
             Self::Search { query } => f.debug_struct("Search").field("query", query).finish(),
             Self::MatchUris { url } => f.debug_struct("MatchUris").field("url", url).finish(),
+            Self::GetFillCredentials { id, url } => f
+                .debug_struct("GetFillCredentials")
+                .field("id", id)
+                .field("url", url)
+                .finish(),
             Self::Get { id } => f.debug_struct("Get").field("id", id).finish(),
             Self::Create { .. } => f
                 .debug_struct("Create")

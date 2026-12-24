@@ -26,6 +26,7 @@ export const ERROR_CODES = Object.freeze({
 export const requests = Object.freeze({
   status: () => "Status",
   matchUris: (url) => ({ MatchUris: { url } }),
+  getFillCredentials: (id, url) => ({ GetFillCredentials: { id, url } }),
   totp: (secretOrUri) => ({ Totp: { secret_or_uri: secretOrUri } }),
   generatePassword: (opts = {}) => ({ GeneratePassword: { opts } }),
   passkeyCreate: (req) => ({ PasskeyCreate: { req } }),

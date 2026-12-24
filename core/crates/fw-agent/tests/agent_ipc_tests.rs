@@ -474,6 +474,36 @@ async fn test_restricted_nm_endpoint_rejects_privileged_requests() {
         other => panic!("unexpected match_uris response: {other:?}"),
     }
 
+    // GetFillCredentials allowed only for URI-matched login items
+    let fill_ok = nm
+        .call(AgentRequest::GetFillCredentials {
+            id: TEST_CIPHER_ID.to_string(),
+            url: "https://example.com/login".to_string(),
+        })
+        .await
+        .expect("nm get_fill_credentials matched");
+    match fill_ok {
+        AgentResponse::Ok(v) => {
+            assert_eq!(v["id"], json!(TEST_CIPHER_ID));
+            assert!(v["username"].is_string());
+            assert!(v["password"].is_string());
+            assert!(v.get("totp_code").is_some());
+        }
+        other => panic!("unexpected get_fill_credentials response: {other:?}"),
+    }
+
+    let fill_mismatch = nm
+        .call(AgentRequest::GetFillCredentials {
+            id: TEST_CIPHER_ID.to_string(),
+            url: "https://evil.example/login".to_string(),
+        })
+        .await
+        .expect("nm get_fill_credentials mismatch");
+    assert!(
+        matches!(fill_mismatch, AgentResponse::Err { ref code, .. } if code == "FORBIDDEN_SCOPE"),
+        "expected FORBIDDEN_SCOPE for mismatched url, got {fill_mismatch:?}"
+    );
+
     // NM PasskeyCreate with cipher_id: Some(..) must be rejected with FORBIDDEN_SCOPE.
     let challenge = URL_SAFE_NO_PAD.encode(b"test-challenge-bytes");
     let existing_req = json!({
@@ -573,6 +603,18 @@ async fn test_restricted_nm_endpoint_rejects_privileged_requests() {
         .unwrap()
         .unwrap();
     assert_eq!(nm_ev, AgentEvent::Locked);
+
+    let fill_locked = nm
+        .call(AgentRequest::GetFillCredentials {
+            id: TEST_CIPHER_ID.to_string(),
+            url: "https://example.com/login".to_string(),
+        })
+        .await
+        .expect("nm get_fill_credentials while locked");
+    assert!(
+        matches!(fill_locked, AgentResponse::Err { ref code, .. } if code == "LOCKED"),
+        "expected LOCKED for get_fill_credentials while locked, got {fill_locked:?}"
+    );
 
     server.shutdown();
     handle.await.expect("server join");

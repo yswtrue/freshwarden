@@ -4,7 +4,7 @@ use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fw_core::{CoreError, ExportFormat, VaultCore};
+use fw_core::{CoreError, ExportFormat, VaultCore, VaultItemData};
 use fw_storage::AccountId;
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
@@ -933,6 +933,65 @@ async fn dispatch_request_inner(
                     AgentResponse::Ok(Value::Array(items.iter().map(summary_to_json).collect()))
                 }
                 Err(err) => core_error_to_response(err),
+            }
+        }
+        AgentRequest::GetFillCredentials { id, url } => {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let result = {
+                let guard = core.lock().await;
+                match guard.match_uris(url) {
+                    Ok(matched) => {
+                        if !matched.iter().any(|item| item.id == *id) {
+                            Err(None)
+                        } else {
+                            match guard.get_item(id) {
+                                Ok(item) => {
+                                    if item.deleted_date.is_some() {
+                                        Err(Some(CoreError::NotFound))
+                                    } else {
+                                        match &item.data {
+                                            VaultItemData::Login(login) => {
+                                                let totp_code = login
+                                                    .totp
+                                                    .as_deref()
+                                                    .filter(|s| !s.is_empty())
+                                                    .and_then(|secret| {
+                                                        guard
+                                                            .compute_totp(secret, now)
+                                                            .ok()
+                                                            .map(|c| c.code.clone())
+                                                    });
+                                                Ok(json!({
+                                                    "id": item.id,
+                                                    "name": item.name,
+                                                    "username": login.username,
+                                                    "password": login.password,
+                                                    "totp_code": totp_code,
+                                                }))
+                                            }
+                                            _ => Err(Some(CoreError::InvalidInput(
+                                                "item is not a login credential".to_string(),
+                                            ))),
+                                        }
+                                    }
+                                }
+                                Err(err) => Err(Some(err)),
+                            }
+                        }
+                    }
+                    Err(err) => Err(Some(err)),
+                }
+            };
+            match result {
+                Ok(payload) => AgentResponse::Ok(payload),
+                Err(None) => AgentResponse::Err {
+                    code: "FORBIDDEN_SCOPE".to_string(),
+                    message: "item does not match requested url".to_string(),
+                },
+                Err(Some(err)) => core_error_to_response(err),
             }
         }
         AgentRequest::Get { id } => {

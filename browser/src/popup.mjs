@@ -249,11 +249,23 @@ export function createPopupController({
       fillBtn.type = "button";
       fillBtn.className = "fw-btn fw-btn-primary";
       fillBtn.textContent = "填充";
-      fillBtn.addEventListener("click", () => {
+      fillBtn.addEventListener("click", async () => {
+        const targetUrl = activeTab?.url || "";
+        const credResp = await sendMessage(runtime, {
+          type: "freshwarden:get-fill-credentials",
+          id: item.id,
+          url: targetUrl,
+        });
+        if (!credResp?.ok) {
+          showError(credResp?.error);
+          return;
+        }
         void sendTabMessage(tabs, activeTab?.id, {
           type: "freshwarden:fill",
           credentials: {
-            username: item.subtitle ?? "",
+            username: credResp.data?.username ?? item.subtitle ?? "",
+            password: credResp.data?.password ?? "",
+            totpCode: credResp.data?.totp_code ?? "",
           },
         });
       });

@@ -54,6 +54,15 @@ test("buildRequest formats native messaging envelope with BROWSER_PROTOCOL_VERSI
     request: { GeneratePassword: { opts: { length: 24 } } },
   });
 
+  assert.deepEqual(
+    buildRequest(7, requests.getFillCredentials("item-1", "https://example.com/login")),
+    {
+      version: 1,
+      request_id: 7,
+      request: { GetFillCredentials: { id: "item-1", url: "https://example.com/login" } },
+    },
+  );
+
   assert.throws(() => buildRequest(null, "Status"));
   assert.throws(() => buildRequest(1, null));
   assert.throws(() => buildRequest(1, []));

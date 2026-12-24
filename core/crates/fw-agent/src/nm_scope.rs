@@ -7,6 +7,7 @@ pub fn is_request_allowed(endpoint: EndpointKind, req: &AgentRequest) -> bool {
         EndpointKind::RestrictedNativeMessaging => match req {
             AgentRequest::Status
             | AgentRequest::MatchUris { .. }
+            | AgentRequest::GetFillCredentials { .. }
             | AgentRequest::Totp { .. }
             | AgentRequest::GeneratePassword { .. }
             | AgentRequest::PasskeyAssert { .. }

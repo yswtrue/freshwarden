@@ -7,6 +7,11 @@
 export const WEBAUTHN_CHANNEL = "freshwarden-webauthn";
 const UNLOCK_PROMPT_ID = "freshwarden-unlock-prompt";
 const SAVE_BAR_ID = "freshwarden-save-update-bar";
+const INLINE_AUTOFILL_ID = "freshwarden-inline-autofill";
+const TOTP_SELECTOR =
+  'input[autocomplete="one-time-code"], input[name*="totp" i], input[name*="otp" i], input[name*="code" i]';
+const USERNAME_HINT_REGEX = /user|login|email|account|identifier|phone/i;
+const SEARCH_HINT_REGEX = /search|query|filter/i;
 const USERNAME_SELECTORS = [
   'input[autocomplete="username"]',
   'input[type="email"]',
@@ -87,15 +92,87 @@ function detectFormEditMode(form, passwordInputs) {
   return "save";
 }
 
+function readInputAttr(el, name) {
+  if (!el) return "";
+  if (typeof el.getAttribute === "function") {
+    const val = el.getAttribute(name);
+    if (typeof val === "string") return val;
+  }
+  const prop = el[name];
+  return typeof prop === "string" ? prop : "";
+}
+
 function dispatchInputEvents(el) {
   if (!el || typeof el.dispatchEvent !== "function") return;
   for (const type of ["input", "change"]) {
     const evt =
       typeof globalThis.Event === "function"
-        ? new globalThis.Event(type, { bubbles: true })
-        : { type, bubbles: true };
+        ? new globalThis.Event(type, { bubbles: true, composed: true })
+        : { type, bubbles: true, composed: true };
     el.dispatchEvent(evt);
   }
+}
+
+function setInputValue(el, value) {
+  if (!el) return;
+  const str = String(value);
+  let assigned = false;
+  try {
+    const proto = globalThis.HTMLInputElement?.prototype;
+    const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+    if (desc?.set && proto && el instanceof globalThis.HTMLInputElement) {
+      desc.set.call(el, str);
+      assigned = true;
+    }
+  } catch {
+    assigned = false;
+  }
+  if (!assigned) {
+    el.value = str;
+  }
+  dispatchInputEvents(el);
+}
+
+export function isAutofillTargetInput(el) {
+  if (!isUsableInput(el)) return false;
+  const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+  if (tag !== "INPUT") return false;
+  const type = (readInputAttr(el, "type") || "text").toLowerCase();
+  if (
+    type === "hidden" ||
+    type === "search" ||
+    type === "checkbox" ||
+    type === "radio" ||
+    type === "submit" ||
+    type === "button" ||
+    type === "file" ||
+    type === "reset" ||
+    type === "range" ||
+    type === "color"
+  ) {
+    return false;
+  }
+  if (type === "password") return true;
+
+  const ac = readInputAttr(el, "autocomplete").toLowerCase();
+  const nameId = `${readInputAttr(el, "name")} ${readInputAttr(el, "id")}`;
+  if (SEARCH_HINT_REGEX.test(nameId) && !ac.includes("username")) {
+    return false;
+  }
+  if (ac.includes("username") || type === "email") {
+    return true;
+  }
+  if (type === "" || type === "text" || type === "tel") {
+    const hintText = `${nameId} ${readInputAttr(el, "placeholder")} ${ac}`;
+    if (USERNAME_HINT_REGEX.test(hintText)) {
+      return true;
+    }
+    const form = typeof el.closest === "function" ? el.closest("form") : null;
+    if (form && typeof form.querySelector === "function" && form.querySelector('input[type="password"]')) {
+      return findUsernameInput(form) === el;
+    }
+  }
+  return false;
 }
 
 export function findLoginForms(doc) {
@@ -112,35 +189,81 @@ export function findLoginForms(doc) {
     const usernameInput = findUsernameInput(scope);
     const totpInput =
       typeof scope.querySelector === "function"
-        ? scope.querySelector(
-            'input[autocomplete="one-time-code"], input[name*="totp" i], input[name*="otp" i], input[name*="code" i]',
-          )
+        ? scope.querySelector(TOTP_SELECTOR)
         : null;
     return { form, usernameInput, passwordInput, totpInput };
   });
 }
 
-export function fillLoginForm(doc, credentials) {
+export function fillLoginForm(doc, credentials, preferredInput = null) {
   const forms = findLoginForms(doc);
-  if (forms.length === 0) {
-    return { filledUsername: false, filledPassword: false };
+  let target = forms[0] ?? null;
+
+  if (preferredInput) {
+    const preferredForm =
+      typeof preferredInput.closest === "function"
+        ? preferredInput.closest("form")
+        : null;
+    const matched = forms.find(
+      (entry) =>
+        entry.usernameInput === preferredInput ||
+        entry.passwordInput === preferredInput ||
+        entry.totpInput === preferredInput ||
+        (preferredForm !== null && entry.form === preferredForm),
+    );
+    if (matched) {
+      target = matched;
+    } else {
+      const pType = (readInputAttr(preferredInput, "type") || "").toLowerCase();
+      const scope = preferredForm ?? doc;
+      const totpInput =
+        typeof scope?.querySelector === "function"
+          ? scope.querySelector(TOTP_SELECTOR)
+          : null;
+      target = {
+        form: preferredForm,
+        usernameInput:
+          pType === "password" ? findUsernameInput(scope) : preferredInput,
+        passwordInput: pType === "password" ? preferredInput : null,
+        totpInput,
+      };
+    }
   }
-  const target = forms[0];
+
+  if (!target) {
+    return { filledUsername: false, filledPassword: false, filledTotp: false };
+  }
+
   let filledUsername = false;
   let filledPassword = false;
+  let filledTotp = false;
 
-  if (target.usernameInput && typeof credentials?.username === "string") {
-    target.usernameInput.value = credentials.username;
-    dispatchInputEvents(target.usernameInput);
+  if (
+    target.usernameInput &&
+    typeof credentials?.username === "string" &&
+    credentials.username.length > 0
+  ) {
+    setInputValue(target.usernameInput, credentials.username);
     filledUsername = true;
   }
-  if (target.passwordInput && typeof credentials?.password === "string") {
-    target.passwordInput.value = credentials.password;
-    dispatchInputEvents(target.passwordInput);
+  if (
+    target.passwordInput &&
+    typeof credentials?.password === "string" &&
+    credentials.password.length > 0
+  ) {
+    setInputValue(target.passwordInput, credentials.password);
     filledPassword = true;
   }
+  if (
+    target.totpInput &&
+    typeof credentials?.totpCode === "string" &&
+    credentials.totpCode.length > 0
+  ) {
+    setInputValue(target.totpInput, credentials.totpCode);
+    filledTotp = true;
+  }
 
-  return { filledUsername, filledPassword };
+  return { filledUsername, filledPassword, filledTotp };
 }
 
 export async function copyTotpCode(code, clipboard = globalThis.navigator?.clipboard) {
@@ -363,6 +486,834 @@ export function renderSaveUpdateBar({
   };
 }
 
+const INLINE_AUTOFILL_CSS = `
+:host { all: initial; }
+.fw-inline-root {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2147483646;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: #0f172a;
+}
+.fw-badge-btn {
+  position: fixed;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  border-radius: 6px;
+  background: rgba(23, 93, 220, 0.12);
+  color: #175ddc;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  pointer-events: auto;
+  transition: background 120ms ease, transform 120ms ease;
+}
+.fw-badge-btn:hover {
+  background: rgba(23, 93, 220, 0.22);
+  transform: scale(1.06);
+}
+.fw-popover {
+  position: fixed;
+  box-sizing: border-box;
+  border-radius: 12px;
+  background: #ffffff;
+  color: #0f172a;
+  border: 1px solid #e2e8f0;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.18), 0 2px 6px rgba(15, 23, 42, 0.08);
+  pointer-events: auto;
+  overflow: hidden;
+  font-size: 13px;
+  line-height: 1.35;
+}
+.fw-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  background: #f8fafc;
+  border-bottom: 1px solid #e2e8f0;
+}
+.fw-header-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #334155;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fw-close-btn {
+  border: none;
+  background: transparent;
+  color: #64748b;
+  font-size: 16px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.fw-close-btn:hover {
+  background: #e2e8f0;
+  color: #0f172a;
+}
+.fw-filter-wrap {
+  padding: 6px 8px;
+  border-bottom: 1px solid #e2e8f0;
+}
+.fw-filter-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 12px;
+  outline: none;
+}
+.fw-filter-input:focus {
+  border-color: #175ddc;
+}
+.fw-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.fw-item-btn {
+  width: 100%;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 8px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.fw-item-btn:hover,
+.fw-item-btn[data-active="true"] {
+  background: #eff6ff;
+}
+.fw-avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  flex-shrink: 0;
+  background: #175ddc;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-transform: uppercase;
+}
+.fw-meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.fw-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.fw-name {
+  font-weight: 600;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fw-totp-pill {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(23, 93, 220, 0.14);
+  color: #1d4ed8;
+  flex-shrink: 0;
+}
+.fw-user {
+  font-size: 12px;
+  color: #64748b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fw-state {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+  color: #475569;
+}
+.fw-action-btn {
+  align-self: flex-start;
+  border: none;
+  border-radius: 7px;
+  padding: 6px 12px;
+  background: #175ddc;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.fw-action-btn:hover {
+  background: #1d4ed8;
+}
+.fw-action-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+@media (prefers-color-scheme: dark) {
+  .fw-badge-btn {
+    background: rgba(96, 165, 250, 0.18);
+    color: #93c5fd;
+  }
+  .fw-badge-btn:hover {
+    background: rgba(96, 165, 250, 0.30);
+  }
+  .fw-popover {
+    background: #181c23;
+    color: #f1f5f9;
+    border-color: #334155;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  }
+  .fw-header {
+    background: #11141a;
+    border-bottom-color: #293241;
+  }
+  .fw-header-title {
+    color: #cbd5e1;
+  }
+  .fw-close-btn {
+    color: #94a3b8;
+  }
+  .fw-close-btn:hover {
+    background: #293241;
+    color: #f8fafc;
+  }
+  .fw-filter-wrap {
+    border-bottom-color: #293241;
+  }
+  .fw-filter-input {
+    background: #11141a;
+    color: #f1f5f9;
+    border-color: #334155;
+  }
+  .fw-item-btn:hover,
+  .fw-item-btn[data-active="true"] {
+    background: rgba(59, 130, 246, 0.2);
+  }
+  .fw-totp-pill {
+    background: rgba(96, 165, 250, 0.22);
+    color: #93c5fd;
+  }
+  .fw-user {
+    color: #94a3b8;
+  }
+  .fw-state {
+    color: #cbd5e1;
+  }
+}
+`;
+
+function createShieldIcon(doc, size = 14) {
+  if (typeof doc.createElementNS === "function") {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = doc.createElementNS(ns, "svg");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("aria-hidden", "true");
+    const path = doc.createElementNS(ns, "path");
+    path.setAttribute(
+      "d",
+      "M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3zm0 4.2l5 1.88v3.01c0 3.63-2.2 7.02-5 8.1-2.8-1.08-5-4.47-5-8.1V8.08l5-1.88z",
+    );
+    path.setAttribute("fill", "currentColor");
+    svg.appendChild(path);
+    return svg;
+  }
+  const fallback = doc.createElement("span");
+  fallback.textContent = "FW";
+  fallback.setAttribute("aria-hidden", "true");
+  return fallback;
+}
+
+function safeHostname(origin) {
+  try {
+    return new URL(origin).host;
+  } catch {
+    return origin || "当前站点";
+  }
+}
+
+function itemAvatarChar(name, username) {
+  const src = (name || username || "?").trim();
+  return src.length > 0 ? src[0].toUpperCase() : "?";
+}
+
+function appendChildSafe(parent, child) {
+  if (parent && child && typeof parent.appendChild === "function") {
+    parent.appendChild(child);
+  }
+}
+
+function clearChildrenSafe(el) {
+  if (!el) return;
+  if (typeof el.replaceChildren === "function") {
+    el.replaceChildren();
+    return;
+  }
+  if (Array.isArray(el.children)) {
+    for (const child of el.children) {
+      if (child) child.parentNode = null;
+    }
+    el.children.length = 0;
+  }
+}
+
+function setClassName(el, cls) {
+  if (!el) return;
+  el.className = cls;
+  if (typeof el.setAttribute === "function") {
+    el.setAttribute("class", cls);
+  }
+}
+
+/**
+ * Creates a closed Shadow DOM 1Password-style inline autofill trigger badge & account picker.
+ */
+export function createInlineAutofillController({
+  doc,
+  win,
+  sendToBackground,
+}) {
+  let host = null;
+  let root = null;
+  let overlayRoot = null;
+  let badgeBtn = null;
+  let popover = null;
+
+  let activeInput = null;
+  let popoverOpen = false;
+  let loading = false;
+  let lastState = { unlocked: true, origin: "", items: [], error: null };
+  let filterText = "";
+  let activeIndex = 0;
+  let fetchToken = 0;
+
+  function ensureMounted() {
+    if (host && overlayRoot) return;
+    const existing = doc.getElementById?.(INLINE_AUTOFILL_ID);
+    if (existing && typeof existing.remove === "function") {
+      existing.remove();
+    }
+    host = doc.createElement("div");
+    host.setAttribute("id", INLINE_AUTOFILL_ID);
+    host.style.cssText =
+      "position:fixed;inset:0;width:0;height:0;overflow:visible;pointer-events:none;z-index:2147483646;";
+    root = typeof host.attachShadow === "function" ? host.attachShadow({ mode: "closed" }) : host;
+
+    const style = doc.createElement("style");
+    style.textContent = INLINE_AUTOFILL_CSS;
+    appendChildSafe(root, style);
+
+    overlayRoot = doc.createElement("div");
+    setClassName(overlayRoot, "fw-inline-root");
+    appendChildSafe(root, overlayRoot);
+
+    badgeBtn = doc.createElement("button");
+    badgeBtn.setAttribute("type", "button");
+    badgeBtn.setAttribute("title", "FreshWarden 自动填充");
+    badgeBtn.setAttribute("aria-label", "FreshWarden 自动填充");
+    setClassName(badgeBtn, "fw-badge-btn");
+    appendChildSafe(badgeBtn, createShieldIcon(doc, 14));
+    badgeBtn.addEventListener("mousedown", (evt) => {
+      evt?.preventDefault?.();
+    });
+    badgeBtn.addEventListener("click", (evt) => {
+      evt?.preventDefault?.();
+      evt?.stopPropagation?.();
+      if (!activeInput) return;
+      if (popoverOpen) {
+        closePopover();
+      } else {
+        void openForInput(activeInput, { forceRefresh: true });
+      }
+    });
+    badgeBtn.style.display = "none";
+    appendChildSafe(overlayRoot, badgeBtn);
+
+    popover = doc.createElement("div");
+    setClassName(popover, "fw-popover");
+    popover.setAttribute("role", "listbox");
+    popover.setAttribute("aria-label", "FreshWarden 匹配账户");
+    popover.addEventListener("mousedown", (evt) => {
+      if (evt?.target?.tagName?.toUpperCase?.() !== "INPUT") {
+        evt?.preventDefault?.();
+      }
+    });
+    popover.style.display = "none";
+    appendChildSafe(overlayRoot, popover);
+
+    appendChildSafe(doc.body, host);
+  }
+
+  function filteredItems() {
+    const items = Array.isArray(lastState.items) ? lastState.items : [];
+    const q = filterText.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter(
+      (item) =>
+        item.name.toLowerCase().includes(q) ||
+        item.username.toLowerCase().includes(q),
+    );
+  }
+
+  function updatePositions() {
+    if (!activeInput || !badgeBtn || !popover) return;
+    const rect =
+      typeof activeInput.getBoundingClientRect === "function"
+        ? activeInput.getBoundingClientRect()
+        : { top: 40, left: 40, right: 320, bottom: 76, width: 280, height: 36 };
+    const vw = typeof win.innerWidth === "number" && win.innerWidth > 0 ? win.innerWidth : 1280;
+    const vh = typeof win.innerHeight === "number" && win.innerHeight > 0 ? win.innerHeight : 720;
+
+    if (
+      rect.width <= 0 ||
+      rect.height <= 0 ||
+      rect.bottom < 0 ||
+      rect.top > vh ||
+      rect.right < 0 ||
+      rect.left > vw
+    ) {
+      badgeBtn.style.display = "none";
+      popover.style.display = "none";
+      return;
+    }
+
+    const badgeSize = 22;
+    const badgeTop = Math.round(rect.top + (rect.height - badgeSize) / 2);
+    const badgeLeft = Math.round(rect.right - badgeSize - 8);
+    badgeBtn.style.display = "flex";
+    badgeBtn.style.top = `${badgeTop}px`;
+    badgeBtn.style.left = `${Math.max(4, badgeLeft)}px`;
+
+    if (!popoverOpen) {
+      popover.style.display = "none";
+      return;
+    }
+
+    const popWidth = Math.min(Math.max(280, Math.round(rect.width)), 360, vw - 16);
+    const popLeft = Math.max(8, Math.min(Math.round(rect.left), vw - popWidth - 8));
+    const estHeight = 220;
+    const spaceBelow = vh - rect.bottom;
+    popover.style.display = "block";
+    popover.style.width = `${popWidth}px`;
+    popover.style.left = `${popLeft}px`;
+    if (spaceBelow < estHeight && rect.top > estHeight) {
+      popover.style.top = "";
+      popover.style.bottom = `${Math.max(8, Math.round(vh - rect.top + 6))}px`;
+    } else {
+      popover.style.bottom = "";
+      popover.style.top = `${Math.max(8, Math.round(rect.bottom + 6))}px`;
+    }
+  }
+
+  function closePopover() {
+    popoverOpen = false;
+    filterText = "";
+    activeIndex = 0;
+    if (popover) {
+      popover.style.display = "none";
+    }
+  }
+
+  function hideAll() {
+    closePopover();
+    activeInput = null;
+    if (badgeBtn) {
+      badgeBtn.style.display = "none";
+    }
+  }
+
+  async function selectItem(item) {
+    if (!item || !item.id || !activeInput) return;
+    const targetInput = activeInput;
+    const resp = await sendToBackground({
+      type: "freshwarden:inline-fill",
+      id: item.id,
+    });
+    if (!resp?.ok) {
+      lastState = {
+        ...lastState,
+        error: resp?.error?.message || "填充失败，请检查 FreshWarden 桌面端。",
+      };
+      renderPopover();
+      return;
+    }
+    fillLoginForm(
+      doc,
+      {
+        username: resp.data?.username ?? item.username ?? "",
+        password: resp.data?.password ?? "",
+        totpCode: resp.data?.totp_code ?? "",
+      },
+      targetInput,
+    );
+    closePopover();
+  }
+
+  function renderPopover() {
+    if (!popover) return;
+    clearChildrenSafe(popover);
+
+    const header = doc.createElement("div");
+    setClassName(header, "fw-header");
+    const title = doc.createElement("span");
+    setClassName(title, "fw-header-title");
+    appendChildSafe(title, createShieldIcon(doc, 13));
+    const titleText = doc.createElement("span");
+    titleText.textContent = `FreshWarden · ${safeHostname(lastState.origin || win.location.origin)}`;
+    appendChildSafe(title, titleText);
+    appendChildSafe(header, title);
+
+    const closeBtn = doc.createElement("button");
+    closeBtn.setAttribute("type", "button");
+    closeBtn.setAttribute("aria-label", "关闭");
+    setClassName(closeBtn, "fw-close-btn");
+    closeBtn.textContent = "×";
+    closeBtn.addEventListener("click", (evt) => {
+      evt?.preventDefault?.();
+      evt?.stopPropagation?.();
+      closePopover();
+    });
+    appendChildSafe(header, closeBtn);
+    appendChildSafe(popover, header);
+
+    if (loading) {
+      const state = doc.createElement("div");
+      setClassName(state, "fw-state");
+      state.textContent = "正在查找匹配的登录项…";
+      appendChildSafe(popover, state);
+      updatePositions();
+      return;
+    }
+
+    if (lastState.error) {
+      const state = doc.createElement("div");
+      setClassName(state, "fw-state");
+      state.textContent = lastState.error;
+      appendChildSafe(popover, state);
+      updatePositions();
+      return;
+    }
+
+    if (!lastState.unlocked) {
+      const state = doc.createElement("div");
+      setClassName(state, "fw-state");
+      const msg = doc.createElement("span");
+      msg.textContent = "FreshWarden 已锁定，解锁后即可选择账户快速填充。";
+      appendChildSafe(state, msg);
+      const unlockBtn = doc.createElement("button");
+      unlockBtn.setAttribute("type", "button");
+      setClassName(unlockBtn, "fw-action-btn");
+      unlockBtn.textContent = "解锁 FreshWarden";
+      unlockBtn.addEventListener("click", (evt) => {
+        evt?.preventDefault?.();
+        evt?.stopPropagation?.();
+        unlockBtn.disabled = true;
+        unlockBtn.textContent = "正在请求解锁…";
+        void sendToBackground({
+          type: "freshwarden:request-desktop-unlock",
+          reason: `inline_autofill:${win.location.origin}`,
+        }).then((resp) => {
+          if (resp && resp.ok === false) {
+            unlockBtn.disabled = false;
+            unlockBtn.textContent = "解锁 FreshWarden";
+            msg.textContent = resp.error?.message || "解锁请求失败，请检查桌面端。";
+            return;
+          }
+          msg.textContent = "已向 FreshWarden 桌面端发送解锁请求。";
+        });
+      });
+      appendChildSafe(state, unlockBtn);
+      appendChildSafe(popover, state);
+      updatePositions();
+      return;
+    }
+
+    const allItems = Array.isArray(lastState.items) ? lastState.items : [];
+    if (allItems.length === 0) {
+      const state = doc.createElement("div");
+      setClassName(state, "fw-state");
+      const msg = doc.createElement("span");
+      msg.textContent = "未找到此站点的登录项。";
+      appendChildSafe(state, msg);
+      const createBtn = doc.createElement("button");
+      createBtn.setAttribute("type", "button");
+      setClassName(createBtn, "fw-action-btn");
+      createBtn.textContent = "在桌面端新建";
+      createBtn.addEventListener("click", (evt) => {
+        evt?.preventDefault?.();
+        evt?.stopPropagation?.();
+        const form =
+          typeof activeInput?.closest === "function" ? activeInput.closest("form") : null;
+        const usernameInput = findUsernameInput(form ?? doc);
+        const draft = buildDesktopEditDraft({
+          mode: "save",
+          url: win.location.href,
+          origin: win.location.origin,
+          title: doc.title || "",
+          username: usernameInput?.value || "",
+          hasPassword: false,
+        });
+        void sendToBackground({
+          type: "freshwarden:request-desktop-edit",
+          draft,
+        });
+        closePopover();
+      });
+      appendChildSafe(state, createBtn);
+      appendChildSafe(popover, state);
+      updatePositions();
+      return;
+    }
+
+    if (allItems.length > 4) {
+      const filterWrap = doc.createElement("div");
+      setClassName(filterWrap, "fw-filter-wrap");
+      const filterInput = doc.createElement("input");
+      filterInput.setAttribute("type", "text");
+      filterInput.setAttribute("placeholder", "筛选账户…");
+      setClassName(filterInput, "fw-filter-input");
+      filterInput.value = filterText;
+      filterInput.addEventListener("input", () => {
+        filterText = filterInput.value || "";
+        activeIndex = 0;
+        renderListOnly(list);
+      });
+      appendChildSafe(filterWrap, filterInput);
+      appendChildSafe(popover, filterWrap);
+    }
+
+    const list = doc.createElement("ul");
+    setClassName(list, "fw-list");
+    renderListOnly(list);
+    appendChildSafe(popover, list);
+    updatePositions();
+  }
+
+  function renderListOnly(list) {
+    clearChildrenSafe(list);
+    const items = filteredItems();
+    if (items.length === 0) {
+      const empty = doc.createElement("li");
+      setClassName(empty, "fw-state");
+      empty.textContent = "没有匹配的筛选结果。";
+      appendChildSafe(list, empty);
+      return;
+    }
+    if (activeIndex >= items.length) activeIndex = 0;
+    if (activeIndex < 0) activeIndex = items.length - 1;
+
+    items.forEach((item, idx) => {
+      const li = doc.createElement("li");
+      const btn = doc.createElement("button");
+      btn.setAttribute("type", "button");
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", idx === activeIndex ? "true" : "false");
+      btn.setAttribute("data-active", idx === activeIndex ? "true" : "false");
+      setClassName(btn, "fw-item-btn");
+
+      const avatar = doc.createElement("span");
+      setClassName(avatar, "fw-avatar");
+      avatar.textContent = itemAvatarChar(item.name, item.username);
+      appendChildSafe(btn, avatar);
+
+      const meta = doc.createElement("span");
+      setClassName(meta, "fw-meta");
+
+      const nameRow = doc.createElement("span");
+      setClassName(nameRow, "fw-name-row");
+      const nameEl = doc.createElement("span");
+      setClassName(nameEl, "fw-name");
+      nameEl.textContent = item.name || "未命名登录项";
+      appendChildSafe(nameRow, nameEl);
+
+      if (item.has_totp) {
+        const badge = doc.createElement("span");
+        setClassName(badge, "fw-totp-pill");
+        badge.textContent = "TOTP";
+        appendChildSafe(nameRow, badge);
+      }
+      appendChildSafe(meta, nameRow);
+
+      if (item.username) {
+        const userEl = doc.createElement("span");
+        setClassName(userEl, "fw-user");
+        userEl.textContent = item.username;
+        appendChildSafe(meta, userEl);
+      }
+
+      appendChildSafe(btn, meta);
+      btn.addEventListener("mouseenter", () => {
+        activeIndex = idx;
+      });
+      btn.addEventListener("click", (evt) => {
+        evt?.preventDefault?.();
+        evt?.stopPropagation?.();
+        void selectItem(item);
+      });
+      appendChildSafe(li, btn);
+      appendChildSafe(list, li);
+    });
+  }
+
+  async function openForInput(el, { forceRefresh = false } = {}) {
+    if (!isUsableHttpOrigin(win.location.origin)) return;
+    ensureMounted();
+    const isSameInput = activeInput === el;
+    activeInput = el;
+    popoverOpen = true;
+    activeIndex = 0;
+
+    if (!forceRefresh && isSameInput && !loading) {
+      renderPopover();
+      return;
+    }
+
+    loading = true;
+    lastState = { unlocked: true, origin: win.location.origin, items: [], error: null };
+    renderPopover();
+    const myToken = ++fetchToken;
+
+    const resp = await sendToBackground({
+      type: "freshwarden:inline-matches",
+    });
+    if (myToken !== fetchToken) return;
+    loading = false;
+
+    if (!resp?.ok) {
+      lastState = {
+        unlocked: false,
+        origin: win.location.origin,
+        items: [],
+        error:
+          resp?.error?.code === "NATIVE_HOST_UNAVAILABLE"
+            ? "未连接 FreshWarden 桌面端"
+            : resp?.error?.message || "无法读取匹配登录项",
+      };
+    } else {
+      lastState = {
+        unlocked: Boolean(resp.data?.unlocked),
+        origin: resp.data?.origin || win.location.origin,
+        items: Array.isArray(resp.data?.items) ? resp.data.items : [],
+        error: null,
+      };
+    }
+    if (popoverOpen) {
+      renderPopover();
+    }
+  }
+
+  function handleFocusIn(event) {
+    const target = event?.target;
+    if (!target) return;
+    if (host && (target === host || (typeof host.contains === "function" && host.contains(target)))) {
+      return;
+    }
+    if (!isAutofillTargetInput(target)) {
+      return;
+    }
+    void openForInput(target, { forceRefresh: true });
+  }
+
+  function handleKeyDown(event) {
+    if (!popoverOpen || !activeInput) return;
+    const key = event?.key;
+    if (key === "Escape") {
+      event?.preventDefault?.();
+      closePopover();
+      return;
+    }
+    if (!lastState.unlocked || loading || lastState.error) return;
+    const items = filteredItems();
+    if (items.length === 0) return;
+
+    if (key === "ArrowDown") {
+      event?.preventDefault?.();
+      activeIndex = (activeIndex + 1) % items.length;
+      renderPopover();
+    } else if (key === "ArrowUp") {
+      event?.preventDefault?.();
+      activeIndex = (activeIndex - 1 + items.length) % items.length;
+      renderPopover();
+    } else if (key === "Enter") {
+      event?.preventDefault?.();
+      void selectItem(items[activeIndex]);
+    }
+  }
+
+  function handleOutsideMouseDown(event) {
+    if (!popoverOpen) return;
+    const path = typeof event?.composedPath === "function" ? event.composedPath() : null;
+    if (path && (path.includes(host) || path.includes(activeInput))) {
+      return;
+    }
+    const target = event?.target;
+    if (target === activeInput || target === host) return;
+    if (host && typeof host.contains === "function" && host.contains(target)) return;
+    closePopover();
+  }
+
+  function start() {
+    doc.addEventListener?.("focusin", handleFocusIn, true);
+    doc.addEventListener?.("keydown", handleKeyDown, true);
+    doc.addEventListener?.("mousedown", handleOutsideMouseDown, true);
+    win.addEventListener?.("scroll", updatePositions, true);
+    win.addEventListener?.("resize", updatePositions);
+  }
+
+  return {
+    start,
+    openForInput,
+    handleFocusIn,
+    handleKeyDown,
+    handleOutsideMouseDown,
+    closePopover,
+    hideAll,
+    getState: () => ({
+      popoverOpen,
+      loading,
+      activeIndex,
+      ...lastState,
+    }),
+    getOverlayHost: () => host,
+    getPopover: () => popover,
+  };
+}
+
 export function createContentController({
   doc,
   win,
@@ -458,7 +1409,14 @@ export function createContentController({
     });
   }
 
+  const inlineAutofill = createInlineAutofillController({
+    doc,
+    win,
+    sendToBackground,
+  });
+
   function handleFormSubmit(event) {
+    inlineAutofill.hideAll();
     const pageOrigin = win.location.origin;
     if (!isUsableHttpOrigin(pageOrigin)) return;
     const form = event?.target;
@@ -496,10 +1454,12 @@ export function createContentController({
   function start() {
     win.addEventListener("message", handleWindowMessage);
     doc.addEventListener?.("submit", handleFormSubmit, true);
+    inlineAutofill.start();
 
     runtime.onMessage?.addListener((message, _sender, sendResponse) => {
       if (message?.type === "freshwarden:fill") {
         const result = fillLoginForm(doc, message.credentials);
+        inlineAutofill.closePopover();
         sendResponse?.({ ok: true, data: result });
         return false;
       }
@@ -524,7 +1484,7 @@ export function createContentController({
     });
   }
 
-  return { start, handleWindowMessage, handleFormSubmit };
+  return { start, handleWindowMessage, handleFormSubmit, inlineAutofill };
 }
 
 const activeExt =

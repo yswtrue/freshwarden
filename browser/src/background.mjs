@@ -15,6 +15,8 @@ import {
 const ALLOWED_PASSKEY_UV = new Set(["required", "preferred", "discouraged"]);
 const DEFAULT_REQUEST_TIMEOUT_MS = 70000;
 const CONTENT_SCRIPT_ALLOWED_TYPES = new Set([
+  "freshwarden:inline-matches",
+  "freshwarden:inline-fill",
   "freshwarden:passkey-create",
   "freshwarden:passkey-assert",
   "freshwarden:request-desktop-unlock",
@@ -63,6 +65,22 @@ function extractSenderOrigin(sender) {
   return null;
 }
 
+function extractSenderUrl(sender) {
+  const origin = extractSenderOrigin(sender);
+  if (!origin) return null;
+  if (typeof sender?.url === "string" && sender.url.length > 0) {
+    try {
+      const parsed = new URL(sender.url);
+      if (parsed.origin !== origin) {
+        return null;
+      }
+      return { url: sender.url, origin };
+    } catch {
+      return null;
+    }
+  }
+  return { url: origin, origin };
+}
 function sanitizeDraftMetadata(raw) {
   const mode = raw?.mode === "update" ? "update" : "save";
   return {
@@ -315,6 +333,121 @@ export function createMessageRouter({ bridge, extensionId }) {
           };
         }
         return bridge.send(requests.matchUris(message.url));
+
+      case "freshwarden:get-fill-credentials":
+        if (
+          typeof message.id !== "string" ||
+          message.id.length === 0 ||
+          typeof message.url !== "string" ||
+          message.url.length === 0
+        ) {
+          return {
+            ok: false,
+            error: classifyError({
+              code: ERROR_CODES.INVALID_REQUEST,
+              message: "id and url must be non-empty strings",
+            }),
+          };
+        }
+        return bridge.send(requests.getFillCredentials(message.id, message.url));
+
+      case "freshwarden:inline-matches": {
+        const senderLoc = isContentScript ? extractSenderUrl(sender) : null;
+        if (isContentScript && !senderLoc) {
+          return forbidden("missing or opaque sender origin for inline autofill");
+        }
+        const targetUrl = senderLoc
+          ? senderLoc.url
+          : typeof message.url === "string"
+            ? message.url
+            : "";
+        const targetOrigin = senderLoc
+          ? senderLoc.origin
+          : (() => {
+              try {
+                const parsed = new URL(targetUrl);
+                return isUsableHttpOrigin(parsed.origin) ? parsed.origin : "";
+              } catch {
+                return "";
+              }
+            })();
+        if (!targetUrl || !targetOrigin) {
+          return {
+            ok: false,
+            error: classifyError({
+              code: ERROR_CODES.INVALID_REQUEST,
+              message: "valid http/https url is required for inline autofill",
+            }),
+          };
+        }
+        const statusResp = await bridge.send(requests.status());
+        if (!statusResp?.ok) {
+          return statusResp;
+        }
+        if (!statusResp.data?.unlocked) {
+          return {
+            ok: true,
+            data: { unlocked: false, origin: targetOrigin, items: [] },
+          };
+        }
+        const matchResp = await bridge.send(requests.matchUris(targetUrl));
+        if (!matchResp?.ok) {
+          return matchResp;
+        }
+        const rawItems = Array.isArray(matchResp.data) ? matchResp.data : [];
+        const items = rawItems
+          .filter(
+            (item) =>
+              item &&
+              !item.deleted_date &&
+              (item.cipher_type === undefined || item.cipher_type === 1),
+          )
+          .sort((a, b) => Number(Boolean(b.favorite)) - Number(Boolean(a.favorite)))
+          .map((item) => ({
+            id: String(item.id ?? ""),
+            name: String(item.name ?? "未命名登录项"),
+            username: String(item.subtitle ?? ""),
+            has_totp: Boolean(item.has_totp),
+            has_passkey: Boolean(item.has_passkey),
+            favorite: Boolean(item.favorite),
+          }))
+          .filter((item) => item.id.length > 0);
+        return {
+          ok: true,
+          data: { unlocked: true, origin: targetOrigin, items },
+        };
+      }
+
+      case "freshwarden:inline-fill": {
+        if (typeof message.id !== "string" || message.id.length === 0) {
+          return {
+            ok: false,
+            error: classifyError({
+              code: ERROR_CODES.INVALID_REQUEST,
+              message: "id must be a non-empty string",
+            }),
+          };
+        }
+        const senderLoc = isContentScript ? extractSenderUrl(sender) : null;
+        if (isContentScript && !senderLoc) {
+          return forbidden("missing or opaque sender origin for inline fill");
+        }
+        const targetUrl = senderLoc
+          ? senderLoc.url
+          : typeof message.url === "string"
+            ? message.url
+            : "";
+        if (!targetUrl) {
+          return {
+            ok: false,
+            error: classifyError({
+              code: ERROR_CODES.INVALID_REQUEST,
+              message: "url must be a non-empty string",
+            }),
+          };
+        }
+        return bridge.send(requests.getFillCredentials(message.id, targetUrl));
+      }
 
       case "freshwarden:totp":
         if (

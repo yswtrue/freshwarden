@@ -11,8 +11,10 @@ import {
   WEBAUTHN_CHANNEL,
   buildDesktopEditDraft,
   createContentController,
+  createInlineAutofillController,
   fillLoginForm,
   findUsernameInput,
+  isAutofillTargetInput,
   renderLockedUnlockPrompt,
   renderSaveUpdateBar,
 } from "../src/content.mjs";
@@ -756,4 +758,259 @@ test("handleFormSubmit detects update mode and unlock button handles errors clea
   assert.equal(unlockBtn.disabled, false);
   assert.equal(unlockBtn.textContent, "解锁 FreshWarden");
   assert.match(prompt.element.children[0].children[0].textContent, /桌面端未启动/);
+});
+
+test("inline-matches and inline-fill are origin-bound and strip secrets from match lists", async () => {
+  const seenRequests = [];
+  const bridge = {
+    async send(req) {
+      seenRequests.push(req);
+      if (req === "Status") {
+        return { ok: true, data: { unlocked: true } };
+      }
+      if (req.MatchUris) {
+        return {
+          ok: true,
+          data: [
+            {
+              id: "item-norm",
+              cipher_type: 1,
+              name: "Work Login",
+              subtitle: "bob@example.com",
+              has_totp: false,
+              has_passkey: false,
+              favorite: false,
+              password: "should-never-leak-in-matches",
+            },
+            {
+              id: "item-fav",
+              cipher_type: 1,
+              name: "Main Login",
+              subtitle: "alice@example.com",
+              has_totp: true,
+              has_passkey: true,
+              favorite: true,
+            },
+            {
+              id: "item-note",
+              cipher_type: 2,
+              name: "Secret Note",
+              subtitle: "",
+            },
+            {
+              id: "item-trashed",
+              cipher_type: 1,
+              name: "Old Login",
+              subtitle: "old@example.com",
+              deleted_date: "2026-12-01T00:00:00Z",
+            },
+          ],
+        };
+      }
+      if (req.GetFillCredentials) {
+        return {
+          ok: true,
+          data: {
+            id: req.GetFillCredentials.id,
+            name: "Main Login",
+            username: "alice@example.com",
+            password: "super-secret-password",
+            totp_code: "123456",
+          },
+        };
+      }
+      return { ok: false, error: { code: "UNKNOWN_ERROR", message: "unexpected" } };
+    },
+  };
+
+  const router = createMessageRouter({ bridge, extensionId: "ext-freshwarden" });
+
+  // Popup-only get-fill-credentials must remain forbidden to content scripts
+  const popupOnly = await router.handleMessage(
+    { type: "freshwarden:get-fill-credentials", id: "item-fav", url: "https://example.com/login" },
+    { id: "ext-freshwarden", tab: { id: 1 }, origin: "https://example.com", url: "https://example.com/login" },
+  );
+  assert.equal(popupOnly.ok, false);
+  assert.equal(popupOnly.error.code, "FORBIDDEN_SCOPE");
+
+  // Opaque sender origin is rejected for both inline-matches and inline-fill
+  const opaqueMatch = await router.handleMessage(
+    { type: "freshwarden:inline-matches", url: "https://example.com/login" },
+    { id: "ext-freshwarden", tab: { id: 1 }, origin: "null", url: "https://example.com/login" },
+  );
+  assert.equal(opaqueMatch.ok, false);
+  assert.equal(opaqueMatch.error.code, "FORBIDDEN_SCOPE");
+
+  // Spoofed message.url is ignored; sender.url is authoritative
+  const matches = await router.handleMessage(
+    { type: "freshwarden:inline-matches", url: "https://evil.example/login" },
+    { id: "ext-freshwarden", tab: { id: 1 }, origin: "https://example.com", url: "https://example.com/login" },
+  );
+  assert.equal(matches.ok, true);
+  assert.equal(matches.data.unlocked, true);
+  assert.equal(matches.data.origin, "https://example.com");
+  assert.equal(matches.data.items.length, 2);
+  assert.equal(matches.data.items[0].id, "item-fav");
+  assert.equal(matches.data.items[0].has_totp, true);
+  assert.equal("password" in matches.data.items[1], false);
+  assert.equal(
+    seenRequests.find((r) => typeof r === "object" && r.MatchUris).MatchUris.url,
+    "https://example.com/login",
+  );
+
+  // inline-fill ignores spoofed URL and calls GetFillCredentials with sender.url
+  const filled = await router.handleMessage(
+    { type: "freshwarden:inline-fill", id: "item-fav", url: "https://evil.example/login" },
+    { id: "ext-freshwarden", tab: { id: 1 }, origin: "https://example.com", url: "https://example.com/login" },
+  );
+  assert.equal(filled.ok, true);
+  assert.equal(filled.data.username, "alice@example.com");
+  assert.equal(filled.data.password, "super-secret-password");
+  assert.equal(filled.data.totp_code, "123456");
+  assert.deepEqual(
+    seenRequests.find((r) => typeof r === "object" && r.GetFillCredentials),
+    { GetFillCredentials: { id: "item-fav", url: "https://example.com/login" } },
+  );
+});
+
+test("inline autofill picker supports click, keyboard navigation, Escape, locked prompt, and single-step fill", async () => {
+  const doc = createMockDocument();
+  const win = {
+    location: { origin: "https://example.com", href: "https://example.com/login" },
+    innerWidth: 1280,
+    innerHeight: 720,
+    addEventListener() {},
+    postMessage() {},
+  };
+
+  const userInput = new MockElement("input");
+  userInput.type = "email";
+  userInput.setAttribute("autocomplete", "username");
+  userInput.getBoundingClientRect = () => ({ top: 100, left: 200, right: 500, bottom: 136, width: 300, height: 36 });
+
+  const pwInput = new MockElement("input");
+  pwInput.type = "password";
+  pwInput.getBoundingClientRect = () => ({ top: 150, left: 200, right: 500, bottom: 186, width: 300, height: 36 });
+
+  const totpInput = new MockElement("input");
+  totpInput.type = "text";
+  totpInput.setAttribute("autocomplete", "one-time-code");
+
+  const searchInput = new MockElement("input");
+  searchInput.type = "search";
+  searchInput.setAttribute("name", "q");
+
+  assert.equal(isAutofillTargetInput(userInput), true);
+  assert.equal(isAutofillTargetInput(pwInput), true);
+  assert.equal(isAutofillTargetInput(searchInput), false);
+
+  const form = {
+    querySelectorAll(sel) {
+      if (sel === 'input[autocomplete="username"]') return [userInput];
+      if (sel === 'input[type="email"]') return [userInput];
+      if (sel === 'input[type="password"]') return [pwInput];
+      return [];
+    },
+    querySelector(sel) {
+      if (sel.includes("one-time-code")) return totpInput;
+      if (sel === 'input[type="password"]') return pwInput;
+      return null;
+    },
+  };
+  userInput.closest = () => form;
+  pwInput.closest = () => form;
+  doc.querySelectorAll = (sel) => (sel === 'input[type="password"]' ? [pwInput] : []);
+
+  let lockedMode = false;
+  let unlockRequests = 0;
+  const fillCalls = [];
+  const controller = createInlineAutofillController({
+    doc,
+    win,
+    sendToBackground: async (msg) => {
+      if (msg.type === "freshwarden:inline-matches") {
+        if (lockedMode) {
+          return { ok: true, data: { unlocked: false, origin: "https://example.com", items: [] } };
+        }
+        return {
+          ok: true,
+          data: {
+            unlocked: true,
+            origin: "https://example.com",
+            items: [
+              { id: "acct-1", name: "Primary", username: "alice@example.com", has_totp: true },
+              { id: "acct-2", name: "Secondary", username: "bob@example.com", has_totp: false },
+            ],
+          },
+        };
+      }
+      if (msg.type === "freshwarden:inline-fill") {
+        fillCalls.push(msg.id);
+        return {
+          ok: true,
+          data:
+            msg.id === "acct-2"
+              ? { username: "bob@example.com", password: "bob-password", totp_code: "654321" }
+              : { username: "alice@example.com", password: "alice-password", totp_code: "123456" },
+        };
+      }
+      if (msg.type === "freshwarden:request-desktop-unlock") {
+        unlockRequests += 1;
+        return { ok: true, data: { accepted: true } };
+      }
+      return { ok: false };
+    },
+  });
+
+  // Focus opens picker and ArrowDown + Enter fills second account (+ TOTP)
+  controller.handleFocusIn({ target: userInput });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(controller.getState().popoverOpen, true);
+  assert.equal(controller.getState().items.length, 2);
+
+  controller.handleKeyDown({ key: "ArrowDown", preventDefault() {} });
+  assert.equal(controller.getState().activeIndex, 1);
+  controller.handleKeyDown({ key: "Enter", preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(fillCalls, ["acct-2"]);
+  assert.equal(userInput.value, "bob@example.com");
+  assert.equal(pwInput.value, "bob-password");
+  assert.equal(totpInput.value, "654321");
+  assert.equal(controller.getState().popoverOpen, false);
+
+  // Clicking first option fills first account
+  await controller.openForInput(pwInput, { forceRefresh: true });
+  const options = controller.getPopover().querySelectorAll("button").filter((b) => b.getAttribute("role") === "option");
+  assert.equal(options.length, 2);
+  options[0].click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(userInput.value, "alice@example.com");
+  assert.equal(pwInput.value, "alice-password");
+  assert.equal(totpInput.value, "123456");
+
+  // Escape closes popover
+  await controller.openForInput(userInput, { forceRefresh: true });
+  controller.handleKeyDown({ key: "Escape", preventDefault() {} });
+  assert.equal(controller.getState().popoverOpen, false);
+
+  // Locked vault shows unlock button without auto-requesting unlock
+  lockedMode = true;
+  await controller.openForInput(userInput, { forceRefresh: true });
+  assert.equal(unlockRequests, 0);
+  const unlockBtn = controller.getPopover().querySelectorAll("button").find((b) => b.textContent.includes("解锁 FreshWarden"));
+  assert.ok(unlockBtn, "expected unlock button when locked");
+  unlockBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(unlockRequests, 1);
+
+  // Single-step username-only page fills preferredInput cleanly
+  const singleUser = new MockElement("input");
+  singleUser.type = "email";
+  const singleRes = fillLoginForm(
+    { querySelectorAll: () => [], querySelector: () => null },
+    { username: "solo@example.com", password: "pw" },
+    singleUser,
+  );
+  assert.deepEqual(singleRes, { filledUsername: true, filledPassword: false, filledTotp: false });
+  assert.equal(singleUser.value, "solo@example.com");
 });
