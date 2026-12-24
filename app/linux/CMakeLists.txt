@@ -79,6 +79,11 @@ if(TARGET hotkey_manager_linux_plugin)
   target_compile_options(hotkey_manager_linux_plugin PRIVATE -Wno-sometimes-uninitialized)
 endif()
 
+# Upstream tray_manager triggers -Wdeprecated-declarations against libayatana-appindicator3 on Ubuntu 24.04+.
+if(TARGET tray_manager_plugin)
+  target_compile_options(tray_manager_plugin PRIVATE -Wno-deprecated-declarations)
+endif()
+
 # Build and bundle fw-frb Rust shared library, fw-agent, and fw CLI alongside the Linux executable.
 set(FW_WORKSPACE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 set(FW_FRB_LIB_NAME "libfw_frb.so")

@@ -517,6 +517,9 @@ async fn test_desktop_agent_client_unlock_sync_crud_and_events() {
     let locked_err = client.list_items().await.expect_err("list while locked");
     assert!(matches!(locked_err, FrbError::Locked { .. }));
 
+    mock.reset().await;
+    drop(mock);
+
     let unlock_status = client
         .unlock(UnlockRequest {
             account_id: TEST_ACCOUNT_ID.to_string(),

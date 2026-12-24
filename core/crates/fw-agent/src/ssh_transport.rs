@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::env;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
