@@ -2280,3 +2280,270 @@ async fn test_v2_org_item_write_not_signed_with_personal_key() {
     assert_eq!(updated.notes.as_deref(), Some("edited org note"));
     assert_eq!(updated.signature, SignatureStatus::Missing);
 }
+
+#[test]
+fn test_tampered_encrypted_private_key_signature_fails_closed() {
+    let fixtures = V2TestFixtures::new();
+    let (sk, vk) = generate_signing_keypair();
+    let priv_der = pem_to_der(TEST_RSA_PRIVATE_KEY_PEM);
+    let signed_priv = fixtures
+        .engine
+        .encrypt_for_container(
+            &priv_der,
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::User(&fixtures.user_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: Some(&sk),
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .expect("encrypt signed private key")
+        .0;
+    let (priv_base, priv_sig) = signed_priv.split_once('|').unwrap();
+    let mut sig_bytes = STANDARD.decode(priv_sig).unwrap();
+    let last = sig_bytes.len() - 1;
+    sig_bytes[last] ^= 0x01;
+    let tampered_private_key = format!("{priv_base}|{}", STANDARD.encode(sig_bytes));
+
+    let account_id = AccountId("acct-bad-privkey".to_string());
+    let store = VaultStore::open(Path::new(":memory:")).unwrap();
+    store
+        .upsert_account_profile(&StoredAccountProfile {
+            account_id: account_id.clone(),
+            server_url: "http://127.0.0.1:9".to_string(),
+            identity_url: "http://127.0.0.1:9/identity".to_string(),
+            email: TEST_EMAIL.to_string(),
+            kdf_json: fixtures.kdf_json.clone(),
+            encrypted_profile_key: fixtures.enc_user_key.clone(),
+            encrypted_private_key: Some(tampered_private_key),
+            user_decryption_options_json: Some(
+                json!({ "verifyingKey": STANDARD.encode(vk.as_bytes()) }).to_string(),
+            ),
+            account_revision: None,
+            encryption_profile_hint: "v2".to_string(),
+            last_sync_utc: None,
+        })
+        .unwrap();
+
+    let mut core = make_core(
+        ServerEndpoints::self_hosted("http://127.0.0.1:9", None).unwrap(),
+        store,
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    assert_eq!(
+        core.unlock_with_password(&account_id, TEST_PASSWORD),
+        Err(CoreError::SignatureInvalid)
+    );
+}
+
+#[tokio::test]
+async fn test_move_item_rejects_idless_legacy_keyless_attachment_before_rotation() {
+    let fixtures = V2TestFixtures::new();
+    let server = MockServer::start().await;
+    let cipher_id = "cipher-att-idless";
+    let org_id = "org-v1-att-idless";
+    let sync_body = json!({
+        "profile": {
+            "id": "acct-att-idless",
+            "email": TEST_EMAIL,
+            "key": fixtures.enc_user_key,
+            "privateKey": fixtures.enc_private_key,
+            "encryptionProfileHint": "v2"
+        },
+        "ciphers": [{
+            "id": cipher_id,
+            "type": 2,
+            "name": fixtures.enc_v2("Note With Idless Legacy Att"),
+            "favorite": false,
+            "collectionIds": [],
+            "secureNote": { "type": 0 },
+            "attachments": [
+                { "fileName": fixtures.enc_v2("orphan-no-id") }
+            ]
+        }],
+        "folders": [],
+        "collections": [{ "id": "col-rw", "organizationId": org_id, "readOnly": false }],
+        "organizations": [{ "id": org_id, "key": TEST_RSA_OAEP_SHA1_TYPE4 }]
+    });
+    mount_auth_and_sync(&server, &fixtures, sync_body).await;
+
+    let put_calls = Arc::new(Mutex::new(0usize));
+    let put_calls_clone = Arc::clone(&put_calls);
+    Mock::given(method("PUT"))
+        .respond_with(move |_req: &Request| {
+            *put_calls_clone.lock().unwrap() += 1;
+            ResponseTemplate::new(200).set_body_json(json!({}))
+        })
+        .mount(&server)
+        .await;
+
+    let mut core = make_core(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        VaultStore::open(Path::new(":memory:")).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+
+    let err = core
+        .move_item_to_org(cipher_id, org_id, vec!["col-rw".to_string()], true)
+        .await
+        .expect_err("id-less legacy keyless attachment must be rejected before key rotation");
+    assert!(matches!(err, CoreError::InvalidInput(_)));
+    assert_eq!(
+        *put_calls.lock().unwrap(),
+        0,
+        "must fail closed before issuing any PUT request"
+    );
+    assert!(core.get_item(cipher_id).unwrap().organization_id.is_none());
+}
+
+#[tokio::test]
+async fn test_sync_failure_leaves_on_disk_sqlite_snapshot_intact() {
+    struct TempDbGuard(std::path::PathBuf);
+    impl Drop for TempDbGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
+        }
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!(
+        "fw-core-sync-rollback-{}-{nanos}.sqlite",
+        std::process::id()
+    ));
+    let _guard = TempDbGuard(db_path.clone());
+
+    let fixtures = V2TestFixtures::new();
+    let server = MockServer::start().await;
+    let account_id = AccountId("acct-sync-rollback".to_string());
+    let cipher_id = "cipher-healthy-1";
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-sync-rollback",
+            "expires_in": 3600,
+            "Key": fixtures.enc_user_key,
+            "PrivateKey": fixtures.enc_private_key,
+            "Kdf": 0,
+            "KdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&server)
+        .await;
+
+    let sync_calls = Arc::new(Mutex::new(0usize));
+    let sync_calls_clone = Arc::clone(&sync_calls);
+    let good_name = fixtures.enc_v2("Healthy Persisted Item");
+    let enc_uk = fixtures.enc_user_key.clone();
+    let enc_pk = fixtures.enc_private_key.clone();
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(move |_req: &Request| {
+            let mut n = sync_calls_clone.lock().unwrap();
+            *n += 1;
+            if *n == 1 {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "profile": {
+                        "id": "acct-sync-rollback",
+                        "email": TEST_EMAIL,
+                        "key": enc_uk,
+                        "privateKey": enc_pk,
+                        "encryptionProfileHint": "v2"
+                    },
+                    "ciphers": [{
+                        "id": cipher_id,
+                        "type": 2,
+                        "name": good_name,
+                        "favorite": false,
+                        "collectionIds": [],
+                        "secureNote": { "type": 0 }
+                    }],
+                    "folders": [],
+                    "collections": [],
+                    "organizations": []
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "profile": {
+                        "id": "acct-sync-rollback",
+                        "email": TEST_EMAIL,
+                        "key": enc_uk,
+                        "privateKey": enc_pk,
+                        "encryptionProfileHint": "v2"
+                    },
+                    "ciphers": [{
+                        "id": "cipher-corrupt",
+                        "type": 2,
+                        "name": "99.unsupported-future",
+                        "favorite": false,
+                        "collectionIds": [],
+                        "secureNote": { "type": 0 }
+                    }],
+                    "folders": [],
+                    "collections": [],
+                    "organizations": []
+                }))
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let mut core = make_core(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        VaultStore::open(&db_path).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+    assert_eq!(core.list_items().unwrap().len(), 1);
+
+    // Failed sync must reject before overwriting the healthy SQLite mirror or in-memory session.
+    assert!(core.sync().await.is_err());
+    assert_eq!(core.list_items().unwrap().len(), 1);
+    assert_eq!(
+        core.get_item(cipher_id).unwrap().name,
+        "Healthy Persisted Item"
+    );
+    drop(core);
+
+    // Reopening from disk offline must still unlock the prior healthy snapshot.
+    let mut offline_core = make_core(
+        ServerEndpoints::self_hosted("http://127.0.0.1:9", None).unwrap(),
+        VaultStore::open(&db_path).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    offline_core
+        .unlock_with_password(&account_id, TEST_PASSWORD)
+        .expect("prior healthy on-disk SQLite snapshot must remain intact after failed sync");
+    assert_eq!(offline_core.list_items().unwrap().len(), 1);
+    assert_eq!(
+        offline_core.get_item(cipher_id).unwrap().name,
+        "Healthy Persisted Item"
+    );
+}

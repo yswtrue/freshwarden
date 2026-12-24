@@ -322,12 +322,42 @@ impl VaultCore {
                 && confirm_v1_downgrade;
             let signing_key = resolve_signing_key(session, Some(org_id), &org_profile);
 
-            // Fail closed rather than stranding legacy attachments encrypted directly under the old cipher key.
+            // Fail closed rather than stranding legacy or malformed attachments encrypted under the old cipher key.
             if existing.attachments.iter().any(|att| att.key.is_none()) {
                 return Err(CoreError::InvalidInput(
                     "cannot move item with legacy keyless attachment while rotating cipher key"
                         .into(),
                 ));
+            }
+            if let Some(Value::Array(arr)) = original_raw.extra.get("attachments") {
+                for val in arr {
+                    let Some(att_obj) = val.as_object() else {
+                        return Err(CoreError::InvalidInput(
+                            "cannot move item with malformed attachment entry while rotating cipher key"
+                                .into(),
+                        ));
+                    };
+                    let has_valid_id = att_obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if !has_valid_id {
+                        return Err(CoreError::InvalidInput(
+                            "cannot move item with attachment missing valid id while rotating cipher key"
+                                .into(),
+                        ));
+                    }
+                    let has_valid_key = att_obj
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if !has_valid_key {
+                        return Err(CoreError::InvalidInput(
+                            "cannot move item with legacy keyless attachment while rotating cipher key"
+                                .into(),
+                        ));
+                    }
+                }
             }
 
             let new_cipher_key = crypto.generate_cipher_key(&org_profile)?;

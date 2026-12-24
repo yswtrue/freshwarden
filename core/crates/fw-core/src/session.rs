@@ -280,10 +280,20 @@ impl VaultCore {
                 .as_ref()
                 .and_then(|p| p.encrypted_private_key.as_deref()),
         )?;
+        let staged = {
+            let session = self.session.as_ref().ok_or(CoreError::Locked)?;
+            build_session_from_snapshot(
+                self.crypto.as_ref(),
+                session,
+                snapshot.organizations.iter().map(|(_, v)| v.as_str()),
+                snapshot.collections.iter().map(|(_, v)| v.as_str()),
+                snapshot.ciphers.iter().map(|(_, v)| v.as_str()),
+            )?
+        };
         self.store.replace_sync_snapshot(&snapshot)?;
 
         let session = self.session.as_mut().ok_or(CoreError::Locked)?;
-        reload_session_from_store(self.crypto.as_ref(), &self.store, session)?;
+        staged.apply_to(session);
         self.lock_policy.touch(self.clock.as_ref());
         Ok(())
     }
@@ -580,6 +590,9 @@ impl VaultCore {
                     require_signature_if_present: false,
                 },
             )?;
+            if matches!(dec.signature, fw_crypto::SignatureStatus::Invalid(_)) {
+                return Err(CoreError::SignatureInvalid);
+            }
             Some(dec.plaintext)
         } else {
             None
@@ -604,7 +617,17 @@ impl VaultCore {
             ephemeral_passkeys: Vec::new(),
         };
 
-        reload_session_from_store(self.crypto.as_ref(), &self.store, &mut session)?;
+        let raw_orgs = self.store.list_raw_organizations(&profile.account_id)?;
+        let raw_cols = self.store.list_raw_collections(&profile.account_id)?;
+        let raw_ciphers = self.store.list_raw_ciphers(&profile.account_id)?;
+        let staged = build_session_from_snapshot(
+            self.crypto.as_ref(),
+            &session,
+            raw_orgs.iter().map(String::as_str),
+            raw_cols.iter().map(String::as_str),
+            raw_ciphers.iter().map(String::as_str),
+        )?;
+        staged.apply_to(&mut session);
         Ok(session)
     }
 
@@ -685,11 +708,45 @@ impl VaultCore {
     }
 }
 
-pub(crate) fn reload_session_from_store(
+struct StagedVaultState {
+    org_keys: HashMap<String, OrgKey>,
+    org_profiles: HashMap<String, EncryptionProfile>,
+    org_verifying_keys: HashMap<String, VerifyingKeyHandle>,
+    collections: HashMap<String, CollectionInfo>,
+    raw_ciphers: HashMap<String, RawCipherJson>,
+    items: HashMap<String, VaultItem>,
+}
+
+impl Drop for StagedVaultState {
+    fn drop(&mut self) {
+        for item in self.items.values_mut() {
+            item.zeroize();
+        }
+        self.items.clear();
+    }
+}
+
+impl StagedVaultState {
+    fn apply_to(mut self, session: &mut UnlockedSession) {
+        session.org_keys = std::mem::take(&mut self.org_keys);
+        session.org_profiles = std::mem::take(&mut self.org_profiles);
+        session.org_verifying_keys = std::mem::take(&mut self.org_verifying_keys);
+        session.collections = std::mem::take(&mut self.collections);
+        session.raw_ciphers = std::mem::take(&mut self.raw_ciphers);
+        let mut old_items = std::mem::replace(&mut session.items, std::mem::take(&mut self.items));
+        for item in old_items.values_mut() {
+            item.zeroize();
+        }
+    }
+}
+
+fn build_session_from_snapshot<'a>(
     crypto: &dyn CryptoEngine,
-    store: &VaultStore,
-    session: &mut UnlockedSession,
-) -> Result<(), CoreError> {
+    session: &UnlockedSession,
+    raw_organizations: impl IntoIterator<Item = &'a str>,
+    raw_collections: impl IntoIterator<Item = &'a str>,
+    raw_ciphers: impl IntoIterator<Item = &'a str>,
+) -> Result<StagedVaultState, CoreError> {
     let mut new_org_keys = HashMap::new();
     let mut new_org_profiles = HashMap::new();
     let mut new_org_verifying_keys = HashMap::new();
@@ -697,8 +754,8 @@ pub(crate) fn reload_session_from_store(
     let mut new_raw_ciphers = HashMap::new();
     let mut new_items = HashMap::new();
 
-    for raw_org in store.list_raw_organizations(&session.account_id)? {
-        let val: Value = serde_json::from_str(&raw_org).map_err(|err| {
+    for raw_org in raw_organizations {
+        let val: Value = serde_json::from_str(raw_org).map_err(|err| {
             CoreError::InvalidInput(format!("corrupt stored organization JSON: {err}"))
         })?;
         let obj = val.as_object();
@@ -771,8 +828,8 @@ pub(crate) fn reload_session_from_store(
         new_org_profiles.insert(org_id, detected);
     }
 
-    for raw_col in store.list_raw_collections(&session.account_id)? {
-        let val: Value = serde_json::from_str(&raw_col).map_err(|err| {
+    for raw_col in raw_collections {
+        let val: Value = serde_json::from_str(raw_col).map_err(|err| {
             CoreError::InvalidInput(format!("corrupt stored collection JSON: {err}"))
         })?;
         let obj = val.as_object();
@@ -809,8 +866,8 @@ pub(crate) fn reload_session_from_store(
         ephemeral_passkeys: Vec::new(),
     };
 
-    for raw_str in store.list_raw_ciphers(&session.account_id)? {
-        let raw_cipher: RawCipherJson = serde_json::from_str(&raw_str)
+    for raw_str in raw_ciphers {
+        let raw_cipher: RawCipherJson = serde_json::from_str(raw_str)
             .map_err(|err| CoreError::InvalidInput(format!("corrupt stored cipher JSON: {err}")))?;
         let item = crud::decrypt_cipher(crypto, &staging, &raw_cipher)?;
         let id = item.id.clone();
@@ -818,20 +875,21 @@ pub(crate) fn reload_session_from_store(
         new_items.insert(id, item);
     }
 
-    // Swap atomically only after every org, collection, and cipher succeeded.
-    session.org_keys = std::mem::take(&mut staging.org_keys);
-    session.org_profiles = std::mem::take(&mut staging.org_profiles);
-    session.org_verifying_keys = std::mem::take(&mut staging.org_verifying_keys);
-    session.collections = std::mem::take(&mut staging.collections);
-    session.raw_ciphers = new_raw_ciphers;
-    let mut old_items = std::mem::replace(&mut session.items, new_items);
-    for item in old_items.values_mut() {
-        item.zeroize();
-    }
+    let org_keys = std::mem::take(&mut staging.org_keys);
+    let org_profiles = std::mem::take(&mut staging.org_profiles);
+    let org_verifying_keys = std::mem::take(&mut staging.org_verifying_keys);
+    let collections = std::mem::take(&mut staging.collections);
     // Clear staging's temporary key copy explicitly on drop (already ZeroizeOnDrop).
     drop(staging);
 
-    Ok(())
+    Ok(StagedVaultState {
+        org_keys,
+        org_profiles,
+        org_verifying_keys,
+        collections,
+        raw_ciphers: new_raw_ciphers,
+        items: new_items,
+    })
 }
 
 fn resolve_user_profile(hint: &str, encrypted_key: &str) -> Result<EncryptionProfile, CoreError> {

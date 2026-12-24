@@ -8,11 +8,8 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
-    "Zlib",
     "Unicode-3.0",
-    "MPL-2.0",
     "BSL-1.0",
-    "CC0-1.0",
     "Unlicense",
     "CDLA-Permissive-2.0",
 ]

@@ -21,11 +21,8 @@ const ALLOWED_LICENSES: &[&str] = &[
     "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
-    "Zlib",
     "Unicode-3.0",
-    "MPL-2.0",
     "BSL-1.0",
-    "CC0-1.0",
     "Unlicense",
     // Required by transitive webpki-root-certs (via bitwarden-crypto -> bitwarden-api-key-connector -> reqwest)
     "CDLA-Permissive-2.0",
@@ -337,6 +334,18 @@ fn test_unidirectional_crate_dag() {
         assert!(
             dep_name != "fw-agent" && dep_name != "fw-cli",
             "fw-core must not depend on upper-layer crate {dep_name}"
+        );
+    }
+
+    let fw_agent = ws.get("fw-agent").expect("missing fw-agent crate");
+    for dep in fw_agent["dependencies"]
+        .as_array()
+        .expect("dependencies must be array")
+    {
+        let dep_name = dep["name"].as_str().unwrap_or("");
+        assert!(
+            dep_name != "fw-cli",
+            "fw-agent must not depend on upper-layer crate {dep_name}"
         );
     }
 }

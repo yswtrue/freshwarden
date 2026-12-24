@@ -1,12 +1,7 @@
-#[cfg(windows)]
-use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-
-#[cfg(windows)]
-use crate::protocol::AgentError;
 
 /// Verified peer identity information for an accepted local IPC connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
