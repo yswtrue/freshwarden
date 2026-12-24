@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -8,9 +9,11 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use fw_agent::nm_scope::is_request_allowed;
+use fw_agent::transport;
 use fw_agent::{
     AGENT_PROTOCOL_VERSION, AgentClient, AgentConfig, AgentEvent, AgentFrame, AgentRequest,
-    AgentResponse, AgentServer, MAX_FRAME_LEN,
+    AgentResponse, AgentServer, EndpointKind, MAX_FRAME_LEN,
 };
 use fw_api::{BitwardenApiClient, ServerEndpoints};
 use fw_core::{MockClock, VaultCore};
@@ -33,31 +36,57 @@ const TEST_KDF_ITERATIONS: u32 = 10_000;
 static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(1);
 
 struct TempEndpointDir {
+    #[cfg(unix)]
     dir: PathBuf,
+    #[cfg(windows)]
+    pipe_prefix: String,
 }
 
 impl TempEndpointDir {
     fn new(prefix: &str) -> Self {
         let id = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp endpoint dir");
         #[cfg(unix)]
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
-        Self { dir }
+        {
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp endpoint dir");
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+            Self { dir }
+        }
+        #[cfg(windows)]
+        {
+            Self {
+                pipe_prefix: format!(r"\\.\pipe\{prefix}-{}-{id}", std::process::id()),
+            }
+        }
     }
 
     fn primary(&self) -> PathBuf {
-        self.dir.join("agent.sock")
+        #[cfg(unix)]
+        {
+            self.dir.join("agent.sock")
+        }
+        #[cfg(windows)]
+        {
+            PathBuf::from(format!("{}-primary", self.pipe_prefix))
+        }
     }
 
     fn nm(&self) -> PathBuf {
-        self.dir.join("nm.sock")
+        #[cfg(unix)]
+        {
+            self.dir.join("nm.sock")
+        }
+        #[cfg(windows)]
+        {
+            PathBuf::from(format!("{}-nm", self.pipe_prefix))
+        }
     }
 }
 
 impl Drop for TempEndpointDir {
     fn drop(&mut self) {
+        #[cfg(unix)]
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -182,9 +211,9 @@ async fn test_agent_protocol_version_mismatch_rejected() {
     let dir = TempEndpointDir::new("fw-agent-ver");
     let (server, handle, _) = spawn_server(&dir, 300, 100).await;
 
-    let mut stream = tokio::net::UnixStream::connect(dir.primary())
+    let mut stream = transport::connect(&dir.primary())
         .await
-        .expect("connect raw unix stream");
+        .expect("connect raw ipc stream");
     let frame = AgentFrame {
         protocol_version: 99,
         request_id: 77,
@@ -408,8 +437,34 @@ async fn test_restricted_nm_endpoint_rejects_privileged_requests() {
         other => panic!("unexpected match_uris response: {other:?}"),
     }
 
-    // PasskeyCreate + PasskeyAssert allowed
+    // NM PasskeyCreate with cipher_id: Some(..) must be rejected with FORBIDDEN_SCOPE.
     let challenge = URL_SAFE_NO_PAD.encode(b"test-challenge-bytes");
+    let existing_req = json!({
+        "rp_id": "example.com",
+        "rp_name": "Example",
+        "user_id": URL_SAFE_NO_PAD.encode(b"user-1"),
+        "user_name": "alice",
+        "user_display_name": "Alice",
+        "challenge": challenge,
+        "origin": "https://example.com",
+        "cipher_id": TEST_CIPHER_ID
+    });
+    assert!(!is_request_allowed(
+        EndpointKind::RestrictedNativeMessaging,
+        &AgentRequest::PasskeyCreate {
+            req: existing_req.clone(),
+        }
+    ));
+    let forbidden_create = nm
+        .call(AgentRequest::PasskeyCreate { req: existing_req })
+        .await
+        .expect("nm passkey_create existing item");
+    assert!(
+        matches!(forbidden_create, AgentResponse::Err { ref code, .. } if code == "FORBIDDEN_SCOPE"),
+        "expected FORBIDDEN_SCOPE for NM PasskeyCreate with cipher_id, got {forbidden_create:?}"
+    );
+
+    // Ephemeral PasskeyCreate (cipher_id: null) + PasskeyAssert allowed.
     let created = nm
         .call(AgentRequest::PasskeyCreate {
             req: json!({
@@ -537,9 +592,9 @@ async fn test_oversized_frame_rejected_before_allocation() {
     let dir = TempEndpointDir::new("fw-agent-oversize");
     let (server, handle, _) = spawn_server(&dir, 300, 100).await;
 
-    let mut stream = tokio::net::UnixStream::connect(dir.primary())
+    let mut stream = transport::connect(&dir.primary())
         .await
-        .expect("connect raw unix stream");
+        .expect("connect raw ipc stream");
     let oversized = (MAX_FRAME_LEN as u32) + 1;
     stream
         .write_all(&oversized.to_be_bytes())
@@ -669,4 +724,111 @@ async fn test_unix_bind_refuses_to_overwrite_non_socket_file() {
     };
     assert!(matches!(err, fw_agent::AgentError::InsecureEndpoint(_)));
     assert_eq!(fs::read(dir.primary()).expect("file preserved"), b"do-not-delete");
+}
+
+#[tokio::test]
+async fn test_immediate_and_concurrent_shutdown_never_hangs() {
+    for _ in 0..40 {
+        let dir = TempEndpointDir::new("fw-agent-shut");
+        let (core, _) = seed_core(300);
+        let server = Arc::new(
+            AgentServer::bind(
+                AgentConfig {
+                    primary_endpoint: dir.primary(),
+                    nm_endpoint: dir.nm(),
+                    lock_check_interval_ms: 10,
+                },
+                core,
+            )
+            .expect("bind agent server"),
+        );
+
+        let handle = tokio::spawn({
+            let server = server.clone();
+            async move { server.run().await }
+        });
+        // Trigger shutdown immediately so it races watcher startup and accept loop entry.
+        server.shutdown();
+
+        let res = timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("AgentServer::run hung on immediate shutdown")
+            .expect("server task panicked");
+        assert!(res.is_ok(), "unexpected server error: {res:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_nm_ephemeral_passkey_creation_is_capped() {
+    let dir = TempEndpointDir::new("fw-agent-pkcap");
+    let (server, handle, _) = spawn_server(&dir, 300, 100).await;
+
+    let mut primary = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect primary");
+    assert!(matches!(
+        primary
+            .call(AgentRequest::Unlock {
+                account_id: TEST_ACCOUNT_ID.to_string(),
+                password: TEST_PASSWORD.to_string(),
+            })
+            .await
+            .expect("unlock"),
+        AgentResponse::Ok(_)
+    ));
+
+    let mut nm = AgentClient::connect(&dir.nm()).await.expect("connect nm");
+    let make_req = || {
+        AgentRequest::PasskeyCreate {
+            req: json!({
+                "rp_id": "example.com",
+                "rp_name": "Example",
+                "user_id": URL_SAFE_NO_PAD.encode(b"user-cap"),
+                "user_name": "alice",
+                "user_display_name": "Alice",
+                "challenge": URL_SAFE_NO_PAD.encode(b"challenge-cap"),
+                "origin": "https://example.com"
+            }),
+        }
+    };
+
+    for i in 0..64 {
+        let resp = nm.call(make_req()).await.expect("ephemeral passkey create");
+        assert!(
+            matches!(resp, AgentResponse::Ok(_)),
+            "expected Ok for passkey #{i}, got {resp:?}"
+        );
+    }
+
+    let capped = nm.call(make_req()).await.expect("65th ephemeral passkey");
+    assert!(
+        matches!(capped, AgentResponse::Err { ref code, .. } if code == "RATE_LIMITED"),
+        "expected RATE_LIMITED after cap, got {capped:?}"
+    );
+
+    // Relocking and unlocking resets the per-session cap.
+    assert!(matches!(
+        primary.call(AgentRequest::Lock).await.expect("lock"),
+        AgentResponse::Ok(_)
+    ));
+    assert!(matches!(
+        primary
+            .call(AgentRequest::Unlock {
+                account_id: TEST_ACCOUNT_ID.to_string(),
+                password: TEST_PASSWORD.to_string(),
+            })
+            .await
+            .expect("re-unlock"),
+        AgentResponse::Ok(_)
+    ));
+    assert!(matches!(
+        nm.call(make_req()).await.expect("passkey after re-unlock"),
+        AgentResponse::Ok(_)
+    ));
+
+    server.shutdown();
+    timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("server join timeout")
+        .expect("server join");
 }

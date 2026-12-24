@@ -96,7 +96,7 @@ impl AsyncWrite for LocalStream {
 pub use self::unix_impl::{LocalListener, bind, connect, current_uid};
 
 #[cfg(windows)]
-pub use self::windows_impl::{LocalListener, bind, connect};
+pub use self::windows_impl::{LocalListener, bind, connect, current_user_sid};
 
 #[cfg(windows)]
 enum WindowsPipeStream {
@@ -315,24 +315,27 @@ mod unix_impl {
 mod windows_impl {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
     use std::path::Path;
     use std::ptr;
 
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
     use tokio::sync::Mutex;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SDDL_REVISION_1,
+        GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
     };
     use windows_sys::Win32::Security::{
-        GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-        TokenUser,
+        EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     use super::{LocalStream, PeerCredentials, WindowsPipeStream};
     use crate::protocol::AgentError;
+
+    const _: () = assert!(std::mem::align_of::<u64>() >= std::mem::align_of::<TOKEN_USER>());
 
     struct OwnedHandle(HANDLE);
     impl Drop for OwnedHandle {
@@ -351,6 +354,61 @@ mod windows_impl {
                     LocalFree(self.0);
                 }
             }
+        }
+    }
+
+    /// 8-byte-aligned buffer owning a `TOKEN_USER` structure and its referenced SID bytes.
+    struct CurrentUserToken {
+        buf: Vec<u64>,
+    }
+
+    impl CurrentUserToken {
+        fn query() -> Result<Self, AgentError> {
+            unsafe {
+                let mut raw_token: HANDLE = ptr::null_mut();
+                if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) == 0 {
+                    return Err(AgentError::Io(std::io::Error::last_os_error()));
+                }
+                let token = OwnedHandle(raw_token);
+
+                let mut needed: u32 = 0;
+                GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut needed);
+                if needed == 0 {
+                    return Err(AgentError::Io(std::io::Error::last_os_error()));
+                }
+                if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+                    return Err(AgentError::PeerVerificationFailed(
+                        "TOKEN_USER response smaller than struct size".into(),
+                    ));
+                }
+
+                let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+                let mut buf = vec![0u64; words];
+                let buf_bytes = (buf.len() * std::mem::size_of::<u64>()) as u32;
+                if GetTokenInformation(
+                    token.0,
+                    TokenUser,
+                    buf.as_mut_ptr().cast(),
+                    buf_bytes,
+                    &mut needed,
+                ) == 0
+                {
+                    return Err(AgentError::Io(std::io::Error::last_os_error()));
+                }
+                if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+                    return Err(AgentError::PeerVerificationFailed(
+                        "TOKEN_USER response smaller than struct size".into(),
+                    ));
+                }
+
+                Ok(Self { buf })
+            }
+        }
+
+        fn sid(&self) -> PSID {
+            // SAFETY: `buf` is `u64`-aligned (compile-time asserted >= align_of::<TOKEN_USER>())
+            // and verified to contain at least `size_of::<TOKEN_USER>()` bytes.
+            unsafe { (*(self.buf.as_ptr().cast::<TOKEN_USER>())).User.Sid }
         }
     }
 
@@ -391,9 +449,61 @@ mod windows_impl {
     pub async fn connect(path: &Path) -> Result<LocalStream, AgentError> {
         let pipe_name = validate_pipe_name(path)?;
         let client = ClientOptions::new().open(&pipe_name)?;
+        verify_pipe_owner_sid(client.as_raw_handle() as HANDLE)?;
         Ok(LocalStream {
             inner: WindowsPipeStream::Client(client),
         })
+    }
+
+    /// Returns the string SID (e.g. `S-1-5-21-...`) of the current process user.
+    pub fn current_user_sid() -> Result<String, AgentError> {
+        let token = CurrentUserToken::query()?;
+        unsafe {
+            let mut sid_str_ptr: *mut u16 = ptr::null_mut();
+            if ConvertSidToStringSidW(token.sid(), &mut sid_str_ptr) == 0 {
+                return Err(AgentError::Io(std::io::Error::last_os_error()));
+            }
+            let _sid_guard = OwnedLocalAlloc(sid_str_ptr.cast());
+
+            let mut len = 0usize;
+            while *sid_str_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(sid_str_ptr, len);
+            String::from_utf16(slice)
+                .map_err(|_| AgentError::PeerVerificationFailed("invalid UTF-16 user SID".into()))
+        }
+    }
+
+    fn verify_pipe_owner_sid(handle: HANDLE) -> Result<(), AgentError> {
+        let current = CurrentUserToken::query()?;
+        unsafe {
+            let mut owner_sid: PSID = ptr::null_mut();
+            let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            let status = GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner_sid,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut sd,
+            );
+            if status != ERROR_SUCCESS {
+                return Err(AgentError::Io(std::io::Error::from_raw_os_error(
+                    status as i32,
+                )));
+            }
+            let _sd_guard = OwnedLocalAlloc(sd);
+            if owner_sid.is_null() || EqualSid(owner_sid, current.sid()) == 0 {
+                return Err(AgentError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "named pipe owner SID does not match current user",
+                )));
+            }
+            Ok(())
+        }
     }
 
     fn validate_pipe_name(path: &Path) -> Result<String, AgentError> {
@@ -409,47 +519,8 @@ mod windows_impl {
     }
 
     fn current_user_sid_sddl() -> Result<String, AgentError> {
-        unsafe {
-            let mut raw_token: HANDLE = ptr::null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) == 0 {
-                return Err(AgentError::Io(std::io::Error::last_os_error()));
-            }
-            let token = OwnedHandle(raw_token);
-
-            let mut needed: u32 = 0;
-            GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut needed);
-            if needed == 0 {
-                return Err(AgentError::Io(std::io::Error::last_os_error()));
-            }
-
-            let mut buf = vec![0u8; needed as usize];
-            if GetTokenInformation(
-                token.0,
-                TokenUser,
-                buf.as_mut_ptr().cast(),
-                needed,
-                &mut needed,
-            ) == 0
-            {
-                return Err(AgentError::Io(std::io::Error::last_os_error()));
-            }
-
-            let token_user = &*(buf.as_ptr().cast::<TOKEN_USER>());
-            let mut sid_str_ptr: *mut u16 = ptr::null_mut();
-            if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_str_ptr) == 0 {
-                return Err(AgentError::Io(std::io::Error::last_os_error()));
-            }
-            let _sid_guard = OwnedLocalAlloc(sid_str_ptr.cast());
-
-            let mut len = 0usize;
-            while *sid_str_ptr.add(len) != 0 {
-                len += 1;
-            }
-            let slice = std::slice::from_raw_parts(sid_str_ptr, len);
-            let sid = String::from_utf16(slice)
-                .map_err(|_| AgentError::PeerVerificationFailed("invalid UTF-16 user SID".into()))?;
-            Ok(format!("D:P(A;;GA;;;{sid})"))
-        }
+        let sid = current_user_sid()?;
+        Ok(format!("D:P(A;;GA;;;{sid})"))
     }
 
     fn create_secured_pipe(pipe_name: &str, first: bool) -> Result<NamedPipeServer, AgentError> {

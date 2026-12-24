@@ -4,17 +4,21 @@ use crate::protocol::{AgentEvent, AgentRequest, AgentResponse, EndpointKind};
 pub fn is_request_allowed(endpoint: EndpointKind, req: &AgentRequest) -> bool {
     match endpoint {
         EndpointKind::PrimaryUser => true,
-        EndpointKind::RestrictedNativeMessaging => matches!(
-            req,
+        EndpointKind::RestrictedNativeMessaging => match req {
             AgentRequest::Status
-                | AgentRequest::MatchUris { .. }
-                | AgentRequest::Totp { .. }
-                | AgentRequest::GeneratePassword { .. }
-                | AgentRequest::PasskeyCreate { .. }
-                | AgentRequest::PasskeyAssert { .. }
-                | AgentRequest::RequestDesktopEdit { .. }
-                | AgentRequest::SubscribeEvents
-        ),
+            | AgentRequest::MatchUris { .. }
+            | AgentRequest::Totp { .. }
+            | AgentRequest::GeneratePassword { .. }
+            | AgentRequest::PasskeyAssert { .. }
+            | AgentRequest::RequestDesktopEdit { .. }
+            | AgentRequest::SubscribeEvents => true,
+            // NM callers may only create ephemeral passkeys (`cipher_id` absent or `null`);
+            // attaching a passkey to an existing item requires desktop confirmation.
+            AgentRequest::PasskeyCreate { req } => {
+                req.get("cipher_id").is_none_or(serde_json::Value::is_null)
+            }
+            _ => false,
+        },
     }
 }
 

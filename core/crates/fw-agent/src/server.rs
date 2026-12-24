@@ -20,6 +20,12 @@ use crate::transport::{self, LocalListener, LocalStream};
 
 const EVENT_CHANNEL_CAPACITY: usize = 128;
 const MIN_LOCK_CHECK_INTERVAL_MS: u64 = 10;
+const MAX_EPHEMERAL_PASSKEYS_PER_SESSION: usize = 64;
+
+#[derive(Default)]
+struct SessionGuardState {
+    ephemeral_passkeys_created: usize,
+}
 
 /// Configuration for the dual-endpoint `fw-agent` daemon.
 #[derive(Debug, Clone)]
@@ -36,6 +42,7 @@ pub struct AgentServer {
     primary_endpoint: PathBuf,
     nm_endpoint: PathBuf,
     core: Arc<Mutex<VaultCore>>,
+    session_state: Arc<Mutex<SessionGuardState>>,
     events_tx: broadcast::Sender<AgentEvent>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
@@ -63,6 +70,7 @@ impl AgentServer {
             primary_endpoint: config.primary_endpoint,
             nm_endpoint: config.nm_endpoint,
             core,
+            session_state: Arc::new(Mutex::new(SessionGuardState::default())),
             events_tx,
             shutdown_tx,
             shutdown_rx,
@@ -86,27 +94,43 @@ impl AgentServer {
     /// Runs both IPC endpoints and the background idle-lock watcher until [`Self::shutdown`].
     pub async fn run(&self) -> Result<(), AgentError> {
         let mut shutdown_rx = self.shutdown_rx.clone();
-        if *shutdown_rx.borrow() {
+        if *shutdown_rx.borrow_and_update() {
             return Ok(());
         }
 
         let mut tasks = JoinSet::new();
         {
             let core = self.core.clone();
+            let session_state = self.session_state.clone();
             let events_tx = self.events_tx.clone();
             let mut watcher_shutdown = self.shutdown_rx.clone();
             let interval = self.lock_check_interval;
-            tasks.spawn(async move {
-                run_idle_lock_watcher(core, events_tx, interval, &mut watcher_shutdown).await;
-            });
+            if !*watcher_shutdown.borrow() {
+                tasks.spawn(async move {
+                    run_idle_lock_watcher(
+                        core,
+                        session_state,
+                        events_tx,
+                        interval,
+                        &mut watcher_shutdown,
+                    )
+                    .await;
+                });
+            }
         }
 
         loop {
+            if *shutdown_rx.borrow_and_update() {
+                break;
+            }
             tokio::select! {
                 _ = shutdown_rx.changed() => {
                     break;
                 }
                 accepted = self.primary_listener.accept() => {
+                    if *shutdown_rx.borrow_and_update() {
+                        break;
+                    }
                     match accepted {
                         Ok((stream, _peer)) => {
                             spawn_connection(
@@ -114,6 +138,7 @@ impl AgentServer {
                                 stream,
                                 EndpointKind::PrimaryUser,
                                 self.core.clone(),
+                                self.session_state.clone(),
                                 self.events_tx.clone(),
                                 self.shutdown_rx.clone(),
                             );
@@ -132,6 +157,9 @@ impl AgentServer {
                     }
                 }
                 accepted = self.nm_listener.accept() => {
+                    if *shutdown_rx.borrow_and_update() {
+                        break;
+                    }
                     match accepted {
                         Ok((stream, _peer)) => {
                             spawn_connection(
@@ -139,6 +167,7 @@ impl AgentServer {
                                 stream,
                                 EndpointKind::RestrictedNativeMessaging,
                                 self.core.clone(),
+                                self.session_state.clone(),
                                 self.events_tx.clone(),
                                 self.shutdown_rx.clone(),
                             );
@@ -169,16 +198,29 @@ fn spawn_connection(
     stream: LocalStream,
     endpoint: EndpointKind,
     core: Arc<Mutex<VaultCore>>,
+    session_state: Arc<Mutex<SessionGuardState>>,
     events_tx: broadcast::Sender<AgentEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    if *shutdown_rx.borrow_and_update() {
+        return;
+    }
     tasks.spawn(async move {
-        let _ = handle_connection(stream, endpoint, core, events_tx, &mut shutdown_rx).await;
+        let _ = handle_connection(
+            stream,
+            endpoint,
+            core,
+            session_state,
+            events_tx,
+            &mut shutdown_rx,
+        )
+        .await;
     });
 }
 
 async fn run_idle_lock_watcher(
     core: Arc<Mutex<VaultCore>>,
+    session_state: Arc<Mutex<SessionGuardState>>,
     events_tx: broadcast::Sender<AgentEvent>,
     interval: Duration,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -186,12 +228,19 @@ async fn run_idle_lock_watcher(
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        if *shutdown_rx.borrow_and_update() {
+            break;
+        }
         tokio::select! {
             _ = shutdown_rx.changed() => break,
             _ = ticker.tick() => {
                 let locked = {
                     let mut guard = core.lock().await;
-                    guard.check_idle_timeout()
+                    let locked = guard.check_idle_timeout();
+                    if locked {
+                        session_state.lock().await.ephemeral_passkeys_created = 0;
+                    }
+                    locked
                 };
                 if locked {
                     let _ = events_tx.send(AgentEvent::Locked);
@@ -205,10 +254,14 @@ async fn handle_connection(
     mut stream: LocalStream,
     endpoint: EndpointKind,
     core: Arc<Mutex<VaultCore>>,
+    session_state: Arc<Mutex<SessionGuardState>>,
     events_tx: broadcast::Sender<AgentEvent>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), AgentError> {
     loop {
+        if *shutdown_rx.borrow_and_update() {
+            return Ok(());
+        }
         let next_frame = tokio::select! {
             _ = shutdown_rx.changed() => return Ok(()),
             frame = read_frame::<_, AgentRequest>(&mut stream) => frame,
@@ -268,7 +321,8 @@ async fn handle_connection(
             return stream_events(&mut stream, endpoint, request_id, &mut rx, shutdown_rx).await;
         }
 
-        let payload = dispatch_request(&core, &events_tx, &frame.payload).await;
+        let payload =
+            dispatch_request(endpoint, &core, &session_state, &events_tx, &frame.payload).await;
         let resp_frame = AgentFrame {
             protocol_version: AGENT_PROTOCOL_VERSION,
             request_id,
@@ -286,6 +340,9 @@ async fn stream_events(
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), AgentError> {
     loop {
+        if *shutdown_rx.borrow_and_update() {
+            return Ok(());
+        }
         tokio::select! {
             _ = shutdown_rx.changed() => return Ok(()),
             event = rx.recv() => match event {
@@ -308,7 +365,9 @@ async fn stream_events(
 }
 
 async fn dispatch_request(
+    endpoint: EndpointKind,
     core: &Arc<Mutex<VaultCore>>,
+    session_state: &Arc<Mutex<SessionGuardState>>,
     events_tx: &broadcast::Sender<AgentEvent>,
     req: &AgentRequest,
 ) -> AgentResponse {
@@ -317,6 +376,9 @@ async fn dispatch_request(
             let (unlocked, newly_locked) = {
                 let mut guard = core.lock().await;
                 let newly_locked = guard.check_idle_timeout();
+                if newly_locked {
+                    session_state.lock().await.ephemeral_passkeys_created = 0;
+                }
                 (guard.is_unlocked(), newly_locked)
             };
             if newly_locked {
@@ -333,7 +395,11 @@ async fn dispatch_request(
         } => {
             let result = {
                 let mut guard = core.lock().await;
-                guard.unlock_with_password(&AccountId(account_id.clone()), password)
+                let res = guard.unlock_with_password(&AccountId(account_id.clone()), password);
+                if res.is_ok() {
+                    session_state.lock().await.ephemeral_passkeys_created = 0;
+                }
+                res
             };
             match result {
                 Ok(()) => {
@@ -348,6 +414,7 @@ async fn dispatch_request(
                 let mut guard = core.lock().await;
                 let was_unlocked = guard.is_unlocked();
                 guard.lock();
+                session_state.lock().await.ephemeral_passkeys_created = 0;
                 was_unlocked
             };
             if was_unlocked {
@@ -523,9 +590,31 @@ async fn dispatch_request(
                 Ok(r) => r,
                 Err(err) => return core_error_to_response(err),
             };
+            if endpoint == EndpointKind::RestrictedNativeMessaging && parsed.cipher_id.is_some() {
+                return AgentResponse::Err {
+                    code: "FORBIDDEN_SCOPE".to_string(),
+                    message: "restricted native messaging endpoint cannot attach passkeys to existing items"
+                        .to_string(),
+                };
+            }
+            let is_ephemeral = parsed.cipher_id.is_none();
             let result = {
                 let mut guard = core.lock().await;
-                guard.passkey_create(parsed)
+                let mut state = session_state.lock().await;
+                if is_ephemeral && state.ephemeral_passkeys_created >= MAX_EPHEMERAL_PASSKEYS_PER_SESSION
+                {
+                    return AgentResponse::Err {
+                        code: "RATE_LIMITED".to_string(),
+                        message: format!(
+                            "ephemeral passkey creation limit ({MAX_EPHEMERAL_PASSKEYS_PER_SESSION}) reached for this session"
+                        ),
+                    };
+                }
+                let res = guard.passkey_create(parsed);
+                if res.is_ok() && is_ephemeral {
+                    state.ephemeral_passkeys_created += 1;
+                }
+                res
             };
             match result {
                 Ok(resp) => AgentResponse::Ok(passkey_create_response_to_json(&resp)),

@@ -21,7 +21,7 @@ struct CliArgs {
     idle_timeout_secs: u64,
 }
 
-fn default_endpoints_and_db() -> (PathBuf, PathBuf, PathBuf) {
+fn default_endpoints_and_db() -> Result<(PathBuf, PathBuf, PathBuf), String> {
     #[cfg(unix)]
     {
         let runtime_dir = env::var_os("XDG_RUNTIME_DIR")
@@ -34,28 +34,40 @@ fn default_endpoints_and_db() -> (PathBuf, PathBuf, PathBuf) {
             .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
             .unwrap_or_else(|| PathBuf::from(".freshwarden"))
             .join("freshwarden");
-        (
+        Ok((
             runtime_dir.join("agent.sock"),
             runtime_dir.join("nm.sock"),
             data_dir.join("vault.db"),
-        )
+        ))
     }
     #[cfg(windows)]
     {
+        let sid = fw_agent::transport::current_user_sid()
+            .map_err(|err| format!("failed to determine current user SID: {err}"))?;
+        let sanitized: String = sid
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
         let data_dir = env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."))
             .join("freshwarden");
-        (
-            PathBuf::from(r"\\.\pipe\freshwarden-agent"),
-            PathBuf::from(r"\\.\pipe\freshwarden-nm"),
+        Ok((
+            PathBuf::from(format!(r"\\.\pipe\freshwarden-agent-{sanitized}")),
+            PathBuf::from(format!(r"\\.\pipe\freshwarden-nm-{sanitized}")),
             data_dir.join("vault.db"),
-        )
+        ))
     }
 }
 
 fn parse_args() -> Result<CliArgs, String> {
-    let (mut primary_endpoint, mut nm_endpoint, mut db_path) = default_endpoints_and_db();
+    let (mut primary_endpoint, mut nm_endpoint, mut db_path) = default_endpoints_and_db()?;
     let mut server_url = None;
     let mut lock_check_interval_ms = DEFAULT_LOCK_CHECK_INTERVAL_MS;
     let mut idle_timeout_secs = DEFAULT_IDLE_TIMEOUT_SECS;
