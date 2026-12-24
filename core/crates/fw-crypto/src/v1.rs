@@ -10,7 +10,7 @@ use bitwarden_crypto::{
     BitwardenLegacyKeyBytes, EncString, KeyDecryptable, KeyEncryptable, KeyStore,
     MasterKey as BwMasterKey, OctetStreamBytes, Pkcs8PrivateKeyBytes, PrivateKey,
     StreamingAttachmentDecryptor, StreamingAttachmentEncryptor, SymmetricCryptoKey,
-    UnsignedSharedKey, key_slot_ids,
+    SymmetricKeyAlgorithm, UnsignedSharedKey, key_slot_ids,
 };
 use bitwarden_crypto_primitives::hmac::{HashAlg, Hmac};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -19,7 +19,12 @@ use zeroize::Zeroizing;
 use crate::{
     error::CryptoError,
     kdf::{self, KdfConfig},
-    types::{EncryptedBlob, MasterKey, OrgKey, UserKey},
+    router,
+    types::{
+        CipherKey, DecryptContext, DecryptedPayload, EncryptContext, EncryptedBlob,
+        EncryptionProfile, MasterKey, OrgKey, SignatureStatus, UserKey, VerifyingKeyHandle,
+    },
+    v2,
 };
 
 const V1_SYMMETRIC_KEY_LEN: usize = 64;
@@ -31,25 +36,26 @@ const V1_ATTACHMENT_HEADER_LEN: usize = 1 + V1_ATTACHMENT_IV_LEN + V1_ATTACHMENT
 
 key_slot_ids! {
     #[symmetric]
-    enum AttachmentSymmSlot {
+    pub(crate) enum AttachmentSymmSlot {
         #[local]
         Local(LocalId),
     }
 
     #[private]
-    enum AttachmentPrivateSlot {
+    pub(crate) enum AttachmentPrivateSlot {
         #[local]
         Local(LocalId),
     }
 
     #[signing]
-    enum AttachmentSigningSlot {
+    pub(crate) enum AttachmentSigningSlot {
         #[local]
         Local(LocalId),
     }
 
-    AttachmentIds => AttachmentSymmSlot, AttachmentPrivateSlot, AttachmentSigningSlot;
+    pub(crate) AttachmentIds => AttachmentSymmSlot, AttachmentPrivateSlot, AttachmentSigningSlot;
 }
+pub(crate) use AttachmentIds as KeyStoreIds;
 
 /// Abstract cryptographic engine isolating `fw-core` from `bitwarden-crypto`.
 pub trait CryptoEngine: Send + Sync {
@@ -92,6 +98,48 @@ pub trait CryptoEngine: Send + Sync {
         &self,
         data: &[u8],
         key: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, CryptoError>;
+
+    fn unwrap_user_key_v2(
+        &self,
+        master_key: &MasterKey,
+        encrypted_key: &EncryptedBlob,
+        verifying_key: Option<&VerifyingKeyHandle>,
+    ) -> Result<(UserKey, SignatureStatus), CryptoError>;
+
+    fn unwrap_org_key_v2(
+        &self,
+        user_key: &UserKey,
+        private_key_bytes: &[u8],
+        encrypted_org_key: &EncryptedBlob,
+        verifying_key: Option<&VerifyingKeyHandle>,
+    ) -> Result<(OrgKey, SignatureStatus), CryptoError>;
+
+    fn generate_cipher_key(&self, profile: &EncryptionProfile) -> Result<CipherKey, CryptoError>;
+
+    fn encrypt_for_container(
+        &self,
+        plaintext: &[u8],
+        ctx: &EncryptContext<'_>,
+    ) -> Result<EncryptedBlob, CryptoError>;
+
+    fn decrypt_auto(
+        &self,
+        blob: &EncryptedBlob,
+        ctx: &DecryptContext<'_>,
+    ) -> Result<DecryptedPayload, CryptoError>;
+
+    fn encrypt_attachment_auto(
+        &self,
+        data: &[u8],
+        ctx: &EncryptContext<'_>,
+    ) -> Result<Vec<u8>, CryptoError>;
+
+    fn decrypt_attachment_auto(
+        &self,
+        data: &[u8],
+        profile: &EncryptionProfile,
+        ctx: &DecryptContext<'_>,
     ) -> Result<Zeroizing<Vec<u8>>, CryptoError>;
 }
 
@@ -352,5 +400,70 @@ impl CryptoEngine for DefaultCryptoEngine {
         }
 
         Ok(out)
+    }
+
+    fn unwrap_user_key_v2(
+        &self,
+        master_key: &MasterKey,
+        encrypted_key: &EncryptedBlob,
+        verifying_key: Option<&VerifyingKeyHandle>,
+    ) -> Result<(UserKey, SignatureStatus), CryptoError> {
+        v2::unwrap_user_key_v2(master_key, encrypted_key, verifying_key)
+    }
+
+    fn unwrap_org_key_v2(
+        &self,
+        user_key: &UserKey,
+        private_key_bytes: &[u8],
+        encrypted_org_key: &EncryptedBlob,
+        verifying_key: Option<&VerifyingKeyHandle>,
+    ) -> Result<(OrgKey, SignatureStatus), CryptoError> {
+        v2::unwrap_org_key_v2(user_key, private_key_bytes, encrypted_org_key, verifying_key)
+    }
+
+    fn generate_cipher_key(&self, profile: &EncryptionProfile) -> Result<CipherKey, CryptoError> {
+        match profile {
+            EncryptionProfile::V1 => {
+                let key = SymmetricCryptoKey::make(SymmetricKeyAlgorithm::Aes256CbcHmac);
+                Ok(CipherKey::new(key.to_encoded().as_ref().to_vec()))
+            }
+            EncryptionProfile::V2 => Ok(v2::generate_xaes256_gcm_key()),
+            EncryptionProfile::Unknown(tag) => {
+                Err(CryptoError::UnsupportedEncryptionVersion(tag.clone()))
+            }
+        }
+    }
+
+    fn encrypt_for_container(
+        &self,
+        plaintext: &[u8],
+        ctx: &EncryptContext<'_>,
+    ) -> Result<EncryptedBlob, CryptoError> {
+        router::encrypt_for_container(self, plaintext, ctx)
+    }
+
+    fn decrypt_auto(
+        &self,
+        blob: &EncryptedBlob,
+        ctx: &DecryptContext<'_>,
+    ) -> Result<DecryptedPayload, CryptoError> {
+        router::decrypt_auto(self, blob, ctx)
+    }
+
+    fn encrypt_attachment_auto(
+        &self,
+        data: &[u8],
+        ctx: &EncryptContext<'_>,
+    ) -> Result<Vec<u8>, CryptoError> {
+        router::encrypt_attachment_auto(self, data, ctx)
+    }
+
+    fn decrypt_attachment_auto(
+        &self,
+        data: &[u8],
+        profile: &EncryptionProfile,
+        ctx: &DecryptContext<'_>,
+    ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+        router::decrypt_attachment_auto(self, data, profile, ctx)
     }
 }

@@ -1,0 +1,172 @@
+use std::str::FromStr;
+
+use bitwarden_crypto::UnsignedSharedKey;
+use zeroize::Zeroizing;
+
+use crate::{
+    error::CryptoError,
+    signing::{DOMAIN_ENC_DATA, sign_detached_payload, split_signed_blob, verify_detached_payload},
+    types::{DecryptContext, DecryptedPayload, EncryptContext, EncryptedBlob, EncryptionProfile, SignatureStatus},
+    v1::CryptoEngine,
+    v2,
+};
+
+/// Classifies an encrypted Bitwarden string into `V1`, `V2`, or `Unknown(tag)`.
+pub fn detect_profile(raw: &str) -> EncryptionProfile {
+    if let Some((prefix, _)) = raw.split_once('.') {
+        return match prefix {
+            "0" | "2" | "3" | "4" => EncryptionProfile::V1,
+            "7" => EncryptionProfile::V2,
+            other => EncryptionProfile::Unknown(format!("{other}.")),
+        };
+    }
+
+    if let Ok(UnsignedSharedKey::CoseEncrypt { .. }) = UnsignedSharedKey::from_str(raw) {
+        return EncryptionProfile::V2;
+    }
+
+    EncryptionProfile::Unknown("unknown".to_string())
+}
+
+fn check_encrypt_guards(ctx: &EncryptContext<'_>) -> Result<(), CryptoError> {
+    if let EncryptionProfile::Unknown(tag) = &ctx.container_profile {
+        return Err(CryptoError::UnsupportedEncryptionVersion(tag.clone()));
+    }
+    if let Some(EncryptionProfile::Unknown(tag)) = &ctx.existing_item_profile {
+        return Err(CryptoError::UnsupportedEncryptionVersion(tag.clone()));
+    }
+    if ctx.existing_item_profile == Some(EncryptionProfile::V2)
+        && ctx.container_profile == EncryptionProfile::V1
+        && !ctx.allow_explicit_org_v1_downgrade
+    {
+        return Err(CryptoError::DowngradeBlocked);
+    }
+    if ctx.container_profile == EncryptionProfile::V1 && ctx.signing_key.is_some() {
+        return Err(CryptoError::UnsupportedEncryptionVersion(
+            "v1-signature".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn select_encrypt_key<'a>(ctx: &'a EncryptContext<'a>) -> &'a [u8] {
+    ctx.cipher_key
+        .map(|k| k.as_bytes())
+        .unwrap_or_else(|| ctx.container_key.as_bytes())
+}
+
+fn select_decrypt_key<'a>(ctx: &'a DecryptContext<'a>) -> &'a [u8] {
+    ctx.cipher_key
+        .map(|k| k.as_bytes())
+        .unwrap_or_else(|| ctx.container_key.as_bytes())
+}
+
+pub(crate) fn encrypt_for_container<E: CryptoEngine>(
+    engine: &E,
+    plaintext: &[u8],
+    ctx: &EncryptContext<'_>,
+) -> Result<EncryptedBlob, CryptoError> {
+    check_encrypt_guards(ctx)?;
+    let key = select_encrypt_key(ctx);
+
+    match ctx.container_profile {
+        EncryptionProfile::V1 => engine.encrypt_v1(plaintext, key),
+        EncryptionProfile::V2 => {
+            let blob = v2::encrypt_v2(plaintext, key)?;
+            if let Some(sk) = ctx.signing_key {
+                let sig_b64 = sign_detached_payload(sk, DOMAIN_ENC_DATA, &blob.0)?;
+                Ok(EncryptedBlob(format!("{}|{sig_b64}", blob.0)))
+            } else {
+                Ok(blob)
+            }
+        }
+        EncryptionProfile::Unknown(ref tag) => {
+            Err(CryptoError::UnsupportedEncryptionVersion(tag.clone()))
+        }
+    }
+}
+
+pub(crate) fn decrypt_auto<E: CryptoEngine>(
+    engine: &E,
+    blob: &EncryptedBlob,
+    ctx: &DecryptContext<'_>,
+) -> Result<DecryptedPayload, CryptoError> {
+    let (base, sig_opt) = split_signed_blob(&blob.0)?;
+    let profile = detect_profile(base);
+    let key = select_decrypt_key(ctx);
+
+    match profile {
+        EncryptionProfile::Unknown(tag) => Err(CryptoError::UnsupportedEncryptionVersion(tag)),
+        EncryptionProfile::V1 => {
+            let plaintext = engine.decrypt_v1(&EncryptedBlob(base.to_string()), key)?;
+            Ok(DecryptedPayload {
+                plaintext,
+                profile: EncryptionProfile::V1,
+                signature: SignatureStatus::Missing,
+            })
+        }
+        EncryptionProfile::V2 => {
+            let plaintext = v2::decrypt_v2(&EncryptedBlob(base.to_string()), key)?;
+            let signature = match sig_opt {
+                Some(sig_b64) => {
+                    let status =
+                        verify_detached_payload(DOMAIN_ENC_DATA, base, sig_b64, ctx.verifying_key);
+                    if ctx.require_signature_if_present {
+                        if let SignatureStatus::Invalid(reason) = status {
+                            return Err(CryptoError::InvalidSignature(reason));
+                        }
+                    }
+                    status
+                }
+                None => SignatureStatus::Missing,
+            };
+            Ok(DecryptedPayload {
+                plaintext,
+                profile: EncryptionProfile::V2,
+                signature,
+            })
+        }
+    }
+}
+
+pub(crate) fn encrypt_attachment_auto<E: CryptoEngine>(
+    engine: &E,
+    data: &[u8],
+    ctx: &EncryptContext<'_>,
+) -> Result<Vec<u8>, CryptoError> {
+    check_encrypt_guards(ctx)?;
+    let key = select_encrypt_key(ctx);
+
+    match ctx.container_profile {
+        EncryptionProfile::V1 => engine.encrypt_attachment_v1(data, key),
+        EncryptionProfile::V2 => v2::encrypt_attachment_v2(data, key),
+        EncryptionProfile::Unknown(ref tag) => {
+            Err(CryptoError::UnsupportedEncryptionVersion(tag.clone()))
+        }
+    }
+}
+
+pub(crate) fn decrypt_attachment_auto<E: CryptoEngine>(
+    engine: &E,
+    data: &[u8],
+    profile: &EncryptionProfile,
+    ctx: &DecryptContext<'_>,
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    let key = select_decrypt_key(ctx);
+
+    match profile {
+        EncryptionProfile::Unknown(tag) => Err(CryptoError::UnsupportedEncryptionVersion(tag.clone())),
+        EncryptionProfile::V1 => {
+            if data.first() != Some(&0x02) {
+                return match data.first() {
+                    Some(&disc) => Err(CryptoError::UnsupportedEncryptionVersion(format!(
+                        "0x{disc:02x}"
+                    ))),
+                    None => Err(CryptoError::DecryptionFailed),
+                };
+            }
+            engine.decrypt_attachment_v1(data, key)
+        }
+        EncryptionProfile::V2 => v2::decrypt_attachment_v2(data, key),
+    }
+}

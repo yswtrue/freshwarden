@@ -969,6 +969,8 @@ dependencies = [
  "base64",
  "bitwarden-crypto",
  "bitwarden-crypto-primitives",
+ "ciborium",
+ "coset",
  "serde_json",
  "thiserror",
  "tokio",
