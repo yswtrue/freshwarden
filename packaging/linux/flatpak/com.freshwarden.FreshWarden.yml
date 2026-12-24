@@ -35,7 +35,8 @@ modules:
       - ln -sf ../lib/freshwarden/fw-agent /app/bin/fw-agent
       - ln -sf ../lib/freshwarden/fw /app/bin/fw
       - install -m 0644 freshwarden.desktop /app/share/applications/com.freshwarden.FreshWarden.desktop
-      - install -m 0644 tray_icon.png /app/share/icons/hicolor/32x32/apps/freshwarden.png
+      - sed -i 's|^Icon=.*|Icon=com.freshwarden.FreshWarden|' /app/share/applications/com.freshwarden.FreshWarden.desktop
+      - install -m 0644 tray_icon.png /app/share/icons/hicolor/32x32/apps/com.freshwarden.FreshWarden.png
     sources:
       # Best-effort local staging source. Replace with a versioned release archive
       # and offline vendored crate sources before submitting to Flathub.

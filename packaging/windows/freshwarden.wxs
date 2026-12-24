@@ -73,7 +73,7 @@
           Icon="FreshWardenIcon" />
         <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
         <RegistryValue
-          Root="HKCU"
+          Root="HKLM"
           Key="Software\FreshWarden"
           Name="StartMenuShortcutInstalled"
           Type="integer"

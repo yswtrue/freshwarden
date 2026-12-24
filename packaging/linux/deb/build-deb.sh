@@ -182,7 +182,7 @@ FreshWarden Post-Install Steps
      fw native-messaging install-manifest --browser chrome --extension-id <CHROME_EXTENSION_ID>
      fw native-messaging install-manifest --browser firefox --extension-id freshwarden@freshwarden.local
      # Or register all supported browsers at once:
-     fw native-messaging install-manifest --browser all --extension-id <CHROME_EXTENSION_ID>
+     fw native-messaging install-manifest --browser all --extension-id <CHROME_EXTENSION_ID> --firefox-extension-id freshwarden@freshwarden.local
 
 3. Built-in SSH Agent:
      eval "$(fw ssh-agent env)"

@@ -219,20 +219,39 @@ try {
   }
 
   if ($CertificatePath) {
+    $signtoolPath = $null
     $signtool = Get-Command signtool -ErrorAction SilentlyContinue
-    if (-not $signtool) {
-      Write-Warning 'signtool.exe not found on PATH; leaving MSI unsigned.'
-    } else {
-      Write-Host "==> Signing MSI with Authenticode certificate"
-      $signArgs = @('sign', '/fd', 'SHA256', '/tr', $TimestampUrl, '/td', 'SHA256', '/f', $CertificatePath)
-      if ($CertificatePassword) {
-        $signArgs += @('/p', $CertificatePassword)
+    if ($signtool) {
+      $signtoolPath = $signtool.Source
+    } elseif (${env:ProgramFiles(x86)}) {
+      $kitsGlob = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\*\x64\signtool.exe'
+      $candidates = @(Get-ChildItem -Path $kitsGlob -File -ErrorAction SilentlyContinue)
+      if ($candidates.Count -gt 0) {
+        $signtoolPath = (
+          $candidates |
+            Sort-Object -Property @{
+              Expression = {
+                $verText = Split-Path -Leaf (Split-Path -Parent $_.DirectoryName)
+                $parsed = $null
+                if ([System.Version]::TryParse($verText, [ref]$parsed)) { $parsed } else { [System.Version]'0.0.0.0' }
+              }
+            }, FullName -Descending |
+            Select-Object -First 1
+        ).FullName
       }
-      $signArgs += $MsiPath
-      & $signtool.Source @signArgs
-      if ($LASTEXITCODE -ne 0) {
-        throw "signtool failed with exit code $LASTEXITCODE"
-      }
+    }
+    if (-not $signtoolPath) {
+      throw 'signtool.exe not found on PATH or under Windows Kits\10\bin\*\x64; refusing to emit an unsigned MSI when -CertificatePath was provided.'
+    }
+    Write-Host "==> Signing MSI with Authenticode certificate ($signtoolPath)"
+    $signArgs = @('sign', '/fd', 'SHA256', '/tr', $TimestampUrl, '/td', 'SHA256', '/f', $CertificatePath)
+    if ($CertificatePassword) {
+      $signArgs += @('/p', $CertificatePassword)
+    }
+    $signArgs += $MsiPath
+    & $signtoolPath @signArgs
+    if ($LASTEXITCODE -ne 0) {
+      throw "signtool failed with exit code $LASTEXITCODE"
     }
   } else {
     Write-Warning 'No Authenticode certificate provided; produced unsigned MSI.'

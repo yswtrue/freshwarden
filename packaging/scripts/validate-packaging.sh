@@ -240,15 +240,26 @@ for rel_str in ("packaging/windows/freshwarden.wxs", "packaging/windows/AppxMani
         fail(f"{rel_str}: missing references to {missing}")
     else:
         ok(f"{rel_str}: references all 4 binaries ({', '.join(win_binaries)})")
+    if rel_str == "packaging/windows/freshwarden.wxs":
+        if 'Root="HKLM"' in raw and 'Root="HKCU"' not in raw:
+            ok("freshwarden.wxs: perMachine components use Root=\"HKLM\" (avoids ICE57)")
+        else:
+            fail("freshwarden.wxs: expected perMachine Root=\"HKLM\" and no Root=\"HKCU\"")
 
 # Windows WiX v4 build script checks
 ps1 = root / "packaging/windows/build-msi.ps1"
 if ps1.is_file():
     text = ps1.read_text(encoding="utf-8")
-    if "ErrorActionPreference" in text and "wix build" in text and "freshwarden.wxs" in text:
-        ok("build-msi.ps1: contains strict error handling and WiX v4 build invocation")
+    if (
+        "ErrorActionPreference" in text
+        and "wix build" in text
+        and "freshwarden.wxs" in text
+        and "Windows Kits\\10\\bin" in text
+        and "throw 'signtool.exe not found" in text
+    ):
+        ok("build-msi.ps1: strict errors, WiX v4 build, Windows Kits signtool probe, and fail-closed signing")
     else:
-        fail("build-msi.ps1: missing ErrorActionPreference, 'wix build', or freshwarden.wxs reference")
+        fail("build-msi.ps1: missing ErrorActionPreference, 'wix build', freshwarden.wxs, Windows Kits signtool probe, or fail-closed throw")
 
 # Linux .desktop file
 desktop = root / "packaging/linux/deb/freshwarden.desktop"
@@ -299,9 +310,9 @@ if service.is_file():
 
 # Linux .deb and AppImage script content checks
 for rel_str, tokens in [
-    ("packaging/linux/deb/build-deb.sh", ("freshwarden_app", "fw-agent", "fw", "libfw_frb.so", "freshwarden.desktop", "fw-agent.service", "native-messaging install-manifest")),
+    ("packaging/linux/deb/build-deb.sh", ("freshwarden_app", "fw-agent", "fw", "libfw_frb.so", "freshwarden.desktop", "fw-agent.service", "native-messaging install-manifest", "--firefox-extension-id")),
     ("packaging/linux/appimage/build-appimage.sh", ("freshwarden_app", "fw-agent", "fw", "libfw_frb.so", "freshwarden.desktop", "AppRun", "native-messaging install-manifest")),
-    ("packaging/macos/build-dmg.sh", ("build-appex.sh", "codesign", "notarytool", "hdiutil", "Release.entitlements", "--dry-run")),
+    ("packaging/macos/build-dmg.sh", ("build-appex.sh", "codesign", "notarytool", "hdiutil", "Release.entitlements", "--dry-run", "APPLE_NOTARY_KEYCHAIN_PROFILE")),
 ]:
     p = root / rel_str
     if not p.is_file():
@@ -372,8 +383,10 @@ if flatpak.is_file() and check_yaml_structure(flatpak):
         fail(f"com.freshwarden.FreshWarden.yml: missing required keys {missing}")
     elif "--filesystem=host" in code_lines or "--filesystem=home" in code_lines:
         fail("com.freshwarden.FreshWarden.yml: should not grant blanket --filesystem=host/home by default")
+    elif "com.freshwarden.FreshWarden.png" not in code_lines or "Icon=com.freshwarden.FreshWarden" not in code_lines:
+        fail("com.freshwarden.FreshWarden.yml: icon filename and desktop Icon= must match com.freshwarden.FreshWarden")
     else:
-        ok("com.freshwarden.FreshWarden.yml: required Flatpak keys present with minimal sandbox")
+        ok("com.freshwarden.FreshWarden.yml: required Flatpak keys, minimal sandbox, and matching app-ID icon present")
 
 # Docs checks
 for rel_str, keywords in [
@@ -450,7 +463,10 @@ for wf_name in ("m1-ci.yml", "m2-ci.yml", "m3-ci.yml", "release.yml"):
             "build-dmg.sh",
             "build-msi.ps1",
             "APPLE_CODESIGN_IDENTITY",
+            "APPLE_NOTARY_KEYCHAIN_PROFILE",
             "WINDOWS_SIGN_CERT_BASE64",
+            "APPIMAGETOOL_SHA256",
+            "sha256sum -c",
             "softprops/action-gh-release",
             "SHA256SUMS",
         )
@@ -459,6 +475,44 @@ for wf_name in ("m1-ci.yml", "m2-ci.yml", "m3-ci.yml", "release.yml"):
             fail(f"release.yml: missing required release steps/guards {missing}")
         else:
             ok("release.yml: tag trigger, platform builds, secret guards, and release publish present")
+
+        # Least-privilege permissions check: top-level contents: read, publish-release contents: write
+        top_section = text.split("\njobs:", 1)[0]
+        if re.search(r"(?m)^permissions:\s*\n\s+contents:\s*read\s*$", top_section):
+            ok("release.yml: top-level permissions restricted to contents: read")
+        else:
+            fail("release.yml: top-level permissions must be contents: read")
+
+        pub_section = text.split("\n  publish-release:", 1)
+        if len(pub_section) == 2 and re.search(r"(?m)^    permissions:\s*\n      contents:\s*write\s*$", pub_section[1]):
+            ok("release.yml: publish-release grants contents: write")
+        else:
+            fail("release.yml: publish-release job must declare permissions: contents: write")
+
+        # Guard against inline version expression interpolation inside run: lines
+        inline_exprs = []
+        in_run_block = False
+        run_indent = 0
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if not line.strip():
+                continue
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+            if in_run_block:
+                if indent > run_indent:
+                    if "needs.validate.outputs.version" in line:
+                        inline_exprs.append(lineno)
+                    continue
+                in_run_block = False
+            if re.match(r"^run:\s*[|>][+-]?\s*$", stripped):
+                in_run_block = True
+                run_indent = indent
+            elif stripped.startswith("run:") and "needs.validate.outputs.version" in stripped:
+                inline_exprs.append(lineno)
+        if inline_exprs:
+            fail(f"release.yml: inline needs.validate.outputs.version inside run: at lines {inline_exprs}")
+        else:
+            ok("release.yml: version passed via env: instead of inline run: interpolation")
 
 if errors:
     print(f"\nPython validation failed: {len(errors)} error(s) across {checks} check(s).", file=sys.stderr)

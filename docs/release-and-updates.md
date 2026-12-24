@@ -86,7 +86,9 @@ All signing and notarization steps in `.github/workflows/release.yml` and `packa
 | `APPLE_TEAM_ID` | 10-character Apple Developer Team ID (passed to `build-appex.sh --team-id`) |
 | `APPLE_CERTIFICATE_P12_BASE64` | Base64-encoded Developer ID `.p12` certificate |
 | `APPLE_CERTIFICATE_PASSWORD` | Password for the `.p12` certificate |
-| `APPLE_NOTARY_KEYCHAIN_PROFILE` | Optional pre-stored `notarytool` keychain profile |
+| `APPLE_NOTARY_KEYCHAIN_PROFILE` | Optional pre-stored `notarytool` keychain profile (`APPLE_KEYCHAIN_PROFILE` is accepted as fallback) |
 | `APPLE_ID` / `APPLE_APP_SPECIFIC_PASSWORD` | Alternative `xcrun notarytool` credentials |
+| `APPLE_ASC_KEY_PATH` / `APPLE_ASC_KEY_ID` / `APPLE_ASC_ISSUER_ID` | Alternative App Store Connect API key credentials for `xcrun notarytool` |
 | `WINDOWS_SIGN_CERT_BASE64` | Base64-encoded Authenticode `.pfx` certificate |
 | `WINDOWS_SIGN_CERT_PASSWORD` | Password for the `.pfx` certificate |
+| `APPIMAGETOOL_URL` / `APPIMAGETOOL_SHA256` (repo vars) | Optional pinned `appimagetool` release URL and required SHA-256 digest when `appimagetool` is not preinstalled |

@@ -128,8 +128,10 @@ fi
 DMG_NAME="FreshWarden-${VERSION}-macos.dmg"
 DMG_PATH="${OUT_DIR}/${DMG_NAME}"
 
+NOTARY_KEYCHAIN_PROFILE="${APPLE_NOTARY_KEYCHAIN_PROFILE:-${APPLE_KEYCHAIN_PROFILE:-}}"
+
 can_notarize() {
-  if [[ -n "${APPLE_KEYCHAIN_PROFILE:-}" ]]; then
+  if [[ -n "${NOTARY_KEYCHAIN_PROFILE}" ]]; then
     return 0
   fi
   if [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" && -n "${TEAM_ID}" ]]; then
@@ -248,9 +250,9 @@ fi
 if [[ "${DO_NOTARIZE}" -eq 1 ]]; then
   if [[ -z "${CODESIGN_IDENTITY}" || "${CODESIGN_IDENTITY}" == "-" ]]; then
     echo "WARNING: Skipping xcrun notarytool because bundle is not Developer ID signed." >&2
-  elif [[ -n "${APPLE_KEYCHAIN_PROFILE:-}" ]]; then
+  elif [[ -n "${NOTARY_KEYCHAIN_PROFILE}" ]]; then
     xcrun notarytool submit "${DMG_PATH}" \
-      --keychain-profile "${APPLE_KEYCHAIN_PROFILE}" \
+      --keychain-profile "${NOTARY_KEYCHAIN_PROFILE}" \
       --wait
     xcrun stapler staple "${DMG_PATH}"
   elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" && -n "${TEAM_ID}" ]]; then
