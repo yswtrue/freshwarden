@@ -1,0 +1,759 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  createMessageRouter,
+  createNativeBridge,
+  initBackground,
+  sanitizePasskeyPayload,
+} from "../src/background.mjs";
+import {
+  WEBAUTHN_CHANNEL,
+  buildDesktopEditDraft,
+  createContentController,
+  fillLoginForm,
+  findUsernameInput,
+  renderLockedUnlockPrompt,
+  renderSaveUpdateBar,
+} from "../src/content.mjs";
+import {
+  createPostMessageTransport,
+  createWebAuthnInterceptor,
+  serializeAssertOptions,
+  serializeCreateOptions,
+} from "../src/webauthn_page.mjs";
+
+function createMockPort(handler) {
+  const messageListeners = [];
+  const disconnectListeners = [];
+  const posted = [];
+  return {
+    posted,
+    postMessage(msg) {
+      posted.push(msg);
+      const reply = handler(msg);
+      if (reply !== undefined) {
+        queueMicrotask(() => {
+          for (const listener of messageListeners) {
+            listener(reply);
+          }
+        });
+      }
+    },
+    onMessage: {
+      addListener(fn) {
+        messageListeners.push(fn);
+      },
+    },
+    onDisconnect: {
+      addListener(fn) {
+        disconnectListeners.push(fn);
+      },
+    },
+    disconnect() {
+      for (const listener of disconnectListeners) {
+        listener();
+      }
+    },
+  };
+}
+
+class MockElement {
+  constructor(tagName) {
+    this.tagName = tagName.toUpperCase();
+    this.attributes = new Map();
+    this.dataset = {};
+    this.style = {};
+    this.children = [];
+    this.listeners = new Map();
+    this.textContent = "";
+    this.value = "";
+    this.type = "";
+    this.parentNode = null;
+    this.removed = false;
+  }
+
+  setAttribute(name, val) {
+    this.attributes.set(name, String(val));
+  }
+
+  removeAttribute(name) {
+    this.attributes.delete(name);
+  }
+
+  getAttribute(name) {
+    return this.attributes.get(name) ?? null;
+  }
+
+  appendChild(child) {
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+
+  addEventListener(type, fn) {
+    const list = this.listeners.get(type) ?? [];
+    list.push(fn);
+    this.listeners.set(type, list);
+  }
+
+  dispatchEvent(evt) {
+    const list = this.listeners.get(evt.type) ?? [];
+    for (const fn of list) {
+      fn(evt);
+    }
+    return true;
+  }
+
+  click() {
+    this.dispatchEvent({ type: "click", preventDefault() {}, stopPropagation() {} });
+  }
+
+  remove() {
+    this.removed = true;
+    if (this.parentNode) {
+      this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+      this.parentNode = null;
+    }
+  }
+
+  querySelectorAll(predicateTag) {
+    const out = [];
+    const visit = (node) => {
+      for (const child of node.children) {
+        if (child.tagName === predicateTag.toUpperCase()) {
+          out.push(child);
+        }
+        visit(child);
+      }
+    };
+    visit(this);
+    return out;
+  }
+}
+
+function createMockDocument() {
+  const body = new MockElement("body");
+  return {
+    body,
+    title: "Example Sign In",
+    createElement(tag) {
+      return new MockElement(tag);
+    },
+    getElementById(id) {
+      const find = (node) => {
+        for (const child of node.children) {
+          if (child.getAttribute("id") === id) return child;
+          const nested = find(child);
+          if (nested) return nested;
+        }
+        return null;
+      };
+      return find(body);
+    },
+  };
+}
+
+test("test_webauthn_locked_no_focus_steal_and_uv_required", async () => {
+  let focusCalls = 0;
+  let currentMode = "locked";
+  const mockPort = createMockPort((envelope) => {
+    if (envelope.request.PasskeyAssert || envelope.request.PasskeyCreate) {
+      if (currentMode === "locked") {
+        return {
+          version: 1,
+          request_id: envelope.request_id,
+          ok: false,
+          error: { code: "LOCKED", message: "vault is locked" },
+        };
+      }
+      if (currentMode === "uv_required") {
+        return {
+          version: 1,
+          request_id: envelope.request_id,
+          ok: false,
+          error: { code: "UV_REQUIRED", message: "explicit user verification required" },
+        };
+      }
+    }
+    if (envelope.request.RequestDesktopUnlock) {
+      return {
+        version: 1,
+        request_id: envelope.request_id,
+        ok: true,
+        data: { accepted: true },
+      };
+    }
+    if (envelope.request.RequestDesktopEdit) {
+      return {
+        version: 1,
+        request_id: envelope.request_id,
+        ok: true,
+        data: { accepted: true },
+      };
+    }
+    return {
+      version: 1,
+      request_id: envelope.request_id,
+      ok: true,
+      data: { unlocked: false },
+    };
+  });
+
+  const bridge = createNativeBridge({ connectNative: () => mockPort });
+  const router = createMessageRouter({ bridge });
+  const doc = createMockDocument();
+  const mockWindow = {
+    location: { origin: "https://example.com", href: "https://example.com/login", hostname: "example.com" },
+    focus() {
+      focusCalls += 1;
+    },
+  };
+
+  let lockedPrompt = null;
+  const interceptor = createWebAuthnInterceptor({
+    win: mockWindow,
+    nav: { credentials: { async create() {}, async get() {} } },
+    transport: async (action, req) =>
+      router.handleMessage({
+        type: action === "create" ? "freshwarden:passkey-create" : "freshwarden:passkey-assert",
+        req,
+      }),
+    onLocked: ({ action, origin }) => {
+      lockedPrompt = renderLockedUnlockPrompt({
+        doc,
+        reason: `passkey_${action}:${origin}`,
+        onUnlock: (reason) =>
+          router.handleMessage({
+            type: "freshwarden:request-desktop-unlock",
+            reason,
+          }),
+      });
+    },
+  });
+
+  // 1. LOCKED returns immediately without RequestDesktopUnlock or window.focus()
+  const assertOptions = {
+    publicKey: {
+      rpId: "example.com",
+      challenge: new Uint8Array([1, 2, 3, 4]),
+      userVerification: "required",
+    },
+  };
+
+  await assert.rejects(
+    () => interceptor.handleGet(assertOptions),
+    (err) => err.code === "LOCKED" && err.name === "NotAllowedError",
+  );
+
+  assert.equal(focusCalls, 0, "LOCKED must never steal browser focus");
+  assert.equal(
+    mockPort.posted.some((m) => Boolean(m.request?.RequestDesktopUnlock)),
+    false,
+    "LOCKED must not auto-send RequestDesktopUnlock",
+  );
+  assert.ok(lockedPrompt, "inline unlock prompt must be rendered");
+
+  const buttons = lockedPrompt.element.querySelectorAll("button");
+  const unlockBtn = buttons.find((b) => b.textContent.includes("解锁 FreshWarden"));
+  assert.ok(unlockBtn, "must render an inline '解锁 FreshWarden' button");
+
+  // User explicitly clicks the unlock button -> RequestDesktopUnlock is sent
+  unlockBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(focusCalls, 0, "button click delegates unlock to desktop without window.focus()");
+  const unlockMsgs = mockPort.posted.filter((m) => Boolean(m.request?.RequestDesktopUnlock));
+  assert.equal(unlockMsgs.length, 1);
+
+  // 2. userVerification: "required" is forwarded verbatim and UV_REQUIRED never retries silently
+  currentMode = "uv_required";
+  mockPort.posted.length = 0;
+
+  const createOptions = {
+    publicKey: {
+      rp: { id: "example.com", name: "Example" },
+      user: { id: new Uint8Array([9, 8, 7]), name: "alice@example.com", displayName: "Alice" },
+      challenge: new Uint8Array([5, 6, 7, 8]),
+      authenticatorSelection: { userVerification: "required" },
+    },
+  };
+
+  const serializedCreate = serializeCreateOptions(createOptions.publicKey, "https://example.com");
+  assert.equal(serializedCreate.user_verification, "required");
+  assert.equal(serializedCreate.rp_id, "example.com");
+  assert.equal(serializedCreate.cipher_id, undefined);
+
+  const serializedAssert = serializeAssertOptions(assertOptions.publicKey, "https://example.com");
+  assert.equal(serializedAssert.user_verification, "required");
+
+  await assert.rejects(
+    () => interceptor.handleCreate(createOptions),
+    (err) => err.code === "UV_REQUIRED" && err.name === "NotAllowedError",
+  );
+  const createCalls = mockPort.posted.filter((m) => Boolean(m.request?.PasskeyCreate));
+  assert.equal(createCalls.length, 1, "UV_REQUIRED must not retry silently");
+  assert.equal(createCalls[0].request.PasskeyCreate.req.user_verification, "required");
+
+  mockPort.posted.length = 0;
+  await assert.rejects(
+    () => interceptor.handleGet(assertOptions),
+    (err) => err.code === "UV_REQUIRED" && err.name === "NotAllowedError",
+  );
+  const assertCalls = mockPort.posted.filter((m) => Boolean(m.request?.PasskeyAssert));
+  assert.equal(assertCalls.length, 1, "UV_REQUIRED must not retry silently on assertion");
+  assert.equal(assertCalls[0].request.PasskeyAssert.req.user_verification, "required");
+
+  // 3. Save/update bar emits RequestDesktopEdit with draft metadata only
+  mockPort.posted.length = 0;
+  const draft = buildDesktopEditDraft({
+    mode: "save",
+    url: "https://example.com/login",
+    origin: "https://example.com",
+    title: "Example Sign In",
+    username: "alice@example.com",
+    hasPassword: true,
+    password: "must-not-leak-in-metadata",
+  });
+  assert.equal("password" in draft, false, "draft metadata must not carry raw password");
+  assert.equal(draft.has_password, true);
+
+  const bar = renderSaveUpdateBar({
+    doc,
+    draft,
+    onDesktopEdit: (payload) =>
+      router.handleMessage({
+        type: "freshwarden:request-desktop-edit",
+        draft: payload,
+      }),
+  });
+  const editBtn = bar.element
+    .querySelectorAll("button")
+    .find((b) => b.textContent.includes("在桌面端编辑"));
+  assert.ok(editBtn, "save/update bar must include '在桌面端编辑' button");
+
+  editBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+
+  const editMsgs = mockPort.posted.filter((m) => Boolean(m.request?.RequestDesktopEdit));
+  assert.equal(editMsgs.length, 1);
+  assert.deepEqual(editMsgs[0].request.RequestDesktopEdit.draft, {
+    mode: "save",
+    url: "https://example.com/login",
+    origin: "https://example.com",
+    title: "Example Sign In",
+    username: "alice@example.com",
+    has_password: true,
+  });
+  assert.equal("password" in editMsgs[0].request.RequestDesktopEdit.draft, false);
+});
+
+test("fillLoginForm populates username and password inputs and dispatches input/change events", () => {
+  const userInput = new MockElement("input");
+  userInput.type = "email";
+  const passInput = new MockElement("input");
+  passInput.type = "password";
+
+  const userEvents = [];
+  const passEvents = [];
+  userInput.addEventListener("input", (e) => userEvents.push(e.type));
+  userInput.addEventListener("change", (e) => userEvents.push(e.type));
+  passInput.addEventListener("input", (e) => passEvents.push(e.type));
+  passInput.addEventListener("change", (e) => passEvents.push(e.type));
+
+  const form = new MockElement("form");
+  form.appendChild(userInput);
+  form.appendChild(passInput);
+
+  const doc = {
+    querySelectorAll(selector) {
+      if (selector === 'input[type="password"]') return [passInput];
+      if (selector === "form") return [form];
+      return [];
+    },
+  };
+
+  // Provide form reference for priority-ordered CSS selector lookup
+  passInput.closest = (sel) => (sel === "form" ? form : null);
+  form.querySelectorAll = (sel) => {
+    if (sel === 'input[type="email"]') return [userInput];
+    return [];
+  };
+  form.querySelector = (sel) => {
+    if (sel.includes("email") || sel.includes("text")) return userInput;
+    return null;
+  };
+
+  const result = fillLoginForm(doc, { username: "alice@example.com", password: "demo-value" });
+  assert.equal(result.filledUsername, true);
+  assert.equal(result.filledPassword, true);
+  assert.equal(userInput.value, "alice@example.com");
+  assert.equal(passInput.value, "demo-value");
+  assert.deepEqual(userEvents, ["input", "change"]);
+  assert.deepEqual(passEvents, ["input", "change"]);
+});
+
+test("origin boundary rejects forged req.origin and opaque null origins", async () => {
+  const mockPort = createMockPort((envelope) => ({
+    version: 1,
+    request_id: envelope.request_id,
+    ok: true,
+    data: { accepted: true },
+  }));
+  const bridge = createNativeBridge({ connectNative: () => mockPort });
+  const router = createMessageRouter({ bridge, extensionId: "ext-freshwarden" });
+
+  // Untrusted extension sender ID is denied
+  const badExt = await router.handleMessage(
+    { type: "freshwarden:status" },
+    { id: "evil-extension" },
+  );
+  assert.equal(badExt.ok, false);
+  assert.equal(badExt.error.code, "FORBIDDEN_SCOPE");
+
+  // Content script cannot invoke popup-only status/totp/generate-password/match-uris
+  for (const type of [
+    "freshwarden:status",
+    "freshwarden:match-uris",
+    "freshwarden:totp",
+    "freshwarden:generate-password",
+  ]) {
+    const res = await router.handleMessage(
+      { type, url: "https://example.com", secret_or_uri: "JBSW" },
+      { id: "ext-freshwarden", tab: { id: 1 }, origin: "https://example.com" },
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.error.code, "FORBIDDEN_SCOPE");
+  }
+
+  // Forged passkey origin mismatch is rejected
+  const forgedPasskey = await router.handleMessage(
+    {
+      type: "freshwarden:passkey-assert",
+      req: {
+        rp_id: "bank.example",
+        challenge: "AQID",
+        origin: "https://bank.example",
+        user_verification: "required",
+      },
+    },
+    { id: "ext-freshwarden", tab: { id: 1 }, origin: "https://evil.example" },
+  );
+  assert.equal(forgedPasskey.ok, false);
+  assert.equal(forgedPasskey.error.code, "FORBIDDEN_SCOPE");
+
+  // Opaque "null" sender origin is rejected even when sender.url is populated
+  const nullSender = await router.handleMessage(
+    {
+      type: "freshwarden:passkey-assert",
+      req: {
+        rp_id: "example.com",
+        challenge: "AQID",
+        origin: "https://example.com",
+      },
+    },
+    { id: "ext-freshwarden", tab: { id: 1 }, origin: "null", url: "https://example.com/frame" },
+  );
+  assert.equal(nullSender.ok, false);
+  assert.equal(nullSender.error.code, "FORBIDDEN_SCOPE");
+
+  // Forged draft origin/url is rejected
+  const forgedDraft = await router.handleMessage(
+    {
+      type: "freshwarden:request-desktop-edit",
+      draft: {
+        mode: "save",
+        origin: "https://bank.example",
+        url: "https://bank.example/login",
+      },
+    },
+    { id: "ext-freshwarden", tab: { id: 1 }, origin: "https://evil.example" },
+  );
+  assert.equal(forgedDraft.ok, false);
+  assert.equal(forgedDraft.error.code, "FORBIDDEN_SCOPE");
+
+  // content.mjs overwrites forged req.origin from window.location.origin and rejects "null"
+  const relayed = [];
+  const winListeners = [];
+  const postedToWin = [];
+  const mockWin = {
+    location: { origin: "https://real.example", href: "https://real.example/login" },
+    addEventListener(type, fn) {
+      if (type === "message") winListeners.push(fn);
+    },
+    postMessage(data, targetOrigin) {
+      postedToWin.push({ data, targetOrigin });
+    },
+  };
+  const controller = createContentController({
+    doc: createMockDocument(),
+    win: mockWin,
+    runtime: {
+      sendMessage(msg, cb) {
+        relayed.push(msg);
+        cb({ ok: true, data: {} });
+      },
+    },
+  });
+  controller.start();
+  winListeners[0]({
+    source: mockWin,
+    origin: "https://real.example",
+    data: {
+      channel: WEBAUTHN_CHANNEL,
+      direction: "page-to-content",
+      requestId: "r1",
+      action: "assert",
+      req: { rp_id: "real.example", challenge: "AQID", origin: "https://spoof.example" },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(relayed.length, 1);
+  assert.equal(relayed[0].req.origin, "https://real.example");
+  assert.equal(postedToWin[0].targetOrigin, "https://real.example");
+
+  // webauthn_page rejects "null" origin and uses random hex request IDs
+  const transportPosts = [];
+  const opaqueWin = {
+    location: { origin: "null" },
+    addEventListener() {},
+    postMessage(data, targetOrigin) {
+      transportPosts.push({ data, targetOrigin });
+    },
+  };
+  const opaqueTransport = createPostMessageTransport(opaqueWin);
+  const opaqueResp = await opaqueTransport("assert", { rp_id: "x", challenge: "AQID" });
+  assert.equal(opaqueResp.ok, false);
+  assert.equal(opaqueResp.error.code, "FORBIDDEN_SCOPE");
+  assert.equal(transportPosts.length, 0);
+
+  const validTransport = createPostMessageTransport(mockWin);
+  const pendingPromise = validTransport("assert", { rp_id: "real.example", challenge: "AQID" });
+  const sentReq = postedToWin.find((p) => p.data.direction === "page-to-content");
+  assert.match(sentReq.data.requestId, /^fw-pk-[0-9a-f]{32}$/);
+  assert.equal(sentReq.targetOrigin, "https://real.example");
+  winListeners[winListeners.length - 1]({
+    source: mockWin,
+    origin: "https://real.example",
+    data: {
+      channel: WEBAUTHN_CHANNEL,
+      direction: "content-to-page",
+      requestId: sentReq.data.requestId,
+      response: { ok: true, data: {} },
+    },
+  });
+  const resolved = await pendingPromise;
+  assert.equal(resolved.ok, true);
+
+  // Invalid WebAuthn options reject asynchronously instead of throwing synchronously
+  const interceptor = createWebAuthnInterceptor({
+    win: { location: { origin: "https://real.example" } },
+    nav: { credentials: { async create() {}, async get() {} } },
+    transport: async () => ({ ok: true, data: {} }),
+  });
+  const createRet = interceptor.handleCreate({ publicKey: { rp: { id: "real.example" } } });
+  assert.equal(typeof createRet.then, "function");
+  await assert.rejects(() => createRet, (err) => err.code === "INVALID_REQUEST");
+});
+
+test("background registers contextMenus.onClicked outside onInstalled", () => {
+  let installedListener = null;
+  let menuClickListeners = 0;
+  let menuCreated = 0;
+  const mockPort = createMockPort((envelope) => ({
+    version: 1,
+    request_id: envelope.request_id,
+    ok: true,
+    data: { accepted: true },
+  }));
+  const mockExt = {
+    runtime: {
+      id: "ext-fw",
+      connectNative: () => mockPort,
+      onMessage: { addListener() {} },
+      onInstalled: {
+        addListener(fn) {
+          installedListener = fn;
+        },
+      },
+    },
+    contextMenus: {
+      onClicked: {
+        addListener() {
+          menuClickListeners += 1;
+        },
+      },
+      removeAll(cb) {
+        cb?.();
+      },
+      create() {
+        menuCreated += 1;
+      },
+    },
+  };
+
+  initBackground(mockExt);
+  assert.equal(menuClickListeners, 1, "onClicked must register immediately on startup");
+  assert.equal(menuCreated, 0, "menu items are created only in onInstalled");
+  installedListener();
+  assert.equal(menuCreated, 2);
+});
+
+test("sanitizePasskeyPayload allowlists fields and native bridge times out pending requests", async () => {
+  const sanitizedCreate = sanitizePasskeyPayload(
+    {
+      rp_id: "example.com",
+      rp_name: "Example",
+      user_id: "AQID",
+      user_name: "alice",
+      user_display_name: "Alice",
+      challenge: "BAUG",
+      origin: "https://example.com",
+      user_verification: "required",
+      cipher_id: "should-drop",
+      extra_evil: "should-drop",
+    },
+    "create",
+  );
+  assert.deepEqual(Object.keys(sanitizedCreate).sort(), [
+    "challenge",
+    "origin",
+    "rp_id",
+    "rp_name",
+    "user_display_name",
+    "user_id",
+    "user_name",
+    "user_verification",
+  ]);
+  assert.equal("cipher_id" in sanitizedCreate, false);
+  assert.equal("extra_evil" in sanitizedCreate, false);
+
+  const sanitizedAssert = sanitizePasskeyPayload(
+    {
+      rp_id: "example.com",
+      challenge: "BAUG",
+      origin: "https://example.com",
+      credential_id: "cred-1",
+      extra: 123,
+    },
+    "assert",
+  );
+  assert.equal(sanitizedAssert.user_verification, "preferred");
+  assert.equal("extra" in sanitizedAssert, false);
+
+  assert.throws(
+    () =>
+      sanitizePasskeyPayload(
+        { rp_id: "example.com", challenge: "BAUG", user_verification: "bypass" },
+        "assert",
+      ),
+    TypeError,
+  );
+
+  // Silent native port triggers bounded timeout and cleans pending map
+  const silentPort = createMockPort(() => undefined);
+  const bridge = createNativeBridge({
+    connectNative: () => silentPort,
+    requestTimeoutMs: 20,
+  });
+  const pendingPromise = bridge.send("Status");
+  assert.equal(bridge.pendingCount(), 1);
+  const timeoutResp = await pendingPromise;
+  assert.equal(timeoutResp.ok, false);
+  assert.equal(timeoutResp.error.code, "REQUEST_TIMEOUT");
+  assert.equal(bridge.pendingCount(), 0);
+});
+
+test("findUsernameInput obeys priority order and skips disabled/readonly/hidden fields", () => {
+  const hiddenText = new MockElement("input");
+  hiddenText.type = "hidden";
+  const disabledEmail = new MockElement("input");
+  disabledEmail.type = "email";
+  disabledEmail.disabled = true;
+  const readonlyText = new MockElement("input");
+  readonlyText.type = "text";
+  readonlyText.readOnly = true;
+  const namedUser = new MockElement("input");
+  namedUser.type = "text";
+  namedUser.setAttribute("name", "username");
+  const emailInput = new MockElement("input");
+  emailInput.type = "email";
+  const acUser = new MockElement("input");
+  acUser.type = "text";
+  acUser.setAttribute("autocomplete", "username");
+
+  const map = new Map([
+    ['input[autocomplete="username"]', [acUser]],
+    ['input[type="email"]', [disabledEmail, emailInput]],
+    ['input[name*="user" i]', [namedUser]],
+    ['input[type="text"]', [hiddenText, readonlyText, namedUser, acUser]],
+  ]);
+  const scope = {
+    querySelectorAll(sel) {
+      return map.get(sel) ?? [];
+    },
+  };
+  assert.equal(findUsernameInput(scope), acUser);
+
+  // Without autocomplete="username", email wins over text/name even if earlier in DOM
+  map.set('input[autocomplete="username"]', []);
+  assert.equal(findUsernameInput(scope), emailInput);
+});
+
+test("handleFormSubmit detects update mode and unlock button handles errors cleanly", async () => {
+  const doc = createMockDocument();
+  const win = {
+    location: { origin: "https://example.com", href: "https://example.com/settings" },
+    addEventListener() {},
+    postMessage() {},
+  };
+  const controller = createContentController({
+    doc,
+    win,
+    runtime: { sendMessage(_msg, cb) { cb({ ok: true, data: {} }); } },
+  });
+
+  const currentPw = new MockElement("input");
+  currentPw.type = "password";
+  currentPw.value = "old-pw";
+  currentPw.setAttribute("autocomplete", "current-password");
+  const newPw = new MockElement("input");
+  newPw.type = "password";
+  newPw.value = "new-pw";
+  newPw.setAttribute("autocomplete", "new-password");
+  const userField = new MockElement("input");
+  userField.type = "email";
+  userField.value = "alice@example.com";
+
+  const form = {
+    querySelectorAll(sel) {
+      if (sel === 'input[type="password"]') return [currentPw, newPw];
+      if (sel === 'input[type="email"]') return [userField];
+      return [];
+    },
+  };
+  controller.handleFormSubmit({ target: form });
+  const bar = doc.getElementById("freshwarden-save-update-bar");
+  assert.ok(bar, "save/update bar must appear on password change form submit");
+  assert.match(bar.children[0].children[0].textContent, /变更/);
+
+  // Inline unlock button disables on click and re-enables with error message on failure
+  let callCount = 0;
+  const prompt = renderLockedUnlockPrompt({
+    doc,
+    reason: "passkey_assert:https://example.com",
+    onUnlock: async () => {
+      callCount += 1;
+      return { ok: false, error: { code: "NATIVE_HOST_UNAVAILABLE", message: "桌面端未启动" } };
+    },
+  });
+  const unlockBtn = prompt.element
+    .querySelectorAll("button")
+    .find((b) => b.textContent.includes("解锁 FreshWarden"));
+  unlockBtn.click();
+  assert.equal(unlockBtn.disabled, true);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(callCount, 1);
+  assert.equal(unlockBtn.disabled, false);
+  assert.equal(unlockBtn.textContent, "解锁 FreshWarden");
+  assert.match(prompt.element.children[0].children[0].textContent, /桌面端未启动/);
+});

@@ -1,0 +1,248 @@
+:root {
+  color-scheme: light dark;
+  --fw-bg: #f8fafc;
+  --fw-surface: #ffffff;
+  --fw-border: #e2e8f0;
+  --fw-text: #0f172a;
+  --fw-muted: #475569;
+  --fw-primary: #1d4ed8;
+  --fw-primary-fg: #ffffff;
+  --fw-danger-bg: #fee2e2;
+  --fw-danger-fg: #991b1b;
+  --fw-warn-bg: #fef3c7;
+  --fw-warn-fg: #92400e;
+  --fw-ok-bg: #dcfce7;
+  --fw-ok-fg: #166534;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fw-bg: #0f172a;
+    --fw-surface: #1e293b;
+    --fw-border: #334155;
+    --fw-text: #f1f5f9;
+    --fw-muted: #94a3b8;
+    --fw-primary: #3b82f6;
+    --fw-primary-fg: #0f172a;
+    --fw-danger-bg: #450a0a;
+    --fw-danger-fg: #fecaca;
+    --fw-warn-bg: #451a03;
+    --fw-warn-fg: #fde68a;
+    --fw-ok-bg: #052e16;
+    --fw-ok-fg: #bbf7d0;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  width: 340px;
+  margin: 0;
+  padding: 12px;
+  background: var(--fw-bg);
+  color: var(--fw-text);
+  font: 13px/1.4 system-ui, -apple-system, sans-serif;
+}
+
+h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.fw-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.fw-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.fw-title {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.fw-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.fw-badge-ok {
+  background: var(--fw-ok-bg);
+  color: var(--fw-ok-fg);
+}
+
+.fw-badge-warn {
+  background: var(--fw-warn-bg);
+  color: var(--fw-warn-fg);
+}
+
+.fw-badge-muted {
+  background: var(--fw-border);
+  color: var(--fw-muted);
+}
+
+.fw-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fw-card {
+  padding: 10px;
+  border: 1px solid var(--fw-border);
+  border-radius: 10px;
+  background: var(--fw-surface);
+}
+
+.fw-banner {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+.fw-banner-error {
+  background: var(--fw-danger-bg);
+  color: var(--fw-danger-fg);
+}
+
+.fw-banner-warn {
+  background: var(--fw-warn-bg);
+  color: var(--fw-warn-fg);
+}
+
+.fw-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.fw-url,
+.fw-hint {
+  margin: 0 0 8px;
+  color: var(--fw-muted);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.fw-matches {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fw-match-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--fw-border);
+  border-radius: 8px;
+}
+
+.fw-match-meta {
+  display: flex;
+  flex-direction: column;
+}
+
+.fw-match-name {
+  font-weight: 600;
+}
+
+.fw-match-sub {
+  color: var(--fw-muted);
+  font-size: 12px;
+}
+
+.fw-match-actions,
+.fw-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.fw-btn {
+  padding: 5px 9px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.fw-btn-primary {
+  background: var(--fw-primary);
+  color: var(--fw-primary-fg);
+}
+
+.fw-btn-secondary {
+  background: transparent;
+  border-color: var(--fw-border);
+  color: var(--fw-text);
+}
+
+.fw-btn-ghost {
+  background: transparent;
+  color: var(--fw-muted);
+  padding: 3px 6px;
+}
+
+.fw-btn-block {
+  width: 100%;
+}
+
+.fw-range {
+  width: 100%;
+  margin-bottom: 6px;
+}
+
+.fw-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 11px;
+  color: var(--fw-muted);
+}
+
+.fw-gen-output {
+  flex: 1;
+  min-width: 140px;
+  padding: 5px 8px;
+  border: 1px solid var(--fw-border);
+  border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fw-totp-code {
+  flex: 1;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: 2px;
+}
+
+.fw-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: var(--fw-muted);
+}

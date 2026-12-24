@@ -1,0 +1,53 @@
+{
+  "manifest_version": 3,
+  "name": "FreshWarden",
+  "version": "0.1.0",
+  "description": "Stateless Manifest V3 extension for FreshWarden desktop vault (zero vault storage, zero client-side crypto).",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "freshwarden@freshwarden.local",
+      "strict_min_version": "128.0"
+    }
+  },
+  "permissions": [
+    "nativeMessaging",
+    "activeTab",
+    "clipboardWrite",
+    "contextMenus"
+  ],
+  "background": {
+    "scripts": [
+      "background.mjs"
+    ],
+    "type": "module"
+  },
+  "action": {
+    "default_title": "FreshWarden",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*/*",
+        "http://localhost/*",
+        "http://127.0.0.1/*"
+      ],
+      "js": [
+        "webauthn_page.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://*/*",
+        "http://localhost/*",
+        "http://127.0.0.1/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}
