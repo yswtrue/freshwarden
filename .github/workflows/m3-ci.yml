@@ -1,0 +1,201 @@
+name: Milestone 3 CI
+
+on:
+  push:
+    branches: [main, feat/milestone-3-desktop-ecosystem]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  packaging-validation:
+    name: Validate Packaging, Manifests & Workflows
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run packaging validator
+        run: bash packaging/scripts/validate-packaging.sh
+
+  browser-extension:
+    name: Browser Extension Build & Test (Node 24)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: browser
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Build Chrome and Firefox MV3 bundles
+        run: node scripts/build.mjs
+
+      - name: Run browser extension test suite
+        run: node --test
+
+  rust-matrix:
+    name: Rust & fw-ffi Check & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Compile all targets and tests
+        run: cargo test --workspace --no-run
+
+      - name: Run workspace unit and integration tests
+        run: cargo test --workspace
+
+      - name: Build fw-ffi static library (release)
+        run: cargo build -p fw-ffi --release
+
+  license-audit:
+    name: Cargo Deny License Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check crate licenses
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          command-arguments: licenses
+
+  flutter-desktop-matrix:
+    name: Flutter Analyze, Test & Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            build_cmd: flutter build linux --release
+          - os: macos-latest
+            build_cmd: flutter build macos --release
+          - os: windows-latest
+            build_cmd: flutter build windows --release
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux desktop dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config \
+            libgtk-3-dev libayatana-appindicator3-dev libkeybinder-3.0-dev \
+            libsecret-1-dev libxdo-dev xdotool
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Flutter 3.50.4
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.4"
+          channel: stable
+          cache: true
+
+      - name: Fetch Dart dependencies
+        working-directory: app
+        run: flutter pub get
+
+      - name: Analyze Flutter app
+        working-directory: app
+        run: flutter analyze
+
+      - name: Run Flutter tests
+        working-directory: app
+        run: flutter test
+
+      - name: Build fw-frb native library (release)
+        # Linux CMakeLists.txt already builds and bundles libfw_frb.so automatically.
+        if: matrix.os != 'ubuntu-latest'
+        run: cargo build -p fw-frb --release
+
+      - name: Build desktop release bundle
+        working-directory: app
+        run: ${{ matrix.build_cmd }}
+
+      - name: Bundle and ad-hoc sign fw-frb library on macOS
+        if: matrix.os == 'macos-latest'
+        run: |
+          APP_BUNDLE="app/build/macos/Build/Products/Release/freshwarden_app.app"
+          DYLIB="${APP_BUNDLE}/Contents/Frameworks/libfw_frb.dylib"
+          cp target/release/libfw_frb.dylib "${DYLIB}"
+          codesign --force --sign - "${DYLIB}"
+          codesign --force --sign - \
+            --entitlements app/macos/Runner/Release.entitlements \
+            "${APP_BUNDLE}"
+
+      - name: Bundle fw-frb library on Windows
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          cp target/release/fw_frb.dll app/build/windows/x64/runner/Release/
+
+  macos-appex-check:
+    name: macOS AutoFillExtension (.appex) Swift & FFI Check
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust macOS targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Build universal libfw_ffi.a via build-appex.sh
+        run: bash packaging/macos/build-appex.sh --profile debug --out-dir target/macos-appex
+
+      - name: Verify Team ID entitlements expansion
+        run: |
+          OUT_PLIST="$(mktemp -t fw-appex-entitlements).plist"
+          trap 'rm -f "${OUT_PLIST}"' EXIT
+          bash packaging/macos/build-appex.sh \
+            --expand-entitlements "${OUT_PLIST}" \
+            --team-id ABCDE12345
+          plutil -lint "${OUT_PLIST}"
+
+      - name: Typecheck AutoFillExtension Swift sources against freshwarden_ffi.h
+        run: |
+          ARCH="$(uname -m)"
+          swiftc \
+            -target "${ARCH}-apple-macosx14.0" \
+            -typecheck \
+            -import-objc-header app/macos/AutoFillExtension/AutoFillExtension-Bridging-Header.h \
+            -I core/crates/fw-ffi/include \
+            -framework AuthenticationServices \
+            -framework LocalAuthentication \
+            -framework Security \
+            -framework Cocoa \
+            app/macos/AutoFillExtension/KeychainGroupStore.swift \
+            app/macos/AutoFillExtension/FwFfiBridge.swift \
+            app/macos/AutoFillExtension/CredentialProviderViewController.swift

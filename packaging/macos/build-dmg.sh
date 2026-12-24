@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Packages `freshwarden_app.app` (plus `libfw_frb.dylib`, `fw-agent`, `fw`, and
+# optional `AutoFillExtension.appex` via `build-appex.sh`) into a compressed macOS
+# `.dmg`, with optional Developer ID codesign and `xcrun notarytool` notarization.
+#
+# When signing/notarization secrets are absent, the script falls back gracefully
+# to an unsigned / ad-hoc bundle (or dry-run plan with `--dry-run`).
+#
+# Runner entitlement parity note:
+#   `app/macos/Runner/Release.entitlements` stays non-sandboxed (`app-sandbox = false`)
+#   for direct distribution IPC to `fw-agent`. When embedding a signed
+#   `AutoFillExtension.appex`, both `Runner` and `AutoFillExtension` must share the
+#   same Apple Developer Team ID and provisioning profiles, and `Runner`'s release
+#   entitlements must declare:
+#     - com.apple.developer.authentication-services.autofill-credential-provider = true
+#     - matching App Group (<TEAMID>.group.com.freshwarden.shared)
+#     - matching Keychain Access Group (<TEAMID>.com.freshwarden.shared)
+#   See docs/release-and-updates.md for full details.
+#
+# Usage:
+#   packaging/macos/build-dmg.sh [--version VER] [--app-bundle PATH]
+#                                [--appex-bundle PATH] [--fw-frb-dylib PATH]
+#                                [--fw-agent-bin PATH] [--fw-bin PATH]
+#                                [--runner-entitlements PATH] [--out-dir DIR]
+#                                [--codesign-identity ID] [--team-id TEAM_ID]
+#                                [--notarize] [--dry-run] [--help]
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
+read_workspace_version() {
+  python3 - "${REPO_ROOT}/Cargo.toml" <<'PY'
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', text)
+if not m:
+    raise SystemExit("Unable to read workspace.package.version from Cargo.toml")
+print(m.group(1))
+PY
+}
+
+usage() {
+  sed -n '22,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+VERSION=""
+CARGO_TARGET_ROOT="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+APP_BUNDLE="${REPO_ROOT}/app/build/macos/Build/Products/Release/freshwarden_app.app"
+APPEX_BUNDLE=""
+FW_FRB_DYLIB="${CARGO_TARGET_ROOT}/release/libfw_frb.dylib"
+FW_AGENT_BIN="${CARGO_TARGET_ROOT}/release/fw-agent"
+FW_BIN="${CARGO_TARGET_ROOT}/release/fw"
+RUNNER_ENTITLEMENTS="${REPO_ROOT}/app/macos/Runner/Release.entitlements"
+OUT_DIR="${REPO_ROOT}/dist/macos"
+CODESIGN_IDENTITY="${APPLE_CODESIGN_IDENTITY:-${CODESIGN_IDENTITY:-}}"
+TEAM_ID="${APPLE_TEAM_ID:-${TEAM_ID:-}}"
+DO_NOTARIZE=0
+DRY_RUN=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --version)
+      VERSION="${2:?--version requires a value}"
+      shift 2
+      ;;
+    --app-bundle)
+      APP_BUNDLE="${2:?--app-bundle requires a .app path}"
+      shift 2
+      ;;
+    --appex-bundle)
+      APPEX_BUNDLE="${2:?--appex-bundle requires a .appex path}"
+      shift 2
+      ;;
+    --fw-frb-dylib)
+      FW_FRB_DYLIB="${2:?--fw-frb-dylib requires a path}"
+      shift 2
+      ;;
+    --fw-agent-bin)
+      FW_AGENT_BIN="${2:?--fw-agent-bin requires a path}"
+      shift 2
+      ;;
+    --fw-bin)
+      FW_BIN="${2:?--fw-bin requires a path}"
+      shift 2
+      ;;
+    --runner-entitlements)
+      RUNNER_ENTITLEMENTS="${2:?--runner-entitlements requires a path}"
+      shift 2
+      ;;
+    --out-dir)
+      OUT_DIR="${2:?--out-dir requires a directory path}"
+      shift 2
+      ;;
+    --codesign-identity)
+      CODESIGN_IDENTITY="${2:?--codesign-identity requires an identity}"
+      shift 2
+      ;;
+    --team-id)
+      TEAM_ID="${2:?--team-id requires a 10-character Apple Team ID}"
+      shift 2
+      ;;
+    --notarize)
+      DO_NOTARIZE=1
+      shift
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ -z "${VERSION}" ]]; then
+  VERSION="$(read_workspace_version)"
+fi
+
+DMG_NAME="FreshWarden-${VERSION}-macos.dmg"
+DMG_PATH="${OUT_DIR}/${DMG_NAME}"
+
+can_notarize() {
+  if [[ -n "${APPLE_KEYCHAIN_PROFILE:-}" ]]; then
+    return 0
+  fi
+  if [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" && -n "${TEAM_ID}" ]]; then
+    return 0
+  fi
+  if [[ -n "${APPLE_ASC_KEY_PATH:-}" && -n "${APPLE_ASC_KEY_ID:-}" && -n "${APPLE_ASC_ISSUER_ID:-}" ]]; then
+    return 0
+  fi
+  return 1
+}
+
+if [[ "${DRY_RUN}" -eq 1 ]]; then
+  echo "==> [dry-run] macOS DMG plan for ${DMG_PATH}"
+  echo "    app-bundle:          ${APP_BUNDLE}"
+  echo "    fw-frb-dylib:        ${FW_FRB_DYLIB}"
+  echo "    fw-agent:            ${FW_AGENT_BIN}"
+  echo "    fw:                  ${FW_BIN}"
+  echo "    appex-bundle:        ${APPEX_BUNDLE:-<none>}"
+  echo "    runner-entitlements: ${RUNNER_ENTITLEMENTS}"
+  if [[ -n "${CODESIGN_IDENTITY}" && "${CODESIGN_IDENTITY}" != "-" ]]; then
+    echo "    signing:             Developer ID ('${CODESIGN_IDENTITY}', team='${TEAM_ID:-<unset>}')"
+  else
+    echo "    signing:             unsigned / ad-hoc fallback"
+  fi
+  if [[ "${DO_NOTARIZE}" -eq 1 ]] && can_notarize && [[ -n "${CODESIGN_IDENTITY}" && "${CODESIGN_IDENTITY}" != "-" ]]; then
+    echo "    notarization:        enabled (xcrun notarytool + stapler)"
+  else
+    echo "    notarization:        skipped (pass --notarize with Apple Developer secrets)"
+  fi
+  exit 0
+fi
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "build-dmg.sh must run on macOS (Darwin) unless --dry-run is passed." >&2
+  exit 1
+fi
+
+for req in "${FW_FRB_DYLIB}" "${FW_AGENT_BIN}" "${FW_BIN}" "${RUNNER_ENTITLEMENTS}"; do
+  if [[ ! -f "${req}" ]]; then
+    echo "Required build input missing: ${req}" >&2
+    exit 1
+  fi
+done
+if [[ ! -d "${APP_BUNDLE}" ]]; then
+  echo "App bundle not found: ${APP_BUNDLE}" >&2
+  exit 1
+fi
+
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "${WORK_DIR}"' EXIT
+
+STAGE_DIR="${WORK_DIR}/dmg-root"
+STAGED_APP="${STAGE_DIR}/$(basename "${APP_BUNDLE}")"
+mkdir -p "${STAGE_DIR}"
+cp -R "${APP_BUNDLE}" "${STAGED_APP}"
+ln -s /Applications "${STAGE_DIR}/Applications"
+
+mkdir -p "${STAGED_APP}/Contents/Frameworks" "${STAGED_APP}/Contents/MacOS"
+cp "${FW_FRB_DYLIB}" "${STAGED_APP}/Contents/Frameworks/libfw_frb.dylib"
+install -m 0755 "${FW_AGENT_BIN}" "${STAGED_APP}/Contents/MacOS/fw-agent"
+install -m 0755 "${FW_BIN}" "${STAGED_APP}/Contents/MacOS/fw"
+
+if [[ -n "${CODESIGN_IDENTITY}" && "${CODESIGN_IDENTITY}" != "-" ]]; then
+  SIGN_ARGS=(--force --sign "${CODESIGN_IDENTITY}" --options runtime --timestamp)
+  codesign "${SIGN_ARGS[@]}" "${STAGED_APP}/Contents/Frameworks/libfw_frb.dylib"
+  codesign "${SIGN_ARGS[@]}" "${STAGED_APP}/Contents/MacOS/fw-agent"
+  codesign "${SIGN_ARGS[@]}" "${STAGED_APP}/Contents/MacOS/fw"
+else
+  echo "WARNING: APPLE_CODESIGN_IDENTITY not set; applying ad-hoc signatures." >&2
+  codesign --force --sign - "${STAGED_APP}/Contents/Frameworks/libfw_frb.dylib"
+  codesign --force --sign - "${STAGED_APP}/Contents/MacOS/fw-agent"
+  codesign --force --sign - "${STAGED_APP}/Contents/MacOS/fw"
+fi
+
+if [[ -n "${APPEX_BUNDLE}" ]]; then
+  echo "NOTE: When embedding a signed AutoFillExtension.appex, verify ${RUNNER_ENTITLEMENTS}" >&2
+  echo "      grants autofill-credential-provider, matching App Group, and Keychain Access Group." >&2
+  APPEX_ARGS=(--app-bundle "${STAGED_APP}" --appex-bundle "${APPEX_BUNDLE}")
+  if [[ -n "${CODESIGN_IDENTITY}" && "${CODESIGN_IDENTITY}" != "-" ]]; then
+    if [[ -z "${TEAM_ID}" ]]; then
+      echo "Non-ad-hoc signing with --appex-bundle requires --team-id <TEAM_ID>." >&2
+      exit 1
+    fi
+    APPEX_ARGS+=(--codesign-identity "${CODESIGN_IDENTITY}" --team-id "${TEAM_ID}")
+  else
+    APPEX_ARGS+=(--ad-hoc)
+    if [[ -n "${TEAM_ID}" ]]; then
+      APPEX_ARGS+=(--team-id "${TEAM_ID}")
+    fi
+  fi
+  bash "${SCRIPT_DIR}/build-appex.sh" "${APPEX_ARGS[@]}"
+elif [[ -n "${CODESIGN_IDENTITY}" && "${CODESIGN_IDENTITY}" != "-" ]]; then
+  codesign --force --sign "${CODESIGN_IDENTITY}" --options runtime --timestamp \
+    --entitlements "${RUNNER_ENTITLEMENTS}" "${STAGED_APP}"
+else
+  codesign --force --sign - --entitlements "${RUNNER_ENTITLEMENTS}" "${STAGED_APP}"
+fi
+
+if [[ -n "${CODESIGN_IDENTITY}" && "${CODESIGN_IDENTITY}" != "-" ]]; then
+  codesign --verify --deep --strict --verbose=2 "${STAGED_APP}"
+fi
+
+mkdir -p "${OUT_DIR}"
+rm -f "${DMG_PATH}"
+hdiutil create \
+  -volname "FreshWarden" \
+  -srcfolder "${STAGE_DIR}" \
+  -ov \
+  -format UDZO \
+  "${DMG_PATH}"
+
+if [[ -n "${CODESIGN_IDENTITY}" && "${CODESIGN_IDENTITY}" != "-" ]]; then
+  codesign --force --sign "${CODESIGN_IDENTITY}" --timestamp "${DMG_PATH}"
+fi
+
+if [[ "${DO_NOTARIZE}" -eq 1 ]]; then
+  if [[ -z "${CODESIGN_IDENTITY}" || "${CODESIGN_IDENTITY}" == "-" ]]; then
+    echo "WARNING: Skipping xcrun notarytool because bundle is not Developer ID signed." >&2
+  elif [[ -n "${APPLE_KEYCHAIN_PROFILE:-}" ]]; then
+    xcrun notarytool submit "${DMG_PATH}" \
+      --keychain-profile "${APPLE_KEYCHAIN_PROFILE}" \
+      --wait
+    xcrun stapler staple "${DMG_PATH}"
+  elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" && -n "${TEAM_ID}" ]]; then
+    xcrun notarytool submit "${DMG_PATH}" \
+      --apple-id "${APPLE_ID}" \
+      --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
+      --team-id "${TEAM_ID}" \
+      --wait
+    xcrun stapler staple "${DMG_PATH}"
+  elif [[ -n "${APPLE_ASC_KEY_PATH:-}" && -n "${APPLE_ASC_KEY_ID:-}" && -n "${APPLE_ASC_ISSUER_ID:-}" ]]; then
+    xcrun notarytool submit "${DMG_PATH}" \
+      --key "${APPLE_ASC_KEY_PATH}" \
+      --key-id "${APPLE_ASC_KEY_ID}" \
+      --issuer "${APPLE_ASC_ISSUER_ID}" \
+      --wait
+    xcrun stapler staple "${DMG_PATH}"
+  else
+    echo "WARNING: Skipping xcrun notarytool because Apple notarization secrets are incomplete." >&2
+  fi
+fi
+
+(cd "${OUT_DIR}" && shasum -a 256 "${DMG_NAME}" > "${DMG_NAME}.sha256")
+echo "==> Built macOS DMG: ${DMG_PATH}"

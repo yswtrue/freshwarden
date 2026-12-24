@@ -1,0 +1,92 @@
+# Release Process, Verification & Update Policy
+
+This document describes FreshWarden's SemVer release cadence, artifact verification steps, per-platform update channels, CI/release secrets, and macOS signing entitlement requirements.
+
+## 1. Versioning & Release Cadence
+
+FreshWarden follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)**:
+
+- **Pre-1.0 (`0.x.y`)**: Minor bumps align with milestones or breaking IPC/storage migrations; patch bumps carry fixes and security updates.
+- **Pre-releases**: Annotated Git tags use `vX.Y.Z-alpha.N`, `vX.Y.Z-beta.N`, or `vX.Y.Z-rc.N`.
+- **Single version source**: Keep versions synchronized before tagging:
+  - `Cargo.toml` (`[workspace.package].version`)
+  - `app/pubspec.yaml` (`version: X.Y.Z+BUILD`)
+  - `browser/package.json`, `browser/manifest.chrome.json`, `browser/manifest.firefox.json`
+  - `packaging/windows/AppxManifest.xml` (`Identity/@Version="X.Y.Z.0"`)
+- **Release trigger**: Pushing a tag matching `v*` triggers `.github/workflows/release.yml`, which validates packaging, builds all platform artifacts, publishes checksums, and creates the GitHub Release.
+
+## 2. Checksum & Signature Verification
+
+Every release publishes a consolidated `SHA256SUMS.txt` alongside per-artifact `.sha256` files.
+
+### Linux (`.deb`, `.AppImage`)
+
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
+```
+
+Release signing with Sigstore `cosign` / detached GPG signatures is planned once release signing keys are provisioned.
+
+### macOS (`.dmg` and `.app`)
+
+```bash
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+codesign --verify --deep --strict --verbose=2 /Applications/freshwarden_app.app
+spctl --assess --type exec --verbose=4 /Applications/freshwarden_app.app
+xcrun stapler validate FreshWarden-*.dmg
+```
+
+> Builds produced without Developer ID secrets in CI are clearly warned as ad-hoc / unsigned and un-notarized. Do not distribute ad-hoc builds to end users.
+
+### Windows (`.msi`, `.msix`)
+
+```powershell
+Get-FileHash .\FreshWarden-*-x64.msi -Algorithm SHA256
+Get-AuthenticodeSignature .\FreshWarden-*-x64.msi
+```
+
+## 3. Update Channel Strategy per Platform
+
+FreshWarden defines three logical channels (`stable`, `beta`, `nightly`) and intentionally avoids an unverified silent self-updater in `0.x`:
+
+| Platform / Package | Distribution & Upgrade Mechanism | Channel Cadence |
+| --- | --- | --- |
+| **Linux `.deb`** | Primary full-feature Linux package (GitHub Releases initially; APT repository planned for `apt upgrade`) | `stable` / `beta` tags |
+| **Linux AppImage** | Portable full-feature image (manual replacement initially; AppImageUpdate `.zsync` planned) | `stable` / `beta` tags |
+| **Linux Flatpak** | Best-effort standalone GUI bundle (see [linux-flatpak-sandbox.md](linux-flatpak-sandbox.md); Flathub submission deferred) | `stable` only (best-effort) |
+| **macOS `.dmg`** | Signed & notarized drag-to-Applications image (Homebrew Cask / Sparkle feed planned) | `stable` / `beta` tags |
+| **Windows MSI** | WiX v4 `MajorUpgrade` in-place installer (WinGet manifest planned) | `stable` / `beta` tags |
+| **Windows MSIX** | Packaged Windows 10/11 identity using `packaging/windows/AppxManifest.xml` (App Installer `.appinstaller` / Store feed planned) | `stable` tags |
+| **Browser Extension** | `browser/dist/{chrome,firefox}` via Chrome Web Store, Edge Add-ons, and Firefox AMO | Tracks desktop `BROWSER_PROTOCOL_VERSION = 1` |
+
+When the browser extension and desktop `fw-agent` evolve, `BROWSER_PROTOCOL_VERSION` is strictly negotiated at connection time so mismatched clients fail closed rather than silently corrupting requests.
+
+## 4. macOS Signing, `.appex` Embedding & Entitlement Parity Notes
+
+1. **`Runner` Release Entitlements (`app/macos/Runner/Release.entitlements`)**:
+   - Currently kept non-sandboxed (`com.apple.security.app-sandbox = false`) for direct-distribution Unix-domain socket IPC to `fw-agent`.
+   - When embedding a signed `AutoFillExtension.appex` inside `freshwarden_app.app/Contents/PlugIns/` for production distribution, **both** `Runner` and `AutoFillExtension` must be signed with the **same Apple Developer Team ID** and matching provisioning profiles.
+   - Before shipping a signed `.appex` release, update `app/macos/Runner/Release.entitlements` to also declare:
+     - `com.apple.developer.authentication-services.autofill-credential-provider = true`
+     - `com.apple.security.application-groups = ["<TEAMID>.group.com.freshwarden.shared"]`
+     - `keychain-access-groups = ["<TEAMID>.com.freshwarden.shared"]`
+   - `packaging/macos/build-appex.sh` handles Team ID prefix expansion via `--team-id <TEAM_ID>` and `--expand-entitlements <OUT_PLIST>` because `codesign --entitlements` does not substitute `$(TeamIdentifierPrefix)` or `$(AppIdentifierPrefix)`.
+
+2. **Passkeys Capability Flag (`ProvidesPasskeys = false`)**:
+   - `app/macos/AutoFillExtension/Info.plist` intentionally keeps `ProvidesPasskeys = false` pending `fw_ffi_passkey_assert_client_data_hash` in `core/crates/fw-ffi`.
+   - Apple's `ASPasskeyCredentialRequest` supplies `clientDataHash` (SHA-256 of `clientDataJSON`) instead of raw `challenge` / `origin`; keeping `ProvidesPasskeys = false` ensures macOS/Safari does not route WebAuthn passkey requests into a fail-closed stub.
+
+## 5. CI/Release Signing Secrets
+
+All signing and notarization steps in `.github/workflows/release.yml` and `packaging/` scripts are guarded so missing secrets fall back cleanly to unsigned/ad-hoc artifacts rather than breaking tag dry-runs or forks:
+
+| Secret | Purpose |
+| --- | --- |
+| `APPLE_CODESIGN_IDENTITY` | Developer ID Application identity string |
+| `APPLE_TEAM_ID` | 10-character Apple Developer Team ID (passed to `build-appex.sh --team-id`) |
+| `APPLE_CERTIFICATE_P12_BASE64` | Base64-encoded Developer ID `.p12` certificate |
+| `APPLE_CERTIFICATE_PASSWORD` | Password for the `.p12` certificate |
+| `APPLE_NOTARY_KEYCHAIN_PROFILE` | Optional pre-stored `notarytool` keychain profile |
+| `APPLE_ID` / `APPLE_APP_SPECIFIC_PASSWORD` | Alternative `xcrun notarytool` credentials |
+| `WINDOWS_SIGN_CERT_BASE64` | Base64-encoded Authenticode `.pfx` certificate |
+| `WINDOWS_SIGN_CERT_PASSWORD` | Password for the `.pfx` certificate |

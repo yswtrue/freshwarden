@@ -1,0 +1,481 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Validates FreshWarden cross-platform packaging scripts, manifests, docs, and
+# CI/release workflows without requiring macOS Xcode or Windows WiX toolchains.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
+ERRORS=0
+CHECKS=0
+
+ok() {
+  CHECKS=$((CHECKS + 1))
+  printf 'OK   %s\n' "$1"
+}
+
+fail() {
+  CHECKS=$((CHECKS + 1))
+  ERRORS=$((ERRORS + 1))
+  printf 'FAIL %s\n' "$1" >&2
+}
+
+require_file() {
+  local rel="$1"
+  if [[ -f "${REPO_ROOT}/${rel}" ]]; then
+    ok "exists: ${rel}"
+  else
+    fail "missing required file: ${rel}"
+  fi
+}
+
+echo "==> FreshWarden packaging & CI validation (${REPO_ROOT})"
+
+REQUIRED_FILES=(
+  "packaging/linux/deb/build-deb.sh"
+  "packaging/linux/deb/freshwarden.desktop"
+  "packaging/linux/deb/fw-agent.service"
+  "packaging/linux/appimage/build-appimage.sh"
+  "packaging/linux/flatpak/com.freshwarden.FreshWarden.yml"
+  "packaging/macos/build-appex.sh"
+  "packaging/macos/build-dmg.sh"
+  "packaging/windows/freshwarden.wxs"
+  "packaging/windows/build-msi.ps1"
+  "packaging/windows/AppxManifest.xml"
+  "packaging/scripts/validate-packaging.sh"
+  "docs/linux-flatpak-sandbox.md"
+  "docs/release-and-updates.md"
+  ".github/workflows/m1-ci.yml"
+  ".github/workflows/m2-ci.yml"
+  ".github/workflows/m3-ci.yml"
+  ".github/workflows/release.yml"
+  "browser/manifest.chrome.json"
+  "browser/manifest.firefox.json"
+)
+
+for rel in "${REQUIRED_FILES[@]}"; do
+  require_file "${rel}"
+done
+
+# 1. Validate every shell script under packaging/
+echo "==> Checking shell scripts under packaging/"
+while IFS= read -r -d '' sh_file; do
+  rel="${sh_file#"${REPO_ROOT}/"}"
+  if [[ -x "${sh_file}" ]]; then
+    ok "executable: ${rel}"
+  else
+    fail "not executable (expected chmod +x): ${rel}"
+  fi
+
+  if bash -n "${sh_file}" 2>/dev/null; then
+    ok "bash -n: ${rel}"
+  else
+    fail "bash -n syntax error: ${rel}"
+  fi
+
+  if grep -qE '^set -euo pipefail$' "${sh_file}"; then
+    ok "strict mode: ${rel}"
+  else
+    fail "missing 'set -euo pipefail': ${rel}"
+  fi
+done < <(find "${REPO_ROOT}/packaging" -type f -name '*.sh' -print0 | sort -z)
+
+# 2. Functional smoke check for build-appex.sh --expand-entitlements & --team-id
+echo "==> Checking packaging/macos/build-appex.sh contract"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "${TMP_DIR}"' EXIT
+if bash "${REPO_ROOT}/packaging/macos/build-appex.sh" \
+  --expand-entitlements "${TMP_DIR}/expanded.entitlements" \
+  --team-id "ABCDE12345" >/dev/null 2>&1; then
+  if python3 - "${TMP_DIR}/expanded.entitlements" <<'PY'
+import plistlib
+import sys
+
+with open(sys.argv[1], "rb") as f:
+    data = plistlib.load(f)
+
+groups = data.get("com.apple.security.application-groups", [])
+kc_groups = data.get("keychain-access-groups", [])
+if groups != ["ABCDE12345.group.com.freshwarden.shared"]:
+    raise SystemExit(f"unexpected app groups: {groups!r}")
+if kc_groups != ["ABCDE12345.com.freshwarden.shared"]:
+    raise SystemExit(f"unexpected keychain groups: {kc_groups!r}")
+PY
+  then
+    ok "build-appex.sh --expand-entitlements + --team-id expands plists cleanly"
+  else
+    fail "build-appex.sh expanded entitlements content invalid"
+  fi
+else
+  fail "build-appex.sh --expand-entitlements failed"
+fi
+
+# 3. Validate all XML, plist, entitlements, desktop, service, PowerShell, JSON, YAML, and docs
+echo "==> Running structured Python validations"
+if python3 - "${REPO_ROOT}" <<'PY'
+import configparser
+import json
+import pathlib
+import plistlib
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+root = pathlib.Path(sys.argv[1])
+errors = []
+checks = 0
+
+def ok(msg):
+    global checks
+    checks += 1
+    print(f"OK   {msg}")
+
+def fail(msg):
+    global checks
+    checks += 1
+    errors.append(msg)
+    print(f"FAIL {msg}", file=sys.stderr)
+
+# Hardcoded developer path patterns built dynamically to avoid self-matching.
+dev_path_patterns = [
+    re.compile(r"/" + r"home/[A-Za-z0-9._-]+"),
+    re.compile(r"/" + r"Users/[A-Za-z0-9._-]+"),
+    re.compile(r"[A-Za-z]:\\+" + r"Users\\+[A-Za-z0-9._-]+"),
+]
+
+def check_no_dev_paths(path: pathlib.Path, allow_regex_self=False):
+    if not path.is_file():
+        return
+    if allow_regex_self:
+        return
+    text = path.read_text(encoding="utf-8")
+    rel = path.relative_to(root)
+    for lineno, line in enumerate(text.splitlines(), 1):
+        for pat in dev_path_patterns:
+            if pat.search(line):
+                fail(f"hardcoded developer path in {rel}:{lineno}: {line.strip()}")
+                return
+    ok(f"no hardcoded developer paths: {rel}")
+
+# Scan packaging scripts/manifests and workflows
+for base in [root / "packaging", root / ".github" / "workflows"]:
+    if not base.exists():
+        continue
+    for p in sorted(base.rglob("*")):
+        if p.is_file() and p.suffix in {".sh", ".ps1", ".wxs", ".xml", ".yml", ".yaml", ".desktop", ".service"}:
+            check_no_dev_paths(p, allow_regex_self=(p.name == "validate-packaging.sh"))
+
+# Plists & entitlements under app/macos/
+plist_files = sorted(
+    p for p in (root / "app" / "macos").rglob("*")
+    if p.is_file() and p.suffix in {".plist", ".entitlements"}
+)
+if not plist_files:
+    fail("no .plist or .entitlements files found under app/macos/")
+for p in plist_files:
+    rel = p.relative_to(root)
+    try:
+        with p.open("rb") as f:
+            data = plistlib.load(f)
+        if not isinstance(data, dict):
+            fail(f"plist root is not dict: {rel}")
+        else:
+            ok(f"plist valid: {rel}")
+            if str(rel) == "app/macos/AutoFillExtension/Info.plist":
+                caps = (
+                    data.get("NSExtension", {})
+                    .get("NSExtensionAttributes", {})
+                    .get("ASCredentialProviderExtensionCapabilities", {})
+                )
+                if caps.get("ProvidesPasskeys") is False:
+                    ok("AutoFillExtension/Info.plist keeps ProvidesPasskeys = false pending clientDataHash")
+                else:
+                    fail(f"AutoFillExtension/Info.plist expected ProvidesPasskeys=false, got {caps.get('ProvidesPasskeys')!r}")
+    except Exception as exc:
+        fail(f"plist parse error in {rel}: {exc}")
+
+# Browser MV3 manifests
+forbidden_perms = {
+    "storage",
+    "unlimitedStorage",
+    "cookies",
+    "history",
+    "bookmarks",
+    "downloads",
+    "browsingData",
+}
+for name in ("manifest.chrome.json", "manifest.firefox.json"):
+    p = root / "browser" / name
+    rel = p.relative_to(root)
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        perms = data.get("permissions", [])
+        if data.get("manifest_version") != 3:
+            fail(f"{rel}: manifest_version must be 3")
+        elif "nativeMessaging" not in perms:
+            fail(f"{rel}: missing nativeMessaging permission")
+        elif forbidden_perms.intersection(perms):
+            fail(f"{rel}: forbidden storage permissions {sorted(forbidden_perms.intersection(perms))}")
+        else:
+            ok(f"browser manifest valid: {rel}")
+    except Exception as exc:
+        fail(f"JSON parse error in {rel}: {exc}")
+
+# Windows XML (.wxs and AppxManifest.xml)
+win_binaries = ("freshwarden_app.exe", "fw-agent.exe", "fw.exe", "fw_frb.dll")
+for rel_str in ("packaging/windows/freshwarden.wxs", "packaging/windows/AppxManifest.xml"):
+    p = root / rel_str
+    if not p.is_file():
+        continue
+    raw = p.read_text(encoding="utf-8")
+    try:
+        tree = ET.fromstring(raw)
+        ok(f"XML valid: {rel_str} (root={tree.tag})")
+    except Exception as exc:
+        fail(f"XML parse error in {rel_str}: {exc}")
+        continue
+    missing = [b for b in win_binaries if b not in raw]
+    if missing:
+        fail(f"{rel_str}: missing references to {missing}")
+    else:
+        ok(f"{rel_str}: references all 4 binaries ({', '.join(win_binaries)})")
+
+# Windows WiX v4 build script checks
+ps1 = root / "packaging/windows/build-msi.ps1"
+if ps1.is_file():
+    text = ps1.read_text(encoding="utf-8")
+    if "ErrorActionPreference" in text and "wix build" in text and "freshwarden.wxs" in text:
+        ok("build-msi.ps1: contains strict error handling and WiX v4 build invocation")
+    else:
+        fail("build-msi.ps1: missing ErrorActionPreference, 'wix build', or freshwarden.wxs reference")
+
+# Linux .desktop file
+desktop = root / "packaging/linux/deb/freshwarden.desktop"
+if desktop.is_file():
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.optionxform = str
+    try:
+        cfg.read_string(desktop.read_text(encoding="utf-8"))
+        if not cfg.has_section("Desktop Entry"):
+            fail("freshwarden.desktop: missing [Desktop Entry]")
+        else:
+            entry = cfg["Desktop Entry"]
+            req = ("Type", "Name", "Exec", "Icon", "Categories", "Terminal")
+            missing = [k for k in req if not entry.get(k, "").strip()]
+            if missing:
+                fail(f"freshwarden.desktop: missing keys {missing}")
+            else:
+                ok("freshwarden.desktop: valid [Desktop Entry] with required keys")
+    except Exception as exc:
+        fail(f"freshwarden.desktop parse error: {exc}")
+
+# Linux systemd user unit
+service = root / "packaging/linux/deb/fw-agent.service"
+if service.is_file():
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.optionxform = str
+    try:
+        cfg.read_string(service.read_text(encoding="utf-8"))
+        req_map = {
+            "Unit": ("Description",),
+            "Service": ("ExecStart", "Restart"),
+            "Install": ("WantedBy",),
+        }
+        missing_items = []
+        for sec, keys in req_map.items():
+            if not cfg.has_section(sec):
+                missing_items.append(f"[{sec}]")
+                continue
+            for k in keys:
+                if not cfg[sec].get(k, "").strip():
+                    missing_items.append(f"{sec}.{k}")
+        if missing_items:
+            fail(f"fw-agent.service: missing {missing_items}")
+        else:
+            ok("fw-agent.service: valid systemd user unit")
+    except Exception as exc:
+        fail(f"fw-agent.service parse error: {exc}")
+
+# Linux .deb and AppImage script content checks
+for rel_str, tokens in [
+    ("packaging/linux/deb/build-deb.sh", ("freshwarden_app", "fw-agent", "fw", "libfw_frb.so", "freshwarden.desktop", "fw-agent.service", "native-messaging install-manifest")),
+    ("packaging/linux/appimage/build-appimage.sh", ("freshwarden_app", "fw-agent", "fw", "libfw_frb.so", "freshwarden.desktop", "AppRun", "native-messaging install-manifest")),
+    ("packaging/macos/build-dmg.sh", ("build-appex.sh", "codesign", "notarytool", "hdiutil", "Release.entitlements", "--dry-run")),
+]:
+    p = root / rel_str
+    if not p.is_file():
+        continue
+    text = p.read_text(encoding="utf-8")
+    missing = [t for t in tokens if t not in text]
+    if missing:
+        fail(f"{rel_str}: missing expected tokens {missing}")
+    else:
+        ok(f"{rel_str}: contains expected packaging tokens")
+
+# Lightweight stdlib YAML structural validator (no PyYAML required)
+def check_yaml_structure(path: pathlib.Path):
+    rel = path.relative_to(root)
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    if not lines:
+        fail(f"empty YAML file: {rel}")
+        return False
+    in_block = False
+    block_indent = 0
+    for lineno, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        if "\t" in line:
+            fail(f"{rel}:{lineno}: tab character not allowed in YAML")
+            return False
+        stripped = line.lstrip(" ")
+        indent = len(line) - len(stripped)
+        if in_block:
+            if indent > block_indent:
+                continue
+            in_block = False
+        if stripped.startswith("#"):
+            continue
+        # Detect literal/folded block scalars (|, |-, |+, >, >-, >+)
+        if re.search(r":\s*[|>][+-]?\s*(#.*)?$", stripped):
+            in_block = True
+            block_indent = indent
+            continue
+        if stripped.startswith("- "):
+            continue
+        if re.match(r"^[A-Za-z0-9_.\"-]+\s*:", stripped):
+            continue
+        # Allow multiline plain string continuation or flow sequence lines inside values
+        if indent > 0 and (
+            stripped.startswith(("'", '"', "[", "]", "{", "}", "$", "-", "--", "&&", "||", "|"))
+            or "=" in stripped
+            or stripped.endswith((",", "\\"))
+            or re.match(r"^[A-Za-z0-9_./:*@\"'-]", stripped)
+        ):
+            continue
+        fail(f"{rel}:{lineno}: unexpected YAML syntax: {line!r}")
+        return False
+    ok(f"YAML structure valid: {rel}")
+    return True
+
+# Flatpak manifest
+flatpak = root / "packaging/linux/flatpak/com.freshwarden.FreshWarden.yml"
+if flatpak.is_file() and check_yaml_structure(flatpak):
+    text = flatpak.read_text(encoding="utf-8")
+    code_lines = "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith("#")
+    )
+    req_keys = ("id: com.freshwarden.FreshWarden", "runtime:", "runtime-version:", "sdk:", "command:", "finish-args:", "modules:")
+    missing = [k for k in req_keys if k not in code_lines]
+    if missing:
+        fail(f"com.freshwarden.FreshWarden.yml: missing required keys {missing}")
+    elif "--filesystem=host" in code_lines or "--filesystem=home" in code_lines:
+        fail("com.freshwarden.FreshWarden.yml: should not grant blanket --filesystem=host/home by default")
+    else:
+        ok("com.freshwarden.FreshWarden.yml: required Flatpak keys present with minimal sandbox")
+
+# Docs checks
+for rel_str, keywords in [
+    ("docs/linux-flatpak-sandbox.md", ("best-effort", "flatpak override --", "--filesystem=", "Native Messaging", "SSH", "Wayland", "Auto-Type")),
+    ("docs/release-and-updates.md", ("SemVer", "SHA256", "update", ".deb", "AppImage", "Flatpak", ".dmg", "MSI", "MSIX", "ProvidesPasskeys", "clientDataHash", "Release.entitlements")),
+]:
+    p = root / rel_str
+    if not p.is_file():
+        continue
+    text = p.read_text(encoding="utf-8")
+    if len(text.strip()) < 200:
+        fail(f"{rel_str}: content unexpectedly short ({len(text.strip())} chars)")
+        continue
+    low = text.lower()
+    missing = [k for k in keywords if k.lower() not in low]
+    if missing:
+        fail(f"{rel_str}: missing required topics {missing}")
+    else:
+        ok(f"{rel_str}: non-empty and covers required topics")
+
+# GitHub workflows checks
+wf_dir = root / ".github/workflows"
+for wf_name in ("m1-ci.yml", "m2-ci.yml", "m3-ci.yml", "release.yml"):
+    p = wf_dir / wf_name
+    if not p.is_file():
+        continue
+    if not check_yaml_structure(p):
+        continue
+    text = p.read_text(encoding="utf-8")
+    top_missing = [k for k in ("name:", "on:", "jobs:") if not re.search(rf"^{re.escape(k)}", text, re.M)]
+    if top_missing:
+        fail(f".github/workflows/{wf_name}: missing top-level keys {top_missing}")
+        continue
+    ok(f".github/workflows/{wf_name}: top-level keys present")
+
+    if wf_name == "m2-ci.yml":
+        if "fw_frb_artifact" in text:
+            fail("m2-ci.yml: unused fw_frb_artifact field should be removed")
+        else:
+            ok("m2-ci.yml: unused fw_frb_artifact removed")
+        m = re.search(r"name:\s*Build fw-frb native library \(release\)\s*\n(?P<body>(?:        .*\n|\n)*)", text)
+        if not m or "if: matrix.os != 'ubuntu-latest'" not in m.group("body"):
+            fail("m2-ci.yml: Linux duplicate fw-frb release build must be skipped with if: matrix.os != 'ubuntu-latest'")
+        else:
+            ok("m2-ci.yml: Linux duplicate fw-frb release build skipped")
+
+    if wf_name == "m3-ci.yml":
+        req_m3 = (
+            "ubuntu-latest",
+            "macos-latest",
+            "windows-latest",
+            "fw-ffi",
+            "node-version: \"24\"",
+            "scripts/build.mjs",
+            "node --test",
+            "flutter analyze",
+            "flutter test",
+            "validate-packaging.sh",
+            "swiftc",
+            "AutoFillExtension",
+        )
+        missing = [t for t in req_m3 if t not in text]
+        if missing:
+            fail(f"m3-ci.yml: missing required CI checks {missing}")
+        else:
+            ok("m3-ci.yml: covers full M3 CI matrix and checks")
+
+    if wf_name == "release.yml":
+        req_rel = (
+            "'v*'",
+            "upload-artifact",
+            "build-deb.sh",
+            "build-appimage.sh",
+            "build-dmg.sh",
+            "build-msi.ps1",
+            "APPLE_CODESIGN_IDENTITY",
+            "WINDOWS_SIGN_CERT_BASE64",
+            "softprops/action-gh-release",
+            "SHA256SUMS",
+        )
+        missing = [t for t in req_rel if t not in text]
+        if missing:
+            fail(f"release.yml: missing required release steps/guards {missing}")
+        else:
+            ok("release.yml: tag trigger, platform builds, secret guards, and release publish present")
+
+if errors:
+    print(f"\nPython validation failed: {len(errors)} error(s) across {checks} check(s).", file=sys.stderr)
+    sys.exit(1)
+print(f"Python validation passed: {checks} check(s).")
+PY
+then
+  ok "structured Python validation suite"
+else
+  fail "structured Python validation suite"
+fi
+
+if [[ "${ERRORS}" -gt 0 ]]; then
+  echo "" >&2
+  echo "FAILED: ${ERRORS} error(s) across ${CHECKS} shell check(s)." >&2
+  exit 1
+fi
+
+echo ""
+echo "PASS: all ${CHECKS} packaging & CI checks succeeded."

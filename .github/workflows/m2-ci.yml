@@ -60,13 +60,10 @@ jobs:
         include:
           - os: ubuntu-latest
             build_cmd: flutter build linux --release
-            fw_frb_artifact: target/release/libfw_frb.so
           - os: macos-latest
             build_cmd: flutter build macos --release
-            fw_frb_artifact: target/release/libfw_frb.dylib
           - os: windows-latest
             build_cmd: flutter build windows --release
-            fw_frb_artifact: target/release/fw_frb.dll
 
     steps:
       - name: Checkout repository
@@ -104,6 +101,8 @@ jobs:
         run: flutter test
 
       - name: Build fw-frb native library (release)
+        # Linux CMakeLists.txt already builds and bundles libfw_frb.so automatically.
+        if: matrix.os != 'ubuntu-latest'
         run: cargo build -p fw-frb --release
 
       - name: Build desktop release bundle
