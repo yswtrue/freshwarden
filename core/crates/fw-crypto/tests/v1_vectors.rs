@@ -184,6 +184,95 @@ fn test_argon2id_master_key_vector() {
         )
         .expect_err("Argon2id iterations < 2 must be rejected");
     assert!(matches!(err, CryptoError::KdfError(_)));
+
+    // Reject memory_mb values that overflow u32 KiB inside bitwarden-crypto (`memory * 1024`)
+    for overflow_mb in [(u32::MAX / 1024) + 1, u32::MAX] {
+        let err = engine
+            .derive_master_key(
+                "test_key",
+                "pw",
+                &KdfConfig::Argon2id {
+                    iterations: 2,
+                    memory_mb: overflow_mb,
+                    parallelism: 1,
+                },
+            )
+            .expect_err("Argon2id memory_mb overflowing u32 KiB must return KdfError");
+        assert!(matches!(err, CryptoError::KdfError(_)));
+    }
+}
+
+#[test]
+fn test_v1_unwrap_user_key_type2_and_errors() {
+    let engine = DefaultCryptoEngine;
+
+    // Official Bitwarden PBKDF2 vector master key (keys/kdf.rs) and user key (keys/master_key.rs)
+    let mk = engine
+        .derive_master_key(
+            "test_key",
+            "67t9b5g67$%Dh89n",
+            &KdfConfig::Pbkdf2Sha256 { iterations: 10_000 },
+        )
+        .expect("PBKDF2 master key derivation should succeed");
+    let expected_user_key: [u8; 64] = [
+        62, 0, 239, 47, 137, 95, 64, 214, 127, 91, 184, 232, 31, 9, 165, 161, 44, 132, 14, 195,
+        206, 154, 127, 59, 24, 27, 225, 136, 239, 113, 26, 30, 152, 76, 225, 114, 185, 33, 111, 65,
+        159, 68, 83, 103, 69, 109, 86, 25, 49, 74, 66, 163, 218, 134, 176, 1, 56, 123, 253, 184,
+        14, 12, 254, 66,
+    ];
+    // Independent RFC 5869 HKDF-Expand(master_key, "enc") || HKDF-Expand(master_key, "mac")
+    let stretched_key: [u8; 64] = [
+        0x6f, 0x1f, 0xb2, 0x2d, 0xee, 0x98, 0x25, 0x72, 0x8f, 0xd7, 0x7c, 0x53, 0x87, 0xad, 0xc3,
+        0x17, 0x8e, 0x86, 0x78, 0xf9, 0x3d, 0x84, 0xa3, 0xb6, 0x71, 0xc5, 0xbd, 0xcc, 0xbc, 0x15,
+        0xed, 0x60, 0xdd, 0x7f, 0xce, 0xea, 0x65, 0x1b, 0xca, 0x26, 0x56, 0x34, 0x22, 0x1c, 0x4e,
+        0x1c, 0xb9, 0x10, 0x30, 0x3d, 0x7f, 0xa6, 0xd1, 0xf7, 0xc2, 0x57, 0xe8, 0x1a, 0x30, 0x55,
+        0xc1, 0xf9, 0xb3, 0x9b,
+    ];
+
+    let wrapped_type2 = engine
+        .encrypt_v1(&expected_user_key, &stretched_key)
+        .expect("encrypt_v1 should wrap user key as Type 2");
+    assert!(wrapped_type2.0.starts_with("2."));
+
+    let unwrapped = engine
+        .unwrap_user_key(&mk, &wrapped_type2)
+        .expect("Type 2 unwrap_user_key should succeed");
+    assert_eq!(unwrapped.as_bytes(), &expected_user_key);
+
+    // Tampered MAC on Type 2 wrapped user key must fail decryption
+    let parts: Vec<&str> = wrapped_type2
+        .0
+        .strip_prefix("2.")
+        .unwrap()
+        .split('|')
+        .collect();
+    let mut mac_bytes = STANDARD.decode(parts[2]).expect("valid base64 MAC");
+    mac_bytes[0] ^= 0xff;
+    let tampered = EncryptedBlob(format!(
+        "2.{}|{}|{}",
+        parts[0],
+        parts[1],
+        STANDARD.encode(&mac_bytes)
+    ));
+    assert_eq!(
+        engine.unwrap_user_key(&mk, &tampered).unwrap_err(),
+        CryptoError::DecryptionFailed
+    );
+
+    // Unsupported encryption version prefix must be rejected
+    assert_eq!(
+        engine
+            .unwrap_user_key(&mk, &EncryptedBlob("7.AAAA".to_string()))
+            .unwrap_err(),
+        CryptoError::UnsupportedEncryptionVersion("7".to_string())
+    );
+
+    // Invalid master key length must be rejected
+    let bad_mk = MasterKey::new(vec![0u8; 16]);
+    assert_eq!(
+        engine.unwrap_user_key(&bad_mk, &wrapped_type2).unwrap_err(),
+        CryptoError::InvalidKey
+    );
 }
 
 #[test]
@@ -301,8 +390,8 @@ fn test_v1_attachment_roundtrip() {
     let engine = DefaultCryptoEngine;
     let key: Vec<u8> = (10u8..74).collect();
 
-    // Test empty and multi-block payloads
-    let large_payload: Vec<u8> = (0..5000).map(|i| (i % 251) as u8).collect();
+    // Test empty, small, and >8 KiB multi-chunk payloads
+    let large_payload: Vec<u8> = (0..20_000).map(|i| (i % 251) as u8).collect();
     for payload in [b"".as_slice(), b"attachment-bytes", large_payload.as_slice()] {
         let encrypted = engine
             .encrypt_attachment_v1(payload, &key)

@@ -332,7 +332,9 @@ impl CryptoEngine for DefaultCryptoEngine {
 
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
-        let mut out = Zeroizing::new(Vec::new());
+        // PKCS#7 plaintext is always shorter than ciphertext, so pre-allocating avoids
+        // reallocating and freeing unzeroized intermediate plaintext heap buffers.
+        let mut out = Zeroizing::new(Vec::with_capacity(ciphertext.len()));
         let mut chunk = Zeroizing::new([0u8; 8192]);
 
         loop {

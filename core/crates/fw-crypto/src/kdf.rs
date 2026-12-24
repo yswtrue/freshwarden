@@ -28,16 +28,23 @@ impl KdfConfig {
                 iterations,
                 memory_mb,
                 parallelism,
-            } => Ok(BwKdf::Argon2id {
-                iterations: NonZeroU32::new(iterations).ok_or_else(|| {
-                    CryptoError::KdfError("Argon2id iterations must be > 0".into())
-                })?,
-                memory: NonZeroU32::new(memory_mb)
-                    .ok_or_else(|| CryptoError::KdfError("Argon2id memory_mb must be > 0".into()))?,
-                parallelism: NonZeroU32::new(parallelism).ok_or_else(|| {
-                    CryptoError::KdfError("Argon2id parallelism must be > 0".into())
-                })?,
-            }),
+            } => {
+                // bitwarden-crypto multiplies `memory` by 1024 with unchecked u32 arithmetic.
+                memory_mb.checked_mul(1024).ok_or_else(|| {
+                    CryptoError::KdfError("Argon2id memory_mb overflows u32 KiB".into())
+                })?;
+                Ok(BwKdf::Argon2id {
+                    iterations: NonZeroU32::new(iterations).ok_or_else(|| {
+                        CryptoError::KdfError("Argon2id iterations must be > 0".into())
+                    })?,
+                    memory: NonZeroU32::new(memory_mb).ok_or_else(|| {
+                        CryptoError::KdfError("Argon2id memory_mb must be > 0".into())
+                    })?,
+                    parallelism: NonZeroU32::new(parallelism).ok_or_else(|| {
+                        CryptoError::KdfError("Argon2id parallelism must be > 0".into())
+                    })?,
+                })
+            }
         }
     }
 }
@@ -51,7 +58,9 @@ pub(crate) fn derive_master_key(
     // Note: bitwarden_crypto::MasterKey::derive takes (password, email, kdf) and normalizes email.
     let bw_mk = BwMasterKey::derive(password, email, &bw_kdf)
         .map_err(|err| CryptoError::KdfError(err.to_string()))?;
-    Ok(MasterKey::new(bw_mk.to_base64().as_bytes().to_vec()))
+    // B64::into_bytes() returns the raw 32-byte key (not base64 text), moving the single
+    // heap allocation directly into Zeroizing<Vec<u8>> without an unzeroized intermediate copy.
+    Ok(MasterKey::new(bw_mk.to_base64().into_bytes()))
 }
 
 pub(crate) fn hash_master_password(
