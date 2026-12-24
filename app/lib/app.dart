@@ -95,10 +95,17 @@ class _UnlockedVaultPreviewState extends ConsumerState<_UnlockedVaultPreview> {
           ),
           const SizedBox(width: 8),
           IconButton(
+            key: const Key('sync_vault_button'),
             tooltip: 'Sync Vault',
             onPressed: session.isBusy
                 ? null
-                : () => ref.read(sessionProvider.notifier).sync(),
+                : () async {
+                    try {
+                      await ref.read(sessionProvider.notifier).sync();
+                    } on FreshWardenException {
+                      // Error is recorded in sessionProvider.error.
+                    }
+                  },
             icon: const Icon(Icons.sync),
           ),
           IconButton(

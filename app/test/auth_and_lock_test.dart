@@ -12,11 +12,28 @@ import 'package:freshwarden_app/widgets/offline_banner.dart';
 import 'package:material_ui/material_ui.dart';
 
 class _RecordingAuthFakeBridge extends FakeFreshWardenBridge {
-  _RecordingAuthFakeBridge();
+  _RecordingAuthFakeBridge({
+    super.initialAuthState,
+    super.accountId,
+    super.email,
+    super.serverUrl,
+    super.online,
+  });
 
   String? lastServerUrl;
   String? lastCustomCaPem;
   String? lastClientId;
+  FreshWardenException? nextSyncError;
+
+  @override
+  Future<SessionStatus> sync() {
+    final err = nextSyncError;
+    if (err != null) {
+      nextSyncError = null;
+      return Future.error(err);
+    }
+    return super.sync();
+  }
 
   @override
   Future<SessionStatus> loginPassword({
@@ -441,6 +458,114 @@ void main() {
         find.byKey(const Key('biometric_software_gated_notice')),
         findsNothing,
       );
+    });
+
+    testWidgets(
+        'test_retry_sync_hidden_when_locked_or_logged_out_and_catches_errors',
+        (tester) async {
+      // 1. Offline on LoginScreen -> OfflineBanner visible, Retry Sync hidden.
+      final loggedOutOfflineBridge = FakeFreshWardenBridge(
+        initialAuthState: SessionAuthState.loggedOut,
+        online: false,
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          key: const ValueKey('offline_logged_out'),
+          overrides: [
+            bridgeProvider.overrideWithValue(loggedOutOfflineBridge),
+          ],
+          child: const FreshWardenApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byType(LoginScreen), findsOneWidget);
+      expect(find.byType(OfflineBanner), findsOneWidget);
+      expect(find.text('Retry Sync'), findsNothing);
+
+      // 2. Offline on LockScreen -> OfflineBanner visible, Retry Sync hidden.
+      final lockedOfflineBridge = FakeFreshWardenBridge.seeded(
+        initialAuthState: SessionAuthState.locked,
+        online: false,
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          key: const ValueKey('offline_locked'),
+          overrides: [
+            bridgeProvider.overrideWithValue(lockedOfflineBridge),
+          ],
+          child: const FreshWardenApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byType(LockScreen), findsOneWidget);
+      expect(find.byType(OfflineBanner), findsOneWidget);
+      expect(find.text('Retry Sync'), findsNothing);
+
+      // 3. Offline when unlocked -> Retry Sync visible and catches FreshWardenException cleanly.
+      final unlockedOfflineBridge = _RecordingAuthFakeBridge(
+        initialAuthState: SessionAuthState.unlocked,
+        accountId: 'acct-1',
+        email: 'alice@example.com',
+        serverUrl: 'https://vault.example.com',
+        online: false,
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          key: const ValueKey('offline_unlocked'),
+          overrides: [
+            bridgeProvider.overrideWithValue(unlockedOfflineBridge),
+          ],
+          child: const FreshWardenApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byType(OfflineBanner), findsOneWidget);
+      expect(
+        find.byKey(const Key('offline_retry_sync_button')),
+        findsOneWidget,
+      );
+
+      unlockedOfflineBridge.nextSyncError = const FreshWardenException(
+        code: FreshWardenErrorCode.internal,
+        message: 'Transient server failure',
+      );
+      await tester.tap(find.byKey(const Key('offline_retry_sync_button')));
+      await tester.pumpAndSettle();
+
+      // Exception must be caught cleanly (no unhandled widget/test exception)
+      // and recorded in sessionProvider.error.
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(FreshWardenApp)),
+      );
+      expect(
+        container.read(sessionProvider).error?.code,
+        FreshWardenErrorCode.internal,
+      );
+
+      // Also verify AppBar Sync button catches FreshWardenException cleanly.
+      unlockedOfflineBridge.nextSyncError = const FreshWardenException(
+        code: FreshWardenErrorCode.internal,
+        message: 'AppBar sync failure',
+      );
+      await tester.tap(find.byKey(const Key('sync_vault_button')));
+      await tester.pumpAndSettle();
+      expect(
+        container.read(sessionProvider).error?.message,
+        'AppBar sync failure',
+      );
+
+      // When back online, Retry Sync succeeds and hides OfflineBanner.
+      unlockedOfflineBridge.setOffline(false);
+      await tester.tap(find.byKey(const Key('offline_retry_sync_button')));
+      await tester.pumpAndSettle();
+      expect(find.text('Retry Sync'), findsNothing);
+      expect(container.read(sessionProvider).online, isTrue);
     });
   });
 }

@@ -1,11 +1,20 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../bridge/models.dart';
 import '../state/providers.dart';
 
 /// Displays a prominent read-only warning banner whenever the agent is offline.
 class OfflineBanner extends ConsumerWidget {
   const OfflineBanner({super.key});
+
+  Future<void> _handleRetrySync(WidgetRef ref) async {
+    try {
+      await ref.read(sessionProvider.notifier).sync();
+    } on FreshWardenException {
+      // Error is recorded in sessionProvider.error by SessionNotifier.sync().
+    }
+  }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -56,14 +65,16 @@ class OfflineBanner extends ConsumerWidget {
                 ],
               ),
             ),
-            const SizedBox(width: 12),
-            OutlinedButton.icon(
-              onPressed: session.isBusy
-                  ? null
-                  : () => ref.read(sessionProvider.notifier).sync(),
-              icon: const Icon(Icons.sync, size: 16),
-              label: const Text('Retry Sync'),
-            ),
+            if (session.isUnlocked) ...[
+              const SizedBox(width: 12),
+              OutlinedButton.icon(
+                key: const Key('offline_retry_sync_button'),
+                onPressed:
+                    session.isBusy ? null : () => _handleRetrySync(ref),
+                icon: const Icon(Icons.sync, size: 16),
+                label: const Text('Retry Sync'),
+              ),
+            ],
           ],
         ),
       ),
