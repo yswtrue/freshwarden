@@ -1,0 +1,195 @@
+name: Milestone 4 CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main, feat/milestone-4-mobile-android-ios]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mobile-validation:
+    name: Validate Packaging, Mobile Manifests & Parity
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run packaging validator
+        run: bash packaging/scripts/validate-packaging.sh
+
+      - name: Run mobile validator
+        run: bash packaging/scripts/validate-mobile.sh
+
+  rust-mobile-core:
+    name: Rust Mobile Crates Check & Test (fw-storage, fw-core, fw-ffi, fw-frb)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy on mobile-critical crates
+        run: cargo clippy -p fw-storage -p fw-core -p fw-ffi -p fw-frb --all-targets -- -D warnings
+
+      - name: Run tests for fw-storage, fw-core, fw-ffi, and fw-frb (EmbeddedCoreClient)
+        run: cargo test -p fw-storage -p fw-core -p fw-ffi -p fw-frb
+
+      - name: Build fw-ffi static library (release)
+        run: cargo build -p fw-ffi --release
+
+  license-audit:
+    name: Cargo Deny License Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check crate licenses
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          command-arguments: licenses
+
+  flutter-mobile:
+    name: Flutter Analyze & Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter 3.50.4
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.4"
+          channel: stable
+          cache: true
+
+      - name: Fetch Dart dependencies
+        working-directory: app
+        run: flutter pub get
+
+      - name: Analyze Flutter app
+        working-directory: app
+        run: flutter analyze
+
+      - name: Run Flutter tests
+        working-directory: app
+        run: flutter test
+
+  android-build:
+    name: Android Rust Artifacts Build (arm64-v8a)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Rust Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Configure Android NDK
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "${SDK_ROOT}" ]; then
+            echo "ANDROID_HOME / ANDROID_SDK_ROOT is not set on runner." >&2
+            exit 1
+          fi
+          NDK_DIR=""
+          if [ -d "${SDK_ROOT}/ndk" ]; then
+            LATEST_NDK="$(ls -1 "${SDK_ROOT}/ndk" | sort -V | tail -n 1 || true)"
+            if [ -n "${LATEST_NDK}" ]; then
+              NDK_DIR="${SDK_ROOT}/ndk/${LATEST_NDK}"
+            fi
+          fi
+          if [ -z "${NDK_DIR}" ] || [ ! -d "${NDK_DIR}" ]; then
+            SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+            "${SDKMANAGER}" --install "ndk;27.2.12479018"
+            NDK_DIR="${SDK_ROOT}/ndk/27.2.12479018"
+          fi
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "${GITHUB_ENV}"
+          echo "Configured ANDROID_NDK_HOME=${NDK_DIR}"
+
+      - name: Install cargo-ndk
+        run: cargo install --locked cargo-ndk
+
+      - name: Build Android Rust libraries (arm64-v8a)
+        run: bash packaging/android/build-android.sh --abi arm64-v8a
+
+      # Gradle / APK assembly step (enable once generated flutter_rust_bridge bindings,
+      # assets/privileged_browsers.json, and release upload keystore secrets are wired):
+      #   - Install Flutter 3.50.4 (subosito/flutter-action@v2)
+      #   - Run: (cd app && flutter build apk --debug --target-platform android-arm64)
+      #     Gradle invokes app/android/app/CMakeLists.txt to link fw_ffi_jni.c + libfw_ffi.a
+      #     into libfw_ffi.so (16 KB page-aligned) alongside jniLibs/arm64-v8a/libfw_frb.so.
+
+  ios-typecheck:
+    name: iOS & macOS AutoFillExtension (.appex) Swift & FFI Typecheck
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust iOS targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Verify iOS build script dry-run and entitlements expansion
+        run: |
+          bash packaging/ios/build-ios.sh --dry-run --team-id ABCDE12345
+          OUT_DIR="$(mktemp -d)"
+          trap 'rm -rf "${OUT_DIR}"' EXIT
+          bash packaging/ios/build-ios.sh --expand-entitlements "${OUT_DIR}" --team-id ABCDE12345
+          plutil -lint "${OUT_DIR}/Runner.entitlements"
+          plutil -lint "${OUT_DIR}/AutoFillExtension.entitlements"
+
+      - name: Typecheck iOS AutoFillExtension Swift sources against freshwarden_ffi.h
+        run: |
+          ARCH="$(uname -m)"
+          IOS_SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+          swiftc \
+            -sdk "${IOS_SDK}" \
+            -target "${ARCH}-apple-ios17.0-simulator" \
+            -typecheck \
+            -import-objc-header app/ios/AutoFillExtension/AutoFillExtension-Bridging-Header.h \
+            -I core/crates/fw-ffi/include \
+            app/ios/AutoFillExtension/KeychainGroupStore.swift \
+            app/ios/AutoFillExtension/FwFfiBridge.swift \
+            app/ios/AutoFillExtension/CredentialProviderViewController.swift
+
+      - name: Typecheck macOS AutoFillExtension Swift sources against freshwarden_ffi.h
+        run: |
+          ARCH="$(uname -m)"
+          MACOS_SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          swiftc \
+            -sdk "${MACOS_SDK}" \
+            -target "${ARCH}-apple-macosx14.0" \
+            -typecheck \
+            -import-objc-header app/macos/AutoFillExtension/AutoFillExtension-Bridging-Header.h \
+            -I core/crates/fw-ffi/include \
+            -framework AuthenticationServices \
+            -framework LocalAuthentication \
+            -framework Security \
+            -framework Cocoa \
+            app/macos/AutoFillExtension/KeychainGroupStore.swift \
+            app/macos/AutoFillExtension/FwFfiBridge.swift \
+            app/macos/AutoFillExtension/CredentialProviderViewController.swift

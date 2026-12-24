@@ -72,9 +72,9 @@ When the browser extension and desktop `fw-agent` evolve, `BROWSER_PROTOCOL_VERS
      - `keychain-access-groups = ["<TEAMID>.com.freshwarden.shared"]`
    - `packaging/macos/build-appex.sh` handles Team ID prefix expansion via `--team-id <TEAM_ID>` and `--expand-entitlements <OUT_PLIST>` because `codesign --entitlements` does not substitute `$(TeamIdentifierPrefix)` or `$(AppIdentifierPrefix)`.
 
-2. **Passkeys Capability Flag (`ProvidesPasskeys = false`)**:
-   - `app/macos/AutoFillExtension/Info.plist` intentionally keeps `ProvidesPasskeys = false` pending `fw_ffi_passkey_assert_client_data_hash` in `core/crates/fw-ffi`.
-   - Apple's `ASPasskeyCredentialRequest` supplies `clientDataHash` (SHA-256 of `clientDataJSON`) instead of raw `challenge` / `origin`; keeping `ProvidesPasskeys = false` ensures macOS/Safari does not route WebAuthn passkey requests into a fail-closed stub.
+2. **Passkeys Capability Flag (`ProvidesPasskeys = true`)**:
+   - `app/macos/AutoFillExtension/Info.plist` enables `ProvidesPasskeys = true`, wired end-to-end to `fw_ffi_passkey_assert_client_data_hash` in `core/crates/fw-ffi` and `app/macos/AutoFillExtension/FwFfiBridge.swift`.
+   - Apple's `ASPasskeyCredentialRequest` supplies `clientDataHash` (SHA-256 of `clientDataJSON`) instead of raw `challenge` / `origin`; `CredentialProviderViewController` enforces honest `LAContext` user verification and passes `uv_verified = false` for silent requests.
 
 ## 5. CI/Release Signing Secrets
 

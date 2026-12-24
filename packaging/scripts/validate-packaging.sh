@@ -188,10 +188,15 @@ for p in plist_files:
                     .get("NSExtensionAttributes", {})
                     .get("ASCredentialProviderExtensionCapabilities", {})
                 )
-                if caps.get("ProvidesPasskeys") is False:
-                    ok("AutoFillExtension/Info.plist keeps ProvidesPasskeys = false pending clientDataHash")
+                if caps.get("ProvidesPasskeys") is True:
+                    bridge_path = root / "app/macos/AutoFillExtension/FwFfiBridge.swift"
+                    bridge_text = bridge_path.read_text(encoding="utf-8") if bridge_path.is_file() else ""
+                    if "fw_ffi_passkey_assert_client_data_hash" in bridge_text:
+                        ok("AutoFillExtension/Info.plist enables ProvidesPasskeys = true paired with fw_ffi_passkey_assert_client_data_hash")
+                    else:
+                        fail("AutoFillExtension/Info.plist sets ProvidesPasskeys=true but FwFfiBridge.swift does not reference fw_ffi_passkey_assert_client_data_hash")
                 else:
-                    fail(f"AutoFillExtension/Info.plist expected ProvidesPasskeys=false, got {caps.get('ProvidesPasskeys')!r}")
+                    fail(f"AutoFillExtension/Info.plist expected ProvidesPasskeys=true, got {caps.get('ProvidesPasskeys')!r}")
     except Exception as exc:
         fail(f"plist parse error in {rel}: {exc}")
 
