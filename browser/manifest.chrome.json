@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "FreshWarden",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Stateless Manifest V3 extension for FreshWarden desktop vault (zero vault storage, zero client-side crypto).",
   "minimum_chrome_version": "111",
   "permissions": [

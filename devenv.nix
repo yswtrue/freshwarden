@@ -43,8 +43,17 @@
   };
 
   enterShell = ''
-    # Ensure the Nix clang wrapper precedes any unwrapped clang on PATH for CMake/Flutter Linux builds.
-    export PATH="${pkgs.clang}/bin:$PATH"
+    # Flutter's Dart hooks_runner strips PKG_CONFIG_PATH when running native build hooks
+    # (e.g. cnativeapi). Provide a thin pkg-config shim on PATH that preserves devenv's
+    # PKG_CONFIG_PATH whenever a build sandbox strips it.
+    _fw_shim_dir="$DEVENV_STATE/fw-shims"
+    mkdir -p "$_fw_shim_dir"
+    _real_pkg_config="${pkgs.pkg-config}/bin/pkg-config"
+    printf '#!%s\nexport PKG_CONFIG_PATH="''${PKG_CONFIG_PATH:-%s}"\nexec "%s" "$@"\n' \
+      "${pkgs.bash}/bin/bash" "$PKG_CONFIG_PATH" "$_real_pkg_config" > "$_fw_shim_dir/pkg-config"
+    chmod +x "$_fw_shim_dir/pkg-config"
+    # Ensure our pkg-config shim and Nix clang wrapper precede unwrapped tools on PATH.
+    export PATH="$_fw_shim_dir:${pkgs.clang}/bin:$PATH"
     # Expose transitive GTK/Flutter shared libraries for ld.bfd -rpath-link resolution and runtime execution.
     export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath (with pkgs; [
       gtk3

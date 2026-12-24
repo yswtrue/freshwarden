@@ -6,12 +6,13 @@ import 'package:hotkey_manager/hotkey_manager.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../mobile/mobile_platform_channel.dart';
+import 'desktop_notification.dart';
 
 /// Thin injectable abstraction over the desktop window manager.
 abstract class DesktopWindowHost {
   Future<void> ensureInitialized();
   Future<void> setPreventClose(bool preventClose);
-  Future<void> showWindow();
+  Future<void> showWindow({bool urgent = false});
   Future<void> hideWindow();
   Future<void> focusWindow();
   Future<bool> isVisible();
@@ -43,22 +44,69 @@ class RealProcessExitHost implements ProcessExitHost {
   }
 }
 
-/// Production [DesktopWindowHost] wrapping `window_manager` (0.5.x CMake plugin).
-class WindowManagerDesktopHost with WindowListener implements DesktopWindowHost {
+/// Production [DesktopWindowHost] routing Linux window calls onto the GTK3 main
+/// thread (`com.freshwarden/desktop_native`) to avoid `dart:ffi` GTK thread races
+/// and Wayland/Impeller swapchain stalls, while using `window_manager` 0.7.x
+/// (`nativeapi`) on macOS and Windows.
+class WindowManagerDesktopHost implements DesktopWindowHost {
   WindowManagerDesktopHost();
 
   final List<VoidCallback> _closeListeners = [];
-  bool _listenerRegistered = false;
+  Window? _window;
+  ListenerId? _listenerId;
+  bool _preventClose = false;
+
+  Window? _resolveWindow() {
+    final current = WindowManager.instance.getCurrent() ??
+        WindowManager.instance.getAll().firstOrNull;
+    if (current != null && (_window == null || _window!.id != current.id)) {
+      _detachListener();
+      _window = current;
+      _listenerId = current.addListener(_onWindowEvent);
+    }
+    return _window;
+  }
+
+  void _detachListener() {
+    final win = _window;
+    final id = _listenerId;
+    if (win != null && id != null) {
+      try {
+        win.removeListener(id);
+      } catch (_) {}
+    }
+    _listenerId = null;
+  }
+
+  void _onWindowEvent(WindowEvent event) {
+    if (event is WindowCloseRequestedEvent) {
+      if (_preventClose) {
+        event.request.cancel();
+      }
+      for (final listener in List<VoidCallback>.of(_closeListeners)) {
+        listener();
+      }
+    }
+  }
+
+  Future<Object?> _onLinuxNativeCall(MethodCall call) async {
+    if (call.method == 'onWindowClose') {
+      for (final listener in List<VoidCallback>.of(_closeListeners)) {
+        listener();
+      }
+    }
+    return null;
+  }
 
   @override
   Future<void> ensureInitialized() async {
     if (!isDesktopPlatform) return;
+    if (Platform.isLinux) {
+      desktopNativeChannel.setMethodCallHandler(_onLinuxNativeCall);
+      return;
+    }
     try {
-      await windowManager.ensureInitialized();
-      if (!_listenerRegistered) {
-        windowManager.addListener(this);
-        _listenerRegistered = true;
-      }
+      _resolveWindow();
     } catch (_) {
       // Headless tests or unsupported platforms degrade gracefully.
     }
@@ -67,61 +115,109 @@ class WindowManagerDesktopHost with WindowListener implements DesktopWindowHost 
   @override
   Future<void> setPreventClose(bool preventClose) async {
     if (!isDesktopPlatform) return;
+    _preventClose = preventClose;
+    if (Platform.isLinux) {
+      try {
+        await desktopNativeChannel.invokeMethod<void>(
+          'setPreventClose',
+          <String, Object?>{'preventClose': preventClose},
+        );
+      } catch (_) {}
+      return;
+    }
     try {
-      await windowManager.setPreventClose(preventClose);
+      _resolveWindow();
     } catch (_) {
       // Ignore unsupported platforms.
     }
   }
 
   @override
-  Future<void> showWindow() async {
+  Future<void> showWindow({bool urgent = false}) async {
     if (!isDesktopPlatform) return;
+    if (Platform.isLinux) {
+      try {
+        await desktopNativeChannel.invokeMethod<void>(
+          'showWindow',
+          <String, Object?>{'urgent': urgent},
+        );
+      } catch (_) {}
+      return;
+    }
     try {
-      final isWayland = Platform.isLinux &&
-          (Platform.environment['WAYLAND_DISPLAY']?.isNotEmpty ?? false);
-      final minimized = await windowManager.isMinimized();
-      final visible = await windowManager.isVisible();
-      if (minimized) {
-        await windowManager.restore();
+      final window = _resolveWindow();
+      if (window == null) return;
+      if (window.isMinimized) {
+        window.restore();
       }
-      // On KDE/Wayland, xdg-shell has no unset_minimized and KWin may suppress
-      // focus-stealing for existing mapped surfaces without an activation token.
-      // Unmapping and remapping the GTK3 surface reliably brings it forward.
-      if (isWayland && (minimized || !visible)) {
-        await windowManager.hide();
-        await Future<void>.delayed(const Duration(milliseconds: 50));
+      window.isVisibleInTaskbar = true;
+      window.show();
+      if (urgent) {
+        bool wasAlwaysOnTop = false;
+        try {
+          wasAlwaysOnTop = window.isAlwaysOnTop;
+          if (!wasAlwaysOnTop) {
+            window.isAlwaysOnTop = true;
+          }
+        } catch (_) {}
+        window.focus();
+        if (!wasAlwaysOnTop) {
+          try {
+            window.isAlwaysOnTop = false;
+          } catch (_) {}
+        }
+      } else {
+        window.focus();
       }
-      await windowManager.setSkipTaskbar(false);
-      await windowManager.show();
-      await windowManager.focus();
     } catch (_) {}
   }
 
   @override
   Future<void> hideWindow() async {
     if (!isDesktopPlatform) return;
+    if (Platform.isLinux) {
+      try {
+        await desktopNativeChannel.invokeMethod<void>('hideWindow');
+      } catch (_) {}
+      return;
+    }
     try {
-      await windowManager.hide();
+      _resolveWindow()?.hide();
     } catch (_) {}
   }
 
   @override
   Future<void> focusWindow() async {
     if (!isDesktopPlatform) return;
+    if (Platform.isLinux) {
+      try {
+        await desktopNativeChannel.invokeMethod<void>('focusWindow');
+      } catch (_) {}
+      return;
+    }
     try {
-      if (await windowManager.isMinimized()) {
-        await windowManager.restore();
+      final window = _resolveWindow();
+      if (window == null) return;
+      if (window.isMinimized) {
+        window.restore();
       }
-      await windowManager.focus();
+      window.focus();
     } catch (_) {}
   }
 
   @override
   Future<bool> isVisible() async {
     if (!isDesktopPlatform) return true;
+    if (Platform.isLinux) {
+      try {
+        return await desktopNativeChannel.invokeMethod<bool>('isVisible') ??
+            true;
+      } catch (_) {
+        return true;
+      }
+    }
     try {
-      return await windowManager.isVisible();
+      return _resolveWindow()?.isVisible ?? true;
     } catch (_) {
       return true;
     }
@@ -138,19 +234,14 @@ class WindowManagerDesktopHost with WindowListener implements DesktopWindowHost 
   }
 
   @override
-  void onWindowClose() {
-    for (final listener in List<VoidCallback>.of(_closeListeners)) {
-      listener();
-    }
-  }
-
-  @override
   Future<void> dispose() async {
-    if (isDesktopPlatform && _listenerRegistered) {
-      try {
-        windowManager.removeListener(this);
-      } catch (_) {}
-      _listenerRegistered = false;
+    if (isDesktopPlatform) {
+      if (Platform.isLinux) {
+        desktopNativeChannel.setMethodCallHandler(null);
+      } else {
+        _detachListener();
+        _window = null;
+      }
     }
     _closeListeners.clear();
   }
@@ -369,8 +460,8 @@ class WindowLifecycleController {
 
   String? get currentHotkey => _currentHotkey;
 
-  Future<void> showAndFocus() async {
-    await windowHost.showWindow();
+  Future<void> showAndFocus({bool urgent = false}) async {
+    await windowHost.showWindow(urgent: urgent);
     await windowHost.focusWindow();
   }
 

@@ -7,9 +7,368 @@
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
+  GtkWindow* main_window;
+  FlView* fl_view;
+  FlMethodChannel* desktop_native_channel;
+  GDBusConnection* session_bus;
+  guint notif_action_sub_id;
+  gulong focus_in_handler_id;
+  gulong delete_event_handler_id;
+  gboolean prevent_close;
+  guint remap_timeout_id;
+  guint nudge_idle_id;
+  gint nudge_restore_w;
+  gint nudge_restore_h;
+};
+
+struct RemapContext {
+  MyApplication* app;
+  gboolean urgent;
+  FlMethodCall* pending_call;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
+
+static void cancel_window_timers(MyApplication* self) {
+  if (self->remap_timeout_id != 0) {
+    g_source_remove(self->remap_timeout_id);
+    self->remap_timeout_id = 0;
+  }
+  if (self->nudge_idle_id != 0) {
+    g_source_remove(self->nudge_idle_id);
+    self->nudge_idle_id = 0;
+  }
+}
+
+static gboolean on_nudge_restore_size(gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  self->nudge_idle_id = 0;
+  if (self->main_window != nullptr &&
+      self->nudge_restore_w > 0 && self->nudge_restore_h > 0) {
+    gtk_window_resize(self->main_window, self->nudge_restore_w,
+                      self->nudge_restore_h);
+  }
+  if (self->fl_view != nullptr) {
+    gtk_widget_queue_draw(GTK_WIDGET(self->fl_view));
+  }
+  return G_SOURCE_REMOVE;
+}
+
+// Forces a compositor configure/resize round-trip after remapping a hidden
+// GtkWindow on Wayland so Flutter 3.50's Impeller OpenGLESSDF swapchain does
+// not stay stalled on a black frame.
+static void schedule_impeller_redraw_nudge(MyApplication* self) {
+  if (self->main_window == nullptr) {
+    return;
+  }
+  if (self->fl_view != nullptr) {
+    gtk_widget_grab_focus(GTK_WIDGET(self->fl_view));
+    gtk_widget_queue_draw(GTK_WIDGET(self->fl_view));
+  }
+  GdkWindow* gdk_win = gtk_widget_get_window(GTK_WIDGET(self->main_window));
+  gboolean maximized =
+      gdk_win != nullptr &&
+      (gdk_window_get_state(gdk_win) & GDK_WINDOW_STATE_MAXIMIZED) != 0;
+  if (maximized) {
+    if (self->fl_view != nullptr) {
+      gtk_widget_queue_resize(GTK_WIDGET(self->fl_view));
+      gtk_widget_queue_draw(GTK_WIDGET(self->fl_view));
+    }
+    return;
+  }
+  gint w = 0;
+  gint h = 0;
+  gtk_window_get_size(self->main_window, &w, &h);
+  if (w > 0 && h > 0) {
+    if (self->nudge_idle_id != 0) {
+      g_source_remove(self->nudge_idle_id);
+      self->nudge_idle_id = 0;
+    }
+    self->nudge_restore_w = w;
+    self->nudge_restore_h = h;
+    gtk_window_resize(self->main_window, w + 1, h);
+    self->nudge_idle_id = g_idle_add(on_nudge_restore_size, self);
+  }
+}
+
+static void respond_success_null(FlMethodCall* call) {
+  if (call == nullptr) {
+    return;
+  }
+  g_autoptr(FlMethodResponse) response =
+      FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
+  fl_method_call_respond(call, response, nullptr);
+}
+
+static void finish_show_window(MyApplication* self,
+                               gboolean urgent,
+                               gboolean do_nudge) {
+  if (self->main_window == nullptr) {
+    return;
+  }
+  gtk_window_set_skip_taskbar_hint(self->main_window, FALSE);
+  gtk_widget_show(GTK_WIDGET(self->main_window));
+  gtk_window_deiconify(self->main_window);
+  gtk_window_present(self->main_window);
+  if (urgent) {
+    gtk_window_set_urgency_hint(self->main_window, TRUE);
+  }
+  if (do_nudge) {
+    schedule_impeller_redraw_nudge(self);
+  } else if (self->fl_view != nullptr) {
+    gtk_widget_grab_focus(GTK_WIDGET(self->fl_view));
+    gtk_widget_queue_draw(GTK_WIDGET(self->fl_view));
+  }
+}
+
+static gboolean remap_main_window_cb(gpointer user_data) {
+  RemapContext* ctx = static_cast<RemapContext*>(user_data);
+  MyApplication* self = ctx->app;
+  if (self != nullptr) {
+    self->remap_timeout_id = 0;
+    finish_show_window(self, ctx->urgent, TRUE);
+  }
+  respond_success_null(ctx->pending_call);
+  return G_SOURCE_REMOVE;
+}
+
+static void free_remap_context(gpointer user_data) {
+  RemapContext* ctx = static_cast<RemapContext*>(user_data);
+  if (ctx->pending_call != nullptr) {
+    g_object_unref(ctx->pending_call);
+  }
+  g_free(ctx);
+}
+
+static void present_main_window(MyApplication* self,
+                                gboolean urgent,
+                                FlMethodCall* pending_call) {
+  if (self->main_window == nullptr) {
+    respond_success_null(pending_call);
+    return;
+  }
+  cancel_window_timers(self);
+  GtkWidget* widget = GTK_WIDGET(self->main_window);
+  GdkWindow* gdk_win = gtk_widget_get_window(widget);
+  gboolean visible = gtk_widget_get_visible(widget);
+  gboolean minimized =
+      gdk_win != nullptr &&
+      (gdk_window_get_state(gdk_win) & GDK_WINDOW_STATE_ICONIFIED) != 0;
+  gboolean active = gtk_window_is_active(self->main_window);
+  const gchar* wayland_display = g_getenv("WAYLAND_DISPLAY");
+  gboolean is_wayland =
+      (wayland_display != nullptr && wayland_display[0] != '\0');
+
+  if (!visible) {
+    finish_show_window(self, urgent, TRUE);
+    respond_success_null(pending_call);
+  } else if (is_wayland && (minimized || !active)) {
+    gtk_widget_hide(widget);
+    RemapContext* ctx = g_new0(RemapContext, 1);
+    ctx->app = self;
+    ctx->urgent = urgent;
+    ctx->pending_call = pending_call != nullptr
+                            ? FL_METHOD_CALL(g_object_ref(pending_call))
+                            : nullptr;
+    self->remap_timeout_id = g_timeout_add_full(
+        G_PRIORITY_DEFAULT, 60, remap_main_window_cb, ctx, free_remap_context);
+  } else {
+    finish_show_window(self, urgent, FALSE);
+    respond_success_null(pending_call);
+  }
+}
+
+static gboolean on_window_delete_event(GtkWidget* /*widget*/,
+                                       GdkEvent* /*event*/,
+                                       gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (self->prevent_close) {
+    if (self->desktop_native_channel != nullptr) {
+      fl_method_channel_invoke_method(self->desktop_native_channel,
+                                      "onWindowClose", nullptr, nullptr,
+                                      nullptr, nullptr);
+    }
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static gboolean on_window_focus_in(GtkWidget* widget,
+                                   GdkEventFocus* /*event*/,
+                                   gpointer /*user_data*/) {
+  gtk_window_set_urgency_hint(GTK_WINDOW(widget), FALSE);
+  return FALSE;
+}
+
+static void on_notification_action_invoked(GDBusConnection* /*connection*/,
+                                           const gchar* /*sender_name*/,
+                                           const gchar* /*object_path*/,
+                                           const gchar* /*interface_name*/,
+                                           const gchar* /*signal_name*/,
+                                           GVariant* parameters,
+                                           gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (self->main_window == nullptr || parameters == nullptr) {
+    return;
+  }
+  guint32 notif_id = 0;
+  const gchar* action_key = nullptr;
+  g_variant_get(parameters, "(u&s)", &notif_id, &action_key);
+  if (action_key != nullptr && g_strcmp0(action_key, "default") == 0) {
+    gtk_window_set_urgency_hint(self->main_window, FALSE);
+    present_main_window(self, FALSE, nullptr);
+  }
+}
+
+static GDBusConnection* ensure_session_bus(MyApplication* self) {
+  if (self->session_bus != nullptr) {
+    return self->session_bus;
+  }
+  g_autoptr(GError) error = nullptr;
+  self->session_bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &error);
+  if (self->session_bus == nullptr) {
+    return nullptr;
+  }
+  if (self->notif_action_sub_id == 0) {
+    self->notif_action_sub_id = g_dbus_connection_signal_subscribe(
+        self->session_bus, "org.freedesktop.Notifications",
+        "org.freedesktop.Notifications", "ActionInvoked",
+        "/org/freedesktop/Notifications", nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
+        on_notification_action_invoked, self, nullptr);
+  }
+  return self->session_bus;
+}
+
+static void handle_show_notification(MyApplication* self, FlValue* args) {
+  if (args == nullptr || fl_value_get_type(args) != FL_VALUE_TYPE_MAP) {
+    return;
+  }
+  FlValue* title_val = fl_value_lookup_string(args, "title");
+  FlValue* body_val = fl_value_lookup_string(args, "body");
+  FlValue* urgent_val = fl_value_lookup_string(args, "urgent");
+
+  const gchar* title =
+      (title_val != nullptr && fl_value_get_type(title_val) == FL_VALUE_TYPE_STRING)
+          ? fl_value_get_string(title_val)
+          : "FreshWarden";
+  const gchar* body =
+      (body_val != nullptr && fl_value_get_type(body_val) == FL_VALUE_TYPE_STRING)
+          ? fl_value_get_string(body_val)
+          : "";
+  gboolean urgent =
+      (urgent_val != nullptr && fl_value_get_type(urgent_val) == FL_VALUE_TYPE_BOOL)
+          ? fl_value_get_bool(urgent_val)
+          : FALSE;
+
+  GDBusConnection* bus = ensure_session_bus(self);
+  if (bus == nullptr) {
+    return;
+  }
+
+  GVariantBuilder actions_builder;
+  g_variant_builder_init(&actions_builder, G_VARIANT_TYPE_STRING_ARRAY);
+  g_variant_builder_add(&actions_builder, "s", "default");
+  g_variant_builder_add(&actions_builder, "s", "Open");
+
+  GVariantBuilder hints_builder;
+  g_variant_builder_init(&hints_builder, G_VARIANT_TYPE("a{sv}"));
+  g_variant_builder_add(&hints_builder, "{sv}", "desktop-entry",
+                        g_variant_new_string(APPLICATION_ID));
+  g_variant_builder_add(&hints_builder, "{sv}", "urgency",
+                        g_variant_new_byte(urgent ? 2 : 1));
+
+  g_dbus_connection_call(
+      bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+      "org.freedesktop.Notifications", "Notify",
+      g_variant_new("(susssasa{sv}i)", "FreshWarden", static_cast<guint32>(0),
+                    APPLICATION_ID, title, body, &actions_builder,
+                    &hints_builder, static_cast<gint32>(10000)),
+      nullptr, G_DBUS_CALL_FLAGS_NONE, 3000, nullptr, nullptr, nullptr);
+}
+
+static void desktop_native_method_call_cb(FlMethodChannel* /*channel*/,
+                                          FlMethodCall* method_call,
+                                          gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  const gchar* method = fl_method_call_get_name(method_call);
+  FlValue* args = fl_method_call_get_args(method_call);
+
+  if (g_strcmp0(method, "setPreventClose") == 0) {
+    gboolean prevent = FALSE;
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* val = fl_value_lookup_string(args, "preventClose");
+      if (val != nullptr && fl_value_get_type(val) == FL_VALUE_TYPE_BOOL) {
+        prevent = fl_value_get_bool(val);
+      }
+    }
+    self->prevent_close = prevent;
+    respond_success_null(method_call);
+    return;
+  }
+
+  if (g_strcmp0(method, "showWindow") == 0) {
+    gboolean urgent = FALSE;
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* val = fl_value_lookup_string(args, "urgent");
+      if (val != nullptr && fl_value_get_type(val) == FL_VALUE_TYPE_BOOL) {
+        urgent = fl_value_get_bool(val);
+      }
+    }
+    present_main_window(self, urgent, method_call);
+    return;
+  }
+
+  if (g_strcmp0(method, "hideWindow") == 0) {
+    cancel_window_timers(self);
+    if (self->main_window != nullptr) {
+      gtk_widget_hide(GTK_WIDGET(self->main_window));
+    }
+    respond_success_null(method_call);
+    return;
+  }
+
+  if (g_strcmp0(method, "focusWindow") == 0) {
+    if (self->main_window != nullptr &&
+        gtk_widget_get_visible(GTK_WIDGET(self->main_window))) {
+      gtk_window_deiconify(self->main_window);
+      gtk_window_present(self->main_window);
+      if (self->fl_view != nullptr) {
+        gtk_widget_grab_focus(GTK_WIDGET(self->fl_view));
+      }
+    }
+    respond_success_null(method_call);
+    return;
+  }
+
+  if (g_strcmp0(method, "isVisible") == 0) {
+    gboolean visible =
+        self->main_window != nullptr &&
+        gtk_widget_get_visible(GTK_WIDGET(self->main_window));
+    g_autoptr(FlValue) result = fl_value_new_bool(visible);
+    g_autoptr(FlMethodResponse) response =
+        FL_METHOD_RESPONSE(fl_method_success_response_new(result));
+    fl_method_call_respond(method_call, response, nullptr);
+    return;
+  }
+
+  if (g_strcmp0(method, "requestAttention") == 0) {
+    if (self->main_window != nullptr) {
+      gtk_window_set_urgency_hint(self->main_window, TRUE);
+    }
+    respond_success_null(method_call);
+    return;
+  }
+
+  if (g_strcmp0(method, "showNotification") == 0) {
+    handle_show_notification(self, args);
+    respond_success_null(method_call);
+    return;
+  }
+
+  g_autoptr(FlMethodResponse) response =
+      FL_METHOD_RESPONSE(fl_method_not_implemented_response_new());
+  fl_method_call_respond(method_call, response, nullptr);
+}
 
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
@@ -86,6 +445,12 @@ static void my_application_activate(GApplication* application) {
   // gtk_window_set_titlebar(window, GTK_WIDGET(header_bar));
 
   gtk_window_set_title(window, "FreshWarden");
+  self->main_window = window;
+  self->focus_in_handler_id = g_signal_connect(
+      G_OBJECT(window), "focus-in-event", G_CALLBACK(on_window_focus_in), self);
+  self->delete_event_handler_id = g_signal_connect(
+      G_OBJECT(window), "delete-event", G_CALLBACK(on_window_delete_event),
+      self);
 
   // Load bundled application icon relative to the executable path (best-effort).
   g_autofree gchar* exe_path = g_file_read_link("/proc/self/exe", nullptr);
@@ -105,6 +470,7 @@ static void my_application_activate(GApplication* application) {
       project, self->dart_entrypoint_arguments);
 
   FlView* view = fl_view_new(project);
+  self->fl_view = view;
   GdkRGBA background_color;
   // Background defaults to black, override it here if necessary, e.g. #00000000
   // for transparent.
@@ -120,6 +486,15 @@ static void my_application_activate(GApplication* application) {
   gtk_widget_realize(GTK_WIDGET(view));
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
+
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  g_clear_object(&self->desktop_native_channel);
+  self->desktop_native_channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(view)),
+      "com.freshwarden/desktop_native", FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(self->desktop_native_channel,
+                                            desktop_native_method_call_cb, self,
+                                            nullptr);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
@@ -166,6 +541,25 @@ static void my_application_shutdown(GApplication* application) {
 // Implements GObject::dispose.
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
+  cancel_window_timers(self);
+  if (self->session_bus != nullptr && self->notif_action_sub_id != 0) {
+    g_dbus_connection_signal_unsubscribe(self->session_bus,
+                                         self->notif_action_sub_id);
+    self->notif_action_sub_id = 0;
+  }
+  if (self->main_window != nullptr && self->focus_in_handler_id != 0) {
+    g_signal_handler_disconnect(self->main_window, self->focus_in_handler_id);
+    self->focus_in_handler_id = 0;
+  }
+  if (self->main_window != nullptr && self->delete_event_handler_id != 0) {
+    g_signal_handler_disconnect(self->main_window,
+                                self->delete_event_handler_id);
+    self->delete_event_handler_id = 0;
+  }
+  self->fl_view = nullptr;
+  self->main_window = nullptr;
+  g_clear_object(&self->desktop_native_channel);
+  g_clear_object(&self->session_bus);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }

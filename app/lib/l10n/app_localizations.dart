@@ -294,6 +294,25 @@ class AppLocalizations {
       _t('SSH Signature Request', 'SSH 签名请求');
   String get passkeyUvTitle =>
       _t('Passkey Verification Required', 'Passkey 用户验证请求');
+  String get unlockRequestedTitle =>
+      _t('Unlock Requested', '请求解锁');
+  String unlockRequestedDialogBody(String reason) => _t(
+        'Sign in to FreshWarden to continue.\n\nReason: $reason',
+        '请登录 FreshWarden 以继续操作。\n\n原因：$reason',
+      );
+  String get ok => _t('OK', '确定');
+  String get unlockNotificationTitle =>
+      _t('Unlock FreshWarden', 'FreshWarden 需要解锁');
+  String sshNotificationBody(String keyName, String host) =>
+      '$keyName · $host';
+  String get passkeyNotificationTitle =>
+      _t('Passkey Verification', 'Passkey 身份验证请求');
+  String get saveCredentialNotificationTitle =>
+      _t('Save or Update Login', '保存或更新登录凭证');
+  String get saveCredentialNotificationBody => _t(
+        'Review the captured login credentials in FreshWarden.',
+        '请在 FreshWarden 中确认保存或更新捕获的登录凭证。',
+      );
   String get qrScannerTitle => _t('Scan TOTP QR Code', '扫描 TOTP 二维码');
   String get pasteOtpAuthHint => _t(
         'Paste otpauth:// URI or scan with camera',

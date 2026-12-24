@@ -142,10 +142,9 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         }
     }
 
-    override func prepareInterfaceToProvideCredential(
+    private func preparePasswordCredentialInterface(
         for credentialIdentity: ASPasswordCredentialIdentity
     ) {
-        super.prepareInterfaceToProvideCredential(for: credentialIdentity)
         clearMatchButtons()
         primaryButton.isHidden = false
         primaryButton.title = "Authenticate & Fill"
@@ -278,7 +277,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 )
                 return
             }
-            prepareInterfaceToProvideCredential(for: passwordIdentity)
+            preparePasswordCredentialInterface(for: passwordIdentity)
             return
         }
 

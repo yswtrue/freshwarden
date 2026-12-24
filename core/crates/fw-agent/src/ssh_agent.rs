@@ -4,10 +4,9 @@ use std::time::{Duration, Instant};
 
 use fw_core::{CipherType, VaultCore, VaultItemData};
 use rsa::pkcs1v15;
-use rsa::rand_core::OsRng;
-use rsa::signature::{RandomizedSigner as _, SignatureEncoding as _, Signer as _};
+use rsa::signature::{SignatureEncoding as _, Signer as _};
 use rsa::traits::PublicKeyParts as _;
-use rsa::{BigUint, RsaPrivateKey};
+use rsa::PrivateKey as RsaPrivateKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Sha256, Sha512};
 use ssh_key::private::{EcdsaKeypair, KeypairData};
@@ -261,15 +260,8 @@ fn validate_rsa_keypair(
         return None;
     };
 
-    // Construct `rsa::RsaPrivateKey` directly with `[p, q]` instead of calling
-    // `ssh_key::private::RsaKeypair`'s `Signer` impl because `ssh-key 0.6.7`
-    // passes `[p, p]` in its `TryFrom<&RsaKeypair>` conversion.
-    let n = positive_biguint(&keypair.public.n)?;
-    let e = positive_biguint(&keypair.public.e)?;
-    let d = positive_biguint(&keypair.private.d)?;
-    let p = positive_biguint(&keypair.private.p)?;
-    let q = positive_biguint(&keypair.private.q)?;
-    let rsa_key = RsaPrivateKey::from_components(n, e, d, vec![p, q]).ok()?;
+    // `ssh-key` 0.7+ passes `[p, q]` properly in `TryFrom<&RsaKeypair> for rsa::PrivateKey`.
+    let rsa_key = RsaPrivateKey::try_from(keypair).ok()?;
     let bits = rsa_key.size().saturating_mul(8);
     if !(MIN_RSA_KEY_BITS..=MAX_RSA_KEY_BITS).contains(&bits) {
         return None;
@@ -395,11 +387,6 @@ fn extract_host_hint(data: &[u8]) -> String {
     "unknown".to_string()
 }
 
-fn positive_biguint(mpint: &ssh_key::Mpint) -> Option<BigUint> {
-    let bytes = mpint.as_positive_bytes()?;
-    (!bytes.is_empty()).then(|| BigUint::from_bytes_be(bytes))
-}
-
 fn sign_rsa_with_flags(
     keypair: &ssh_key::private::RsaKeypair,
     data: &[u8],
@@ -408,11 +395,11 @@ fn sign_rsa_with_flags(
     let (rsa_key, hash_alg) = validate_rsa_keypair(keypair, flags)?;
     let sig_bytes = match hash_alg {
         HashAlg::Sha512 => pkcs1v15::SigningKey::<Sha512>::new(rsa_key)
-            .try_sign_with_rng(&mut OsRng, data)
+            .try_sign(data)
             .ok()?
             .to_vec(),
         HashAlg::Sha256 => pkcs1v15::SigningKey::<Sha256>::new(rsa_key)
-            .try_sign_with_rng(&mut OsRng, data)
+            .try_sign(data)
             .ok()?
             .to_vec(),
         _ => return None,

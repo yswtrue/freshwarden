@@ -7,8 +7,10 @@ import 'package:material_ui/material_ui.dart';
 import 'bridge/models.dart';
 import 'features/auth/lock_screen.dart';
 import 'features/auth/login_screen.dart';
+import 'features/desktop/desktop_notification.dart';
 import 'features/desktop/passkey_uv_dialog.dart';
 import 'features/desktop/quick_access_overlay.dart';
+import 'features/desktop/quick_access_window.dart';
 import 'features/desktop/settings_screen.dart';
 import 'features/desktop/ssh_approval_dialog.dart';
 import 'features/desktop/tray_controller.dart';
@@ -33,6 +35,7 @@ class FreshWardenApp extends ConsumerStatefulWidget {
     this.trayHost,
     this.hotkeyHost,
     this.processExitHost,
+    this.notificationHost,
     this.enableDesktopHosts = false,
     this.forceMobileMode,
   });
@@ -41,6 +44,7 @@ class FreshWardenApp extends ConsumerStatefulWidget {
   final TrayHost? trayHost;
   final HotkeyHost? hotkeyHost;
   final ProcessExitHost? processExitHost;
+  final DesktopNotificationHost? notificationHost;
   final bool enableDesktopHosts;
 
   /// Optional platform-mode override for tests (defaults to [isMobilePlatform]).
@@ -60,6 +64,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
   TrayController? _tray;
   IdleAutoLockTimer? _idleTimer;
   bool _quickAccessOpen = false;
+  QuickAccessWindowHandle? _quickAccessHandle;
   final ListQueue<_PendingApproval> _approvalQueue = ListQueue();
   final Set<String> _knownApprovalKeys = {};
   bool _approvalDialogShowing = false;
@@ -72,7 +77,8 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
       widget.windowHost != null ||
       widget.trayHost != null ||
       widget.hotkeyHost != null ||
-      widget.processExitHost != null;
+      widget.processExitHost != null ||
+      widget.notificationHost != null;
 
   bool get _isMobilePlatformMode => widget.forceMobileMode ?? isMobilePlatform;
 
@@ -152,25 +158,113 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
     await tray.initialize();
   }
 
-  Future<void> _showMainWindow() async {
+  DesktopNotificationHost? get _effectiveNotificationHost {
+    if (widget.notificationHost != null) return widget.notificationHost;
+    if (_shouldInitDesktopHosts) return const NativeDesktopNotificationHost();
+    return null;
+  }
+
+  AppLocalizations _currentL10n() {
+    final navContext = _navigatorKey.currentContext;
+    if (navContext != null && navContext.mounted) {
+      return AppLocalizations.of(navContext);
+    }
+    return AppLocalizations(
+      ref.read(settingsProvider).language.toLocale() ?? const Locale('en'),
+    );
+  }
+
+  Future<void> _notifyDesktop({
+    required String title,
+    required String body,
+    bool urgent = false,
+  }) async {
+    final host = _effectiveNotificationHost;
+    if (host == null) return;
+    await host.showNotification(title: title, body: body, urgent: urgent);
+  }
+
+  Future<void> _showMainWindow({bool urgent = false}) async {
     final lifecycle = _lifecycle;
     if (lifecycle != null) {
-      await lifecycle.showAndFocus();
+      await lifecycle.showAndFocus(urgent: urgent);
+      WidgetsBinding.instance.scheduleForcedFrame();
       return;
     }
     final windowHost = widget.windowHost;
     if (windowHost != null) {
-      await windowHost.showWindow();
+      await windowHost.showWindow(urgent: urgent);
       await windowHost.focusWindow();
+      WidgetsBinding.instance.scheduleForcedFrame();
     }
   }
 
   void _openQuickAccessFromDesktop() {
     unawaited(() async {
+      if (!mounted) return;
+      if (!ref.read(sessionProvider).isUnlocked) {
+        await _showMainWindow(urgent: true);
+        return;
+      }
+      if (canUseStandaloneQuickAccessWindow()) {
+        _openStandaloneQuickAccess();
+        return;
+      }
       await _showMainWindow();
       if (!mounted) return;
       _showQuickAccessOverlay();
     }());
+  }
+
+  void _openStandaloneQuickAccess() {
+    if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
+    final existing = _quickAccessHandle;
+    if (existing != null) {
+      existing.activate();
+      return;
+    }
+    try {
+      final handle = QuickAccessWindowHandle.open(
+        onCloseRequested: _closeStandaloneQuickAccess,
+        onDestroyed: _handleQuickAccessDestroyed,
+        title: 'FreshWarden — ${_currentL10n().trayQuickAccess}',
+      );
+      setState(() {
+        _quickAccessHandle = handle;
+      });
+    } catch (_) {
+      unawaited(() async {
+        await _showMainWindow();
+        if (!mounted) return;
+        _showQuickAccessOverlay();
+      }());
+    }
+  }
+
+  void _closeStandaloneQuickAccess() {
+    final handle = _quickAccessHandle;
+    if (handle == null) return;
+    if (mounted) {
+      setState(() {
+        _quickAccessHandle = null;
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        handle.destroy();
+      });
+    } else {
+      _quickAccessHandle = null;
+      handle.destroy();
+    }
+  }
+
+  void _handleQuickAccessDestroyed() {
+    if (mounted && _quickAccessHandle != null) {
+      setState(() {
+        _quickAccessHandle = null;
+      });
+    } else {
+      _quickAccessHandle = null;
+    }
   }
 
   void _enqueueApproval(_PendingApproval item, {required int epoch}) {
@@ -196,7 +290,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
           _approvalQueue.isNotEmpty &&
           ref.read(sessionProvider).isUnlocked) {
         final next = _approvalQueue.removeFirst();
-        await _showMainWindow();
+        await _showMainWindow(urgent: true);
         if (!mounted ||
             epoch != _approvalEpoch ||
             !ref.read(sessionProvider).isUnlocked) {
@@ -238,6 +332,14 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
   }) {
     if (!mounted) return;
     ref.read(sessionProvider.notifier).consumePendingSshApproval();
+    final l10n = _currentL10n();
+    unawaited(
+      _notifyDesktop(
+        title: l10n.sshApprovalTitle,
+        body: l10n.sshNotificationBody(event.keyName, event.host),
+        urgent: true,
+      ),
+    );
     _enqueueApproval(_PendingSshApproval(event), epoch: epoch);
   }
 
@@ -247,19 +349,38 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
   }) {
     if (!mounted) return;
     ref.read(sessionProvider.notifier).consumePendingPasskeyUv();
+    final l10n = _currentL10n();
+    unawaited(
+      _notifyDesktop(
+        title: l10n.passkeyNotificationTitle,
+        body: event.rpId,
+        urgent: true,
+      ),
+    );
     _enqueueApproval(_PendingPasskeyUvApproval(event), epoch: epoch);
   }
 
   Future<void> _handleDesktopUnlockRequested(String reason) async {
     if (!mounted) return;
+    final l10n = _currentL10n();
+    unawaited(
+      _notifyDesktop(
+        title: l10n.unlockNotificationTitle,
+        body: reason,
+        urgent: true,
+      ),
+    );
     final initialAuthState = ref.read(sessionProvider).authState;
     if (initialAuthState == SessionAuthState.loggedOut) {
       ref.read(sessionProvider.notifier).consumePendingDesktopUnlockReason();
-      if (_desktopUnlockDialogOpen) return;
+      if (_desktopUnlockDialogOpen) {
+        await _showMainWindow(urgent: true);
+        return;
+      }
       _desktopUnlockDialogOpen = true;
       Route<void>? pushedRoute;
       try {
-        await _showMainWindow();
+        await _showMainWindow(urgent: true);
         if (!mounted ||
             ref.read(sessionProvider).authState != SessionAuthState.loggedOut) {
           return;
@@ -271,27 +392,28 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
         }
         final route = DialogRoute<void>(
           context: navContext,
-          builder: (dialogContext) => AlertDialog(
-            title: const Text('Unlock Requested'),
-            content: Text(
-              'Sign in to FreshWarden to continue.\n\nReason: $reason',
-            ),
-            actions: [
-              FilledButton(
-                onPressed: () {
-                  final selfRoute = ModalRoute.of(dialogContext);
-                  if (selfRoute == null || !selfRoute.isActive) return;
-                  final nav = Navigator.of(dialogContext);
-                  if (selfRoute.isCurrent) {
-                    nav.pop();
-                  } else {
-                    nav.removeRoute(selfRoute);
-                  }
-                },
-                child: const Text('OK'),
-              ),
-            ],
-          ),
+          builder: (dialogContext) {
+            final dialogL10n = AppLocalizations.of(dialogContext);
+            return AlertDialog(
+              title: Text(dialogL10n.unlockRequestedTitle),
+              content: Text(dialogL10n.unlockRequestedDialogBody(reason)),
+              actions: [
+                FilledButton(
+                  onPressed: () {
+                    final selfRoute = ModalRoute.of(dialogContext);
+                    if (selfRoute == null || !selfRoute.isActive) return;
+                    final nav = Navigator.of(dialogContext);
+                    if (selfRoute.isCurrent) {
+                      nav.pop();
+                    } else {
+                      nav.removeRoute(selfRoute);
+                    }
+                  },
+                  child: Text(dialogL10n.ok),
+                ),
+              ],
+            );
+          },
         );
         pushedRoute = route;
         _desktopUnlockDialogRoute = route;
@@ -309,7 +431,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
       return;
     }
 
-    await _showMainWindow();
+    await _showMainWindow(urgent: true);
     if (!mounted) return;
     if (ref.read(sessionProvider).isUnlocked) {
       ref.read(sessionProvider.notifier).consumePendingDesktopUnlockReason();
@@ -347,6 +469,8 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _idleTimer?.dispose();
+    _quickAccessHandle?.destroy();
+    _quickAccessHandle = null;
     final tray = _tray;
     final lifecycle = _lifecycle;
     if (tray != null) unawaited(tray.dispose());
@@ -374,6 +498,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
         _approvalQueue.clear();
         _knownApprovalKeys.clear();
         _approvalDialogShowing = false;
+        _closeStandaloneQuickAccess();
         _navigatorKey.currentState?.popUntil((route) => route.isFirst);
       }
 
@@ -397,14 +522,26 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
       }
       final unlockReason = next.pendingDesktopUnlockReason;
       if (unlockReason != null &&
-          unlockReason != prev?.pendingDesktopUnlockReason) {
+          next.desktopUnlockRequestSeq !=
+              (prev?.desktopUnlockRequestSeq ?? 0)) {
         unawaited(
           Future.microtask(() => _handleDesktopUnlockRequested(unlockReason)),
         );
       }
       final editDraft = next.pendingDesktopEditDraftJson;
       if (editDraft != null && editDraft != prev?.pendingDesktopEditDraftJson) {
-        unawaited(Future.microtask(_showMainWindow));
+        unawaited(
+          Future.microtask(() async {
+            final l10n = _currentL10n();
+            unawaited(
+              _notifyDesktop(
+                title: l10n.saveCredentialNotificationTitle,
+                body: l10n.saveCredentialNotificationBody,
+              ),
+            );
+            await _showMainWindow(urgent: true);
+          }),
+        );
       }
     });
 
@@ -414,39 +551,56 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
       AppThemeMode.dark => ThemeMode.dark,
     };
 
-    return Listener(
-      behavior: HitTestBehavior.translucent,
-      onPointerDown: (_) => _idleTimer?.recordActivity(),
-      onPointerSignal: (_) => _idleTimer?.recordActivity(),
-      child: MaterialApp(
-        navigatorKey: _navigatorKey,
-        title: 'FreshWarden',
-        debugShowCheckedModeBanner: false,
-        locale: settings.language.toLocale(),
-        supportedLocales: AppLocalizations.supportedLocales,
-        localizationsDelegates: const [
-          AppLocalizations.delegate,
-          ...GlobalMaterialLocalizations.delegates,
-        ],
-        theme: FreshWardenTheme.light(),
-        darkTheme: FreshWardenTheme.dark(),
-        themeMode: themeMode,
-        home: switch (session.authState) {
-          SessionAuthState.loggedOut => const LoginScreen(),
-          SessionAuthState.locked => const LockScreen(),
-          SessionAuthState.unlocked => LayoutBuilder(
-              builder: (context, constraints) {
-                if (isMobilePlatform ||
-                    constraints.maxWidth < kMobileBreakpointWidth) {
-                  return const MobileShell();
-                }
-                return DesktopShell(
-                  onOpenQuickAccess: _showQuickAccessOverlay,
-                  onOpenSettings: _openSettings,
-                );
-              },
-            ),
-        },
+    return ViewAnchor(
+      view: _quickAccessHandle != null
+          ? QuickAccessStandaloneWindow(
+              handle: _quickAccessHandle!,
+              container: ProviderScope.containerOf(context, listen: false),
+              themeMode: themeMode,
+              locale: settings.language.toLocale(),
+              onDismiss: _closeStandaloneQuickAccess,
+            )
+          : null,
+      child: Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: (_) => _idleTimer?.recordActivity(),
+        onPointerSignal: (_) => _idleTimer?.recordActivity(),
+        child: MaterialApp(
+          navigatorKey: _navigatorKey,
+          title: 'FreshWarden',
+          debugShowCheckedModeBanner: false,
+          locale: settings.language.toLocale(),
+          supportedLocales: AppLocalizations.supportedLocales,
+          localizationsDelegates: const [
+            AppLocalizations.delegate,
+            ...GlobalMaterialLocalizations.delegates,
+          ],
+          theme: FreshWardenTheme.light(),
+          darkTheme: FreshWardenTheme.dark(),
+          themeMode: themeMode,
+          home: switch (session.authState) {
+            SessionAuthState.loggedOut => const LoginScreen(),
+            SessionAuthState.locked => const LockScreen(),
+            SessionAuthState.unlocked => LayoutBuilder(
+                builder: (context, constraints) {
+                  if (isMobilePlatform ||
+                      constraints.maxWidth < kMobileBreakpointWidth) {
+                    return const MobileShell();
+                  }
+                  return DesktopShell(
+                    onOpenQuickAccess: () {
+                      if (canUseStandaloneQuickAccessWindow()) {
+                        _openStandaloneQuickAccess();
+                      } else {
+                        _showQuickAccessOverlay();
+                      }
+                    },
+                    onOpenSettings: _openSettings,
+                  );
+                },
+              ),
+          },
+        ),
       ),
     );
   }

@@ -225,7 +225,17 @@ fi
 chmod 0755 "${STAGED_APP}/Contents/MacOS/fw-agent" "${STAGED_APP}/Contents/MacOS/fw"
 
 if command -v install_name_tool >/dev/null 2>&1; then
-  install_name_tool -id "@rpath/libfw_frb.dylib" "${STAGED_APP}/Contents/Frameworks/libfw_frb.dylib" || true
+  FRB_DEST="${STAGED_APP}/Contents/Frameworks/libfw_frb.dylib"
+  CURRENT_ID=""
+  if command -v otool >/dev/null 2>&1; then
+    CURRENT_ID="$(otool -D "${FRB_DEST}" 2>/dev/null | tail -n 1 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  fi
+  if [[ "${CURRENT_ID}" != "@rpath/libfw_frb.dylib" ]]; then
+    if command -v codesign >/dev/null 2>&1; then
+      codesign --remove-signature "${FRB_DEST}" >/dev/null 2>&1 || true
+    fi
+    install_name_tool -id "@rpath/libfw_frb.dylib" "${FRB_DEST}" || true
+  fi
 fi
 
 if [[ -n "${CODESIGN_IDENTITY}" && "${CODESIGN_IDENTITY}" != "-" ]]; then

@@ -36,7 +36,7 @@ class _FakeDesktopWindowHost implements DesktopWindowHost {
   }
 
   @override
-  Future<void> showWindow() async {
+  Future<void> showWindow({bool urgent = false}) async {
     showCalls++;
     visible = true;
   }

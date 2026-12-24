@@ -25,7 +25,7 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Validate packaging scripts, manifests, docs, and workflows
         run: |
@@ -53,10 +53,10 @@ jobs:
     needs: validate
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: "24"
 
@@ -76,7 +76,7 @@ jobs:
           (cd dist/browser && sha256sum *.zip > browser-SHA256SUMS.txt)
 
       - name: Upload browser extension artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: freshwarden-browser
           path: |
@@ -89,10 +89,10 @@ jobs:
     needs: [validate, build-browser]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Download built browser bundles
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v5
         with:
           name: freshwarden-browser
           path: tmp-browser
@@ -117,12 +117,17 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang cmake ninja-build pkg-config dpkg-dev fuse \
             libgtk-3-dev libayatana-appindicator3-dev libkeybinder-3.0-dev \
-            libsecret-1-dev libxdo-dev xdotool
+            libsecret-1-dev libx11-dev libxi-dev libxdo-dev xdotool
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux
 
       - name: Setup Flutter 3.50.4
         uses: subosito/flutter-action@v2
@@ -180,7 +185,7 @@ jobs:
           fi
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: freshwarden-linux
           path: dist/linux/*
@@ -199,13 +204,25 @@ jobs:
       APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Rust toolchain and macOS targets
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
           targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+
+      - name: Cache CocoaPods
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: ${{ runner.os }}-cocoapods-${{ hashFiles('app/pubspec.lock', 'app/macos/Podfile*') }}
+          restore-keys: ${{ runner.os }}-cocoapods-
 
       - name: Setup Flutter 3.50.4
         uses: subosito/flutter-action@v2
@@ -263,7 +280,7 @@ jobs:
           fi
 
       - name: Upload macOS artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: freshwarden-macos
           path: dist/macos/*
@@ -277,10 +294,10 @@ jobs:
       WINDOWS_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Download built browser bundles
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v5
         with:
           name: freshwarden-browser
           path: tmp-browser
@@ -306,6 +323,11 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows
 
       - name: Setup Flutter 3.50.4
         uses: subosito/flutter-action@v2
@@ -352,7 +374,7 @@ jobs:
           }
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: freshwarden-windows
           path: dist/windows/*
@@ -363,13 +385,15 @@ jobs:
     needs: validate
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
+          cache: gradle
+          cache-dependency-path: app/android/**/*.gradle*
 
       - name: Install Rust Android target
         uses: dtolnay/rust-toolchain@master
@@ -377,12 +401,23 @@ jobs:
           toolchain: "1.100.1"
           targets: aarch64-linux-android
 
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-android
+
       - name: Setup Flutter 3.50.4
         uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.50.4"
           channel: stable
           cache: true
+
+      - name: Cache Android NDK 28.2.13676358
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/lib/android/sdk/ndk/28.2.13676358
+          key: android-ndk-28.2.13676358
 
       - name: Configure Android NDK 28.2.13676358
         run: |
@@ -395,10 +430,15 @@ jobs:
           NDK_DIR="${SDK_ROOT}/ndk/${TARGET_NDK}"
           if [ ! -d "${NDK_DIR}" ]; then
             SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
-            "${SDKMANAGER}" --install "ndk;${TARGET_NDK}"
+            yes | "${SDKMANAGER}" --install "ndk;${TARGET_NDK}" || true
+          fi
+          if [ ! -d "${NDK_DIR}" ]; then
+            echo "Failed to install Android NDK ${TARGET_NDK} at ${NDK_DIR}" >&2
+            exit 1
           fi
           echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "${GITHUB_ENV}"
-          echo "Configured ANDROID_NDK_HOME=${NDK_DIR}"
+          echo "ANDROID_NDK_ROOT=${NDK_DIR}" >> "${GITHUB_ENV}"
+          echo "Configured ANDROID_NDK_HOME and ANDROID_NDK_ROOT=${NDK_DIR}"
 
       - name: Install cargo-ndk
         run: cargo install --locked cargo-ndk
@@ -442,7 +482,7 @@ jobs:
           (cd dist/android && sha256sum *.apk > android-SHA256SUMS.txt)
 
       - name: Upload Android artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: freshwarden-android
           path: dist/android/*
@@ -453,7 +493,7 @@ jobs:
     needs: validate
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Rust iOS targets
         uses: dtolnay/rust-toolchain@master
@@ -461,12 +501,17 @@ jobs:
           toolchain: "1.100.1"
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
 
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-ios
+
       - name: Setup Flutter 3.50.4
         uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.50.4"
           channel: stable
-          cache: true
+          cache: false
 
       - name: Verify iOS build script dry-run and entitlements expansion
         run: |
@@ -533,7 +578,7 @@ jobs:
           fi
 
       - name: Upload iOS artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: freshwarden-ios
           path: dist/ios/*
@@ -548,7 +593,7 @@ jobs:
       contents: write
     steps:
       - name: Download all release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v5
         with:
           path: release-assets
 

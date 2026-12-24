@@ -27,5 +27,5 @@ run = [
   "cargo test --workspace --quiet",
   "cargo-deny check licenses",
   "cd browser && node --test",
-  "cd app && flutter test",
+  "if command -v pkg-config >/dev/null 2>&1; then (cd app && flutter test); else devenv shell -- bash -c 'cd app && mise exec -- flutter test'; fi",
 ]

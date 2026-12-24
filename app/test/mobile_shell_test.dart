@@ -33,7 +33,7 @@ class _SpyWindowHost implements DesktopWindowHost {
       setPreventCloseCalls++;
 
   @override
-  Future<void> showWindow() async => showCalls++;
+  Future<void> showWindow({bool urgent = false}) async => showCalls++;
 
   @override
   Future<void> hideWindow() async => hideCalls++;

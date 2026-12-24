@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'app.dart';
 import 'bridge/frb_bridge.dart';
 import 'bridge/generated/api.dart' as ffi_api;
+import 'features/desktop/quick_access_window.dart';
 import 'features/mobile/mobile_platform_channel.dart';
 
 var _shuttingDownFromSignal = false;
@@ -35,6 +36,7 @@ void _registerDesktopSignalHandlers() {
 }
 
 Future<void> main() async {
+  enableDesktopMultiWindowIfSupported();
   WidgetsFlutterBinding.ensureInitialized();
   try {
     await FrbFreshWardenBridge.ensureRustLibInitialized();

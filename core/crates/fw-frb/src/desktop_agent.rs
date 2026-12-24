@@ -211,6 +211,7 @@ impl DesktopAgentClient {
         let expected_ver = fw_api::effective_client_version();
         let remote_ver = status_val.get("client_version").and_then(Value::as_str);
         let version_stale = remote_ver != Some(expected_ver.as_str());
+        #[cfg(unix)]
         let remote_pid = status_val.get("pid").and_then(Value::as_u64);
 
         #[cfg(target_os = "linux")]
@@ -225,11 +226,11 @@ impl DesktopAgentClient {
         let _ =
             tokio::time::timeout(Duration::from_secs(1), client.call(AgentRequest::Shutdown)).await;
 
-        let mut stopped = self
+        let stopped = self
             .wait_for_endpoint_down(Duration::from_millis(1500))
             .await;
         #[cfg(unix)]
-        if !stopped {
+        let stopped = if !stopped {
             if let Some(pid) = remote_pid {
                 if pid > 0 && pid != u64::from(std::process::id()) {
                     let _ = Command::new("kill")
@@ -239,10 +240,16 @@ impl DesktopAgentClient {
                         .stderr(Stdio::null())
                         .status()
                         .await;
-                    stopped = self.wait_for_endpoint_down(Duration::from_secs(1)).await;
+                    self.wait_for_endpoint_down(Duration::from_secs(1)).await
+                } else {
+                    false
                 }
+            } else {
+                false
             }
-        }
+        } else {
+            stopped
+        };
         let _ = stopped;
 
         self.spawn_agent(binary).await?;

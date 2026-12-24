@@ -49,30 +49,76 @@ abstract class TrayHost {
   Future<void> dispose();
 }
 
-/// Production [TrayHost] wrapping `tray_manager` (0.5.x CMake/AppIndicator plugin).
-class TrayManagerHost with TrayListener implements TrayHost {
+/// Production [TrayHost] wrapping `tray_manager` 0.9.x (`nativeapi`).
+class TrayManagerHost implements TrayHost {
   TrayManagerHost();
 
+  TrayIcon? _trayIcon;
+  Image? _icon;
+  Menu? _menu;
+  final List<(MenuItem, ListenerId)> _menuItems = [];
+  ListenerId? _trayListenerId;
   VoidCallback? _onTrayIconClick;
   ValueChanged<String>? _onMenuItemClick;
-  bool _listenerRegistered = false;
 
-  void _ensureListener() {
-    if (!isDesktopPlatform || _listenerRegistered) return;
+  TrayIcon? _ensureTrayIcon() {
+    if (!isDesktopPlatform) return null;
+    if (_trayIcon != null) return _trayIcon;
     try {
-      trayManager.addListener(this);
-      _listenerRegistered = true;
+      final tray =
+          TrayIcon.createWithIdentifier('com.freshwarden.FreshWarden') ??
+              TrayIcon.create();
+      if (tray == null) return null;
+      _trayIcon = tray;
+      _trayListenerId = tray.addListener(_onTrayEvent);
+      return tray;
     } catch (_) {
-      // Ignore unsupported platforms.
+      return null;
+    }
+  }
+
+  void _onTrayEvent(TrayIconEvent event) {
+    switch (event) {
+      case TrayIconClickedEvent():
+      case TrayIconDoubleClickedEvent():
+        _onTrayIconClick?.call();
+      case TrayIconRightClickedEvent():
+        // Context menu display is handled natively via ContextMenuTrigger.rightClicked
+        // (StatusNotifierItem DBusMenu on Linux Wayland/KDE, native tray on macOS/Windows).
+        break;
+    }
+  }
+
+  void _detachMenu() {
+    for (final (item, listenerId) in _menuItems) {
+      try {
+        item.removeListener(listenerId);
+        item.dispose();
+      } catch (_) {}
+    }
+    _menuItems.clear();
+    final menu = _menu;
+    _menu = null;
+    if (menu != null) {
+      try {
+        menu.dispose();
+      } catch (_) {}
     }
   }
 
   @override
   Future<void> setIcon(String iconPath) async {
-    if (!isDesktopPlatform) return;
-    _ensureListener();
+    final tray = _ensureTrayIcon();
+    if (tray == null) return;
     try {
-      await trayManager.setIcon(iconPath);
+      final image = ImageAsset.fromAsset(iconPath) ?? Image.fromFile(iconPath);
+      if (image != null) {
+        final previous = _icon;
+        _icon = image;
+        tray.icon = image;
+        previous?.dispose();
+      }
+      tray.setVisible(true);
     } catch (_) {
       // Missing asset or unsupported tray backend degrades without crashing UI.
     }
@@ -80,10 +126,10 @@ class TrayManagerHost with TrayListener implements TrayHost {
 
   @override
   Future<void> setToolTip(String toolTip) async {
-    if (!isDesktopPlatform) return;
-    _ensureListener();
+    final tray = _ensureTrayIcon();
+    if (tray == null) return;
     try {
-      await trayManager.setToolTip(toolTip);
+      tray.setTooltip(toolTip);
     } catch (_) {
       // Ignore unsupported tooltip updates.
     }
@@ -91,22 +137,38 @@ class TrayManagerHost with TrayListener implements TrayHost {
 
   @override
   Future<void> setContextMenu(List<TrayMenuEntry> entries) async {
-    if (!isDesktopPlatform) return;
-    _ensureListener();
+    final tray = _ensureTrayIcon();
+    if (tray == null) return;
     try {
-      final menu = Menu(
-        items: [
-          for (final entry in entries)
-            entry.isSeparator
-                ? MenuItem.separator()
-                : MenuItem(
-                    key: entry.id,
-                    label: entry.label,
-                    disabled: !entry.enabled,
-                  ),
-        ],
-      );
-      await trayManager.setContextMenu(menu);
+      final menu = Menu.create();
+      if (menu == null) return;
+      final newItems = <(MenuItem, ListenerId)>[];
+      for (final entry in entries) {
+        if (entry.isSeparator) {
+          menu.addSeparator();
+          continue;
+        }
+        final item = MenuItem.createWithLabelAndType(
+          entry.label,
+          MenuItemType.normal,
+        );
+        if (item == null) continue;
+        item.isEnabled = entry.enabled;
+        final actionId = entry.id;
+        final listenerId = item.addListener((event) {
+          if (event is MenuItemClickedEvent) {
+            _onMenuItemClick?.call(actionId);
+          }
+        });
+        newItems.add((item, listenerId));
+        menu.addItem(item);
+      }
+      tray.setContextMenu(menu);
+      tray.setContextMenuTrigger(ContextMenuTrigger.rightClicked);
+      tray.setVisible(true);
+      _detachMenu();
+      _menu = menu;
+      _menuItems.addAll(newItems);
     } catch (_) {
       // Ignore tray backend menu errors gracefully.
     }
@@ -122,32 +184,28 @@ class TrayManagerHost with TrayListener implements TrayHost {
   }
 
   @override
-  void onTrayIconMouseDown() {
-    _onTrayIconClick?.call();
-  }
-
-  @override
-  void onTrayIconRightMouseDown() {
-    if (!isDesktopPlatform) return;
-    unawaited(trayManager.popUpContextMenu());
-  }
-
-  @override
-  void onTrayMenuItemClick(MenuItem menuItem) {
-    final key = menuItem.key;
-    if (key != null) {
-      _onMenuItemClick?.call(key);
-    }
-  }
-
-  @override
   Future<void> dispose() async {
-    if (isDesktopPlatform && _listenerRegistered) {
+    if (!isDesktopPlatform) return;
+    _detachMenu();
+    final tray = _trayIcon;
+    final id = _trayListenerId;
+    if (tray != null) {
       try {
-        trayManager.removeListener(this);
-        await trayManager.destroy();
+        if (id != null) {
+          tray.removeListener(id);
+        }
+        tray.setVisible(false);
+        tray.dispose();
       } catch (_) {}
-      _listenerRegistered = false;
+    }
+    _trayListenerId = null;
+    _trayIcon = null;
+    final icon = _icon;
+    _icon = null;
+    if (icon != null) {
+      try {
+        icon.dispose();
+      } catch (_) {}
     }
   }
 }

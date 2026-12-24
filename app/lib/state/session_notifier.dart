@@ -25,6 +25,7 @@ class SessionState {
     this.pendingSshApproval,
     this.pendingPasskeyUv,
     this.pendingDesktopUnlockReason,
+    this.desktopUnlockRequestSeq = 0,
   });
 
   final SessionAuthState authState;
@@ -41,6 +42,7 @@ class SessionState {
   final SshApprovalRequestedEvent? pendingSshApproval;
   final PasskeyUvRequestedEvent? pendingPasskeyUv;
   final String? pendingDesktopUnlockReason;
+  final int desktopUnlockRequestSeq;
 
   bool get isUnlocked => authState == SessionAuthState.unlocked;
   bool get isLocked => authState == SessionAuthState.locked;
@@ -70,6 +72,7 @@ class SessionState {
     bool clearPendingPasskeyUv = false,
     String? pendingDesktopUnlockReason,
     bool clearPendingDesktopUnlockReason = false,
+    int? desktopUnlockRequestSeq,
   }) {
     return SessionState(
       authState: authState ?? this.authState,
@@ -94,6 +97,8 @@ class SessionState {
       pendingDesktopUnlockReason: clearPendingDesktopUnlockReason
           ? null
           : (pendingDesktopUnlockReason ?? this.pendingDesktopUnlockReason),
+      desktopUnlockRequestSeq:
+          desktopUnlockRequestSeq ?? this.desktopUnlockRequestSeq,
     );
   }
 }
@@ -157,7 +162,10 @@ class SessionNotifier extends Notifier<SessionState> {
           state = state.copyWith(pendingPasskeyUv: event);
         }
       case DesktopUnlockRequestedEvent(:final reason):
-        state = state.copyWith(pendingDesktopUnlockReason: reason);
+        state = state.copyWith(
+          pendingDesktopUnlockReason: reason,
+          desktopUnlockRequestSeq: state.desktopUnlockRequestSeq + 1,
+        );
       case VaultDisconnectedEvent():
         state = state.copyWith(online: false);
     }

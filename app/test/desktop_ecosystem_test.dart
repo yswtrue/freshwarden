@@ -4,17 +4,33 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:freshwarden_app/app.dart';
 import 'package:freshwarden_app/bridge/fake_bridge.dart';
 import 'package:freshwarden_app/bridge/models.dart';
+import 'package:freshwarden_app/features/desktop/desktop_notification.dart';
 import 'package:freshwarden_app/features/desktop/passkey_uv_dialog.dart';
 import 'package:freshwarden_app/features/desktop/settings_screen.dart';
 import 'package:freshwarden_app/features/desktop/ssh_approval_dialog.dart';
+import 'package:freshwarden_app/features/desktop/tray_controller.dart';
 import 'package:freshwarden_app/features/desktop/window_lifecycle.dart';
 import 'package:freshwarden_app/features/vault/sidebar_nav.dart';
 import 'package:freshwarden_app/state/providers.dart';
 import 'package:freshwarden_app/state/settings_notifier.dart';
 import 'package:material_ui/material_ui.dart';
 
+class _SpyNotificationHost implements DesktopNotificationHost {
+  final List<({String title, String body, bool urgent})> calls = [];
+
+  @override
+  Future<void> showNotification({
+    required String title,
+    required String body,
+    bool urgent = false,
+  }) async {
+    calls.add((title: title, body: body, urgent: urgent));
+  }
+}
+
 class _SpyWindowHost implements DesktopWindowHost {
   int showCalls = 0;
+  int urgentShowCalls = 0;
   int hideCalls = 0;
   int focusCalls = 0;
   bool visible = false;
@@ -27,8 +43,9 @@ class _SpyWindowHost implements DesktopWindowHost {
   Future<void> setPreventClose(bool preventClose) async {}
 
   @override
-  Future<void> showWindow() async {
+  Future<void> showWindow({bool urgent = false}) async {
     showCalls++;
+    if (urgent) urgentShowCalls++;
     visible = true;
   }
 
@@ -60,6 +77,26 @@ class _SpyWindowHost implements DesktopWindowHost {
   Future<void> dispose() async {
     _closeListeners.clear();
   }
+}
+
+class _NoopTrayHost implements TrayHost {
+  @override
+  Future<void> setIcon(String iconPath) async {}
+
+  @override
+  Future<void> setToolTip(String toolTip) async {}
+
+  @override
+  Future<void> setContextMenu(List<TrayMenuEntry> entries) async {}
+
+  @override
+  void setCallbacks({
+    VoidCallback? onTrayIconClick,
+    ValueChanged<String>? onMenuItemClick,
+  }) {}
+
+  @override
+  Future<void> dispose() async {}
 }
 
 class _NoopHotkeyHost implements HotkeyHost {
@@ -109,6 +146,7 @@ void main() {
           ],
           child: FreshWardenApp(
             windowHost: windowHost,
+            trayHost: _NoopTrayHost(),
             hotkeyHost: _NoopHotkeyHost(),
             processExitHost: _NoopExitHost(),
           ),
@@ -228,6 +266,7 @@ void main() {
           ],
           child: FreshWardenApp(
             windowHost: windowHost,
+            trayHost: _NoopTrayHost(),
             hotkeyHost: _NoopHotkeyHost(),
             processExitHost: _NoopExitHost(),
           ),
@@ -360,6 +399,7 @@ void main() {
           ],
           child: FreshWardenApp(
             windowHost: windowHost,
+            trayHost: _NoopTrayHost(),
             hotkeyHost: _NoopHotkeyHost(),
             processExitHost: _NoopExitHost(),
           ),
@@ -488,6 +528,7 @@ void main() {
           ],
           child: FreshWardenApp(
             windowHost: windowHost,
+            trayHost: _NoopTrayHost(),
             hotkeyHost: _NoopHotkeyHost(),
             processExitHost: _NoopExitHost(),
           ),
@@ -573,6 +614,7 @@ void main() {
           ],
           child: FreshWardenApp(
             windowHost: windowHost,
+            trayHost: _NoopTrayHost(),
             hotkeyHost: _NoopHotkeyHost(),
             processExitHost: _NoopExitHost(),
           ),
@@ -625,6 +667,7 @@ void main() {
           ],
           child: FreshWardenApp(
             windowHost: windowHost,
+            trayHost: _NoopTrayHost(),
             hotkeyHost: _NoopHotkeyHost(),
             processExitHost: _NoopExitHost(),
           ),
@@ -683,5 +726,109 @@ void main() {
         findsOneWidget,
       );
     });
+
+    testWidgets(
+      'repeated desktop unlock requests re-trigger urgent focus and notification',
+      (tester) async {
+        await setDesktopViewport(tester);
+        final bridge = FakeFreshWardenBridge.seeded(
+          initialAuthState: SessionAuthState.locked,
+        );
+        final windowHost = _SpyWindowHost();
+        final notifHost = _SpyNotificationHost();
+        addTearDown(bridge.dispose);
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              bridgeProvider.overrideWithValue(bridge),
+              settingsStorageProvider
+                  .overrideWithValue(InMemorySettingsStorage()),
+            ],
+            child: FreshWardenApp(
+              windowHost: windowHost,
+              trayHost: _NoopTrayHost(),
+              hotkeyHost: _NoopHotkeyHost(),
+              processExitHost: _NoopExitHost(),
+              notificationHost: notifHost,
+              forceMobileMode: false,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        bridge.emitEvent(
+          const VaultUiEvent.desktopUnlockRequested(
+            reason: 'Browser autofill requested unlock',
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(windowHost.urgentShowCalls, 1);
+        expect(notifHost.calls, hasLength(1));
+        expect(notifHost.calls.single.urgent, isTrue);
+        expect(notifHost.calls.single.body, contains('Browser autofill'));
+
+        // Same reason arriving again must STILL raise window and notify.
+        bridge.emitEvent(
+          const VaultUiEvent.desktopUnlockRequested(
+            reason: 'Browser autofill requested unlock',
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(windowHost.urgentShowCalls, 2);
+        expect(notifHost.calls, hasLength(2));
+        expect(notifHost.calls.last.urgent, isTrue);
+      },
+    );
+
+    testWidgets(
+      'SSH approval request triggers urgent focus and non-secret notification',
+      (tester) async {
+        await setDesktopViewport(tester);
+        final bridge = FakeFreshWardenBridge.seeded(
+          initialAuthState: SessionAuthState.unlocked,
+        );
+        final windowHost = _SpyWindowHost();
+        final notifHost = _SpyNotificationHost();
+        addTearDown(bridge.dispose);
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              bridgeProvider.overrideWithValue(bridge),
+              settingsStorageProvider
+                  .overrideWithValue(InMemorySettingsStorage()),
+            ],
+            child: FreshWardenApp(
+              windowHost: windowHost,
+              trayHost: _NoopTrayHost(),
+              hotkeyHost: _NoopHotkeyHost(),
+              processExitHost: _NoopExitHost(),
+              notificationHost: notifHost,
+              forceMobileMode: false,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        bridge.emitEvent(
+          const VaultUiEvent.sshApprovalRequested(
+            requestId: 'ssh-notif-1',
+            keyName: 'Work Laptop Key',
+            host: 'github.com',
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(SshApprovalDialog), findsOneWidget);
+        expect(windowHost.urgentShowCalls, 1);
+        expect(notifHost.calls, hasLength(1));
+        expect(notifHost.calls.single.urgent, isTrue);
+        expect(notifHost.calls.single.body, contains('Work Laptop Key'));
+        expect(notifHost.calls.single.body, contains('github.com'));
+      },
+    );
   });
 }
