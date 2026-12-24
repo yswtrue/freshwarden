@@ -407,8 +407,14 @@ async fn dispatch_request(
             };
             let result = {
                 let mut guard = core.lock().await;
-                if let Err(err) = guard.configure_server(server_url, custom_ca_pem.as_deref()) {
-                    return core_error_to_response(err);
+                let locked_on_switch =
+                    match guard.configure_server(server_url, custom_ca_pem.as_deref()) {
+                        Ok(locked) => locked,
+                        Err(err) => return core_error_to_response(err),
+                    };
+                if locked_on_switch {
+                    session_state.lock().await.ephemeral_passkeys_created = 0;
+                    let _ = events_tx.send(AgentEvent::Locked);
                 }
                 let res = guard
                     .login_password(email, password.as_str(), tf, new_device_otp.as_deref())
@@ -437,10 +443,16 @@ async fn dispatch_request(
         } => {
             let (was_unlocked, result) = {
                 let mut guard = core.lock().await;
-                let was_unlocked = guard.is_unlocked();
-                if let Err(err) = guard.configure_server(server_url, custom_ca_pem.as_deref()) {
-                    return core_error_to_response(err);
+                let locked_on_switch =
+                    match guard.configure_server(server_url, custom_ca_pem.as_deref()) {
+                        Ok(locked) => locked,
+                        Err(err) => return core_error_to_response(err),
+                    };
+                if locked_on_switch {
+                    session_state.lock().await.ephemeral_passkeys_created = 0;
+                    let _ = events_tx.send(AgentEvent::Locked);
                 }
+                let was_unlocked = guard.is_unlocked();
                 let res = guard.login_api_key(client_id, client_secret.as_str()).await;
                 if res.is_ok() {
                     session_state.lock().await.ephemeral_passkeys_created = 0;
@@ -772,6 +784,10 @@ async fn dispatch_request(
             }
         }
         AgentRequest::UnlockWithBiometrics { account_id } => {
+            // Security contract: `SecretStore` envelope protects integrity/format/profile downgrade
+            // only and is NOT a standalone OS biometric barrier. Desktop callers (`fw-frb` /
+            // Flutter shell) must gate this IPC request behind genuine platform biometric
+            // verification (`LocalAuthentication` / Windows Hello / software-gated `fprintd`).
             let result = {
                 let mut guard = core.lock().await;
                 let res = guard.unlock_with_biometrics(&AccountId(account_id.clone()));

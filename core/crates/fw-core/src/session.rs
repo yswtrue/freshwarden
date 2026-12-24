@@ -110,16 +110,38 @@ impl VaultCore {
 
     /// Reconfigures the remote Bitwarden/Vaultwarden endpoints while preserving device metadata.
     ///
-    /// If the target endpoints differ from the active client, any unlocked session is locked first
-    /// so bearer tokens are never sent to a different server.
+    /// An empty `server_url` preserves the currently configured endpoints (rather than
+    /// resetting a self-hosted agent back to Bitwarden US Cloud), while still rejecting
+    /// `custom_ca_pem` when the active endpoint is an official cloud region.
+    ///
+    /// Returns `Ok(true)` if switching endpoints locked a previously unlocked session (so callers
+    /// can reset session-scoped counters and emit `AgentEvent::Locked` immediately before any
+    /// network login call).
     pub fn configure_server(
         &mut self,
         server_url: &str,
         custom_ca_pem: Option<&str>,
-    ) -> Result<(), CoreError> {
+    ) -> Result<bool, CoreError> {
         let trimmed = server_url.trim().trim_end_matches('/');
-        let endpoints = if trimmed.is_empty()
-            || trimmed.eq_ignore_ascii_case("https://vault.bitwarden.com")
+        let endpoints = if trimmed.is_empty() {
+            let current = self.api.endpoints();
+            if custom_ca_pem.is_some() {
+                if current == &ServerEndpoints::official_us()
+                    || current == &ServerEndpoints::official_eu()
+                {
+                    return Err(CoreError::InvalidInput(
+                        "custom CA PEM is only supported for self-hosted server URLs".into(),
+                    ));
+                }
+                let base_url = current
+                    .api_url()
+                    .strip_suffix("/api")
+                    .unwrap_or(current.api_url());
+                ServerEndpoints::self_hosted(base_url, custom_ca_pem.map(str::as_bytes))?
+            } else {
+                return Ok(false);
+            }
+        } else if trimmed.eq_ignore_ascii_case("https://vault.bitwarden.com")
             || trimmed.eq_ignore_ascii_case("https://bitwarden.com")
         {
             if custom_ca_pem.is_some() {
@@ -146,12 +168,16 @@ impl VaultCore {
             self.api.device_id().to_string(),
             self.api.device_name().to_string(),
         )?;
-        if self.api.endpoints() != &endpoints {
+        let locked_active = if self.api.endpoints() != &endpoints {
+            let was_unlocked = self.is_unlocked();
             self.lock();
             self.last_account_id = None;
-        }
+            was_unlocked
+        } else {
+            false
+        };
         self.api = new_api;
-        Ok(())
+        Ok(locked_active)
     }
 
     /// Configures additional user-defined equivalent domain groups for `BaseDomain` URI matching.
@@ -305,6 +331,9 @@ impl VaultCore {
     }
 
     /// Returns whether `SecretStore` is reachable and biometric quick-unlock is opted in.
+    ///
+    /// `available` reflects `SecretStore` reachability only; desktop layers (`fw-frb` Task 3)
+    /// must combine it with genuine platform `BiometricProvider` availability.
     pub fn biometric_status(&self) -> BiometricStatus {
         let account_id = self
             .session
@@ -384,6 +413,13 @@ impl VaultCore {
     /// Enables or disables per-account biometric quick-unlock via `SecretStore`.
     ///
     /// Enabling requires an unlocked session and fails closed if `SecretStore` is unavailable.
+    ///
+    /// **Security contract:** Both the wrap key and the encrypted user-key envelope are stored in
+    /// `SecretStore`. That envelope provides integrity, format, and profile-downgrade protection
+    /// only — it is **not** a standalone OS biometric barrier. Desktop callers (`fw-frb` / Flutter
+    /// shell) must gate [`Self::unlock_with_biometrics`] behind genuine platform biometric
+    /// verification (`LocalAuthentication`, Windows Hello, or `fprintd`/Polkit) and must surface
+    /// Linux `fprintd`/Polkit as software-gated.
     pub fn set_biometric_unlock(&mut self, enabled: bool) -> Result<BiometricStatus, CoreError> {
         if !enabled {
             let targets: Vec<AccountId> = if let Some(ref session) = self.session {
@@ -480,6 +516,13 @@ impl VaultCore {
     }
 
     /// Unlocks an account offline in read-only mode using a user-opted-in `SecretStore` key.
+    ///
+    /// **Security contract:** Because the wrap key and encrypted user-key envelope are co-located
+    /// in `SecretStore`, this envelope provides integrity, format, and profile-downgrade
+    /// protection and is **not** a standalone OS biometric barrier. Desktop callers (`fw-frb` /
+    /// Flutter shell) must gate invocation behind genuine platform biometric verification
+    /// (`LocalAuthentication`, Windows Hello, or `fprintd`/Polkit) and must document Linux
+    /// `fprintd`/Polkit as software-gated.
     pub fn unlock_with_biometrics(&mut self, account_id: &AccountId) -> Result<(), CoreError> {
         let enabled = self
             .secrets

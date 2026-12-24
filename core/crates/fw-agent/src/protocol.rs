@@ -161,6 +161,13 @@ pub enum AgentRequest {
     SetBiometricUnlock {
         enabled: bool,
     },
+    /// Unlocks using a user-opted-in `SecretStore` envelope.
+    ///
+    /// **Security contract:** The `SecretStore` wrap-key envelope provides integrity, format, and
+    /// profile-downgrade protection and is **not** a standalone OS biometric barrier. Desktop
+    /// callers (`fw-frb` / Flutter shell) must gate this request behind genuine platform biometric
+    /// verification (`LocalAuthentication` / Windows Hello / `fprintd`/Polkit) and must document
+    /// Linux `fprintd`/Polkit as software-gated.
     UnlockWithBiometrics {
         account_id: String,
     },

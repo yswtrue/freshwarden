@@ -2547,3 +2547,67 @@ async fn test_sync_failure_leaves_on_disk_sqlite_snapshot_intact() {
         "Healthy Persisted Item"
     );
 }
+
+#[tokio::test]
+async fn test_configure_server_empty_preserves_self_hosted_endpoint() {
+    let server = MockServer::start().await;
+    let fixtures = V2TestFixtures::new();
+    let sync_body = json!({
+        "profile": {
+            "id": "acct-preserve-url",
+            "email": TEST_EMAIL,
+            "key": fixtures.enc_user_key,
+            "privateKey": fixtures.enc_private_key,
+            "encryptionProfileHint": "v2"
+        },
+        "ciphers": [],
+        "folders": [],
+        "collections": [],
+        "organizations": []
+    });
+    mount_auth_and_sync(&server, &fixtures, sync_body).await;
+
+    let mut core = make_core(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        VaultStore::open(Path::new(":memory:")).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+
+    // Empty server_url must preserve the active self-hosted server and not lock or redirect.
+    let locked = core
+        .configure_server("", None)
+        .expect("empty server_url should preserve active self-hosted endpoint");
+    assert!(!locked);
+
+    // Invalid custom CA PEM on empty server_url fails closed without altering the endpoint.
+    assert!(core.configure_server("", Some("not-a-valid-pem")).is_err());
+
+    // Login must still hit the self-hosted mock server (never vault.bitwarden.com).
+    let account_id = core
+        .login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .expect("login should still hit self-hosted mock server");
+    assert_eq!(account_id.0, "acct-preserve-url");
+    assert!(core.is_unlocked());
+
+    // Calling configure_server("", None) while unlocked preserves both endpoint and session.
+    assert!(!core.configure_server("   ", None).unwrap());
+    assert!(core.is_unlocked());
+
+    // Switching to a different server while unlocked returns Ok(true) and locks the session.
+    let locked_on_switch = core
+        .configure_server("http://127.0.0.1:9", None)
+        .expect("switch server url");
+    assert!(locked_on_switch);
+    assert!(!core.is_unlocked());
+
+    // Custom CA PEM must still be rejected for official cloud endpoints.
+    assert!(core
+        .configure_server("https://vault.bitwarden.com", Some("dummy"))
+        .is_err());
+    core.configure_server("https://vault.bitwarden.com", None)
+        .expect("switch to official US");
+    assert!(core.configure_server("", Some("dummy")).is_err());
+}

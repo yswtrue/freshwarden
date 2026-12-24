@@ -1603,3 +1603,128 @@ async fn test_agent_login_logout_folder_and_attachment_ipc() {
     server.shutdown();
     handle.await.expect("server join");
 }
+
+#[tokio::test]
+async fn test_server_switch_while_unlocked_emits_locked_and_resets_passkey_counter() {
+    let dir = TempEndpointDir::new("fw-agent-switch-lock");
+    let (server, handle, _) = spawn_server(&dir, 300, 100).await;
+
+    let sub_client = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect subscriber");
+    let mut events = sub_client
+        .subscribe_events()
+        .await
+        .expect("subscribe events");
+
+    let mut primary = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect primary");
+    assert!(matches!(
+        primary
+            .call(AgentRequest::Unlock {
+                account_id: TEST_ACCOUNT_ID.to_string(),
+                password: TEST_PASSWORD.to_string(),
+            })
+            .await
+            .expect("unlock"),
+        AgentResponse::Ok(_)
+    ));
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("unlocked event timeout")
+            .unwrap()
+            .unwrap(),
+        AgentEvent::Unlocked
+    );
+
+    // Saturate the per-session ephemeral passkey counter (64 max).
+    let mut nm = AgentClient::connect(&dir.nm()).await.expect("connect nm");
+    let make_pk_req = || AgentRequest::PasskeyCreate {
+        req: json!({
+            "rp_id": "example.com",
+            "rp_name": "Example",
+            "user_id": URL_SAFE_NO_PAD.encode(b"user-switch"),
+            "user_name": "alice",
+            "user_display_name": "Alice",
+            "challenge": URL_SAFE_NO_PAD.encode(b"challenge-switch"),
+            "origin": "https://example.com"
+        }),
+    };
+    for i in 0..64 {
+        let resp = nm.call(make_pk_req()).await.expect("ephemeral passkey");
+        assert!(
+            matches!(resp, AgentResponse::Ok(_)),
+            "expected Ok for passkey #{i}, got {resp:?}"
+        );
+    }
+    let capped = nm
+        .call(make_pk_req())
+        .await
+        .expect("65th ephemeral passkey");
+    assert!(
+        matches!(capped, AgentResponse::Err { ref code, .. } if code == "RATE_LIMITED"),
+        "expected RATE_LIMITED before server switch, got {capped:?}"
+    );
+
+    // Switch to a different server whose login fails with TWO_FACTOR_REQUIRED.
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "invalid_grant",
+            "error_description": "Two factor required.",
+            "TwoFactorProviders": ["0"]
+        })))
+        .mount(&mock)
+        .await;
+
+    let fail_login = primary
+        .call(AgentRequest::LoginPassword {
+            server_url: mock.uri(),
+            custom_ca_pem: None,
+            email: TEST_EMAIL.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
+            two_factor: None,
+            new_device_otp: None,
+        })
+        .await
+        .expect("login on switched server");
+    assert!(
+        matches!(fail_login, AgentResponse::Err { ref code, .. } if code == "TWO_FACTOR_REQUIRED"),
+        "expected TWO_FACTOR_REQUIRED, got {fail_login:?}"
+    );
+
+    // Subscribers must immediately receive AgentEvent::Locked even though login failed.
+    let locked_ev = timeout(Duration::from_secs(2), events.next())
+        .await
+        .expect("locked event timeout after server switch")
+        .unwrap()
+        .unwrap();
+    assert_eq!(locked_ev, AgentEvent::Locked);
+
+    match primary.call(AgentRequest::Status).await.expect("status") {
+        AgentResponse::Ok(v) => assert_eq!(v["unlocked"], json!(false)),
+        other => panic!("expected unlocked=false after server switch, got {other:?}"),
+    }
+
+    // Because `server.rs` checks the passkey cap before calling `VaultCore::passkey_create`,
+    // getting `LOCKED` instead of `RATE_LIMITED` proves the counter was reset on server switch.
+    let after_switch_pk = nm.call(make_pk_req()).await.expect("passkey after switch");
+    assert!(
+        matches!(after_switch_pk, AgentResponse::Err { ref code, .. } if code == "LOCKED"),
+        "expected LOCKED (counter reset) instead of RATE_LIMITED, got {after_switch_pk:?}"
+    );
+
+    server.shutdown();
+    handle.await.expect("server join");
+}
