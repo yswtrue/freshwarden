@@ -1,0 +1,265 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../bridge/models.dart';
+import '../../state/providers.dart';
+import '../../state/vault_notifier.dart';
+import 'sidebar_nav.dart';
+
+/// Computes the filtered and fuzzy-ranked list of [VaultItemSummary] entries
+/// for the active [VaultState].
+List<VaultItemSummary> filterAndRankVaultItems(VaultState vault) {
+  final filter = vault.filter;
+  final query = filter.searchQuery.trim().toLowerCase();
+
+  final baseFiltered = vault.items.where((item) {
+    if (filter.inTrash) {
+      if (!item.isTrashed) return false;
+    } else {
+      if (item.isTrashed) return false;
+    }
+    if (filter.favoritesOnly && !item.favorite) return false;
+    if (filter.cipherType != null && item.cipherType != filter.cipherType) {
+      return false;
+    }
+    if (filter.folderId != null && item.folderId != filter.folderId) {
+      return false;
+    }
+    if (filter.organizationId != null &&
+        item.organizationId != filter.organizationId) {
+      return false;
+    }
+    return true;
+  }).toList(growable: false);
+
+  if (query.isEmpty) {
+    return baseFiltered;
+  }
+
+  final scored = <({VaultItemSummary item, int score, int index})>[];
+  for (var i = 0; i < baseFiltered.length; i++) {
+    final item = baseFiltered[i];
+    final score = _scoreItem(item, query);
+    if (score >= 0) {
+      scored.add((item: item, score: score, index: i));
+    }
+  }
+
+  scored.sort((a, b) {
+    final byScore = b.score.compareTo(a.score);
+    return byScore != 0 ? byScore : a.index.compareTo(b.index);
+  });
+
+  return scored.map((entry) => entry.item).toList(growable: false);
+}
+
+int _scoreItem(VaultItemSummary item, String query) {
+  final nameScore = _fuzzyScore(item.name.toLowerCase(), query, weight: 3);
+  final subtitleScore = item.subtitle != null
+      ? _fuzzyScore(item.subtitle!.toLowerCase(), query, weight: 2)
+      : -1;
+  var uriScore = -1;
+  for (final uri in item.uris) {
+    final s = _fuzzyScore(uri.toLowerCase(), query, weight: 1);
+    if (s > uriScore) uriScore = s;
+  }
+  final best = [nameScore, subtitleScore, uriScore].reduce((a, b) => a > b ? a : b);
+  return best;
+}
+
+int _fuzzyScore(String candidate, String query, {required int weight}) {
+  if (candidate.isEmpty) return -1;
+  if (candidate.startsWith(query)) {
+    return 1000 * weight;
+  }
+  final substringIdx = candidate.indexOf(query);
+  if (substringIdx >= 0) {
+    return (500 - substringIdx.clamp(0, 200)) * weight;
+  }
+
+  var qIdx = 0;
+  var score = 0;
+  var consecutive = 0;
+  for (var cIdx = 0; cIdx < candidate.length && qIdx < query.length; cIdx++) {
+    if (candidate.codeUnitAt(cIdx) == query.codeUnitAt(qIdx)) {
+      consecutive++;
+      score += 10 + consecutive * 5;
+      qIdx++;
+    } else {
+      consecutive = 0;
+    }
+  }
+  if (qIdx != query.length) {
+    return -1;
+  }
+  return score * weight;
+}
+
+/// Middle pane featuring fuzzy search, `+ New` action, and virtualized item list.
+class ItemListPane extends ConsumerWidget {
+  const ItemListPane({
+    super.key,
+    required this.searchController,
+    required this.searchFocusNode,
+    required this.scrollController,
+    this.onNewItem,
+  });
+
+  final TextEditingController searchController;
+  final FocusNode searchFocusNode;
+  final ScrollController scrollController;
+  final VoidCallback? onNewItem;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final session = ref.watch(sessionProvider);
+    final vault = ref.watch(vaultProvider);
+    final items = filterAndRankVaultItems(vault);
+    final scheme = Theme.of(context).colorScheme;
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.all(8),
+          child: Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  key: const Key('vault_search_field'),
+                  controller: searchController,
+                  focusNode: searchFocusNode,
+                  decoration: InputDecoration(
+                    hintText: 'Search (Ctrl+K)',
+                    prefixIcon: const Icon(Icons.search, size: 18),
+                    suffixIcon: vault.filter.searchQuery.isNotEmpty
+                        ? IconButton(
+                            tooltip: 'Clear search',
+                            onPressed: () {
+                              searchController.clear();
+                              ref
+                                  .read(vaultProvider.notifier)
+                                  .setSearchQuery('');
+                            },
+                            icon: const Icon(Icons.clear, size: 16),
+                          )
+                        : null,
+                  ),
+                  onChanged: (value) =>
+                      ref.read(vaultProvider.notifier).setSearchQuery(value),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Tooltip(
+                message: session.online
+                    ? 'Create a new vault item (Ctrl+N)'
+                    : 'Disabled in offline read-only mode',
+                child: FilledButton.icon(
+                  key: const Key('new_item_button'),
+                  onPressed: session.online ? onNewItem : null,
+                  style: FilledButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 10,
+                    ),
+                  ),
+                  icon: const Icon(Icons.add, size: 16),
+                  label: const Text('New'),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const Divider(height: 1),
+        Expanded(
+          child: items.isEmpty
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Text(
+                      'No vault items match the current filter.',
+                      textAlign: TextAlign.center,
+                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                    ),
+                  ),
+                )
+              : ListView.builder(
+                  key: const Key('vault_item_list'),
+                  controller: scrollController,
+                  itemCount: items.length,
+                  itemBuilder: (context, index) {
+                    final item = items[index];
+                    final selected = item.id == vault.selectedItemId;
+                    return ListTile(
+                      key: Key('vault_list_item_${item.id}'),
+                      dense: true,
+                      selected: selected,
+                      selectedTileColor:
+                          scheme.primaryContainer.withValues(alpha: 0.45),
+                      leading: Icon(cipherTypeIcon(item.cipherType), size: 20),
+                      title: Text(
+                        item.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      subtitle: item.subtitle != null
+                          ? Text(
+                              item.subtitle!,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            )
+                          : null,
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (item.signature == SignatureStatus.invalid)
+                            Padding(
+                              padding: const EdgeInsets.only(right: 4),
+                              child: Tooltip(
+                                message: 'SignatureInvalid',
+                                child: Icon(
+                                  Icons.gpp_bad_outlined,
+                                  key: Key('item_sig_invalid_${item.id}'),
+                                  color: scheme.error,
+                                  size: 16,
+                                ),
+                              ),
+                            ),
+                          if (item.readOnly)
+                            Padding(
+                              padding: const EdgeInsets.only(right: 4),
+                              child: Tooltip(
+                                message: 'Read-only collection',
+                                child: Icon(
+                                  Icons.lock_outline,
+                                  color: scheme.onSurfaceVariant,
+                                  size: 14,
+                                ),
+                              ),
+                            ),
+                          if (item.favorite)
+                            Padding(
+                              padding: const EdgeInsets.only(right: 4),
+                              child: Icon(
+                                Icons.star,
+                                size: 14,
+                                color: scheme.tertiary,
+                              ),
+                            ),
+                          EncryptionProfileBadge(
+                            key: Key('item_profile_badge_${item.id}'),
+                            profile: item.profile,
+                          ),
+                        ],
+                      ),
+                      onTap: () =>
+                          ref.read(vaultProvider.notifier).selectItem(item.id),
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+}
