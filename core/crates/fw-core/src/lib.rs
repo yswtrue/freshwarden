@@ -1,1 +1,28 @@
 //! Core domain services and orchestration layer for FreshWarden.
+
+mod clock;
+mod crud;
+mod error;
+mod generator;
+mod lock_policy;
+mod models;
+mod passkey;
+mod session;
+mod totp;
+mod uri_match;
+
+pub use clock::{Clock, MockClock, SystemClock};
+pub use error::CoreError;
+pub use generator::{PassphraseGenOptions, PasswordGenOptions, UsernameGenOptions};
+pub use lock_policy::LockPolicy;
+pub use models::{
+    AttachmentMeta, CardData, CipherType, CustomField, Fido2Credential, IdentityData, LoginData,
+    LoginUri, NewVaultItem, SecureNoteData, SshKeyData, UriMatchType, VaultItem, VaultItemData,
+    VaultItemSummary,
+};
+pub use passkey::{
+    PasskeyAssertionRequest, PasskeyAssertionResponse, PasskeyCreateRequest, PasskeyCreateResponse,
+};
+pub use session::VaultCore;
+pub use totp::{OtpAlgorithm, OtpAuthSpec, TotpCode, compute_totp, parse_otpauth_migration_uri, parse_otpauth_uri};
+pub use uri_match::{extract_base_domain, uris_match};

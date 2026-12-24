@@ -1,0 +1,898 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use fw_api::{BitwardenApiClient, PreloginResponse, RawCipherJson, SyncResponse, TwoFactorSubmission};
+use fw_crypto::{
+    ContainerKey, CryptoEngine, CryptoError, DecryptContext, EncryptedBlob, EncryptionProfile,
+    KdfConfig, MasterKey, OrgKey, SigningKeyHandle, UserKey, VerifyingKeyHandle, detect_profile,
+};
+use fw_storage::{AccountId, SecretStore, StoredAccountProfile, SyncSnapshot, VaultStore};
+use serde_json::Value;
+use zeroize::Zeroizing;
+
+use crate::clock::Clock;
+use crate::crud;
+use crate::error::{CoreError, map_write_api_error};
+use crate::generator::{
+    self, PassphraseGenOptions, PasswordGenOptions, UsernameGenOptions,
+};
+use crate::lock_policy::LockPolicy;
+use crate::models::{CollectionInfo, LoginData, LoginUri, VaultItem, VaultItemData, VaultItemSummary};
+use crate::passkey::{
+    self, PasskeyAssertionRequest, PasskeyAssertionResponse, PasskeyCreateRequest,
+    PasskeyCreateResponse,
+};
+use crate::totp::{self, OtpAuthSpec, TotpCode};
+use crate::uri_match;
+
+const SECRET_ACCESS_TOKEN: &str = "access_token";
+const SECRET_REFRESH_TOKEN: &str = "refresh_token";
+const SECRET_SIGNING_KEY: &str = "signing_key";
+const SECRET_VERIFYING_KEY: &str = "verifying_key";
+
+pub(crate) struct UnlockedSession {
+    pub(crate) account_id: AccountId,
+    pub(crate) user_key: UserKey,
+    pub(crate) user_profile: EncryptionProfile,
+    pub(crate) private_key: Option<Zeroizing<Vec<u8>>>,
+    pub(crate) signing_key: Option<SigningKeyHandle>,
+    pub(crate) verifying_key: Option<VerifyingKeyHandle>,
+    pub(crate) org_keys: HashMap<String, OrgKey>,
+    pub(crate) org_profiles: HashMap<String, EncryptionProfile>,
+    pub(crate) org_verifying_keys: HashMap<String, VerifyingKeyHandle>,
+    pub(crate) collections: HashMap<String, CollectionInfo>,
+    pub(crate) access_token: Option<Zeroizing<String>>,
+    pub(crate) refresh_token: Option<Zeroizing<String>>,
+    pub(crate) online: bool,
+    pub(crate) raw_ciphers: HashMap<String, RawCipherJson>,
+    pub(crate) items: HashMap<String, VaultItem>,
+}
+
+/// Primary FreshWarden domain orchestrator managing session state, locking, sync, CRUD,
+/// URI matching, TOTP, password generation, and passkeys.
+pub struct VaultCore {
+    pub(crate) crypto: Arc<dyn CryptoEngine>,
+    pub(crate) store: VaultStore,
+    pub(crate) secrets: Arc<dyn SecretStore>,
+    pub(crate) api: BitwardenApiClient,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) lock_policy: LockPolicy,
+    pub(crate) session: Option<UnlockedSession>,
+    extra_equivalent_domains: Vec<Vec<String>>,
+}
+
+impl VaultCore {
+    /// Constructs a new locked [`VaultCore`].
+    pub fn new(
+        crypto: Arc<dyn CryptoEngine>,
+        store: VaultStore,
+        secrets: Arc<dyn SecretStore>,
+        api: BitwardenApiClient,
+        clock: Arc<dyn Clock>,
+        idle_timeout_secs: u64,
+    ) -> Self {
+        Self {
+            crypto,
+            store,
+            secrets,
+            api,
+            clock,
+            lock_policy: LockPolicy::new(idle_timeout_secs),
+            session: None,
+            extra_equivalent_domains: Vec::new(),
+        }
+    }
+
+    /// Configures additional user-defined equivalent domain groups for `BaseDomain` URI matching.
+    pub fn set_equivalent_domains(&mut self, groups: Vec<Vec<String>>) {
+        self.extra_equivalent_domains = groups;
+    }
+
+    /// Authenticates with email + master password, performs an initial ciphertext sync,
+    /// stores tokens in `SecretStore`, and unlocks the session online.
+    pub async fn login_password(
+        &mut self,
+        email: &str,
+        master_password: &str,
+        two_factor: Option<TwoFactorSubmission>,
+        new_device_otp: Option<&str>,
+    ) -> Result<AccountId, CoreError> {
+        let prelogin = self.api.prelogin(email).await?;
+        let kdf = kdf_from_prelogin(&prelogin)?;
+        let master_key = self.crypto.derive_master_key(email, master_password, &kdf)?;
+        let password_hash = self
+            .crypto
+            .hash_master_password(master_password, &master_key)?;
+        let tokens = self
+            .api
+            .login_password(email, &password_hash, two_factor, new_device_otp)
+            .await?;
+
+        let sync_resp = self.api.sync(&tokens.access_token).await?;
+        let kdf_json = tokens.kdf_json.clone().unwrap_or_else(|| kdf_to_json(&kdf));
+        let snapshot = self.build_sync_snapshot(
+            &sync_resp,
+            Some(email),
+            Some(&kdf_json),
+            tokens.encrypted_key.as_deref(),
+            tokens.private_key.as_deref(),
+        )?;
+        let account_id = snapshot.profile.account_id.clone();
+
+        self.store.replace_sync_snapshot(&snapshot)?;
+        self.secrets
+            .set_secret(&account_id, SECRET_ACCESS_TOKEN, tokens.access_token.as_bytes())?;
+        if let Some(ref rt) = tokens.refresh_token {
+            self.secrets
+                .set_secret(&account_id, SECRET_REFRESH_TOKEN, rt.as_bytes())?;
+        }
+
+        let mut session = self.open_session_with_master_key(&snapshot.profile, &master_key)?;
+        session.access_token = Some(Zeroizing::new(tokens.access_token));
+        session.refresh_token = tokens.refresh_token.map(Zeroizing::new);
+        session.online = true;
+
+        self.session = Some(session);
+        self.lock_policy.touch(self.clock.as_ref());
+        Ok(account_id)
+    }
+
+    /// Authenticates with a personal API key, syncs raw ciphertext into SQLite, and stores
+    /// the access token in `SecretStore`. The vault remains locked until `unlock_with_password`.
+    pub async fn login_api_key(
+        &mut self,
+        client_id: &str,
+        client_secret: &str,
+    ) -> Result<AccountId, CoreError> {
+        let tokens = self.api.login_api_key(client_id, client_secret).await?;
+        let sync_resp = self.api.sync(&tokens.access_token).await?;
+        let snapshot = self.build_sync_snapshot(
+            &sync_resp,
+            None,
+            tokens.kdf_json.as_deref(),
+            tokens.encrypted_key.as_deref(),
+            tokens.private_key.as_deref(),
+        )?;
+        let account_id = snapshot.profile.account_id.clone();
+
+        self.store.replace_sync_snapshot(&snapshot)?;
+        self.secrets
+            .set_secret(&account_id, SECRET_ACCESS_TOKEN, tokens.access_token.as_bytes())?;
+        if let Some(ref rt) = tokens.refresh_token {
+            self.secrets
+                .set_secret(&account_id, SECRET_REFRESH_TOKEN, rt.as_bytes())?;
+        }
+
+        self.lock();
+        Ok(account_id)
+    }
+
+    /// Clears stored auth tokens for the active account and locks the vault, zeroizing keys.
+    pub fn logout(&mut self) {
+        if let Some(ref session) = self.session {
+            let _ = self
+                .secrets
+                .delete_secret(&session.account_id, SECRET_ACCESS_TOKEN);
+            let _ = self
+                .secrets
+                .delete_secret(&session.account_id, SECRET_REFRESH_TOKEN);
+        }
+        self.lock();
+    }
+
+    /// Unlocks an account purely offline from `VaultStore` in read-only mode.
+    ///
+    /// Mutations return [`CoreError::NetworkRequired`] until an online session is established.
+    pub fn unlock_with_password(
+        &mut self,
+        account_id: &AccountId,
+        master_password: &str,
+    ) -> Result<(), CoreError> {
+        let profile = self
+            .store
+            .get_account_profile(account_id)?
+            .ok_or(CoreError::NotFound)?;
+        let kdf = parse_kdf_json(&profile.kdf_json)?;
+        let master_key = self
+            .crypto
+            .derive_master_key(&profile.email, master_password, &kdf)?;
+
+        let session = self.open_session_with_master_key(&profile, &master_key)?;
+        self.session = Some(session);
+        self.lock_policy.touch(self.clock.as_ref());
+        Ok(())
+    }
+
+    /// Drops the unlocked session (zeroizing all in-memory key material) and clears idle timers.
+    pub fn lock(&mut self) {
+        self.session = None;
+        self.lock_policy.clear();
+    }
+
+    /// Returns whether the vault currently holds an unlocked session.
+    pub fn is_unlocked(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// Checks dual-clock idle expiration; locks immediately and returns `true` when expired.
+    pub fn check_idle_timeout(&mut self) -> bool {
+        if self.session.is_none() {
+            return false;
+        }
+        if self.lock_policy.is_expired(self.clock.as_ref()) {
+            self.lock();
+            return true;
+        }
+        false
+    }
+
+    /// Refreshes the ciphertext mirror from `GET /api/sync` and reloads the unlocked session.
+    pub async fn sync(&mut self) -> Result<(), CoreError> {
+        let (account_id, token) = {
+            let session = self.require_online_session()?;
+            (
+                session.account_id.clone(),
+                session
+                    .access_token
+                    .as_ref()
+                    .ok_or(CoreError::NetworkRequired)?
+                    .clone(),
+            )
+        };
+
+        let existing = self.store.get_account_profile(&account_id)?;
+        let sync_resp = self
+            .api
+            .sync(token.as_str())
+            .await
+            .map_err(map_write_api_error)?;
+
+        let snapshot = self.build_sync_snapshot(
+            &sync_resp,
+            existing.as_ref().map(|p| p.email.as_str()),
+            existing.as_ref().map(|p| p.kdf_json.as_str()),
+            existing.as_ref().map(|p| p.encrypted_profile_key.as_str()),
+            existing
+                .as_ref()
+                .and_then(|p| p.encrypted_private_key.as_deref()),
+        )?;
+        self.store.replace_sync_snapshot(&snapshot)?;
+
+        let session = self.session.as_mut().ok_or(CoreError::Locked)?;
+        reload_session_from_store(self.crypto.as_ref(), &self.store, session)?;
+        self.lock_policy.touch(self.clock.as_ref());
+        Ok(())
+    }
+
+    /// Lists lightweight summaries for all decrypted items in the unlocked vault.
+    pub fn list_items(&self) -> Result<Vec<VaultItemSummary>, CoreError> {
+        let session = self.require_unlocked()?;
+        let mut summaries: Vec<VaultItemSummary> =
+            session.items.values().map(VaultItem::to_summary).collect();
+        summaries.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        Ok(summaries)
+    }
+
+    /// Searches decrypted item names, usernames/subtitles, URIs, and notes (case-insensitive).
+    pub fn search_items(&self, query: &str) -> Result<Vec<VaultItemSummary>, CoreError> {
+        let session = self.require_unlocked()?;
+        let needle = query.trim().to_ascii_lowercase();
+        let mut matches: Vec<VaultItemSummary> = session
+            .items
+            .values()
+            .filter(|item| {
+                if needle.is_empty() {
+                    return true;
+                }
+                if item.name.to_ascii_lowercase().contains(&needle) {
+                    return true;
+                }
+                if item
+                    .notes
+                    .as_deref()
+                    .is_some_and(|n| n.to_ascii_lowercase().contains(&needle))
+                {
+                    return true;
+                }
+                match &item.data {
+                    VaultItemData::Login(login) => {
+                        login
+                            .username
+                            .as_deref()
+                            .is_some_and(|u| u.to_ascii_lowercase().contains(&needle))
+                            || login
+                                .uris
+                                .iter()
+                                .any(|u| u.uri.to_ascii_lowercase().contains(&needle))
+                    }
+                    VaultItemData::Card(card) => {
+                        card.brand
+                            .as_deref()
+                            .is_some_and(|b| b.to_ascii_lowercase().contains(&needle))
+                            || card
+                                .cardholder_name
+                                .as_deref()
+                                .is_some_and(|c| c.to_ascii_lowercase().contains(&needle))
+                    }
+                    VaultItemData::Identity(id) => {
+                        id.email
+                            .as_deref()
+                            .is_some_and(|e| e.to_ascii_lowercase().contains(&needle))
+                            || id
+                                .first_name
+                                .as_deref()
+                                .is_some_and(|f| f.to_ascii_lowercase().contains(&needle))
+                            || id
+                                .last_name
+                                .as_deref()
+                                .is_some_and(|l| l.to_ascii_lowercase().contains(&needle))
+                    }
+                    VaultItemData::SshKey(ssh) => ssh
+                        .key_fingerprint
+                        .as_deref()
+                        .is_some_and(|fp| fp.to_ascii_lowercase().contains(&needle)),
+                    VaultItemData::SecureNote(_) => false,
+                }
+            })
+            .map(VaultItem::to_summary)
+            .collect();
+        matches.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        Ok(matches)
+    }
+
+    /// Returns summaries for login items matching `url` under Bitwarden URI match rules.
+    pub fn match_uris(&self, url: &str) -> Result<Vec<VaultItemSummary>, CoreError> {
+        let session = self.require_unlocked()?;
+        let mut matches = Vec::new();
+        for item in session.items.values() {
+            if item.deleted_date.is_some() {
+                continue;
+            }
+            if let VaultItemData::Login(login) = &item.data {
+                if login.uris.iter().any(|u| {
+                    uri_match::uris_match(
+                        url,
+                        &u.uri,
+                        u.match_type,
+                        &self.extra_equivalent_domains,
+                    )
+                }) {
+                    matches.push(item.to_summary());
+                }
+            }
+        }
+        matches.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        Ok(matches)
+    }
+
+    /// Retrieves a single decrypted vault item by ID.
+    pub fn get_item(&self, id: &str) -> Result<VaultItem, CoreError> {
+        let session = self.require_unlocked()?;
+        session.items.get(id).cloned().ok_or(CoreError::NotFound)
+    }
+
+    /// Computes an RFC 6238 TOTP code from a Base32 secret, `otpauth://`, or `otpauth-migration://` URI.
+    pub fn compute_totp(&self, secret_or_uri: &str, unix_time: i64) -> Result<TotpCode, CoreError> {
+        totp::compute_totp(secret_or_uri, unix_time)
+    }
+
+    /// Parses an `otpauth://` or `otpauth-migration://` URI.
+    pub fn parse_otpauth_uri(&self, uri: &str) -> Result<OtpAuthSpec, CoreError> {
+        totp::parse_otpauth_uri(uri)
+    }
+
+    /// Generates a random password matching `opts`.
+    pub fn generate_password(&self, opts: &PasswordGenOptions) -> String {
+        generator::generate_password(opts)
+    }
+
+    /// Generates a random Diceware-style passphrase matching `opts`.
+    pub fn generate_passphrase(&self, opts: &PassphraseGenOptions) -> String {
+        generator::generate_passphrase(opts)
+    }
+
+    /// Generates a username offline according to `opts`.
+    pub fn generate_username(&self, opts: &UsernameGenOptions) -> String {
+        generator::generate_username(opts)
+    }
+
+    /// Creates a new ES256 WebAuthn passkey and attaches it to an in-memory unlocked login item.
+    ///
+    /// Plaintext credentials are never written to SQLite; persist online via `update_item` / `create_item`.
+    pub fn passkey_create(
+        &mut self,
+        req: PasskeyCreateRequest,
+    ) -> Result<PasskeyCreateResponse, CoreError> {
+        let response = passkey::create_passkey(&req)?;
+        let session = self.require_unlocked_mut()?;
+
+        if let Some(ref cipher_id) = req.cipher_id {
+            let item = session.items.get_mut(cipher_id).ok_or(CoreError::NotFound)?;
+            match &mut item.data {
+                VaultItemData::Login(login) => {
+                    login.fido2_credentials.push(response.credential.clone());
+                }
+                _ => {
+                    return Err(CoreError::InvalidInput(
+                        "passkeys can only attach to Login items".into(),
+                    ));
+                }
+            }
+        } else {
+            let item_id = format!("passkey-{}", response.credential_id);
+            let item = VaultItem {
+                id: item_id.clone(),
+                name: req.rp_name.clone(),
+                notes: None,
+                folder_id: None,
+                organization_id: None,
+                collection_ids: Vec::new(),
+                favorite: false,
+                reprompt: 0,
+                revision_date: None,
+                deleted_date: None,
+                fields: Vec::new(),
+                attachments: Vec::new(),
+                data: VaultItemData::Login(LoginData {
+                    username: Some(req.user_name.clone()),
+                    password: None,
+                    totp: None,
+                    uris: vec![LoginUri {
+                        uri: req.origin.clone(),
+                        match_type: None,
+                    }],
+                    fido2_credentials: vec![response.credential.clone()],
+                }),
+                profile: session.user_profile.clone(),
+                signature: fw_crypto::SignatureStatus::Missing,
+            };
+            session.items.insert(item_id, item);
+        }
+
+        self.lock_policy.touch(self.clock.as_ref());
+        Ok(response)
+    }
+
+    /// Signs a WebAuthn ES256 assertion using a matching passkey in the unlocked session.
+    pub fn passkey_get_assertion(
+        &self,
+        req: PasskeyAssertionRequest,
+    ) -> Result<PasskeyAssertionResponse, CoreError> {
+        let session = self.require_unlocked()?;
+        for item in session.items.values() {
+            if item.deleted_date.is_some() {
+                continue;
+            }
+            if let VaultItemData::Login(login) = &item.data {
+                for cred in &login.fido2_credentials {
+                    let id_matches = req
+                        .credential_id
+                        .as_deref()
+                        .is_none_or(|wanted| wanted == cred.credential_id);
+                    if id_matches && cred.rp_id.eq_ignore_ascii_case(&req.rp_id) {
+                        return passkey::sign_assertion(cred, &req);
+                    }
+                }
+            }
+        }
+        Err(CoreError::NotFound)
+    }
+
+    pub(crate) fn require_unlocked(&self) -> Result<&UnlockedSession, CoreError> {
+        let session = self.session.as_ref().ok_or(CoreError::Locked)?;
+        if self.lock_policy.is_expired(self.clock.as_ref()) {
+            return Err(CoreError::Locked);
+        }
+        Ok(session)
+    }
+
+    pub(crate) fn require_unlocked_mut(&mut self) -> Result<&mut UnlockedSession, CoreError> {
+        if self.check_idle_timeout() {
+            return Err(CoreError::Locked);
+        }
+        self.session.as_mut().ok_or(CoreError::Locked)
+    }
+
+    pub(crate) fn require_online_session(&mut self) -> Result<&UnlockedSession, CoreError> {
+        if self.check_idle_timeout() {
+            return Err(CoreError::Locked);
+        }
+        let session = self.session.as_ref().ok_or(CoreError::Locked)?;
+        if !session.online || session.access_token.is_none() {
+            return Err(CoreError::NetworkRequired);
+        }
+        Ok(session)
+    }
+
+    fn open_session_with_master_key(
+        &self,
+        profile: &StoredAccountProfile,
+        master_key: &MasterKey,
+    ) -> Result<UnlockedSession, CoreError> {
+        let signing_key = load_signing_key(self.secrets.as_ref(), &profile.account_id)?;
+        let verifying_key = load_verifying_key(
+            self.secrets.as_ref(),
+            &profile.account_id,
+            profile.user_decryption_options_json.as_deref(),
+        )?;
+
+        let user_profile = resolve_user_profile(
+            &profile.encryption_profile_hint,
+            &profile.encrypted_profile_key,
+        );
+        let user_key = match user_profile {
+            EncryptionProfile::V2 => {
+                let (key, _sig) = self.crypto.unwrap_user_key_v2(
+                    master_key,
+                    &EncryptedBlob(profile.encrypted_profile_key.clone()),
+                    verifying_key.as_ref(),
+                )?;
+                key
+            }
+            EncryptionProfile::V1 => self.crypto.unwrap_user_key(
+                master_key,
+                &EncryptedBlob(profile.encrypted_profile_key.clone()),
+            )?,
+            EncryptionProfile::Unknown(ref tag) => {
+                return Err(CoreError::Crypto(CryptoError::UnsupportedEncryptionVersion(
+                    tag.clone(),
+                )));
+            }
+        };
+
+        let private_key = if let Some(ref enc_priv) = profile.encrypted_private_key {
+            let dec = self.crypto.decrypt_auto(
+                &EncryptedBlob(enc_priv.clone()),
+                &DecryptContext {
+                    container_key: ContainerKey::User(&user_key),
+                    cipher_key: None,
+                    verifying_key: verifying_key.as_ref(),
+                    require_signature_if_present: false,
+                },
+            )?;
+            Some(dec.plaintext)
+        } else {
+            None
+        };
+
+        let mut session = UnlockedSession {
+            account_id: profile.account_id.clone(),
+            user_key,
+            user_profile,
+            private_key,
+            signing_key,
+            verifying_key,
+            org_keys: HashMap::new(),
+            org_profiles: HashMap::new(),
+            org_verifying_keys: HashMap::new(),
+            collections: HashMap::new(),
+            access_token: None,
+            refresh_token: None,
+            online: false,
+            raw_ciphers: HashMap::new(),
+            items: HashMap::new(),
+        };
+
+        reload_session_from_store(self.crypto.as_ref(), &self.store, &mut session)?;
+        Ok(session)
+    }
+
+    fn build_sync_snapshot(
+        &self,
+        sync: &SyncResponse,
+        fallback_email: Option<&str>,
+        fallback_kdf_json: Option<&str>,
+        fallback_encrypted_key: Option<&str>,
+        fallback_private_key: Option<&str>,
+    ) -> Result<SyncSnapshot, CoreError> {
+        let profile_obj = sync.profile.as_object();
+        let email = get_json_str(profile_obj, &["email", "Email"])
+            .or_else(|| fallback_email.map(ToOwned::to_owned))
+            .ok_or_else(|| CoreError::InvalidInput("sync profile missing email".into()))?;
+        let raw_id = get_json_str(profile_obj, &["id", "Id"])
+            .unwrap_or_else(|| format!("{}:{email}", self.api.endpoints().api_url()));
+        let encrypted_profile_key = get_json_str(profile_obj, &["key", "Key"])
+            .or_else(|| fallback_encrypted_key.map(ToOwned::to_owned))
+            .ok_or_else(|| CoreError::InvalidInput("sync profile missing encrypted key".into()))?;
+        let encrypted_private_key = get_json_str(profile_obj, &["privateKey", "PrivateKey"])
+            .or_else(|| fallback_private_key.map(ToOwned::to_owned));
+        let kdf_json = fallback_kdf_json
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| serde_json::json!({ "kdf": 0, "kdfIterations": 600_000 }).to_string());
+
+        let user_decryption_options_json = profile_obj
+            .and_then(|o| o.get("userDecryptionOptions").or_else(|| o.get("UserDecryptionOptions")))
+            .map(|v| v.to_string());
+        let account_revision = get_json_str(profile_obj, &["revisionDate", "RevisionDate"]);
+
+        let encryption_profile_hint =
+            get_json_str(profile_obj, &["encryptionProfileHint", "EncryptionProfileHint"])
+                .unwrap_or_else(|| match detect_profile(&encrypted_profile_key) {
+                    EncryptionProfile::V2 => "v2".to_string(),
+                    EncryptionProfile::V1 => "v1".to_string(),
+                    EncryptionProfile::Unknown(tag) => tag,
+                });
+
+        let ciphers = sync
+            .ciphers
+            .iter()
+            .filter_map(|c| {
+                let id = c.id.clone()?;
+                let raw_json = serde_json::to_string(c).ok()?;
+                Some((id, raw_json))
+            })
+            .collect();
+
+        let folders = index_json_objects(&sync.folders, &["id", "Id"]);
+        let collections = index_json_objects(&sync.collections, &["id", "Id"]);
+        let organizations = index_json_objects(&sync.organizations, &["id", "Id"]);
+
+        Ok(SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: AccountId(raw_id),
+                server_url: self.api.endpoints().api_url().to_string(),
+                identity_url: self.api.endpoints().identity_url().to_string(),
+                email,
+                kdf_json,
+                encrypted_profile_key,
+                encrypted_private_key,
+                user_decryption_options_json,
+                account_revision,
+                encryption_profile_hint,
+                last_sync_utc: Some(self.clock.wall_now()),
+            },
+            ciphers,
+            folders,
+            collections,
+            organizations,
+        })
+    }
+}
+
+pub(crate) fn reload_session_from_store(
+    crypto: &dyn CryptoEngine,
+    store: &VaultStore,
+    session: &mut UnlockedSession,
+) -> Result<(), CoreError> {
+    session.org_keys.clear();
+    session.org_profiles.clear();
+    session.org_verifying_keys.clear();
+    session.collections.clear();
+    session.raw_ciphers.clear();
+    session.items.clear();
+
+    for raw_org in store.list_raw_organizations(&session.account_id)? {
+        let Ok(val) = serde_json::from_str::<Value>(&raw_org) else {
+            continue;
+        };
+        let obj = val.as_object();
+        let Some(org_id) = get_json_str(obj, &["id", "Id"]) else {
+            continue;
+        };
+        if let Some(vk_b64) = get_json_str(obj, &["verifyingKey", "VerifyingKey"]) {
+            if let Ok(bytes) = STANDARD.decode(vk_b64) {
+                session
+                    .org_verifying_keys
+                    .insert(org_id.clone(), VerifyingKeyHandle::new(bytes));
+            }
+        }
+        let Some(enc_org_key) = get_json_str(obj, &["key", "Key"]) else {
+            continue;
+        };
+        let explicit_profile = get_json_str(obj, &["encryptionProfile", "encryption_profile"])
+            .and_then(|s| parse_profile_hint(&s));
+        let detected = explicit_profile.unwrap_or_else(|| detect_profile(&enc_org_key));
+        let org_vk = session
+            .org_verifying_keys
+            .get(&org_id)
+            .or(session.verifying_key.as_ref());
+
+        let blob = EncryptedBlob(enc_org_key);
+        let org_key = match detected {
+            EncryptionProfile::V1 => {
+                let priv_bytes = session
+                    .private_key
+                    .as_ref()
+                    .map(|p| p.as_slice())
+                    .ok_or(CoreError::Crypto(CryptoError::InvalidKey))?;
+                match crypto.unwrap_org_key_rsa(priv_bytes, &blob) {
+                    Ok(key) => key,
+                    Err(_) => crypto
+                        .unwrap_org_key_v2(&session.user_key, priv_bytes, &blob, org_vk)?
+                        .0,
+                }
+            }
+            EncryptionProfile::V2 => {
+                let priv_bytes = session
+                    .private_key
+                    .as_ref()
+                    .map(|p| p.as_slice())
+                    .unwrap_or(&[]);
+                let (key, _sig) =
+                    crypto.unwrap_org_key_v2(&session.user_key, priv_bytes, &blob, org_vk)?;
+                key
+            }
+            EncryptionProfile::Unknown(ref tag) => {
+                session
+                    .org_profiles
+                    .insert(org_id, EncryptionProfile::Unknown(tag.clone()));
+                continue;
+            }
+        };
+
+        session.org_keys.insert(org_id.clone(), org_key);
+        session.org_profiles.insert(org_id, detected);
+    }
+
+    for raw_col in store.list_raw_collections(&session.account_id)? {
+        let Ok(val) = serde_json::from_str::<Value>(&raw_col) else {
+            continue;
+        };
+        let obj = val.as_object();
+        let Some(col_id) = get_json_str(obj, &["id", "Id"]) else {
+            continue;
+        };
+        let read_only = obj
+            .and_then(|o| o.get("readOnly").or_else(|| o.get("ReadOnly")))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        session.collections.insert(
+            col_id.clone(),
+            CollectionInfo {
+                id: col_id,
+                read_only,
+            },
+        );
+    }
+
+    for raw_str in store.list_raw_ciphers(&session.account_id)? {
+        let raw_cipher: RawCipherJson = serde_json::from_str(&raw_str)
+            .map_err(|err| CoreError::InvalidInput(format!("corrupt stored cipher JSON: {err}")))?;
+        let item = crud::decrypt_cipher(crypto, session, &raw_cipher)?;
+        let id = item.id.clone();
+        session.raw_ciphers.insert(id.clone(), raw_cipher);
+        session.items.insert(id, item);
+    }
+
+    Ok(())
+}
+
+fn resolve_user_profile(hint: &str, encrypted_key: &str) -> EncryptionProfile {
+    parse_profile_hint(hint).unwrap_or_else(|| detect_profile(encrypted_key))
+}
+
+fn parse_profile_hint(hint: &str) -> Option<EncryptionProfile> {
+    match hint.trim().to_ascii_lowercase().as_str() {
+        "v1" => Some(EncryptionProfile::V1),
+        "v2" => Some(EncryptionProfile::V2),
+        _ => None,
+    }
+}
+
+fn load_signing_key(
+    secrets: &dyn SecretStore,
+    account_id: &AccountId,
+) -> Result<Option<SigningKeyHandle>, CoreError> {
+    Ok(secrets
+        .get_secret(account_id, SECRET_SIGNING_KEY)?
+        .map(SigningKeyHandle::new))
+}
+
+fn load_verifying_key(
+    secrets: &dyn SecretStore,
+    account_id: &AccountId,
+    user_decryption_options_json: Option<&str>,
+) -> Result<Option<VerifyingKeyHandle>, CoreError> {
+    if let Some(bytes) = secrets.get_secret(account_id, SECRET_VERIFYING_KEY)? {
+        return Ok(Some(VerifyingKeyHandle::new(bytes)));
+    }
+    if let Some(raw_opts) = user_decryption_options_json {
+        if let Ok(val) = serde_json::from_str::<Value>(raw_opts) {
+            if let Some(vk_b64) = get_json_str(val.as_object(), &["verifyingKey", "VerifyingKey"]) {
+                let bytes = STANDARD.decode(vk_b64).map_err(|_| {
+                    CoreError::InvalidInput("invalid verifyingKey base64 in profile".into())
+                })?;
+                return Ok(Some(VerifyingKeyHandle::new(bytes)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn kdf_from_prelogin(prelogin: &PreloginResponse) -> Result<KdfConfig, CoreError> {
+    match prelogin.kdf {
+        0 => Ok(KdfConfig::Pbkdf2Sha256 {
+            iterations: prelogin.kdf_iterations,
+        }),
+        1 => Ok(KdfConfig::Argon2id {
+            iterations: prelogin.kdf_iterations,
+            memory_mb: prelogin
+                .kdf_memory
+                .ok_or_else(|| CoreError::InvalidInput("Argon2id missing kdfMemory".into()))?,
+            parallelism: prelogin.kdf_parallelism.ok_or_else(|| {
+                CoreError::InvalidInput("Argon2id missing kdfParallelism".into())
+            })?,
+        }),
+        other => Err(CoreError::InvalidInput(format!(
+            "unsupported KDF type: {other}"
+        ))),
+    }
+}
+
+fn kdf_to_json(kdf: &KdfConfig) -> String {
+    match kdf {
+        KdfConfig::Pbkdf2Sha256 { iterations } => serde_json::json!({
+            "kdf": 0,
+            "kdfIterations": iterations
+        })
+        .to_string(),
+        KdfConfig::Argon2id {
+            iterations,
+            memory_mb,
+            parallelism,
+        } => serde_json::json!({
+            "kdf": 1,
+            "kdfIterations": iterations,
+            "kdfMemory": memory_mb,
+            "kdfParallelism": parallelism
+        })
+        .to_string(),
+    }
+}
+
+fn parse_kdf_json(raw: &str) -> Result<KdfConfig, CoreError> {
+    let val: Value = serde_json::from_str(raw)
+        .map_err(|err| CoreError::InvalidInput(format!("invalid kdf_json: {err}")))?;
+    let obj = val.as_object();
+    let kdf_type = obj
+        .and_then(|o| o.get("kdf").or_else(|| o.get("Kdf")))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let iterations = obj
+        .and_then(|o| o.get("kdfIterations").or_else(|| o.get("KdfIterations")))
+        .and_then(Value::as_u64)
+        .ok_or_else(|| CoreError::InvalidInput("kdf_json missing kdfIterations".into()))?
+        as u32;
+
+    match kdf_type {
+        0 => Ok(KdfConfig::Pbkdf2Sha256 { iterations }),
+        1 => {
+            let memory_mb = obj
+                .and_then(|o| o.get("kdfMemory").or_else(|| o.get("KdfMemory")))
+                .and_then(Value::as_u64)
+                .ok_or_else(|| CoreError::InvalidInput("kdf_json missing kdfMemory".into()))?
+                as u32;
+            let parallelism = obj
+                .and_then(|o| o.get("kdfParallelism").or_else(|| o.get("KdfParallelism")))
+                .and_then(Value::as_u64)
+                .ok_or_else(|| CoreError::InvalidInput("kdf_json missing kdfParallelism".into()))?
+                as u32;
+            Ok(KdfConfig::Argon2id {
+                iterations,
+                memory_mb,
+                parallelism,
+            })
+        }
+        other => Err(CoreError::InvalidInput(format!(
+            "unsupported KDF type in kdf_json: {other}"
+        ))),
+    }
+}
+
+fn get_json_str(obj: Option<&serde_json::Map<String, Value>>, keys: &[&str]) -> Option<String> {
+    let map = obj?;
+    keys.iter()
+        .find_map(|k| map.get(*k).and_then(Value::as_str))
+        .map(ToOwned::to_owned)
+}
+
+fn index_json_objects(items: &[Value], id_keys: &[&str]) -> Vec<(String, String)> {
+    items
+        .iter()
+        .filter_map(|item| {
+            let id = get_json_str(item.as_object(), id_keys)?;
+            Some((id, item.to_string()))
+        })
+        .collect()
+}
