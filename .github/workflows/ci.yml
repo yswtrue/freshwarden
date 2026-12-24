@@ -34,11 +34,14 @@ jobs:
       - name: Validate mobile manifests and FFI/channel parity
         run: bash packaging/scripts/validate-mobile.sh
 
+      - name: Install ast-grep 0.51.4
+        run: npm install --global @ast-grep/cli@0.51.4
+
       - name: Run ast-grep rule tests
-        run: npx --yes @ast-grep/cli@0.51.4 test
+        run: ast-grep test
 
       - name: Scan repository with ast-grep rules
-        run: npx --yes @ast-grep/cli@0.51.4 scan --error
+        run: ast-grep scan --error
 
   rust-check-and-test:
     name: Rust Format, Clippy & Unit Tests

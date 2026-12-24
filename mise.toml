@@ -7,3 +7,32 @@ cargo-deny = "0.22.3"
 [settings]
 locked = true
 idiomatic_version_file_enable_tools = ["rust"]
+
+[hooks]
+postinstall = "if [ -d .git/hooks ] && [ ! -f .git/hooks/pre-commit ]; then mise generate git-pre-commit --write --task pre-commit; fi"
+
+[tasks.install-hooks]
+description = "Install Git pre-commit hook managed by mise"
+run = "mise generate git-pre-commit --write --task pre-commit"
+
+[tasks.pre-commit]
+description = "Run fast static checks before git commit"
+run = [
+  "ast-grep test",
+  "ast-grep scan --error",
+  "bash packaging/scripts/validate-packaging.sh",
+  "bash packaging/scripts/validate-mobile.sh",
+  "cargo fmt --check",
+  "cargo clippy --workspace --all-targets -- -D warnings",
+  "cd app && dart analyze --fatal-infos && flutter analyze",
+]
+
+[tasks.check]
+description = "Run full local CI suite (static checks + unit tests)"
+depends = ["pre-commit"]
+run = [
+  "cargo test --workspace --quiet",
+  "cargo-deny check licenses",
+  "cd browser && node --test",
+  "cd app && flutter test",
+]

@@ -86,6 +86,23 @@ rm -rf app/android/app/src/main/jniLibs app/android/app/src/main/rust-libs
 
 ## 4. 本地测试与验证门禁
 
+### Git Pre-Commit Hook 与 Mise 任务
+
+仓库通过 [mise.toml](../mise.toml) 管理提交前检查与本地 CI 任务（首次执行 `mise install` 时 `postinstall` 会自动安装 `.git/hooks/pre-commit`）：
+
+```bash
+# 手动安装或更新 Git pre-commit hook
+mise run install-hooks
+
+# 仅跑提交前静态检查（git commit 时自动触发）
+mise run pre-commit
+
+# 跑与 GitHub CI 对齐的完整本地静态检查 + 单元测试
+mise run check
+```
+
+> 本地 Git hook 可被未安装者或 `--no-verify` 跳过，强制门禁依赖 GitHub 分支保护规则要求 `CI (Static Checks & Unit Tests)` 全部通过。
+
 ### 静态检查与离线单元测试
 
 在仓库根目录执行：
