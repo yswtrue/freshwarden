@@ -163,7 +163,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp> {
     ref.listen<SessionState>(sessionProvider, (prev, next) {
       if (next.isUnlocked && !(prev?.isUnlocked ?? false)) {
         _idleTimer?.recordActivity();
-      } else if (!next.isUnlocked) {
+      } else if ((prev?.isUnlocked ?? false) && !next.isUnlocked) {
         _idleTimer?.cancel();
         _navigatorKey.currentState?.popUntil((route) => route.isFirst);
       }

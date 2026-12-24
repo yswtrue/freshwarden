@@ -196,8 +196,10 @@ class SettingsNotifier extends Notifier<AppSettings> {
         : state.clipboardClearSeconds;
 
     final hotkeyRaw = raw['globalHotkey'];
-    final hotkey = (hotkeyRaw is String && hotkeyRaw.trim().isNotEmpty)
-        ? hotkeyRaw.trim()
+    final trimmedHotkey = hotkeyRaw is String ? hotkeyRaw.trim() : '';
+    final hotkey = (trimmedHotkey.isNotEmpty &&
+            parseHotkeyAccelerator(trimmedHotkey) != null)
+        ? trimmedHotkey
         : state.globalHotkey;
 
     final closeRaw = raw['closeToTray'];

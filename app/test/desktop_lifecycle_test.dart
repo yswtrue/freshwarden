@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -173,9 +175,6 @@ class _SpyBridge extends FakeFreshWardenBridge {
   int lockCalls = 0;
   int logoutCalls = 0;
   int stopAgentCalls = 0;
-  String? currentClipboard;
-  String? lastCopiedDigest;
-  int clearClipboardCalls = 0;
   Object? nextAutoTypeError;
 
   @override
@@ -219,25 +218,8 @@ class _SpyBridge extends FakeFreshWardenBridge {
   Future<void> copySensitive(
     String text, {
     Duration autoClearAfter = const Duration(seconds: 30),
-  }) async {
-    currentClipboard = text;
-    lastCopiedDigest = text;
-    await _inner.copySensitive(text, autoClearAfter: autoClearAfter);
-  }
-
-  /// Test-only stand-in checking UI-layer delegation/callback ordering and TTL forwarding.
-  ///
-  /// Real SHA-256 digest-checked clipboard auto-clear lives in Rust `ClipboardGuard`
-  /// and is verified in `core/crates/fw-frb/tests/platform_adapters_tests.rs`.
-  bool simulateUiClipboardClearIfUnchanged() {
-    if (lastCopiedDigest != null && currentClipboard == lastCopiedDigest) {
-      currentClipboard = null;
-      lastCopiedDigest = null;
-      clearClipboardCalls++;
-      return true;
-    }
-    return false;
-  }
+  }) =>
+      _inner.copySensitive(text, autoClearAfter: autoClearAfter);
 
   @override
   Future<void> autoType({
@@ -424,18 +406,8 @@ void main() {
         message: 'Wayland compositor blocks cross-window synthetic input.',
       );
 
-      // UI-layer test: verify copySensitive forwards TTL and callback ordering skips changed content.
-      // (Real SHA-256 ClipboardGuard behavior is tested in Rust platform_adapters_tests.rs.)
-      await bridge.copySensitive(
-        'secret-password',
-        autoClearAfter: const Duration(seconds: 15),
-      );
-      expect(bridge.lastClipboardAutoClearAfter, const Duration(seconds: 15));
-      bridge.currentClipboard = 'user-copied-something-else';
-      expect(bridge.simulateUiClipboardClearIfUnchanged(), isFalse);
-      expect(bridge.currentClipboard, 'user-copied-something-else');
-
-      // Now verify Wayland Auto-Type degradation banner + one-click copy fallback in Quick Access.
+      // Unchanged-content clearing itself is tested in Rust core/crates/fw-frb/tests/platform_adapters_tests.rs.
+      // Verify Quick Access forwards configured clipboard TTL and degrades on Wayland Auto-Type restriction.
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
@@ -462,6 +434,12 @@ void main() {
         'GitHub',
       );
       await tester.pumpAndSettle();
+
+      // Normal copy forwards the user's configured 20s TTL.
+      await tester.tap(find.byKey(const Key('quick_access_copy_password_button')));
+      await tester.pumpAndSettle();
+      expect(bridge.copiedSensitiveHistory.length, 1);
+      expect(bridge.lastClipboardAutoClearAfter, const Duration(seconds: 20));
 
       await tester.tap(find.byKey(const Key('quick_access_autotype_button')));
       await tester.pumpAndSettle();
@@ -739,6 +717,62 @@ void main() {
 
       expect(find.byType(SettingsScreen), findsNothing);
       expect(find.text('FreshWarden — Locked'), findsOneWidget);
+    });
+
+    test('loadFromStorage falls back to default hotkey when persisted value is invalid', () async {
+      final storage = InMemorySettingsStorage();
+      await storage.write({
+        'globalHotkey': 'Ctrl+Foo',
+        'autoLockTimeoutSeconds': 600,
+      });
+      final bridge = FakeFreshWardenBridge.seeded(
+        initialAuthState: SessionAuthState.unlocked,
+      );
+      addTearDown(bridge.dispose);
+      final container = ProviderContainer(
+        overrides: [
+          bridgeProvider.overrideWithValue(bridge),
+          settingsStorageProvider.overrideWithValue(storage),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await container.read(settingsProvider.notifier).loadFromStorage();
+      expect(container.read(settingsProvider).globalHotkey, 'Ctrl+Shift+Space');
+      expect(container.read(settingsProvider).autoLockTimeoutSeconds, 600);
+    });
+
+    testWidgets('disconnected event while loggedOut does not pop open dialog', (tester) async {
+      final bridge = FakeFreshWardenBridge.seeded(
+        initialAuthState: SessionAuthState.loggedOut,
+      );
+      addTearDown(bridge.dispose);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            bridgeProvider.overrideWithValue(bridge),
+            settingsStorageProvider.overrideWithValue(InMemorySettingsStorage()),
+          ],
+          child: const FreshWardenApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final navContext = tester.element(find.text('FreshWarden — Sign In'));
+      unawaited(
+        showDialog<void>(
+          context: navContext,
+          builder: (_) => const AlertDialog(title: Text('Two-Factor Prompt')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Two-Factor Prompt'), findsOneWidget);
+
+      bridge.emitEvent(const VaultUiEvent.disconnected());
+      await tester.pumpAndSettle();
+
+      expect(find.text('Two-Factor Prompt'), findsOneWidget);
     });
   });
 }

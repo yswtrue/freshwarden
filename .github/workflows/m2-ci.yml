@@ -120,7 +120,9 @@ jobs:
           # Production Developer ID signing, notarization, and sandbox IPC entitlement
           # verification land in Milestone 3.
           codesign --force --sign - "${DYLIB}"
-          codesign --force --sign - "${APP_BUNDLE}"
+          codesign --force --sign - \
+            --entitlements app/macos/Runner/Release.entitlements \
+            "${APP_BUNDLE}"
 
       - name: Bundle fw-frb library on Windows
         if: matrix.os == 'windows-latest'
