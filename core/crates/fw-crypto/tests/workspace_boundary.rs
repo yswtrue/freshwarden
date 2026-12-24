@@ -11,6 +11,7 @@ const WORKSPACE_CRATES: &[&str] = &[
     "fw-agent",
     "fw-frb",
     "fw-cli",
+    "fw-ffi",
 ];
 
 const LEAF_CRATES: &[&str] = &["fw-crypto", "fw-api", "fw-storage"];
@@ -335,7 +336,10 @@ fn test_unidirectional_crate_dag() {
     {
         let dep_name = dep["name"].as_str().unwrap_or("");
         assert!(
-            dep_name != "fw-agent" && dep_name != "fw-frb" && dep_name != "fw-cli",
+            dep_name != "fw-agent"
+                && dep_name != "fw-frb"
+                && dep_name != "fw-cli"
+                && dep_name != "fw-ffi",
             "fw-core must not depend on upper-layer crate {dep_name}"
         );
     }
@@ -347,7 +351,7 @@ fn test_unidirectional_crate_dag() {
     {
         let dep_name = dep["name"].as_str().unwrap_or("");
         assert!(
-            dep_name != "fw-frb" && dep_name != "fw-cli",
+            dep_name != "fw-frb" && dep_name != "fw-cli" && dep_name != "fw-ffi",
             "fw-agent must not depend on upper-layer crate {dep_name}"
         );
     }
@@ -360,9 +364,27 @@ fn test_unidirectional_crate_dag() {
         let dep_name = dep["name"].as_str().unwrap_or("");
         assert!(
             dep_name != "fw-cli"
+                && dep_name != "fw-ffi"
                 && !dep_name.starts_with("bitwarden-")
                 && !dep_name.starts_with("bitwarden_"),
             "fw-frb must not depend on {dep_name}"
+        );
+    }
+
+    let fw_ffi = ws.get("fw-ffi").expect("missing fw-ffi crate");
+    for dep in fw_ffi["dependencies"]
+        .as_array()
+        .expect("dependencies must be array")
+    {
+        let dep_name = dep["name"].as_str().unwrap_or("");
+        assert!(
+            dep_name != "fw-agent"
+                && dep_name != "fw-cli"
+                && dep_name != "fw-frb"
+                && dep_name != "fw-api"
+                && !dep_name.starts_with("bitwarden-")
+                && !dep_name.starts_with("bitwarden_"),
+            "fw-ffi must not directly depend on {dep_name}"
         );
     }
 }

@@ -7,6 +7,7 @@ mod generator;
 mod lock_policy;
 mod models;
 mod passkey;
+pub mod readonly_unlock;
 mod session;
 mod totp;
 mod uri_match;
@@ -24,6 +25,7 @@ pub use models::{
 pub use passkey::{
     PasskeyAssertionRequest, PasskeyAssertionResponse, PasskeyCreateRequest, PasskeyCreateResponse,
 };
+pub use readonly_unlock::ReadOnlyVaultSession;
 pub use session::VaultCore;
 pub use totp::{
     compute_totp, parse_otpauth_migration_uri, parse_otpauth_uri, OtpAlgorithm, OtpAuthSpec,
