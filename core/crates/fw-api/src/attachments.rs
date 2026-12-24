@@ -1,0 +1,123 @@
+use crate::ciphers::RawCipherJson;
+use crate::config::BitwardenApiClient;
+use crate::error::{map_reqwest_error, map_status_error, ApiError};
+use reqwest::multipart::{Form, Part};
+use serde::Deserialize;
+use serde_json::json;
+
+const FILE_UPLOAD_DIRECT: u8 = 0;
+const FILE_UPLOAD_AZURE_BLOB: u8 = 1;
+
+#[derive(Debug, Deserialize)]
+struct AttachmentUploadResponse {
+    #[serde(alias = "Url")]
+    url: String,
+    #[serde(rename = "fileUploadType", alias = "FileUploadType", default)]
+    file_upload_type: u8,
+    #[serde(rename = "cipherResponse", alias = "CipherResponse", default)]
+    cipher_response: Option<RawCipherJson>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AttachmentDownloadMetadata {
+    #[serde(alias = "Url")]
+    url: String,
+}
+
+impl BitwardenApiClient {
+    /// Uploads an encrypted attachment using Bitwarden's v2 attachment upload protocol.
+    ///
+    /// Supports both direct multipart uploads (Vaultwarden / self-hosted, `fileUploadType = 0`)
+    /// and presigned Azure Blob uploads (official cloud, `fileUploadType = 1`).
+    pub async fn upload_attachment(
+        &self,
+        access_token: &str,
+        cipher_id: &str,
+        file_name_enc: &str,
+        key_enc: &str,
+        encrypted_bytes: Vec<u8>,
+    ) -> Result<RawCipherJson, ApiError> {
+        let init_url = self.api_url_for(&["ciphers", cipher_id, "attachment", "v2"])?;
+        let init_body = json!({
+            "fileName": file_name_enc,
+            "key": key_enc,
+            "fileSize": encrypted_bytes.len(),
+        });
+
+        let init: AttachmentUploadResponse = self
+            .send_json(
+                self.http
+                    .post(init_url)
+                    .bearer_auth(access_token)
+                    .json(&init_body),
+            )
+            .await?;
+
+        let target_url = self.resolve_api_relative(&init.url)?;
+
+        match init.file_upload_type {
+            FILE_UPLOAD_DIRECT => {
+                let part = Part::bytes(encrypted_bytes).file_name(file_name_enc.to_string());
+                let form = Form::new().part("data", part);
+                let mut req = self.http.post(target_url.clone()).multipart(form);
+                if self.is_same_origin_as_api(&target_url) {
+                    req = req.bearer_auth(access_token);
+                }
+                self.send_empty(req).await?;
+            }
+            FILE_UPLOAD_AZURE_BLOB => {
+                // Never forward the vault bearer token to presigned cloud storage URLs.
+                let req = self
+                    .http
+                    .put(target_url)
+                    .header("x-ms-blob-type", "BlockBlob")
+                    .body(encrypted_bytes);
+                self.send_empty(req).await?;
+            }
+            other => {
+                return Err(ApiError::Decode(format!(
+                    "unsupported attachment fileUploadType: {other}"
+                )));
+            }
+        }
+
+        if let Some(cipher) = init.cipher_response {
+            return Ok(cipher);
+        }
+
+        let cipher_url = self.api_url_for(&["ciphers", cipher_id])?;
+        self.send_json(self.http.get(cipher_url).bearer_auth(access_token))
+            .await
+    }
+
+    /// Downloads encrypted attachment bytes without leaking bearer tokens to external storage URLs.
+    pub async fn download_attachment(
+        &self,
+        access_token: &str,
+        cipher_id: &str,
+        attachment_id: &str,
+    ) -> Result<Vec<u8>, ApiError> {
+        let meta_url = self.api_url_for(&["ciphers", cipher_id, "attachment", attachment_id])?;
+        let meta: AttachmentDownloadMetadata = self
+            .send_json(self.http.get(meta_url).bearer_auth(access_token))
+            .await?;
+
+        let download_url = self.resolve_api_relative(&meta.url)?;
+        let mut req = self.http.get(download_url.clone());
+        if self.is_same_origin_as_api(&download_url) {
+            req = req.bearer_auth(access_token);
+        }
+
+        let resp = req.send().await.map_err(map_reqwest_error)?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(map_status_error(status.as_u16(), &body));
+        }
+
+        resp.bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(map_reqwest_error)
+    }
+}

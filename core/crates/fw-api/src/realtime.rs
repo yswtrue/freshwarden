@@ -1,0 +1,433 @@
+use crate::config::{origin_matches, BitwardenApiClient};
+use crate::error::{map_reqwest_error, ApiError};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderValue};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{connect_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream};
+use url::Url;
+
+const SIGNALR_RECORD_SEPARATOR: char = '\x1e';
+const SIGNALR_HANDSHAKE_JSON: &str = "{\"protocol\":\"json\",\"version\":1}\x1e";
+const SIGNALR_PING_JSON: &str = "{\"type\":6}\x1e";
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_POLL_BACKOFF_SECS: u64 = 5;
+
+/// Parsed Bitwarden SignalR push notification event.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NotificationEvent {
+    SyncCipherUpdate {
+        cipher_id: Option<String>,
+        user_id: Option<String>,
+        revision_date: Option<String>,
+    },
+    SyncCipherCreate {
+        cipher_id: Option<String>,
+        user_id: Option<String>,
+        revision_date: Option<String>,
+    },
+    SyncCipherDelete {
+        cipher_id: Option<String>,
+        user_id: Option<String>,
+        revision_date: Option<String>,
+    },
+    SyncLoginDelete {
+        cipher_id: Option<String>,
+        user_id: Option<String>,
+    },
+    SyncFolderCreate {
+        folder_id: Option<String>,
+        user_id: Option<String>,
+    },
+    SyncFolderUpdate {
+        folder_id: Option<String>,
+        user_id: Option<String>,
+    },
+    SyncFolderDelete {
+        folder_id: Option<String>,
+        user_id: Option<String>,
+    },
+    SyncVault,
+    SyncCiphers,
+    SyncOrgKeys,
+    Logout,
+    Other {
+        message_type: Option<u8>,
+        raw: Value,
+    },
+}
+
+/// Active SignalR-over-WebSocket notification stream.
+#[derive(Debug)]
+pub struct WebSocketNotificationStream {
+    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    pending: VecDeque<NotificationEvent>,
+}
+
+impl WebSocketNotificationStream {
+    /// Waits for the next notification event. Returns `Ok(None)` when the server closes cleanly.
+    pub async fn next_event(&mut self) -> Result<Option<NotificationEvent>, ApiError> {
+        loop {
+            if let Some(ev) = self.pending.pop_front() {
+                return Ok(Some(ev));
+            }
+
+            let Some(frame) = self.ws.next().await else {
+                return Ok(None);
+            };
+            let msg = frame.map_err(|err| ApiError::NetworkUnavailable(err.to_string()))?;
+
+            match msg {
+                Message::Text(text) => {
+                    for record in text.split(SIGNALR_RECORD_SEPARATOR) {
+                        if record.trim().is_empty() {
+                            continue;
+                        }
+                        let val: Value = serde_json::from_str(record).map_err(|err| {
+                            ApiError::Decode(format!("invalid SignalR frame JSON: {err}"))
+                        })?;
+                        match val.get("type").and_then(Value::as_u64) {
+                            // SignalR Invocation
+                            Some(1) => {
+                                if let Some(args) = val.get("arguments").and_then(Value::as_array) {
+                                    for arg in args {
+                                        self.pending.push_back(decode_notification(arg));
+                                    }
+                                }
+                            }
+                            // SignalR Ping
+                            Some(6) => {
+                                let _ = self
+                                    .ws
+                                    .send(Message::Text(SIGNALR_PING_JSON.into()))
+                                    .await;
+                            }
+                            // SignalR Close
+                            Some(7) => return Ok(None),
+                            _ => {}
+                        }
+                    }
+                }
+                Message::Ping(payload) => {
+                    let _ = self.ws.send(Message::Pong(payload)).await;
+                }
+                Message::Close(_) => return Ok(None),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Result of attempting to subscribe to Bitwarden's SignalR notifications hub.
+#[derive(Debug)]
+pub enum NotificationStream {
+    /// Connected SignalR WebSocket push channel.
+    WebSocket(Box<WebSocketNotificationStream>),
+    /// Push channel unavailable; caller should fall back to exponential-backoff polling.
+    PollingFallback {
+        reason: String,
+        suggested_backoff_secs: u64,
+    },
+}
+
+impl NotificationStream {
+    pub fn is_polling_fallback(&self) -> bool {
+        matches!(self, Self::PollingFallback { .. })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct NegotiateResponse {
+    #[serde(rename = "connectionToken", alias = "ConnectionToken", default)]
+    connection_token: Option<String>,
+    #[serde(rename = "connectionId", alias = "ConnectionId", default)]
+    connection_id: Option<String>,
+    #[serde(rename = "availableTransports", alias = "AvailableTransports", default)]
+    available_transports: Option<Vec<AvailableTransport>>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(rename = "accessToken", alias = "access_token", default)]
+    access_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AvailableTransport {
+    #[serde(default)]
+    transport: String,
+}
+
+impl BitwardenApiClient {
+    /// Negotiates a SignalR notification session and upgrades to WebSocket.
+    ///
+    /// Returns [`ApiError::Unauthorized`] when the bearer token is rejected (`401`). All other
+    /// negotiation, transport, TLS, or handshake failures degrade gracefully to
+    /// [`NotificationStream::PollingFallback`] so callers can run exponential-backoff polling.
+    pub async fn subscribe_notifications(
+        &self,
+        access_token: &str,
+    ) -> Result<NotificationStream, ApiError> {
+        let mut negotiate_url = self.notifications_url_for(&["hub", "negotiate"])?;
+        negotiate_url
+            .query_pairs_mut()
+            .append_pair("negotiateVersion", "1");
+
+        let resp = match self
+            .http
+            .post(negotiate_url)
+            .bearer_auth(access_token)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                return Ok(polling_fallback(format!(
+                    "SignalR negotiate request failed: {}",
+                    map_reqwest_error(err)
+                )));
+            }
+        };
+
+        let status = resp.status();
+        if status.as_u16() == 401 {
+            return Err(ApiError::Unauthorized);
+        }
+        if !status.is_success() {
+            return Ok(polling_fallback(format!(
+                "SignalR negotiate returned HTTP {}",
+                status.as_u16()
+            )));
+        }
+
+        let body = match resp.text().await {
+            Ok(body) => body,
+            Err(err) => {
+                return Ok(polling_fallback(format!(
+                    "failed to read SignalR negotiate response: {err}"
+                )));
+            }
+        };
+        let negotiate: NegotiateResponse = match serde_json::from_str(&body) {
+            Ok(neg) => neg,
+            Err(err) => {
+                return Ok(polling_fallback(format!(
+                    "invalid SignalR negotiate JSON: {err}"
+                )));
+            }
+        };
+
+        if let Some(transports) = &negotiate.available_transports {
+            if !transports
+                .iter()
+                .any(|t| t.transport.eq_ignore_ascii_case("WebSockets"))
+            {
+                return Ok(polling_fallback(
+                    "SignalR server does not advertise WebSockets transport".to_string(),
+                ));
+            }
+        }
+
+        let (ws_url, ws_bearer) = match self.build_ws_target(&negotiate, access_token) {
+            Ok(target) => target,
+            Err(reason) => return Ok(polling_fallback(reason)),
+        };
+
+        let tls_config = match self.endpoints.build_tls_client_config() {
+            Ok(cfg) => cfg,
+            Err(err) => return Ok(polling_fallback(format!("TLS setup failed: {err}"))),
+        };
+
+        let mut req = match ws_url.as_str().into_client_request() {
+            Ok(req) => req,
+            Err(err) => {
+                return Ok(polling_fallback(format!(
+                    "failed to build WebSocket request: {err}"
+                )));
+            }
+        };
+        if let Some(token) = ws_bearer {
+            if let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) {
+                req.headers_mut().insert(AUTHORIZATION, value);
+            }
+        }
+
+        let (mut ws, _) = match connect_async_tls_with_config(
+            req,
+            None,
+            false,
+            Some(Connector::Rustls(Arc::new(tls_config))),
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                return Ok(polling_fallback(format!(
+                    "WebSocket connection failed: {err}"
+                )));
+            }
+        };
+
+        if let Err(err) = perform_signalr_handshake(&mut ws).await {
+            return Ok(polling_fallback(err));
+        }
+
+        Ok(NotificationStream::WebSocket(Box::new(
+            WebSocketNotificationStream {
+                ws,
+                pending: VecDeque::new(),
+            },
+        )))
+    }
+
+    fn build_ws_target(
+        &self,
+        negotiate: &NegotiateResponse,
+        vault_access_token: &str,
+    ) -> Result<(Url, Option<String>), String> {
+        let base_hub_url = self
+            .notifications_url_for(&["hub"])
+            .map_err(|err| format!("invalid notifications URL: {err}"))?;
+
+        let (mut url, bearer) = if let Some(redirect) = &negotiate.url {
+            let parsed = Url::parse(redirect)
+                .map_err(|err| format!("invalid SignalR redirect URL: {err}"))?;
+            let token = if let Some(redirect_token) = &negotiate.access_token {
+                Some(redirect_token.clone())
+            } else if origin_matches(&base_hub_url, &parsed) {
+                Some(vault_access_token.to_string())
+            } else {
+                None
+            };
+            (parsed, token)
+        } else {
+            (base_hub_url, Some(vault_access_token.to_string()))
+        };
+
+        match url.scheme() {
+            "http" => {
+                url.set_scheme("ws")
+                    .map_err(|()| "failed to switch scheme to ws".to_string())?;
+            }
+            "https" => {
+                url.set_scheme("wss")
+                    .map_err(|()| "failed to switch scheme to wss".to_string())?;
+            }
+            "ws" | "wss" => {}
+            other => return Err(format!("unsupported notification scheme: {other}")),
+        }
+
+        if let Some(id) = negotiate
+            .connection_token
+            .as_deref()
+            .or(negotiate.connection_id.as_deref())
+        {
+            if !id.is_empty() {
+                url.query_pairs_mut().append_pair("id", id);
+            }
+        }
+
+        Ok((url, bearer))
+    }
+}
+
+async fn perform_signalr_handshake(
+    ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+) -> Result<(), String> {
+    ws.send(Message::Text(SIGNALR_HANDSHAKE_JSON.into()))
+        .await
+        .map_err(|err| format!("SignalR handshake send failed: {err}"))?;
+
+    let frame = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.next())
+        .await
+        .map_err(|_| "SignalR handshake timed out".to_string())?
+        .ok_or_else(|| "SignalR handshake closed before response".to_string())?
+        .map_err(|err| format!("SignalR handshake read failed: {err}"))?;
+
+    let text = match frame {
+        Message::Text(text) => text,
+        other => return Err(format!("unexpected SignalR handshake frame: {other:?}")),
+    };
+
+    let first_record = text
+        .split(SIGNALR_RECORD_SEPARATOR)
+        .find(|s| !s.trim().is_empty())
+        .ok_or_else(|| "empty SignalR handshake response".to_string())?;
+    let val: Value = serde_json::from_str(first_record)
+        .map_err(|err| format!("invalid SignalR handshake JSON: {err}"))?;
+    if let Some(err_msg) = val.get("error").and_then(Value::as_str) {
+        if !err_msg.is_empty() {
+            return Err(format!("SignalR handshake rejected: {err_msg}"));
+        }
+    }
+
+    Ok(())
+}
+
+fn polling_fallback(reason: String) -> NotificationStream {
+    NotificationStream::PollingFallback {
+        reason,
+        suggested_backoff_secs: DEFAULT_POLL_BACKOFF_SECS,
+    }
+}
+
+fn decode_notification(raw: &Value) -> NotificationEvent {
+    let msg_type = raw
+        .get("type")
+        .or_else(|| raw.get("Type"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u8::try_from(v).ok());
+    let payload = raw.get("payload").or_else(|| raw.get("Payload"));
+    let field = |name: &str, pascal: &str| {
+        payload
+            .and_then(|p| p.get(name).or_else(|| p.get(pascal)))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+    };
+
+    match msg_type {
+        Some(0) => NotificationEvent::SyncCipherUpdate {
+            cipher_id: field("id", "Id"),
+            user_id: field("userId", "UserId"),
+            revision_date: field("revisionDate", "RevisionDate"),
+        },
+        Some(1) => NotificationEvent::SyncCipherCreate {
+            cipher_id: field("id", "Id"),
+            user_id: field("userId", "UserId"),
+            revision_date: field("revisionDate", "RevisionDate"),
+        },
+        Some(2) => NotificationEvent::SyncLoginDelete {
+            cipher_id: field("id", "Id"),
+            user_id: field("userId", "UserId"),
+        },
+        Some(3) => NotificationEvent::SyncFolderDelete {
+            folder_id: field("id", "Id"),
+            user_id: field("userId", "UserId"),
+        },
+        Some(4) => NotificationEvent::SyncCiphers,
+        Some(5) => NotificationEvent::SyncVault,
+        Some(6) => NotificationEvent::SyncOrgKeys,
+        Some(7) => NotificationEvent::SyncFolderCreate {
+            folder_id: field("id", "Id"),
+            user_id: field("userId", "UserId"),
+        },
+        Some(8) => NotificationEvent::SyncFolderUpdate {
+            folder_id: field("id", "Id"),
+            user_id: field("userId", "UserId"),
+        },
+        Some(9) => NotificationEvent::SyncCipherDelete {
+            cipher_id: field("id", "Id"),
+            user_id: field("userId", "UserId"),
+            revision_date: field("revisionDate", "RevisionDate"),
+        },
+        Some(11) => NotificationEvent::Logout,
+        other => NotificationEvent::Other {
+            message_type: other,
+            raw: raw.clone(),
+        },
+    }
+}

@@ -1,1 +1,17 @@
-//! Vaultwarden / Bitwarden HTTP API client layer for FreshWarden.
+//! Vaultwarden / Bitwarden HTTP, Identity, and SignalR realtime client layer for FreshWarden.
+
+mod attachments;
+mod auth;
+mod ciphers;
+mod config;
+mod error;
+mod folders;
+mod realtime;
+mod sync;
+
+pub use auth::{AuthTokens, PreloginResponse, TwoFactorSubmission};
+pub use ciphers::RawCipherJson;
+pub use config::{BitwardenApiClient, ServerEndpoints};
+pub use error::{ApiError, TwoFactorProvider};
+pub use realtime::{NotificationEvent, NotificationStream, WebSocketNotificationStream};
+pub use sync::SyncResponse;
