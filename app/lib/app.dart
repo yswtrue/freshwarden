@@ -13,14 +13,18 @@ import 'features/desktop/settings_screen.dart';
 import 'features/desktop/ssh_approval_dialog.dart';
 import 'features/desktop/tray_controller.dart';
 import 'features/desktop/window_lifecycle.dart';
+import 'features/mobile/mobile_platform_channel.dart';
+import 'features/mobile/mobile_shell.dart';
 import 'features/vault/desktop_shell.dart';
 import 'state/providers.dart';
 import 'state/session_notifier.dart';
 import 'state/settings_notifier.dart';
 import 'theme/desktop_theme.dart';
 
-/// Root FreshWarden desktop application routed by [sessionProvider], with
-/// close-to-tray lifecycle, global Quick Access hotkey, and idle auto-lock.
+/// Root FreshWarden application routed by [sessionProvider], switching
+/// adaptively between [DesktopShell] (wide desktop) and [MobileShell] (narrow
+/// or Android/iOS), with desktop tray/hotkey lifecycle guards and mobile
+/// background auto-lock.
 class FreshWardenApp extends ConsumerStatefulWidget {
   const FreshWardenApp({
     super.key,
@@ -29,6 +33,7 @@ class FreshWardenApp extends ConsumerStatefulWidget {
     this.hotkeyHost,
     this.processExitHost,
     this.enableDesktopHosts = false,
+    this.forceMobileMode,
   });
 
   final DesktopWindowHost? windowHost;
@@ -37,11 +42,18 @@ class FreshWardenApp extends ConsumerStatefulWidget {
   final ProcessExitHost? processExitHost;
   final bool enableDesktopHosts;
 
+  /// Optional platform-mode override for tests (defaults to [isMobilePlatform]).
+  ///
+  /// Visual shell switching (`MobileShell` vs `DesktopShell`) still adapts by
+  /// viewport width independently of this flag.
+  final bool? forceMobileMode;
+
   @override
   ConsumerState<FreshWardenApp> createState() => _FreshWardenAppState();
 }
 
-class _FreshWardenAppState extends ConsumerState<FreshWardenApp> {
+class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
+    with WidgetsBindingObserver {
   final _navigatorKey = GlobalKey<NavigatorState>();
   WindowLifecycleController? _lifecycle;
   TrayController? _tray;
@@ -61,9 +73,15 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp> {
       widget.hotkeyHost != null ||
       widget.processExitHost != null;
 
+  bool get _isMobilePlatformMode => widget.forceMobileMode ?? isMobilePlatform;
+
+  bool get _shouldInitDesktopHosts =>
+      _hasDesktopHosts && isDesktopPlatform && !_isMobilePlatformMode;
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _idleTimer = IdleAutoLockTimer(
       timeoutReader: () => ref.read(settingsProvider).autoLockTimeoutDuration,
       isUnlockedReader: () => ref.read(sessionProvider).isUnlocked,
@@ -76,12 +94,24 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp> {
     Future.microtask(_bootstrap);
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!_isMobilePlatformMode) return;
+    if (!ref.read(mobileLockOnBackgroundProvider)) return;
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      if (ref.read(sessionProvider).isUnlocked) {
+        unawaited(ref.read(sessionProvider.notifier).lock());
+      }
+    }
+  }
+
   Future<void> _bootstrap() async {
     if (!mounted) return;
     final settingsFuture = ref.read(settingsProvider.notifier).loadFromStorage();
     await ref.read(sessionProvider.notifier).initialize();
     if (!mounted) return;
-    if (_hasDesktopHosts) {
+    if (_shouldInitDesktopHosts) {
       await settingsFuture;
       if (!mounted) return;
       await _initDesktopHosts();
@@ -90,6 +120,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp> {
   }
 
   Future<void> _initDesktopHosts() async {
+    if (!isDesktopPlatform || _isMobilePlatformMode) return;
     final windowHost = widget.windowHost ?? WindowManagerDesktopHost();
     final trayHost = widget.trayHost ?? TrayManagerHost();
     final hotkeyHost = widget.hotkeyHost ?? HotkeyManagerHost();
@@ -312,6 +343,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _idleTimer?.dispose();
     final tray = _tray;
     final lifecycle = _lifecycle;
@@ -390,9 +422,17 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp> {
         home: switch (session.authState) {
           SessionAuthState.loggedOut => const LoginScreen(),
           SessionAuthState.locked => const LockScreen(),
-          SessionAuthState.unlocked => DesktopShell(
-              onOpenQuickAccess: _showQuickAccessOverlay,
-              onOpenSettings: _openSettings,
+          SessionAuthState.unlocked => LayoutBuilder(
+              builder: (context, constraints) {
+                if (isMobilePlatform ||
+                    constraints.maxWidth < kMobileBreakpointWidth) {
+                  return const MobileShell();
+                }
+                return DesktopShell(
+                  onOpenQuickAccess: _showQuickAccessOverlay,
+                  onOpenSettings: _openSettings,
+                );
+              },
             ),
         },
       ),

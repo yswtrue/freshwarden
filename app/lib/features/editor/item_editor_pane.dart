@@ -7,6 +7,8 @@ import '../../bridge/models.dart';
 import '../../state/providers.dart';
 import '../../state/vault_notifier.dart';
 import '../../theme/desktop_theme.dart';
+import '../mobile/mobile_platform_channel.dart';
+import '../mobile/mobile_qr_scanner_sheet.dart';
 import '../vault/sidebar_nav.dart';
 import 'attachments_section.dart';
 import 'card_fields.dart';
@@ -284,6 +286,7 @@ class ItemEditorPane extends ConsumerStatefulWidget {
     super.key,
     this.editingItem,
     this.draft,
+    this.isMobile = false,
     required this.onCancel,
     required this.onSaved,
     this.pickAttachmentFile,
@@ -292,6 +295,7 @@ class ItemEditorPane extends ConsumerStatefulWidget {
 
   final VaultItem? editingItem;
   final DesktopEditDraft? draft;
+  final bool isMobile;
   final VoidCallback onCancel;
   final ValueChanged<VaultItem> onSaved;
   final PickAttachmentFile? pickAttachmentFile;
@@ -642,6 +646,35 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
 
   Future<void> _scanQr() async {
     if (_isScanningQr) return;
+    final useMobileScanner = widget.isMobile || isMobilePlatform;
+    if (useMobileScanner) {
+      setState(() {
+        _isScanningQr = true;
+        _error = null;
+      });
+      try {
+        final spec = await showMobileQrScannerSheet(context);
+        if (!mounted || spec == null) return;
+        _loginTotpController.text = spec.rawUri;
+        final messenger = ScaffoldMessenger.maybeOf(context);
+        messenger?.hideCurrentSnackBar();
+        messenger?.showSnackBar(
+          SnackBar(
+            content: Text(
+              spec.issuer != null && spec.issuer!.isNotEmpty
+                  ? 'Scanned TOTP QR for ${spec.issuer}.'
+                  : 'Scanned TOTP QR code.',
+            ),
+          ),
+        );
+      } finally {
+        if (mounted) {
+          setState(() => _isScanningQr = false);
+        }
+      }
+      return;
+    }
+
     setState(() {
       _isScanningQr = true;
       _error = null;
@@ -1179,11 +1212,15 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text(
-                  'Custom Fields',
-                  style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w600,
-                      ),
+                Expanded(
+                  child: Text(
+                    'Custom Fields',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                  ),
                 ),
                 TextButton.icon(
                   key: const Key('editor_add_custom_field_button'),

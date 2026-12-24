@@ -5,6 +5,8 @@ import 'package:flutter/services.dart';
 import 'package:hotkey_manager/hotkey_manager.dart';
 import 'package:window_manager/window_manager.dart';
 
+import '../mobile/mobile_platform_channel.dart';
+
 /// Thin injectable abstraction over the desktop window manager.
 abstract class DesktopWindowHost {
   Future<void> ensureInitialized();
@@ -52,6 +54,7 @@ class WindowManagerDesktopHost with WindowListener implements DesktopWindowHost 
 
   @override
   Future<void> ensureInitialized() async {
+    if (!isDesktopPlatform) return;
     try {
       await windowManager.ensureInitialized();
       if (!_listenerRegistered) {
@@ -65,6 +68,7 @@ class WindowManagerDesktopHost with WindowListener implements DesktopWindowHost 
 
   @override
   Future<void> setPreventClose(bool preventClose) async {
+    if (!isDesktopPlatform) return;
     try {
       await windowManager.setPreventClose(preventClose);
     } catch (_) {
@@ -74,6 +78,7 @@ class WindowManagerDesktopHost with WindowListener implements DesktopWindowHost 
 
   @override
   Future<void> showWindow() async {
+    if (!isDesktopPlatform) return;
     try {
       await windowManager.show();
     } catch (_) {}
@@ -81,6 +86,7 @@ class WindowManagerDesktopHost with WindowListener implements DesktopWindowHost 
 
   @override
   Future<void> hideWindow() async {
+    if (!isDesktopPlatform) return;
     try {
       await windowManager.hide();
     } catch (_) {}
@@ -88,6 +94,7 @@ class WindowManagerDesktopHost with WindowListener implements DesktopWindowHost 
 
   @override
   Future<void> focusWindow() async {
+    if (!isDesktopPlatform) return;
     try {
       await windowManager.focus();
     } catch (_) {}
@@ -95,6 +102,7 @@ class WindowManagerDesktopHost with WindowListener implements DesktopWindowHost 
 
   @override
   Future<bool> isVisible() async {
+    if (!isDesktopPlatform) return true;
     try {
       return await windowManager.isVisible();
     } catch (_) {
@@ -121,7 +129,7 @@ class WindowManagerDesktopHost with WindowListener implements DesktopWindowHost 
 
   @override
   Future<void> dispose() async {
-    if (_listenerRegistered) {
+    if (isDesktopPlatform && _listenerRegistered) {
       try {
         windowManager.removeListener(this);
       } catch (_) {}
@@ -236,6 +244,7 @@ class HotkeyManagerHost implements HotkeyHost {
 
   @override
   Future<void> ensureInitialized() async {
+    if (!isDesktopPlatform) return;
     try {
       await hotKeyManager.unregisterAll();
     } catch (_) {
@@ -245,6 +254,7 @@ class HotkeyManagerHost implements HotkeyHost {
 
   @override
   Future<void> registerHotkey(String accelerator, VoidCallback onPressed) async {
+    if (!isDesktopPlatform) return;
     final hotKey = parseHotkeyAccelerator(accelerator);
     if (hotKey == null) return;
     try {
@@ -262,6 +272,7 @@ class HotkeyManagerHost implements HotkeyHost {
 
   @override
   Future<void> unregisterAll() async {
+    if (!isDesktopPlatform) return;
     try {
       await hotKeyManager.unregisterAll();
     } catch (_) {

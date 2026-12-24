@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:tray_manager/tray_manager.dart';
 
+import '../mobile/mobile_platform_channel.dart';
 import 'window_lifecycle.dart';
 
 /// Menu action identifiers exposed by the system tray context menu.
@@ -56,7 +57,7 @@ class TrayManagerHost with TrayListener implements TrayHost {
   bool _listenerRegistered = false;
 
   void _ensureListener() {
-    if (_listenerRegistered) return;
+    if (!isDesktopPlatform || _listenerRegistered) return;
     try {
       trayManager.addListener(this);
       _listenerRegistered = true;
@@ -67,6 +68,7 @@ class TrayManagerHost with TrayListener implements TrayHost {
 
   @override
   Future<void> setIcon(String iconPath) async {
+    if (!isDesktopPlatform) return;
     _ensureListener();
     try {
       await trayManager.setIcon(iconPath);
@@ -77,6 +79,7 @@ class TrayManagerHost with TrayListener implements TrayHost {
 
   @override
   Future<void> setToolTip(String toolTip) async {
+    if (!isDesktopPlatform) return;
     _ensureListener();
     try {
       await trayManager.setToolTip(toolTip);
@@ -87,6 +90,7 @@ class TrayManagerHost with TrayListener implements TrayHost {
 
   @override
   Future<void> setContextMenu(List<TrayMenuEntry> entries) async {
+    if (!isDesktopPlatform) return;
     _ensureListener();
     try {
       final menu = Menu(
@@ -123,6 +127,7 @@ class TrayManagerHost with TrayListener implements TrayHost {
 
   @override
   void onTrayIconRightMouseDown() {
+    if (!isDesktopPlatform) return;
     unawaited(trayManager.popUpContextMenu());
   }
 
@@ -136,7 +141,7 @@ class TrayManagerHost with TrayListener implements TrayHost {
 
   @override
   Future<void> dispose() async {
-    if (_listenerRegistered) {
+    if (isDesktopPlatform && _listenerRegistered) {
       try {
         trayManager.removeListener(this);
         await trayManager.destroy();
