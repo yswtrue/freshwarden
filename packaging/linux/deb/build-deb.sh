@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Builds a Debian/Ubuntu `.deb` package bundling:
-#   - freshwarden_app (Flutter Linux release bundle + libfw_frb.so)
+#   - freshwarden (Flutter Linux release bundle + libfw_frb.so)
 #   - fw-agent (background vault & SSH Agent daemon)
 #   - fw (CLI + Native Messaging host bridge)
 #   - desktop entry, 32x32 icon, systemd user unit (`fw-agent.service`)
@@ -117,7 +117,7 @@ DESKTOP_SRC="${SCRIPT_DIR}/freshwarden.desktop"
 SERVICE_SRC="${SCRIPT_DIR}/fw-agent.service"
 
 for req in \
-  "${FLUTTER_BUNDLE}/freshwarden_app" \
+  "${FLUTTER_BUNDLE}/freshwarden" \
   "${FLUTTER_BUNDLE}/lib/libfw_frb.so" \
   "${BIN_DIR}/fw-agent" \
   "${BIN_DIR}/fw" \
@@ -149,18 +149,20 @@ mkdir -p \
 cp -a "${FLUTTER_BUNDLE}/." "${APP_DEST}/"
 install -m 0755 "${BIN_DIR}/fw-agent" "${APP_DEST}/fw-agent"
 install -m 0755 "${BIN_DIR}/fw" "${APP_DEST}/fw"
-chmod 0755 "${APP_DEST}/freshwarden_app"
+chmod 0755 "${APP_DEST}/freshwarden"
 
-# Keep freshwarden_app, fw-agent, and fw co-located under /usr/lib/freshwarden
+# Keep freshwarden, fw-agent, and fw co-located under /usr/lib/freshwarden
 # so current_exe()-based sibling lookup works reliably, while exposing PATH symlinks.
-ln -sf "../lib/freshwarden/freshwarden_app" "${STAGE}/usr/bin/freshwarden_app"
+ln -sf "../lib/freshwarden/freshwarden" "${STAGE}/usr/bin/freshwarden"
 ln -sf "../lib/freshwarden/fw-agent" "${STAGE}/usr/bin/fw-agent"
 ln -sf "../lib/freshwarden/fw" "${STAGE}/usr/bin/fw"
 
-install -m 0644 "${DESKTOP_SRC}" "${STAGE}/usr/share/applications/com.freshwarden.freshwarden_app.desktop"
+install -m 0644 "${DESKTOP_SRC}" "${STAGE}/usr/share/applications/com.freshwarden.FreshWarden.desktop"
 install -m 0644 "${ICON_SRC}" "${STAGE}/usr/share/icons/hicolor/32x32/apps/freshwarden.png"
+install -m 0644 "${ICON_SRC}" "${STAGE}/usr/share/icons/hicolor/32x32/apps/com.freshwarden.FreshWarden.png"
 if [[ -f "${ICON_256_SRC}" ]]; then
   install -m 0644 "${ICON_256_SRC}" "${STAGE}/usr/share/icons/hicolor/256x256/apps/freshwarden.png"
+  install -m 0644 "${ICON_256_SRC}" "${STAGE}/usr/share/icons/hicolor/256x256/apps/com.freshwarden.FreshWarden.png"
 fi
 install -m 0644 "${SERVICE_SRC}" "${STAGE}/usr/lib/systemd/user/fw-agent.service"
 

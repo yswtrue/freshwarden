@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Packages `freshwarden_app.app` (plus `libfw_frb.dylib`, `fw-agent`, `fw`, and
+# Packages `FreshWarden.app` (plus `libfw_frb.dylib`, `fw-agent`, `fw`, and
 # optional `AutoFillExtension.appex` via `build-appex.sh`) into a compressed macOS
 # `.dmg`, with optional Developer ID codesign and `xcrun notarytool` notarization.
 #
@@ -47,7 +47,7 @@ usage() {
 
 VERSION=""
 CARGO_TARGET_ROOT="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
-APP_BUNDLE="${REPO_ROOT}/app/build/macos/Build/Products/Release/freshwarden_app.app"
+APP_BUNDLE="${REPO_ROOT}/app/build/macos/Build/Products/Release/FreshWarden.app"
 APPEX_BUNDLE=""
 FW_FRB_DYLIB="${CARGO_TARGET_ROOT}/release/libfw_frb.dylib"
 FW_AGENT_BIN="${CARGO_TARGET_ROOT}/release/fw-agent"

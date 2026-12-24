@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Builds a Linux AppImage bundling:
-#   - freshwarden_app (Flutter Linux release bundle + libfw_frb.so)
+#   - freshwarden (Flutter Linux release bundle + libfw_frb.so)
 #   - fw-agent (background vault & SSH Agent daemon)
 #   - fw (CLI + Native Messaging host bridge)
 #   - desktop entry, icon, systemd user unit, browser/dist/{chrome,firefox}
@@ -104,7 +104,7 @@ ICON_SRC="${REPO_ROOT}/app/assets/icons/tray_icon.png"
 ICON_256_SRC="${REPO_ROOT}/app/assets/icons/app_icon_256.png"
 
 for req in \
-  "${FLUTTER_BUNDLE}/freshwarden_app" \
+  "${FLUTTER_BUNDLE}/freshwarden" \
   "${FLUTTER_BUNDLE}/lib/libfw_frb.so" \
   "${BIN_DIR}/fw-agent" \
   "${BIN_DIR}/fw" \
@@ -135,20 +135,24 @@ mkdir -p \
 cp -a "${FLUTTER_BUNDLE}/." "${APP_DEST}/"
 install -m 0755 "${BIN_DIR}/fw-agent" "${APP_DEST}/fw-agent"
 install -m 0755 "${BIN_DIR}/fw" "${APP_DEST}/fw"
-chmod 0755 "${APP_DEST}/freshwarden_app"
+chmod 0755 "${APP_DEST}/freshwarden"
 
-ln -sf "../lib/freshwarden/freshwarden_app" "${APPDIR}/usr/bin/freshwarden_app"
+ln -sf "../lib/freshwarden/freshwarden" "${APPDIR}/usr/bin/freshwarden"
 ln -sf "../lib/freshwarden/fw-agent" "${APPDIR}/usr/bin/fw-agent"
 ln -sf "../lib/freshwarden/fw" "${APPDIR}/usr/bin/fw"
 
-install -m 0644 "${DESKTOP_SRC}" "${APPDIR}/usr/share/applications/com.freshwarden.freshwarden_app.desktop"
+install -m 0644 "${DESKTOP_SRC}" "${APPDIR}/usr/share/applications/com.freshwarden.FreshWarden.desktop"
 install -m 0644 "${DESKTOP_SRC}" "${APPDIR}/freshwarden.desktop"
 install -m 0644 "${ICON_SRC}" "${APPDIR}/usr/share/icons/hicolor/32x32/apps/freshwarden.png"
+install -m 0644 "${ICON_SRC}" "${APPDIR}/usr/share/icons/hicolor/32x32/apps/com.freshwarden.FreshWarden.png"
 if [[ -f "${ICON_256_SRC}" ]]; then
   install -m 0644 "${ICON_256_SRC}" "${APPDIR}/usr/share/icons/hicolor/256x256/apps/freshwarden.png"
+  install -m 0644 "${ICON_256_SRC}" "${APPDIR}/usr/share/icons/hicolor/256x256/apps/com.freshwarden.FreshWarden.png"
   install -m 0644 "${ICON_256_SRC}" "${APPDIR}/freshwarden.png"
+  install -m 0644 "${ICON_256_SRC}" "${APPDIR}/com.freshwarden.FreshWarden.png"
 else
   install -m 0644 "${ICON_SRC}" "${APPDIR}/freshwarden.png"
+  install -m 0644 "${ICON_SRC}" "${APPDIR}/com.freshwarden.FreshWarden.png"
 fi
 ln -sf "freshwarden.png" "${APPDIR}/.DirIcon"
 install -m 0644 "${SERVICE_SRC}" "${APPDIR}/usr/lib/systemd/user/fw-agent.service"
@@ -193,7 +197,7 @@ case "${1:-}" in
     exec "${APP_ROOT}/${tool}" "$@"
     ;;
   *)
-    exec "${APP_ROOT}/freshwarden_app" "$@"
+    exec "${APP_ROOT}/freshwarden" "$@"
     ;;
 esac
 EOF

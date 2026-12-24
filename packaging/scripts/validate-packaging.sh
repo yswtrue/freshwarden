@@ -248,7 +248,7 @@ if browser_proto.is_file() and rust_nm_manifest.is_file():
         ok(f"Native Messaging host name parity: {js_match.group(1)} ({rs_file_match.group(1)})")
 
 # Windows XML (.wxs and AppxManifest.xml)
-win_binaries = ("freshwarden_app.exe", "fw-agent.exe", "fw.exe", "fw_frb.dll")
+win_binaries = ("freshwarden.exe", "fw-agent.exe", "fw.exe", "fw_frb.dll")
 for rel_str in ("packaging/windows/freshwarden.wxs", "packaging/windows/AppxManifest.xml"):
     p = root / rel_str
     if not p.is_file():
@@ -335,8 +335,8 @@ if service.is_file():
 
 # Linux .deb and AppImage script content checks
 for rel_str, tokens in [
-    ("packaging/linux/deb/build-deb.sh", ("freshwarden_app", "fw-agent", "fw", "libfw_frb.so", "freshwarden.desktop", "fw-agent.service", "native-messaging install-manifest", "--firefox-extension-id")),
-    ("packaging/linux/appimage/build-appimage.sh", ("freshwarden_app", "fw-agent", "fw", "libfw_frb.so", "freshwarden.desktop", "AppRun", "native-messaging install-manifest")),
+    ("packaging/linux/deb/build-deb.sh", ("freshwarden", "fw-agent", "fw", "libfw_frb.so", "freshwarden.desktop", "fw-agent.service", "native-messaging install-manifest", "--firefox-extension-id")),
+    ("packaging/linux/appimage/build-appimage.sh", ("freshwarden", "fw-agent", "fw", "libfw_frb.so", "freshwarden.desktop", "AppRun", "native-messaging install-manifest")),
     ("packaging/macos/build-dmg.sh", ("build-appex.sh", "codesign", "notarytool", "hdiutil", "Release.entitlements", "--dry-run", "APPLE_NOTARY_KEYCHAIN_PROFILE")),
 ]:
     p = root / rel_str

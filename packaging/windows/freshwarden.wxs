@@ -28,7 +28,7 @@
 
     <ComponentGroup Id="CoreComponents" Directory="INSTALLFOLDER">
       <Component Id="FreshWardenAppComponent" Guid="A14C62E8-8D3B-45F1-902A-5C7E9B4D1101">
-        <File Id="FreshWardenAppExe" Source="$(var.StageDir)\freshwarden_app.exe" KeyPath="yes" />
+        <File Id="FreshWardenAppExe" Source="$(var.StageDir)\freshwarden.exe" KeyPath="yes" />
       </Component>
 
       <Component Id="FwAgentComponent" Guid="A14C62E8-8D3B-45F1-902A-5C7E9B4D1102">

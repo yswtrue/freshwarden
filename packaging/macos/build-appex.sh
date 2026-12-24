@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Builds the universal macOS static library `libfw_ffi.a` (arm64 + x86_64) for the
 # FreshWarden AutoFill & Passkey `.appex` extension and optionally embeds/signs an
-# Xcode-built `.appex` bundle inside `freshwarden_app.app/Contents/PlugIns/`.
+# Xcode-built `.appex` bundle inside `FreshWarden.app/Contents/PlugIns/`.
 #
 # Usage:
 #   packaging/macos/build-appex.sh [--profile release|debug] [--out-dir DIR]

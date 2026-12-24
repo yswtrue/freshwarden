@@ -90,12 +90,12 @@ BEGIN
         BLOCK "040904e4"
         BEGIN
             VALUE "CompanyName", "com.freshwarden" "\0"
-            VALUE "FileDescription", "freshwarden_app" "\0"
+            VALUE "FileDescription", "FreshWarden" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
-            VALUE "InternalName", "freshwarden_app" "\0"
+            VALUE "InternalName", "freshwarden" "\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 com.freshwarden. All rights reserved." "\0"
-            VALUE "OriginalFilename", "freshwarden_app.exe" "\0"
-            VALUE "ProductName", "freshwarden_app" "\0"
+            VALUE "OriginalFilename", "freshwarden.exe" "\0"
+            VALUE "ProductName", "FreshWarden" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

@@ -32,16 +32,16 @@
 
   <!--
     MSIX payload root bundles:
-      - freshwarden_app.exe (primary desktop GUI)
+      - freshwarden.exe (primary desktop GUI)
       - fw-agent.exe        (background vault & SSH Agent daemon)
       - fw.exe              (CLI & browser Native Messaging bridge)
-      - fw_frb.dll          (flutter_rust_bridge v2 native library loaded by freshwarden_app.exe)
+      - fw_frb.dll          (flutter_rust_bridge v2 native library loaded by freshwarden.exe)
       - data/ & Flutter runtime DLLs
   -->
   <Applications>
     <Application
       Id="FreshWardenApp"
-      Executable="freshwarden_app.exe"
+      Executable="freshwarden.exe"
       EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
         DisplayName="FreshWarden"

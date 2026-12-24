@@ -3,7 +3,7 @@
   Builds the FreshWarden Windows x64 MSI installer using WiX Toolset v4.
 
 .DESCRIPTION
-  Stages `freshwarden_app.exe` (and Flutter runtime assets/plugins), `fw-agent.exe`,
+  Stages `freshwarden.exe` (and Flutter runtime assets/plugins), `fw-agent.exe`,
   `fw.exe`, `fw_frb.dll`, and optional `browser/dist/{chrome,firefox}` bundles,
   generates the `FlutterBundleFiles` WiX fragment, runs `wix build`, optionally
   signs the MSI with `signtool.exe`, and emits a `.sha256` checksum file.
@@ -83,7 +83,7 @@ if ($DryRun) {
 }
 
 $requiredFiles = @(
-  (Join-Path $FlutterBundleDir 'freshwarden_app.exe'),
+  (Join-Path $FlutterBundleDir 'freshwarden.exe'),
   (Join-Path $BinDir 'fw-agent.exe'),
   (Join-Path $BinDir 'fw.exe'),
   (Join-Path $BinDir 'fw_frb.dll'),
@@ -123,7 +123,7 @@ try {
   # Generate FlutterBundleFiles fragment for all staged files except the 4 core
   # binaries explicitly declared in freshwarden.wxs.
   $coreNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-  foreach ($n in @('freshwarden_app.exe', 'fw-agent.exe', 'fw.exe', 'fw_frb.dll')) {
+  foreach ($n in @('freshwarden.exe', 'fw-agent.exe', 'fw.exe', 'fw_frb.dll')) {
     [void]$coreNames.Add($n)
   }
 

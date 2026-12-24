@@ -78,7 +78,23 @@ class WindowManagerDesktopHost with WindowListener implements DesktopWindowHost 
   Future<void> showWindow() async {
     if (!isDesktopPlatform) return;
     try {
+      final isWayland = Platform.isLinux &&
+          (Platform.environment['WAYLAND_DISPLAY']?.isNotEmpty ?? false);
+      final minimized = await windowManager.isMinimized();
+      final visible = await windowManager.isVisible();
+      if (minimized) {
+        await windowManager.restore();
+      }
+      // On KDE/Wayland, xdg-shell has no unset_minimized and KWin may suppress
+      // focus-stealing for existing mapped surfaces without an activation token.
+      // Unmapping and remapping the GTK3 surface reliably brings it forward.
+      if (isWayland && (minimized || !visible)) {
+        await windowManager.hide();
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      await windowManager.setSkipTaskbar(false);
       await windowManager.show();
+      await windowManager.focus();
     } catch (_) {}
   }
 
@@ -94,6 +110,9 @@ class WindowManagerDesktopHost with WindowListener implements DesktopWindowHost 
   Future<void> focusWindow() async {
     if (!isDesktopPlatform) return;
     try {
+      if (await windowManager.isMinimized()) {
+        await windowManager.restore();
+      }
       await windowManager.focus();
     } catch (_) {}
   }

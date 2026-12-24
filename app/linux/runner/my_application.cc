@@ -16,6 +16,58 @@ static void first_frame_cb(MyApplication* self, FlView* view) {
   gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
 }
 
+// Ensures Wayland compositors (e.g. KDE KWin) can resolve the app icon and
+// human-readable name via app_id -> .desktop lookup even when run from build/.
+static void ensure_wayland_desktop_entry(const gchar* exe_path,
+                                         const gchar* icon_path) {
+  const gchar* data_dir = g_get_user_data_dir();
+  if (data_dir == nullptr || exe_path == nullptr || icon_path == nullptr) {
+    return;
+  }
+
+  g_autofree gchar* icon_dir = g_build_filename(
+      data_dir, "icons", "hicolor", "256x256", "apps", nullptr);
+  if (g_mkdir_with_parents(icon_dir, 0755) == 0 &&
+      g_file_test(icon_path, G_FILE_TEST_IS_REGULAR)) {
+    g_autofree gchar* dest_icon = g_build_filename(
+        icon_dir, APPLICATION_ID ".png", nullptr);
+    g_autofree gchar* icon_bytes = nullptr;
+    gsize icon_len = 0;
+    if (g_file_get_contents(icon_path, &icon_bytes, &icon_len, nullptr)) {
+      g_file_set_contents(dest_icon, icon_bytes, static_cast<gssize>(icon_len),
+                          nullptr);
+    }
+  }
+
+  if (g_file_test("/usr/share/applications/" APPLICATION_ID ".desktop",
+                  G_FILE_TEST_IS_REGULAR)) {
+    return;
+  }
+
+  g_autofree gchar* apps_dir = g_build_filename(data_dir, "applications", nullptr);
+  if (g_mkdir_with_parents(apps_dir, 0755) != 0) {
+    return;
+  }
+
+  g_autofree gchar* desktop_path =
+      g_build_filename(apps_dir, APPLICATION_ID ".desktop", nullptr);
+  g_autofree gchar* desktop_content = g_strdup_printf(
+      "[Desktop Entry]\n"
+      "Version=1.0\n"
+      "Type=Application\n"
+      "Name=FreshWarden\n"
+      "GenericName=Password Manager\n"
+      "Comment=Cross-platform Bitwarden-compatible password manager\n"
+      "Exec=%s %%U\n"
+      "Icon=%s\n"
+      "Terminal=false\n"
+      "Categories=Utility;Security;\n"
+      "StartupWMClass=%s\n"
+      "StartupNotify=true\n",
+      exe_path, APPLICATION_ID, APPLICATION_ID);
+  g_file_set_contents(desktop_path, desktop_content, -1, nullptr);
+}
+
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
@@ -44,6 +96,7 @@ static void my_application_activate(GApplication* application) {
         "app_icon_256.png", nullptr);
     if (g_file_test(icon_path, G_FILE_TEST_IS_REGULAR)) {
       gtk_window_set_icon_from_file(window, icon_path, nullptr);
+      ensure_wayland_desktop_entry(exe_path, icon_path);
     }
   }
 
@@ -134,6 +187,7 @@ MyApplication* my_application_new() {
   // corresponding .desktop file. This ensures better integration by allowing
   // the application to be recognized beyond its binary name.
   g_set_prgname(APPLICATION_ID);
+  g_set_application_name("FreshWarden");
 
   return MY_APPLICATION(g_object_new(my_application_get_type(),
                                      "application-id", APPLICATION_ID, "flags",

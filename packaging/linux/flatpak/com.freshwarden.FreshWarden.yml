@@ -6,7 +6,7 @@ id: com.freshwarden.FreshWarden
 runtime: org.freedesktop.Platform
 runtime-version: '24.08'
 sdk: org.freedesktop.Sdk
-command: freshwarden_app
+command: freshwarden
 
 # Intentionally minimal sandbox: no blanket --filesystem=host or --filesystem=home.
 # Users who need cross-sandbox Native Messaging or SSH Agent access should apply
@@ -30,8 +30,8 @@ modules:
       - cp -a bundle/. /app/lib/freshwarden/
       - install -m 0755 fw-agent /app/lib/freshwarden/fw-agent
       - install -m 0755 fw /app/lib/freshwarden/fw
-      - chmod 0755 /app/lib/freshwarden/freshwarden_app
-      - ln -sf ../lib/freshwarden/freshwarden_app /app/bin/freshwarden_app
+      - chmod 0755 /app/lib/freshwarden/freshwarden
+      - ln -sf ../lib/freshwarden/freshwarden /app/bin/freshwarden
       - ln -sf ../lib/freshwarden/fw-agent /app/bin/fw-agent
       - ln -sf ../lib/freshwarden/fw /app/bin/fw
       - install -m 0644 freshwarden.desktop /app/share/applications/com.freshwarden.FreshWarden.desktop

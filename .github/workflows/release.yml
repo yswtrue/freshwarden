@@ -515,25 +515,32 @@ jobs:
       - name: Check Rust iOS crates (fw-frb, fw-ffi)
         run: cargo check --target aarch64-apple-ios -p fw-frb -p fw-ffi
 
-      - name: Build unsigned Flutter iOS release bundle
+      - name: Build unsigned Flutter iOS release bundle (when Xcode project exists)
         working-directory: app
         run: |
-          flutter pub get
-          flutter build ios --release --no-codesign
+          if [ -d ios/Runner.xcodeproj ]; then
+            flutter pub get
+            flutter build ios --release --no-codesign
+          else
+            echo "::notice::app/ios/Runner.xcodeproj not generated yet; skipping flutter build ios --release --no-codesign."
+          fi
 
       - name: Package unsigned iOS bundle and checksum
         env:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          mkdir -p dist/ios
-          (cd app/build/ios/iphoneos && zip -r "../../../../dist/ios/freshwarden-${RELEASE_VERSION}-ios-unsigned.zip" Runner.app)
-          (cd dist/ios && sha256sum *.zip > ios-SHA256SUMS.txt)
+          if [ -d app/build/ios/iphoneos/Runner.app ]; then
+            mkdir -p dist/ios
+            (cd app/build/ios/iphoneos && zip -r "../../../../dist/ios/freshwarden-${RELEASE_VERSION}-ios-unsigned.zip" Runner.app)
+            (cd dist/ios && sha256sum *.zip > ios-SHA256SUMS.txt)
+          fi
 
       - name: Upload iOS artifacts
         uses: actions/upload-artifact@v4
         with:
           name: freshwarden-ios
           path: dist/ios/*
+          if-no-files-found: ignore
 
   publish-release:
     name: Publish GitHub Release
