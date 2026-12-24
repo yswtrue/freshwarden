@@ -655,6 +655,8 @@ async fn dispatch_request(
                 "online": online,
                 "account_id": account_id,
                 "protocol_version": AGENT_PROTOCOL_VERSION,
+                "client_version": fw_api::effective_client_version(),
+                "pid": std::process::id(),
             }))
         }
         AgentRequest::LoginPassword {

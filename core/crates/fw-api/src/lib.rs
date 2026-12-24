@@ -11,7 +11,7 @@ mod sync;
 
 pub use auth::{AuthTokens, PreloginResponse, TwoFactorSubmission};
 pub use ciphers::RawCipherJson;
-pub use config::{BitwardenApiClient, ServerEndpoints};
+pub use config::{effective_client_version, BitwardenApiClient, ServerEndpoints};
 pub use error::{ApiError, TwoFactorProvider};
 pub use realtime::{NotificationEvent, NotificationStream, WebSocketNotificationStream};
 pub use sync::SyncResponse;

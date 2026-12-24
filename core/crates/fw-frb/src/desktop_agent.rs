@@ -152,11 +152,24 @@ impl DesktopAgentClient {
         let attempts = self.config.max_connect_attempts.max(1);
         let mut backoff = self.config.initial_backoff;
         let mut spawned = false;
+        let mut replaced_stale = false;
         let mut last_err = None;
 
         for attempt in 0..attempts {
             match AgentClient::connect(&self.config.primary_endpoint).await {
-                Ok(client) => return Ok(client),
+                Ok(mut client) => {
+                    if !replaced_stale && !spawned {
+                        if let Some(binary) = &self.config.agent_binary {
+                            if self.maybe_replace_stale_agent(&mut client, binary).await? {
+                                replaced_stale = true;
+                                spawned = true;
+                                tokio::time::sleep(self.config.initial_backoff).await;
+                                continue;
+                            }
+                        }
+                    }
+                    return Ok(client);
+                }
                 Err(err) => {
                     let should_spawn = !spawned
                         && self.config.agent_binary.is_some()
@@ -183,6 +196,74 @@ impl DesktopAgentClient {
             }))
     }
 
+    async fn maybe_replace_stale_agent(
+        &self,
+        client: &mut AgentClient,
+        binary: &std::path::Path,
+    ) -> Result<bool, FrbError> {
+        let Ok(Ok(AgentResponse::Ok(status_val))) =
+            tokio::time::timeout(Duration::from_secs(1), client.call(AgentRequest::Status)).await
+        else {
+            return Ok(false);
+        };
+
+        let expected_ver = fw_api::effective_client_version();
+        let remote_ver = status_val.get("client_version").and_then(Value::as_str);
+        let version_stale = remote_ver != Some(expected_ver.as_str());
+        let remote_pid = status_val.get("pid").and_then(Value::as_u64);
+
+        #[cfg(target_os = "linux")]
+        let exe_stale = is_linux_agent_exe_stale(remote_pid, binary);
+        #[cfg(not(target_os = "linux"))]
+        let exe_stale = false;
+
+        if !version_stale && !exe_stale {
+            return Ok(false);
+        }
+
+        let _ =
+            tokio::time::timeout(Duration::from_secs(1), client.call(AgentRequest::Shutdown)).await;
+
+        let mut stopped = self
+            .wait_for_endpoint_down(Duration::from_millis(1500))
+            .await;
+        #[cfg(unix)]
+        if !stopped {
+            if let Some(pid) = remote_pid {
+                if pid > 0 && pid != u64::from(std::process::id()) {
+                    let _ = Command::new("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .await;
+                    stopped = self.wait_for_endpoint_down(Duration::from_secs(1)).await;
+                }
+            }
+        }
+        let _ = stopped;
+
+        self.spawn_agent(binary).await?;
+        Ok(true)
+    }
+
+    async fn wait_for_endpoint_down(&self, max_wait: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + max_wait;
+        loop {
+            match AgentClient::connect(&self.config.primary_endpoint).await {
+                Ok(_) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(err) if is_endpoint_missing_or_refused(&err) => return true,
+                Err(_) => return true,
+            }
+        }
+    }
+
     async fn spawn_agent(&self, binary: &std::path::Path) -> Result<(), FrbError> {
         let mut cmd = Command::new(binary);
         cmd.arg("--primary").arg(&self.config.primary_endpoint);
@@ -195,6 +276,7 @@ impl DesktopAgentClient {
         if let Some(url) = &self.config.server_url {
             cmd.arg("--server-url").arg(url);
         }
+        cmd.arg("--parent-pid").arg(std::process::id().to_string());
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -275,6 +357,30 @@ fn is_endpoint_missing_or_refused(err: &AgentError) -> bool {
                 ErrorKind::NotFound | ErrorKind::ConnectionRefused
             )
     )
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_agent_exe_stale(remote_pid: Option<u64>, binary: &std::path::Path) -> bool {
+    let Some(pid) = remote_pid else {
+        return false;
+    };
+    let Ok(running_exe) = std::fs::read_link(format!("/proc/{pid}/exe")) else {
+        return false;
+    };
+    if running_exe.to_string_lossy().ends_with(" (deleted)") {
+        return true;
+    }
+    if binary.is_file() {
+        if let (Ok(running_canon), Ok(expected_canon)) = (
+            std::fs::canonicalize(&running_exe),
+            std::fs::canonicalize(binary),
+        ) {
+            if running_canon != expected_canon {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn parse_summary_list(val: Value) -> Result<Vec<VaultItemSummaryDto>, FrbError> {

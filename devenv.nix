@@ -9,6 +9,8 @@
     cmake
     ninja
     pkg-config
+    libsysprof-capture
+    pcre2
     llvmPackages.libclang
 
     # GTK3 & desktop UI stack required by Flutter Linux desktop builds

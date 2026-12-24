@@ -14,16 +14,22 @@ const DEFAULT_CLIENT_NAME: &str = "desktop";
 /// Advertised Bitwarden API client compatibility version required by Vaultwarden 2026+ and Bitwarden cloud.
 const DEFAULT_CLIENT_VERSION: &str = "2026.12.0";
 
-fn resolved_client_version() -> reqwest::header::HeaderValue {
+/// Returns the effective `Bitwarden-Client-Version` string (honoring a valid
+/// `FW_BITWARDEN_CLIENT_VERSION` override when set).
+pub fn effective_client_version() -> String {
     if let Ok(raw) = std::env::var("FW_BITWARDEN_CLIENT_VERSION") {
         let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            if let Ok(val) = reqwest::header::HeaderValue::from_str(trimmed) {
-                return val;
-            }
+        if !trimmed.is_empty() && reqwest::header::HeaderValue::from_str(trimmed).is_ok() {
+            return trimmed.to_string();
         }
     }
-    reqwest::header::HeaderValue::from_static(DEFAULT_CLIENT_VERSION)
+    DEFAULT_CLIENT_VERSION.to_string()
+}
+
+fn resolved_client_version() -> reqwest::header::HeaderValue {
+    let ver = effective_client_version();
+    reqwest::header::HeaderValue::from_str(&ver)
+        .unwrap_or_else(|_| reqwest::header::HeaderValue::from_static(DEFAULT_CLIENT_VERSION))
 }
 
 /// Endpoint configuration for official Bitwarden cloud regions or self-hosted servers.

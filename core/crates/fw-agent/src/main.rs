@@ -21,6 +21,7 @@ struct CliArgs {
     server_url: Option<String>,
     lock_check_interval_ms: u64,
     idle_timeout_secs: u64,
+    parent_pid: Option<u32>,
 }
 
 fn default_endpoints_and_db() -> Result<(PathBuf, PathBuf, PathBuf), String> {
@@ -75,6 +76,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut server_url = None;
     let mut lock_check_interval_ms = DEFAULT_LOCK_CHECK_INTERVAL_MS;
     let mut idle_timeout_secs = DEFAULT_IDLE_TIMEOUT_SECS;
+    let mut parent_pid = None;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -128,6 +130,18 @@ fn parse_args() -> Result<CliArgs, String> {
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --idle-timeout-secs value: {raw}"))?;
             }
+            "--parent-pid" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--parent-pid requires a PID".to_string())?;
+                let parsed = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --parent-pid value: {raw}"))?;
+                if parsed == 0 {
+                    return Err("--parent-pid must be > 0".to_string());
+                }
+                parent_pid = Some(parsed);
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -145,7 +159,52 @@ fn parse_args() -> Result<CliArgs, String> {
         server_url,
         lock_check_interval_ms,
         idle_timeout_secs,
+        parent_pid,
     })
+}
+
+async fn wait_for_parent_exit(ppid: u32) {
+    #[cfg(target_os = "linux")]
+    {
+        let stat_path = format!("/proc/{ppid}/stat");
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(500));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let Ok(contents) = std::fs::read_to_string(&stat_path) else {
+                return;
+            };
+            if let Some(rparen) = contents.rfind(')') {
+                let state = contents[rparen + 1..].trim_start().chars().next();
+                if matches!(state, Some('Z') | Some('X') | None) {
+                    return;
+                }
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let pid_str = ppid.to_string();
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(500));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &pid_str])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !alive {
+                return;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = ppid;
+        std::future::pending::<()>().await;
+    }
 }
 
 async fn wait_for_shutdown_signal() {
@@ -263,10 +322,24 @@ async fn main() {
         }
     });
 
+    let parent_watch_task = args.parent_pid.map(|ppid| {
+        let server = server.clone();
+        tokio::spawn(async move {
+            wait_for_parent_exit(ppid).await;
+            server.shutdown();
+        })
+    });
+
     if let Err(err) = server.run().await {
         eprintln!("fw-agent error: server exited with error: {err}");
         shutdown_task.abort();
+        if let Some(task) = parent_watch_task {
+            task.abort();
+        }
         std::process::exit(1);
     }
     shutdown_task.abort();
+    if let Some(task) = parent_watch_task {
+        task.abort();
+    }
 }
