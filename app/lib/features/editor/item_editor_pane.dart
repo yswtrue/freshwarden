@@ -1,0 +1,1338 @@
+import 'dart:convert';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../bridge/models.dart';
+import '../../state/providers.dart';
+import '../../theme/desktop_theme.dart';
+import '../vault/sidebar_nav.dart';
+import 'attachments_section.dart';
+import 'card_fields.dart';
+import 'identity_fields.dart';
+import 'login_fields.dart';
+import 'move_to_org_dialog.dart';
+import 'ssh_key_fields.dart';
+
+/// Parsed pre-fill payload produced by a browser `DesktopEditRequested` event.
+@immutable
+class DesktopEditDraft {
+  const DesktopEditDraft({
+    this.id,
+    this.cipherType = CipherType.login,
+    this.name = '',
+    this.notes,
+    this.folderId,
+    this.favorite = false,
+    this.reprompt = 0,
+    this.fields = const [],
+    this.data = const LoginData(),
+  });
+
+  final String? id;
+  final CipherType cipherType;
+  final String name;
+  final String? notes;
+  final String? folderId;
+  final bool favorite;
+  final int reprompt;
+  final List<CustomField> fields;
+  final VaultItemData data;
+}
+
+/// Safely decodes a `DesktopEditRequested` JSON payload without logging secrets.
+/// Returns `null` when the payload is malformed or not a JSON object.
+DesktopEditDraft? parseDesktopEditDraft(String draftJson) {
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(draftJson);
+  } on FormatException {
+    return null;
+  }
+  if (decoded is! Map<String, dynamic>) {
+    return null;
+  }
+
+  final cipherType = _parseCipherType(decoded['type'] ?? decoded['cipherType']);
+  final fields = _parseCustomFields(
+    decoded['fields'] ?? decoded['customFields'] ?? decoded['custom_fields'],
+  );
+
+  final data = switch (cipherType) {
+    CipherType.login => _parseLoginData(decoded),
+    CipherType.card => _parseCardData(decoded),
+    CipherType.identity => _parseIdentityData(decoded),
+    CipherType.secureNote => const SecureNoteData(),
+    CipherType.sshKey => _parseSshKeyData(decoded),
+  };
+
+  return DesktopEditDraft(
+    id: _asString(decoded['id']),
+    cipherType: cipherType,
+    name: _asString(decoded['name']) ?? '',
+    notes: _asString(decoded['notes']),
+    folderId: _asString(decoded['folderId'] ?? decoded['folder_id']),
+    favorite: decoded['favorite'] == true,
+    reprompt: _asInt(decoded['reprompt']) ?? 0,
+    fields: fields,
+    data: data,
+  );
+}
+
+String? _asString(Object? value) {
+  if (value is String) return value;
+  return null;
+}
+
+int? _asInt(Object? value) {
+  if (value is int) return value;
+  if (value is String) return int.tryParse(value);
+  return null;
+}
+
+Map<String, dynamic> _sectionOrRoot(
+  Map<String, dynamic> root,
+  List<String> keys,
+) {
+  for (final key in keys) {
+    final nested = root[key];
+    if (nested is Map<String, dynamic>) {
+      return nested;
+    }
+  }
+  return root;
+}
+
+CipherType _parseCipherType(Object? raw) {
+  if (raw is int) {
+    return switch (raw) {
+      2 => CipherType.secureNote,
+      3 => CipherType.card,
+      4 => CipherType.identity,
+      5 => CipherType.sshKey,
+      _ => CipherType.login,
+    };
+  }
+  if (raw is String) {
+    return switch (raw.toLowerCase().replaceAll('_', '')) {
+      'securenote' || 'note' => CipherType.secureNote,
+      'card' => CipherType.card,
+      'identity' => CipherType.identity,
+      'sshkey' || 'ssh' => CipherType.sshKey,
+      _ => CipherType.login,
+    };
+  }
+  return CipherType.login;
+}
+
+UriMatchType? _parseUriMatchType(Object? raw) {
+  if (raw is int) {
+    return switch (raw) {
+      0 => UriMatchType.baseDomain,
+      1 => UriMatchType.host,
+      2 => UriMatchType.startsWith,
+      3 => UriMatchType.exact,
+      4 => UriMatchType.regex,
+      5 => UriMatchType.never,
+      _ => null,
+    };
+  }
+  if (raw is String) {
+    return switch (raw.toLowerCase().replaceAll('_', '')) {
+      'basedomain' || 'domain' => UriMatchType.baseDomain,
+      'host' => UriMatchType.host,
+      'startswith' => UriMatchType.startsWith,
+      'exact' => UriMatchType.exact,
+      'regex' => UriMatchType.regex,
+      'never' => UriMatchType.never,
+      _ => null,
+    };
+  }
+  return null;
+}
+
+LoginData _parseLoginData(Map<String, dynamic> root) {
+  final section = _sectionOrRoot(root, const ['login']);
+  final uris = <LoginUri>[];
+  final rawUris = section['uris'] ?? root['uris'];
+  if (rawUris is List) {
+    for (final entry in rawUris) {
+      if (entry is String && entry.isNotEmpty) {
+        uris.add(LoginUri(uri: entry));
+      } else if (entry is Map<String, dynamic>) {
+        final uri = _asString(entry['uri']);
+        if (uri != null && uri.isNotEmpty) {
+          uris.add(
+            LoginUri(
+              uri: uri,
+              matchType: _parseUriMatchType(entry['match'] ?? entry['matchType']),
+            ),
+          );
+        }
+      }
+    }
+  } else {
+    final singleUri = _asString(section['uri'] ?? root['uri']);
+    if (singleUri != null && singleUri.isNotEmpty) {
+      uris.add(LoginUri(uri: singleUri));
+    }
+  }
+
+  return LoginData(
+    username: _asString(section['username']),
+    password: _asString(section['password']),
+    totp: _asString(section['totp']),
+    uris: uris,
+  );
+}
+
+CardData _parseCardData(Map<String, dynamic> root) {
+  final s = _sectionOrRoot(root, const ['card']);
+  return CardData(
+    cardholderName: _asString(s['cardholderName'] ?? s['cardholder_name']),
+    brand: _asString(s['brand']),
+    number: _asString(s['number']),
+    expMonth: _asString(s['expMonth'] ?? s['exp_month']),
+    expYear: _asString(s['expYear'] ?? s['exp_year']),
+    code: _asString(s['code']),
+  );
+}
+
+IdentityData _parseIdentityData(Map<String, dynamic> root) {
+  final s = _sectionOrRoot(root, const ['identity']);
+  return IdentityData(
+    title: _asString(s['title']),
+    firstName: _asString(s['firstName'] ?? s['first_name']),
+    middleName: _asString(s['middleName'] ?? s['middle_name']),
+    lastName: _asString(s['lastName'] ?? s['last_name']),
+    address1: _asString(s['address1']),
+    address2: _asString(s['address2']),
+    address3: _asString(s['address3']),
+    city: _asString(s['city']),
+    state: _asString(s['state']),
+    postalCode: _asString(s['postalCode'] ?? s['postal_code']),
+    country: _asString(s['country']),
+    company: _asString(s['company']),
+    email: _asString(s['email']),
+    phone: _asString(s['phone']),
+    ssn: _asString(s['ssn']),
+    username: _asString(s['username']),
+    passportNumber: _asString(s['passportNumber'] ?? s['passport_number']),
+    licenseNumber: _asString(s['licenseNumber'] ?? s['license_number']),
+  );
+}
+
+SshKeyData _parseSshKeyData(Map<String, dynamic> root) {
+  final s = _sectionOrRoot(root, const ['sshKey', 'ssh_key']);
+  return SshKeyData(
+    publicKey: _asString(s['publicKey'] ?? s['public_key']),
+    privateKey: _asString(s['privateKey'] ?? s['private_key']),
+    keyFingerprint: _asString(s['keyFingerprint'] ?? s['key_fingerprint']),
+  );
+}
+
+List<CustomField> _parseCustomFields(Object? raw) {
+  if (raw is! List) return const [];
+  final result = <CustomField>[];
+  for (final entry in raw) {
+    if (entry is Map<String, dynamic>) {
+      final type = _asInt(entry['fieldType'] ?? entry['type']) ??
+          CustomFieldType.text;
+      result.add(
+        CustomField(
+          fieldType: type.clamp(CustomFieldType.text, CustomFieldType.linked),
+          name: _asString(entry['name']),
+          value: _asString(entry['value']),
+          linkedId: _asInt(entry['linkedId'] ?? entry['linked_id']),
+        ),
+      );
+    }
+  }
+  return result;
+}
+
+class _CustomFieldDraft {
+  _CustomFieldDraft({
+    required this.fieldType,
+    String name = '',
+    String value = '',
+    int? linkedId,
+  })  : nameController = TextEditingController(text: name),
+        valueController = TextEditingController(text: value),
+        linkedIdController =
+            TextEditingController(text: linkedId?.toString() ?? ''),
+        revealed = false;
+
+  int fieldType;
+  final TextEditingController nameController;
+  final TextEditingController valueController;
+  final TextEditingController linkedIdController;
+  bool revealed;
+
+  void dispose() {
+    nameController.dispose();
+    valueController.dispose();
+    linkedIdController.dispose();
+  }
+}
+
+/// Full 5-type vault item editor enforcing offline, `readOnly`, and
+/// `SignatureInvalid` guards plus explicit `V2 → V1` downgrade confirmations.
+class ItemEditorPane extends ConsumerStatefulWidget {
+  const ItemEditorPane({
+    super.key,
+    this.editingItem,
+    this.draft,
+    required this.onCancel,
+    required this.onSaved,
+    this.pickAttachmentFile,
+    this.saveAttachmentFile,
+  });
+
+  final VaultItem? editingItem;
+  final DesktopEditDraft? draft;
+  final VoidCallback onCancel;
+  final ValueChanged<VaultItem> onSaved;
+  final PickAttachmentFile? pickAttachmentFile;
+  final SaveAttachmentFile? saveAttachmentFile;
+
+  @override
+  ConsumerState<ItemEditorPane> createState() => _ItemEditorPaneState();
+}
+
+class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
+  late CipherType _cipherType;
+  late final TextEditingController _nameController;
+  late final TextEditingController _notesController;
+  String? _folderId;
+  bool _favorite = false;
+  int _reprompt = 0;
+  int _secureNoteType = 0;
+  List<Fido2Credential> _preservedPasskeys = const [];
+
+  // Login controllers
+  late final TextEditingController _loginUsernameController;
+  late final TextEditingController _loginPasswordController;
+  late final TextEditingController _loginTotpController;
+  final List<LoginUriDraft> _uris = [];
+
+  // Card controllers
+  late final TextEditingController _cardHolderController;
+  late final TextEditingController _cardBrandController;
+  late final TextEditingController _cardNumberController;
+  late final TextEditingController _cardExpMonthController;
+  late final TextEditingController _cardExpYearController;
+  late final TextEditingController _cardCodeController;
+
+  // Identity controllers
+  late final TextEditingController _idTitleController;
+  late final TextEditingController _idFirstNameController;
+  late final TextEditingController _idMiddleNameController;
+  late final TextEditingController _idLastNameController;
+  late final TextEditingController _idUsernameController;
+  late final TextEditingController _idCompanyController;
+  late final TextEditingController _idEmailController;
+  late final TextEditingController _idPhoneController;
+  late final TextEditingController _idAddress1Controller;
+  late final TextEditingController _idAddress2Controller;
+  late final TextEditingController _idAddress3Controller;
+  late final TextEditingController _idCityController;
+  late final TextEditingController _idStateController;
+  late final TextEditingController _idPostalCodeController;
+  late final TextEditingController _idCountryController;
+  late final TextEditingController _idSsnController;
+  late final TextEditingController _idPassportController;
+  late final TextEditingController _idLicenseController;
+
+  // SSH key controllers
+  late final TextEditingController _sshPublicKeyController;
+  late final TextEditingController _sshPrivateKeyController;
+  late final TextEditingController _sshFingerprintController;
+
+  final List<_CustomFieldDraft> _customFields = [];
+
+  bool _isSaving = false;
+  bool _isGeneratingPassword = false;
+  bool _isScanningQr = false;
+  String? _error;
+
+  bool get _isEditing => widget.editingItem != null;
+
+  @override
+  void initState() {
+    super.initState();
+    final item = widget.editingItem;
+    final draft = widget.draft;
+
+    _cipherType = item?.cipherType ?? draft?.cipherType ?? CipherType.login;
+    _nameController = TextEditingController(
+      text: item?.name ?? draft?.name ?? '',
+    );
+    _notesController = TextEditingController(
+      text: item?.notes ?? draft?.notes ?? '',
+    );
+    _folderId = item?.folderId ?? draft?.folderId;
+    _favorite = item?.favorite ?? draft?.favorite ?? false;
+    _reprompt = item?.reprompt ?? draft?.reprompt ?? 0;
+
+    final seedData = item?.data ?? draft?.data;
+    final login = seedData is LoginData ? seedData : const LoginData();
+    final card = seedData is CardData ? seedData : const CardData();
+    final identity =
+        seedData is IdentityData ? seedData : const IdentityData();
+    final ssh = seedData is SshKeyData ? seedData : const SshKeyData();
+    if (seedData is SecureNoteData) {
+      _secureNoteType = seedData.noteType;
+    }
+
+    _preservedPasskeys = login.fido2Credentials;
+
+    _loginUsernameController =
+        TextEditingController(text: login.username ?? '');
+    _loginPasswordController =
+        TextEditingController(text: login.password ?? '');
+    _loginTotpController = TextEditingController(text: login.totp ?? '');
+    for (final uri in login.uris) {
+      _uris.add(LoginUriDraft(uri: uri.uri, matchType: uri.matchType));
+    }
+
+    _cardHolderController =
+        TextEditingController(text: card.cardholderName ?? '');
+    _cardBrandController = TextEditingController(text: card.brand ?? '');
+    _cardNumberController = TextEditingController(text: card.number ?? '');
+    _cardExpMonthController = TextEditingController(text: card.expMonth ?? '');
+    _cardExpYearController = TextEditingController(text: card.expYear ?? '');
+    _cardCodeController = TextEditingController(text: card.code ?? '');
+
+    _idTitleController = TextEditingController(text: identity.title ?? '');
+    _idFirstNameController =
+        TextEditingController(text: identity.firstName ?? '');
+    _idMiddleNameController =
+        TextEditingController(text: identity.middleName ?? '');
+    _idLastNameController =
+        TextEditingController(text: identity.lastName ?? '');
+    _idUsernameController =
+        TextEditingController(text: identity.username ?? '');
+    _idCompanyController = TextEditingController(text: identity.company ?? '');
+    _idEmailController = TextEditingController(text: identity.email ?? '');
+    _idPhoneController = TextEditingController(text: identity.phone ?? '');
+    _idAddress1Controller =
+        TextEditingController(text: identity.address1 ?? '');
+    _idAddress2Controller =
+        TextEditingController(text: identity.address2 ?? '');
+    _idAddress3Controller =
+        TextEditingController(text: identity.address3 ?? '');
+    _idCityController = TextEditingController(text: identity.city ?? '');
+    _idStateController = TextEditingController(text: identity.state ?? '');
+    _idPostalCodeController =
+        TextEditingController(text: identity.postalCode ?? '');
+    _idCountryController = TextEditingController(text: identity.country ?? '');
+    _idSsnController = TextEditingController(text: identity.ssn ?? '');
+    _idPassportController =
+        TextEditingController(text: identity.passportNumber ?? '');
+    _idLicenseController =
+        TextEditingController(text: identity.licenseNumber ?? '');
+
+    _sshPublicKeyController =
+        TextEditingController(text: ssh.publicKey ?? '');
+    _sshPrivateKeyController =
+        TextEditingController(text: ssh.privateKey ?? '');
+    _sshFingerprintController =
+        TextEditingController(text: ssh.keyFingerprint ?? '');
+
+    final initialFields = item?.fields ?? draft?.fields ?? const [];
+    for (final field in initialFields) {
+      _customFields.add(
+        _CustomFieldDraft(
+          fieldType: field.fieldType,
+          name: field.name ?? '',
+          value: field.value ?? '',
+          linkedId: field.linkedId,
+        ),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    _notesController.dispose();
+    _loginUsernameController.dispose();
+    _loginPasswordController.dispose();
+    _loginTotpController.dispose();
+    for (final uri in _uris) {
+      uri.dispose();
+    }
+    _cardHolderController.dispose();
+    _cardBrandController.dispose();
+    _cardNumberController.dispose();
+    _cardExpMonthController.dispose();
+    _cardExpYearController.dispose();
+    _cardCodeController.dispose();
+    _idTitleController.dispose();
+    _idFirstNameController.dispose();
+    _idMiddleNameController.dispose();
+    _idLastNameController.dispose();
+    _idUsernameController.dispose();
+    _idCompanyController.dispose();
+    _idEmailController.dispose();
+    _idPhoneController.dispose();
+    _idAddress1Controller.dispose();
+    _idAddress2Controller.dispose();
+    _idAddress3Controller.dispose();
+    _idCityController.dispose();
+    _idStateController.dispose();
+    _idPostalCodeController.dispose();
+    _idCountryController.dispose();
+    _idSsnController.dispose();
+    _idPassportController.dispose();
+    _idLicenseController.dispose();
+    _sshPublicKeyController.dispose();
+    _sshPrivateKeyController.dispose();
+    _sshFingerprintController.dispose();
+    for (final field in _customFields) {
+      field.dispose();
+    }
+    super.dispose();
+  }
+
+  String? _nullIfBlank(String value) {
+    final trimmed = value.trim();
+    return trimmed.isEmpty ? null : trimmed;
+  }
+
+  String? _nullIfEmpty(String value) => value.isEmpty ? null : value;
+
+  bool get _editingBlockedBySafety =>
+      widget.editingItem != null && !widget.editingItem!.canEdit;
+
+  Future<void> _generatePassword() async {
+    if (_isGeneratingPassword) return;
+    setState(() => _isGeneratingPassword = true);
+    try {
+      final generated = await ref
+          .read(bridgeProvider)
+          .generatePassword(const PasswordGenOptions());
+      if (!mounted) return;
+      _loginPasswordController.text = generated;
+    } on FreshWardenException catch (e) {
+      if (!mounted) return;
+      setState(() => _error = e.message);
+    } finally {
+      if (mounted) {
+        setState(() => _isGeneratingPassword = false);
+      }
+    }
+  }
+
+  Future<void> _scanQr() async {
+    if (_isScanningQr) return;
+    setState(() {
+      _isScanningQr = true;
+      _error = null;
+    });
+    try {
+      final spec = await ref.read(bridgeProvider).scanQrFromScreen();
+      if (!mounted) return;
+      _loginTotpController.text = spec.rawUri;
+      final messenger = ScaffoldMessenger.maybeOf(context);
+      messenger?.hideCurrentSnackBar();
+      messenger?.showSnackBar(
+        SnackBar(
+          content: Text(
+            spec.issuer != null && spec.issuer!.isNotEmpty
+                ? 'Scanned TOTP QR for ${spec.issuer}.'
+                : 'Scanned TOTP QR from screen.',
+          ),
+        ),
+      );
+    } on FreshWardenException catch (e) {
+      if (!mounted) return;
+      setState(() => _error = e.message);
+    } finally {
+      if (mounted) {
+        setState(() => _isScanningQr = false);
+      }
+    }
+  }
+
+  VaultItemData _buildPayload() {
+    return switch (_cipherType) {
+      CipherType.login => LoginData(
+          username: _nullIfBlank(_loginUsernameController.text),
+          password: _nullIfEmpty(_loginPasswordController.text),
+          totp: _nullIfBlank(_loginTotpController.text),
+          uris: _uris
+              .where((u) => u.controller.text.trim().isNotEmpty)
+              .map(
+                (u) => LoginUri(
+                  uri: u.controller.text.trim(),
+                  matchType: u.matchType,
+                ),
+              )
+              .toList(growable: false),
+          fido2Credentials: _preservedPasskeys,
+        ),
+      CipherType.card => CardData(
+          cardholderName: _nullIfBlank(_cardHolderController.text),
+          brand: _nullIfBlank(_cardBrandController.text),
+          number: _nullIfBlank(_cardNumberController.text),
+          expMonth: _nullIfBlank(_cardExpMonthController.text),
+          expYear: _nullIfBlank(_cardExpYearController.text),
+          code: _nullIfEmpty(_cardCodeController.text),
+        ),
+      CipherType.identity => IdentityData(
+          title: _nullIfBlank(_idTitleController.text),
+          firstName: _nullIfBlank(_idFirstNameController.text),
+          middleName: _nullIfBlank(_idMiddleNameController.text),
+          lastName: _nullIfBlank(_idLastNameController.text),
+          username: _nullIfBlank(_idUsernameController.text),
+          company: _nullIfBlank(_idCompanyController.text),
+          email: _nullIfBlank(_idEmailController.text),
+          phone: _nullIfBlank(_idPhoneController.text),
+          address1: _nullIfBlank(_idAddress1Controller.text),
+          address2: _nullIfBlank(_idAddress2Controller.text),
+          address3: _nullIfBlank(_idAddress3Controller.text),
+          city: _nullIfBlank(_idCityController.text),
+          state: _nullIfBlank(_idStateController.text),
+          postalCode: _nullIfBlank(_idPostalCodeController.text),
+          country: _nullIfBlank(_idCountryController.text),
+          ssn: _nullIfBlank(_idSsnController.text),
+          passportNumber: _nullIfBlank(_idPassportController.text),
+          licenseNumber: _nullIfBlank(_idLicenseController.text),
+        ),
+      CipherType.secureNote => SecureNoteData(noteType: _secureNoteType),
+      CipherType.sshKey => SshKeyData(
+          publicKey: _nullIfBlank(_sshPublicKeyController.text),
+          privateKey: _nullIfEmpty(_sshPrivateKeyController.text),
+          keyFingerprint: _nullIfBlank(_sshFingerprintController.text),
+        ),
+    };
+  }
+
+  List<CustomField> _buildCustomFields() {
+    return _customFields.map((f) {
+      return CustomField(
+        fieldType: f.fieldType,
+        name: _nullIfBlank(f.nameController.text),
+        value: f.fieldType == CustomFieldType.linked
+            ? null
+            : _nullIfEmpty(f.valueController.text),
+        linkedId: f.fieldType == CustomFieldType.linked
+            ? int.tryParse(f.linkedIdController.text.trim())
+            : null,
+      );
+    }).toList(growable: false);
+  }
+
+  Future<void> _handleSave() async {
+    final online = ref.read(sessionProvider).online;
+    if (!online || _editingBlockedBySafety || _isSaving) return;
+
+    final name = _nameController.text.trim();
+    if (name.isEmpty) {
+      setState(() => _error = 'Item name is required.');
+      return;
+    }
+
+    final existing = widget.editingItem;
+    final payload = NewVaultItem(
+      name: name,
+      notes: _nullIfEmpty(_notesController.text),
+      folderId: _folderId,
+      organizationId: existing?.organizationId,
+      collectionIds: existing?.collectionIds ?? const [],
+      favorite: _favorite,
+      reprompt: _reprompt,
+      fields: _buildCustomFields(),
+      data: _buildPayload(),
+    );
+
+    setState(() {
+      _isSaving = true;
+      _error = null;
+    });
+
+    try {
+      final notifier = ref.read(vaultProvider.notifier);
+      final saved = existing == null
+          ? await notifier.createItem(payload)
+          : await notifier.updateItem(existing.id, payload);
+      if (!mounted) return;
+      widget.onSaved(saved);
+    } on FreshWardenException catch (e) {
+      if (!mounted) return;
+      setState(() => _isSaving = false);
+      if (e.code == FreshWardenErrorCode.downgradeConfirmationRequired &&
+          existing != null) {
+        final moved = await showDialog<VaultItem>(
+          context: context,
+          builder: (_) => MoveToOrgDialog(item: existing),
+        );
+        if (moved != null && mounted) {
+          widget.onSaved(moved);
+        }
+        return;
+      }
+      setState(() => _error = e.message);
+    }
+  }
+
+  void _moveCustomField(int from, int to) {
+    if (to < 0 || to >= _customFields.length) return;
+    setState(() {
+      final moved = _customFields.removeAt(from);
+      _customFields.insert(to, moved);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final session = ref.watch(sessionProvider);
+    final vault = ref.watch(vaultProvider);
+    final scheme = Theme.of(context).colorScheme;
+
+    final existing = widget.editingItem;
+    final isInvalidSig = existing?.signature == SignatureStatus.invalid;
+    final isReadOnly = existing?.readOnly ?? false;
+    final isOffline = !session.online;
+    final canEdit = !isOffline && !isInvalidSig && !isReadOnly && !_isSaving;
+
+    final liveItem = existing == null
+        ? null
+        : vault.items.any((i) => i.id == existing.id) &&
+                vault.selectedItem?.id == existing.id
+            ? vault.selectedItem!
+            : existing;
+
+    final validFolderId =
+        vault.folders.any((f) => f.id == _folderId) ? _folderId : null;
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (isInvalidSig)
+            _GuardBanner(
+              key: const Key('editor_signature_invalid_banner'),
+              icon: Icons.gpp_bad_outlined,
+              color: scheme.errorContainer,
+              borderColor: scheme.error,
+              foregroundColor: scheme.onErrorContainer,
+              title: 'Signature Verification Failed (SignatureInvalid)',
+              message:
+                  'Saving edits to this item is blocked because cryptographic signature verification failed.',
+            ),
+          if (isReadOnly)
+            _GuardBanner(
+              key: const Key('editor_readonly_banner'),
+              icon: Icons.lock_outline,
+              color: scheme.secondaryContainer,
+              borderColor: scheme.outlineVariant,
+              foregroundColor: scheme.onSecondaryContainer,
+              title: 'Read-Only Collection',
+              message:
+                  'This organization collection is read-only. Saving edits is disabled.',
+            ),
+          if (isOffline)
+            _GuardBanner(
+              key: const Key('editor_offline_banner'),
+              icon: Icons.cloud_off_outlined,
+              color: scheme.tertiaryContainer,
+              borderColor: scheme.outlineVariant,
+              foregroundColor: scheme.onTertiaryContainer,
+              title: 'Offline Read-Only Mode',
+              message:
+                  'Cannot save item changes while offline. Reconnect and sync before saving.',
+            ),
+          Row(
+            children: [
+              Icon(
+                cipherTypeIcon(_cipherType),
+                size: 24,
+                color: scheme.primary,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  _isEditing ? 'Edit Item' : 'New Item',
+                  style: Theme.of(context).textTheme.headlineSmall,
+                ),
+              ),
+              if (existing != null)
+                EncryptionProfileBadge(profile: existing.profile),
+              if (existing != null &&
+                  existing.organizationId == null &&
+                  !existing.isTrashed) ...[
+                const SizedBox(width: 8),
+                OutlinedButton.icon(
+                  key: const Key('editor_move_to_org_button'),
+                  onPressed: canEdit
+                      ? () async {
+                          final moved = await showDialog<VaultItem>(
+                            context: context,
+                            builder: (_) => MoveToOrgDialog(item: existing),
+                          );
+                          if (moved != null && mounted) {
+                            widget.onSaved(moved);
+                          }
+                        }
+                      : null,
+                  icon: const Icon(Icons.drive_file_move_outlined, size: 16),
+                  label: const Text('Move to Org'),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 16),
+          Card(
+            margin: EdgeInsets.zero,
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        flex: 2,
+                        child: InputDecorator(
+                          decoration: const InputDecoration(
+                            labelText: 'Item Type',
+                            contentPadding: EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 2,
+                            ),
+                          ),
+                          child: DropdownButtonHideUnderline(
+                            child: DropdownButton<CipherType>(
+                              key: const Key('editor_type_dropdown'),
+                              isExpanded: true,
+                              isDense: true,
+                              value: _cipherType,
+                              onChanged: !_isEditing && canEdit
+                                  ? (value) {
+                                      if (value != null) {
+                                        setState(() => _cipherType = value);
+                                      }
+                                    }
+                                  : null,
+                              items: [
+                                for (final type in CipherType.values)
+                                  DropdownMenuItem<CipherType>(
+                                    key: Key('editor_type_option_${type.name}'),
+                                    value: type,
+                                    child: Text(cipherTypeLabel(type)),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        flex: 3,
+                        child: TextField(
+                          key: const Key('editor_name_field'),
+                          controller: _nameController,
+                          enabled: canEdit,
+                          decoration: const InputDecoration(
+                            labelText: 'Name *',
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: InputDecorator(
+                          decoration: const InputDecoration(
+                            labelText: 'Folder',
+                            contentPadding: EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 2,
+                            ),
+                          ),
+                          child: DropdownButtonHideUnderline(
+                            child: DropdownButton<String?>(
+                              key: const Key('editor_folder_dropdown'),
+                              isExpanded: true,
+                              isDense: true,
+                              value: validFolderId,
+                              onChanged: canEdit
+                                  ? (value) => setState(() => _folderId = value)
+                                  : null,
+                              items: [
+                                const DropdownMenuItem<String?>(
+                                  key: Key('editor_folder_option_none'),
+                                  value: null,
+                                  child: Text('No folder'),
+                                ),
+                                for (final folder in vault.folders)
+                                  DropdownMenuItem<String?>(
+                                    key: Key(
+                                      'editor_folder_option_${folder.id}',
+                                    ),
+                                    value: folder.id,
+                                    child: Text(folder.name),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Text('Favorite'),
+                          Switch(
+                            key: const Key('editor_favorite_switch'),
+                            value: _favorite,
+                            onChanged: canEdit
+                                ? (value) => setState(() => _favorite = value)
+                                : null,
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          Card(
+            margin: EdgeInsets.zero,
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: switch (_cipherType) {
+                CipherType.login => LoginFields(
+                    usernameController: _loginUsernameController,
+                    passwordController: _loginPasswordController,
+                    totpController: _loginTotpController,
+                    uris: _uris,
+                    enabled: canEdit,
+                    isGeneratingPassword: _isGeneratingPassword,
+                    isScanningQr: _isScanningQr,
+                    passkeyCount: _preservedPasskeys.length,
+                    onAddUri: () => setState(() => _uris.add(LoginUriDraft())),
+                    onRemoveUri: (index) {
+                      setState(() {
+                        final removed = _uris.removeAt(index);
+                        removed.dispose();
+                      });
+                    },
+                    onUriMatchTypeChanged: (index, matchType) {
+                      setState(() => _uris[index].matchType = matchType);
+                    },
+                    onGeneratePassword: _generatePassword,
+                    onScanQr: _scanQr,
+                  ),
+                CipherType.card => CardFields(
+                    cardholderNameController: _cardHolderController,
+                    brandController: _cardBrandController,
+                    numberController: _cardNumberController,
+                    expMonthController: _cardExpMonthController,
+                    expYearController: _cardExpYearController,
+                    codeController: _cardCodeController,
+                    enabled: canEdit,
+                  ),
+                CipherType.identity => IdentityFields(
+                    titleController: _idTitleController,
+                    firstNameController: _idFirstNameController,
+                    middleNameController: _idMiddleNameController,
+                    lastNameController: _idLastNameController,
+                    usernameController: _idUsernameController,
+                    companyController: _idCompanyController,
+                    emailController: _idEmailController,
+                    phoneController: _idPhoneController,
+                    address1Controller: _idAddress1Controller,
+                    address2Controller: _idAddress2Controller,
+                    address3Controller: _idAddress3Controller,
+                    cityController: _idCityController,
+                    stateController: _idStateController,
+                    postalCodeController: _idPostalCodeController,
+                    countryController: _idCountryController,
+                    ssnController: _idSsnController,
+                    passportNumberController: _idPassportController,
+                    licenseNumberController: _idLicenseController,
+                    enabled: canEdit,
+                  ),
+                CipherType.secureNote => Text(
+                    'Secure note contents are encrypted and stored in the Notes field below.',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
+                  ),
+                CipherType.sshKey => SshKeyFields(
+                    publicKeyController: _sshPublicKeyController,
+                    privateKeyController: _sshPrivateKeyController,
+                    fingerprintController: _sshFingerprintController,
+                    enabled: canEdit,
+                  ),
+              },
+            ),
+          ),
+          const SizedBox(height: 16),
+          Card(
+            margin: EdgeInsets.zero,
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: TextField(
+                key: const Key('editor_notes_field'),
+                controller: _notesController,
+                enabled: canEdit,
+                minLines: 3,
+                maxLines: 8,
+                decoration: const InputDecoration(
+                  labelText: 'Notes',
+                  alignLabelWithHint: true,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          _buildCustomFieldsCard(context, canEdit),
+          const SizedBox(height: 16),
+          if (liveItem != null)
+            AttachmentsSection(
+              item: liveItem,
+              canUpload: canEdit,
+              pickAttachmentFile: widget.pickAttachmentFile,
+              saveAttachmentFile: widget.saveAttachmentFile,
+            )
+          else
+            Card(
+              margin: EdgeInsets.zero,
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Text(
+                  'Save this item first to upload encrypted attachments.',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                ),
+              ),
+            ),
+          if (_error != null) ...[
+            const SizedBox(height: 12),
+            Text(
+              _error!,
+              key: const Key('editor_error_text'),
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: scheme.error,
+                    fontWeight: FontWeight.w600,
+                  ),
+            ),
+          ],
+          const SizedBox(height: 20),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              TextButton(
+                key: const Key('editor_cancel_button'),
+                onPressed: _isSaving ? null : widget.onCancel,
+                child: const Text('Cancel'),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.icon(
+                key: const Key('editor_save_button'),
+                onPressed: canEdit ? _handleSave : null,
+                icon: const Icon(Icons.save_outlined, size: 16),
+                label: Text(_isEditing ? 'Save Changes' : 'Create Item'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCustomFieldsCard(BuildContext context, bool canEdit) {
+    final scheme = Theme.of(context).colorScheme;
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  'Custom Fields',
+                  style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                ),
+                TextButton.icon(
+                  key: const Key('editor_add_custom_field_button'),
+                  onPressed: canEdit
+                      ? () {
+                          setState(() {
+                            _customFields.add(
+                              _CustomFieldDraft(
+                                fieldType: CustomFieldType.text,
+                              ),
+                            );
+                          });
+                        }
+                      : null,
+                  icon: const Icon(Icons.add, size: 16),
+                  label: const Text('Add Field'),
+                ),
+              ],
+            ),
+            if (_customFields.isEmpty)
+              Text(
+                'No custom fields.',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+              )
+            else
+              for (var i = 0; i < _customFields.length; i++)
+                _buildCustomFieldRow(context, _customFields[i], i, canEdit),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCustomFieldRow(
+    BuildContext context,
+    _CustomFieldDraft field,
+    int index,
+    bool canEdit,
+  ) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          SizedBox(
+            width: 112,
+            child: InputDecorator(
+              decoration: const InputDecoration(
+                labelText: 'Type',
+                contentPadding:
+                    EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+              ),
+              child: DropdownButtonHideUnderline(
+                child: DropdownButton<int>(
+                  key: Key('editor_custom_field_type_$index'),
+                  isExpanded: true,
+                  isDense: true,
+                  value: field.fieldType,
+                  onChanged: canEdit
+                      ? (value) {
+                          if (value == null) return;
+                          setState(() {
+                            field.fieldType = value;
+                            if (value == CustomFieldType.boolean &&
+                                field.valueController.text != 'true' &&
+                                field.valueController.text != 'false') {
+                              field.valueController.text = 'false';
+                            }
+                          });
+                        }
+                      : null,
+                  items: const [
+                    DropdownMenuItem<int>(
+                      key: Key('custom_field_type_option_0'),
+                      value: CustomFieldType.text,
+                      child: Text('Text'),
+                    ),
+                    DropdownMenuItem<int>(
+                      key: Key('custom_field_type_option_1'),
+                      value: CustomFieldType.hidden,
+                      child: Text('Hidden'),
+                    ),
+                    DropdownMenuItem<int>(
+                      key: Key('custom_field_type_option_2'),
+                      value: CustomFieldType.boolean,
+                      child: Text('Boolean'),
+                    ),
+                    DropdownMenuItem<int>(
+                      key: Key('custom_field_type_option_3'),
+                      value: CustomFieldType.linked,
+                      child: Text('Linked'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            flex: 2,
+            child: TextField(
+              key: Key('editor_custom_field_name_$index'),
+              controller: field.nameController,
+              enabled: canEdit,
+              decoration: const InputDecoration(labelText: 'Name'),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            flex: 3,
+            child: switch (field.fieldType) {
+              CustomFieldType.boolean => SwitchListTile(
+                  key: Key('editor_custom_field_value_$index'),
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    field.valueController.text == 'true' ? 'True' : 'False',
+                  ),
+                  value: field.valueController.text == 'true',
+                  onChanged: canEdit
+                      ? (v) {
+                          setState(() {
+                            field.valueController.text = v ? 'true' : 'false';
+                          });
+                        }
+                      : null,
+                ),
+              CustomFieldType.linked => TextField(
+                  key: Key('editor_custom_field_value_$index'),
+                  controller: field.linkedIdController,
+                  enabled: canEdit,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(labelText: 'Linked ID'),
+                ),
+              _ => TextField(
+                  key: Key('editor_custom_field_value_$index'),
+                  controller: field.valueController,
+                  enabled: canEdit,
+                  obscureText:
+                      field.fieldType == CustomFieldType.hidden &&
+                          !field.revealed,
+                  style: field.fieldType == CustomFieldType.hidden
+                      ? FreshWardenTheme.monospace(context)
+                      : null,
+                  decoration: InputDecoration(
+                    labelText: 'Value',
+                    suffixIcon: field.fieldType == CustomFieldType.hidden
+                        ? IconButton(
+                            tooltip:
+                                field.revealed ? 'Hide value' : 'Show value',
+                            onPressed: () {
+                              setState(() => field.revealed = !field.revealed);
+                            },
+                            icon: Icon(
+                              field.revealed
+                                  ? Icons.visibility_off_outlined
+                                  : Icons.visibility_outlined,
+                              size: 16,
+                            ),
+                          )
+                        : null,
+                  ),
+                ),
+            },
+          ),
+          IconButton(
+            key: Key('editor_custom_field_move_up_$index'),
+            tooltip: 'Move up',
+            constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+            padding: EdgeInsets.zero,
+            onPressed: canEdit && index > 0
+                ? () => _moveCustomField(index, index - 1)
+                : null,
+            icon: const Icon(Icons.arrow_upward, size: 16),
+          ),
+          IconButton(
+            key: Key('editor_custom_field_move_down_$index'),
+            tooltip: 'Move down',
+            constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+            padding: EdgeInsets.zero,
+            onPressed: canEdit && index < _customFields.length - 1
+                ? () => _moveCustomField(index, index + 1)
+                : null,
+            icon: const Icon(Icons.arrow_downward, size: 16),
+          ),
+          IconButton(
+            key: Key('editor_custom_field_remove_$index'),
+            tooltip: 'Remove field',
+            constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+            padding: EdgeInsets.zero,
+            onPressed: canEdit
+                ? () {
+                    setState(() {
+                      final removed = _customFields.removeAt(index);
+                      removed.dispose();
+                    });
+                  }
+                : null,
+            icon: const Icon(Icons.delete_outline, size: 16),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _GuardBanner extends StatelessWidget {
+  const _GuardBanner({
+    super.key,
+    required this.icon,
+    required this.color,
+    required this.borderColor,
+    required this.foregroundColor,
+    required this.title,
+    required this.message,
+  });
+
+  final IconData icon;
+  final Color color;
+  final Color borderColor;
+  final Color foregroundColor;
+  final String title;
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(12),
+      margin: const EdgeInsets.only(bottom: 16),
+      decoration: BoxDecoration(
+        color: color,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: borderColor),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(icon, color: foregroundColor, size: 22),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                        color: foregroundColor,
+                        fontWeight: FontWeight.w700,
+                      ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  message,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: foregroundColor,
+                      ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}

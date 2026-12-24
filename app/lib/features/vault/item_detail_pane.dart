@@ -4,6 +4,8 @@ import 'package:material_ui/material_ui.dart';
 import '../../bridge/models.dart';
 import '../../state/providers.dart';
 import '../../theme/desktop_theme.dart';
+import '../editor/attachments_section.dart';
+import '../editor/move_to_org_dialog.dart';
 import 'sidebar_nav.dart';
 import 'totp_tile.dart';
 
@@ -13,9 +15,13 @@ class ItemDetailPane extends ConsumerStatefulWidget {
   const ItemDetailPane({
     super.key,
     this.onEditItem,
+    this.pickAttachmentFile,
+    this.saveAttachmentFile,
   });
 
   final void Function(VaultItem item)? onEditItem;
+  final PickAttachmentFile? pickAttachmentFile;
+  final SaveAttachmentFile? saveAttachmentFile;
 
   @override
   ConsumerState<ItemDetailPane> createState() => _ItemDetailPaneState();
@@ -223,27 +229,13 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
               ),
             ),
           ],
-          if (item.attachments.isNotEmpty) ...[
-            const SizedBox(height: 16),
-            _SectionCard(
-              title: 'Attachments',
-              child: Column(
-                children: [
-                  for (final att in item.attachments)
-                    ListTile(
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      leading: const Icon(Icons.attach_file, size: 18),
-                      title: Text(att.fileName),
-                      subtitle: att.size != null
-                          ? Text('${att.size} bytes')
-                          : null,
-                      trailing: EncryptionProfileBadge(profile: att.profile),
-                    ),
-                ],
-              ),
-            ),
-          ],
+          const SizedBox(height: 16),
+          AttachmentsSection(
+            item: item,
+            canUpload: canMutate,
+            pickAttachmentFile: widget.pickAttachmentFile,
+            saveAttachmentFile: widget.saveAttachmentFile,
+          ),
         ],
       ),
     );
@@ -310,6 +302,20 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
                 icon: const Icon(Icons.edit_outlined, size: 16),
                 label: const Text('Edit'),
               ),
+              if (item.organizationId == null)
+                OutlinedButton.icon(
+                  key: const Key('detail_move_to_org_button'),
+                  onPressed: canMutate
+                      ? () {
+                          showDialog<VaultItem>(
+                            context: context,
+                            builder: (_) => MoveToOrgDialog(item: item),
+                          );
+                        }
+                      : null,
+                  icon: const Icon(Icons.drive_file_move_outlined, size: 16),
+                  label: const Text('Move to Org'),
+                ),
               OutlinedButton.icon(
                 key: const Key('detail_trash_button'),
                 onPressed: canMutate

@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
 import '../../state/providers.dart';
+import '../editor/folder_dialog.dart';
 import 'generator_dialog.dart';
 
 /// Shared cipher type icon helper across vault panes.
@@ -75,10 +76,12 @@ class SidebarNav extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final session = ref.watch(sessionProvider);
     final vault = ref.watch(vaultProvider);
     final notifier = ref.read(vaultProvider.notifier);
     final filter = vault.filter;
     final scheme = Theme.of(context).colorScheme;
+    final online = session.online;
 
     final activeItems =
         vault.items.where((item) => !item.isTrashed).toList(growable: false);
@@ -129,7 +132,35 @@ class SidebarNav extends ConsumerWidget {
                     selected: filter.cipherType == type && !filter.inTrash,
                     onTap: () => notifier.setCipherTypeFilter(type),
                   ),
-                const _SectionHeader('FOLDERS'),
+                Row(
+                  children: [
+                    const Expanded(child: _SectionHeader('FOLDERS')),
+                    Padding(
+                      padding: const EdgeInsets.only(top: 10, right: 4),
+                      child: IconButton(
+                        key: const Key('sidebar_add_folder_button'),
+                        tooltip: online
+                            ? 'Create folder'
+                            : 'Disabled in offline read-only mode',
+                        constraints: const BoxConstraints(
+                          minWidth: 26,
+                          minHeight: 26,
+                        ),
+                        padding: EdgeInsets.zero,
+                        onPressed: online
+                            ? () {
+                                showDialog<FolderDto>(
+                                  context: context,
+                                  builder: (_) => const FolderDialog(),
+                                );
+                              }
+                            : null,
+                        icon: const Icon(Icons.create_new_folder_outlined,
+                            size: 16),
+                      ),
+                    ),
+                  ],
+                ),
                 if (vault.folders.isEmpty)
                   Padding(
                     padding:
@@ -147,11 +178,66 @@ class SidebarNav extends ConsumerWidget {
                       key: Key('nav_folder_${folder.id}'),
                       icon: Icons.folder_outlined,
                       label: folder.name,
-                      count: activeItems
-                          .where((item) => item.folderId == folder.id)
-                          .length,
                       selected: filter.folderId == folder.id && !filter.inTrash,
                       onTap: () => notifier.setFolderFilter(folder.id),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '${activeItems.where((item) => item.folderId == folder.id).length}',
+                            style: Theme.of(context)
+                                .textTheme
+                                .labelSmall
+                                ?.copyWith(
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                          ),
+                          PopupMenuButton<String>(
+                            key: Key('folder_menu_${folder.id}'),
+                            tooltip: 'Manage folder ${folder.name}',
+                            enabled: online,
+                            padding: EdgeInsets.zero,
+                            iconSize: 16,
+                            icon: const Icon(Icons.more_vert, size: 16),
+                            onSelected: (action) async {
+                              if (action == 'rename') {
+                                await showDialog<FolderDto>(
+                                  context: context,
+                                  builder: (_) => FolderDialog(folder: folder),
+                                );
+                              } else if (action == 'delete') {
+                                final confirmed =
+                                    await confirmDeleteFolderDialog(
+                                  context,
+                                  folder,
+                                );
+                                if (!confirmed) return;
+                                try {
+                                  await notifier.deleteFolder(folder.id);
+                                } on FreshWardenException catch (e) {
+                                  if (!context.mounted) return;
+                                  ScaffoldMessenger.maybeOf(context)
+                                      ?.showSnackBar(
+                                    SnackBar(content: Text(e.message)),
+                                  );
+                                }
+                              }
+                            },
+                            itemBuilder: (_) => [
+                              PopupMenuItem<String>(
+                                key: Key('folder_rename_${folder.id}'),
+                                value: 'rename',
+                                child: const Text('Rename'),
+                              ),
+                              PopupMenuItem<String>(
+                                key: Key('folder_delete_${folder.id}'),
+                                value: 'delete',
+                                child: const Text('Delete'),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
                     ),
                 const _SectionHeader('ORGANIZATIONS'),
                 if (vault.organizations.isEmpty)

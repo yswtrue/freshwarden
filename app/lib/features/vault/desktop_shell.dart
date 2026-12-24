@@ -4,23 +4,30 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
 import '../../state/providers.dart';
+import '../../state/session_notifier.dart';
 import '../../widgets/offline_banner.dart';
+import '../editor/attachments_section.dart';
+import '../editor/item_editor_pane.dart';
 import 'generator_dialog.dart';
 import 'item_detail_pane.dart';
 import 'item_list_pane.dart';
 import 'sidebar_nav.dart';
 
 /// Three-pane desktop vault shell with resizable dividers, global keyboard
-/// shortcuts, offline read-only banner, fuzzy list, and item detail pane.
+/// shortcuts, offline read-only banner, fuzzy list, item detail pane, and editor.
 class DesktopShell extends ConsumerStatefulWidget {
   const DesktopShell({
     super.key,
     this.onNewItem,
     this.onEditItem,
+    this.pickAttachmentFile,
+    this.saveAttachmentFile,
   });
 
   final VoidCallback? onNewItem;
   final void Function(VaultItem item)? onEditItem;
+  final PickAttachmentFile? pickAttachmentFile;
+  final SaveAttachmentFile? saveAttachmentFile;
 
   @override
   ConsumerState<DesktopShell> createState() => _DesktopShellState();
@@ -37,6 +44,11 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
   double _sidebarWidth = 200;
   double _listWidth = 250;
 
+  bool _editorOpen = false;
+  VaultItem? _editingItem;
+  DesktopEditDraft? _draftSeed;
+  int _editorSessionId = 0;
+
   final _searchController = TextEditingController();
   late final FocusNode _searchFocusNode;
   final _shellFocusNode = FocusNode(debugLabel: 'desktop_shell_focus');
@@ -49,6 +61,13 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
       debugLabel: 'vault_search_focus',
       onKeyEvent: _handleSearchKeyEvent,
     );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final pending = ref.read(sessionProvider).pendingDesktopEditDraftJson;
+      if (pending != null) {
+        _handleDesktopEditDraft(pending);
+      }
+    });
   }
 
   @override
@@ -97,22 +116,115 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
     ref.read(sessionProvider.notifier).lock();
   }
 
+  void _showSnackBar(String message) {
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    messenger?.hideCurrentSnackBar();
+    messenger?.showSnackBar(
+      SnackBar(
+        content: Text(message),
+        duration: const Duration(seconds: 3),
+      ),
+    );
+  }
+
   void _triggerNewItem() {
     if (!ref.read(sessionProvider).online) {
+      _showSnackBar('Creating items is disabled in offline read-only mode.');
       return;
     }
     if (widget.onNewItem != null) {
       widget.onNewItem!();
       return;
     }
-    final messenger = ScaffoldMessenger.maybeOf(context);
-    messenger?.hideCurrentSnackBar();
-    messenger?.showSnackBar(
-      const SnackBar(
-        content: Text('Item editor will open here.'),
-        duration: Duration(seconds: 2),
-      ),
-    );
+    setState(() {
+      _editorOpen = true;
+      _editingItem = null;
+      _draftSeed = null;
+      _editorSessionId++;
+    });
+  }
+
+  void _triggerEditItem(VaultItem item) {
+    if (!ref.read(sessionProvider).online) {
+      _showSnackBar('Editing is disabled in offline read-only mode.');
+      return;
+    }
+    if (!item.canEdit) {
+      _showSnackBar(
+        item.signature == SignatureStatus.invalid
+            ? 'Cannot edit item: signature verification failed.'
+            : 'Cannot edit item in a read-only collection.',
+      );
+      return;
+    }
+    if (widget.onEditItem != null) {
+      widget.onEditItem!(item);
+      return;
+    }
+    setState(() {
+      _editorOpen = true;
+      _editingItem = item;
+      _draftSeed = null;
+      _editorSessionId++;
+    });
+  }
+
+  void _closeEditor() {
+    setState(() {
+      _editorOpen = false;
+      _editingItem = null;
+      _draftSeed = null;
+    });
+  }
+
+  Future<void> _handleDesktopEditDraft(String draftJson) async {
+    ref.read(sessionProvider.notifier).consumePendingDesktopEdit();
+    final draft = parseDesktopEditDraft(draftJson);
+    if (draft == null) {
+      _showSnackBar('Invalid desktop edit draft ignored.');
+      return;
+    }
+
+    VaultItem? targetItem;
+    final draftId = draft.id;
+    if (draftId != null && draftId.isNotEmpty) {
+      final vault = ref.read(vaultProvider);
+      final summary = vault.items.where((i) => i.id == draftId).firstOrNull;
+      if (summary != null &&
+          (summary.readOnly || summary.signature == SignatureStatus.invalid)) {
+        _showSnackBar(
+          summary.signature == SignatureStatus.invalid
+              ? 'Cannot edit item: invalid cryptographic signature.'
+              : 'Cannot edit item: collection is read-only.',
+        );
+        return;
+      }
+      try {
+        final fetched = await ref.read(bridgeProvider).getItem(draftId);
+        if (!mounted) return;
+        if (!fetched.canEdit) {
+          _showSnackBar(
+            fetched.signature == SignatureStatus.invalid
+                ? 'Cannot edit item: invalid cryptographic signature.'
+                : 'Cannot edit item: collection is read-only.',
+          );
+          return;
+        }
+        targetItem = fetched;
+      } on FreshWardenException {
+        // Treat unknown/deleted draft ID as a new item pre-fill only if missing.
+        targetItem = null;
+      }
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _editorOpen = true;
+      _editingItem = targetItem;
+      _draftSeed = draft;
+      _editorSessionId++;
+    });
   }
 
   void _moveSelection(int delta) {
@@ -145,6 +257,18 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
   @override
   Widget build(BuildContext context) {
     final session = ref.watch(sessionProvider);
+
+    ref.listen<SessionState>(sessionProvider, (prev, next) {
+      if (!next.isUnlocked && _editorOpen) {
+        _closeEditor();
+      }
+      final pending = next.pendingDesktopEditDraftJson;
+      if (pending != null && pending != prev?.pendingDesktopEditDraftJson) {
+        Future.microtask(() {
+          if (mounted) _handleDesktopEditDraft(pending);
+        });
+      }
+    });
 
     return CallbackShortcuts(
       bindings: {
@@ -265,9 +389,21 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                           },
                         ),
                         Expanded(
-                          child: ItemDetailPane(
-                            onEditItem: widget.onEditItem,
-                          ),
+                          child: _editorOpen
+                              ? ItemEditorPane(
+                                  key: ValueKey('editor_$_editorSessionId'),
+                                  editingItem: _editingItem,
+                                  draft: _draftSeed,
+                                  onCancel: _closeEditor,
+                                  onSaved: (_) => _closeEditor(),
+                                  pickAttachmentFile: widget.pickAttachmentFile,
+                                  saveAttachmentFile: widget.saveAttachmentFile,
+                                )
+                              : ItemDetailPane(
+                                  onEditItem: _triggerEditItem,
+                                  pickAttachmentFile: widget.pickAttachmentFile,
+                                  saveAttachmentFile: widget.saveAttachmentFile,
+                                ),
                         ),
                       ],
                     );
