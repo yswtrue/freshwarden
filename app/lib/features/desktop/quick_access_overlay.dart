@@ -3,6 +3,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
+import '../../l10n/app_localizations.dart';
+import '../../l10n/platform_copy.dart';
 import '../../state/providers.dart';
 import '../../state/vault_notifier.dart';
 import '../vault/item_list_pane.dart';
@@ -240,11 +242,14 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
       });
     } on AutoTypeError catch (e) {
       if (!mounted) return;
+      final l10n = AppLocalizations.of(context);
+      final platform = Theme.of(context).platform;
       if (e.code == AutoTypeErrorCode.waylandRestricted) {
         setState(() {
           _busy = false;
           _waylandFallbackMessage =
-              'Wayland restricts cross-window Auto-Type: ${e.message}';
+              PlatformCopy.waylandAutoTypeHint(platform, l10n, e.message) ??
+                  e.message;
           _waylandFallbackItem = summary;
         });
       } else {
@@ -255,13 +260,16 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
       }
     } on FreshWardenException catch (e) {
       if (!mounted) return;
+      final l10n = AppLocalizations.of(context);
+      final platform = Theme.of(context).platform;
       final isWayland = e.code == FreshWardenErrorCode.platformUnavailable &&
           e.message.toLowerCase().contains('wayland');
       if (isWayland) {
         setState(() {
           _busy = false;
           _waylandFallbackMessage =
-              'Wayland restricts cross-window Auto-Type: ${e.message}';
+              PlatformCopy.waylandAutoTypeHint(platform, l10n, e.message) ??
+                  e.message;
           _waylandFallbackItem = summary;
         });
       } else {

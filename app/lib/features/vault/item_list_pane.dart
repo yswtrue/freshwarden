@@ -2,6 +2,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
+import '../../l10n/app_localizations.dart';
+import '../../l10n/platform_copy.dart';
 import '../../state/providers.dart';
 import '../../state/vault_notifier.dart';
 import 'sidebar_nav.dart';
@@ -112,6 +114,8 @@ class ItemListPane extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final l10n = AppLocalizations.of(context);
+    final platform = Theme.of(context).platform;
     final session = ref.watch(sessionProvider);
     final vault = ref.watch(vaultProvider);
     final items = filterAndRankVaultItems(vault);
@@ -129,7 +133,9 @@ class ItemListPane extends ConsumerWidget {
                   controller: searchController,
                   focusNode: searchFocusNode,
                   decoration: InputDecoration(
-                    hintText: 'Search (Ctrl+K)',
+                    hintText: l10n.searchWithShortcut(
+                      PlatformCopy.shortcutLabel(platform, 'K'),
+                    ),
                     prefixIcon: const Icon(Icons.search, size: 18),
                     suffixIcon: vault.filter.searchQuery.isNotEmpty
                         ? IconButton(
@@ -151,8 +157,10 @@ class ItemListPane extends ConsumerWidget {
               const SizedBox(width: 6),
               Tooltip(
                 message: session.online
-                    ? 'Create a new vault item (Ctrl+N)'
-                    : 'Disabled in offline read-only mode',
+                    ? l10n.createNewItemWithShortcut(
+                        PlatformCopy.shortcutLabel(platform, 'N'),
+                      )
+                    : l10n.offlineWritesDisabled,
                 child: FilledButton.icon(
                   key: const Key('new_item_button'),
                   onPressed: session.online ? onNewItem : null,

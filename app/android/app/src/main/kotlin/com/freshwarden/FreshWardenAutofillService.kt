@@ -457,8 +457,7 @@ class AutofillUnlockActivity : FragmentActivity() {
                     val view = RemoteViews(packageName, android.R.layout.simple_list_item_1).apply {
                         setTextViewText(android.R.id.text1, credential.name)
                     }
-                    @Suppress("DEPRECATION")
-                    datasetBuilder.setValue(id, AutofillValue.forText(username), view)
+                    addTextField(datasetBuilder, id, username, view)
                     hasValue = true
                 }
             }
@@ -469,8 +468,7 @@ class AutofillUnlockActivity : FragmentActivity() {
                     val view = RemoteViews(packageName, android.R.layout.simple_list_item_1).apply {
                         setTextViewText(android.R.id.text1, credential.name)
                     }
-                    @Suppress("DEPRECATION")
-                    datasetBuilder.setValue(id, AutofillValue.forText(password), view)
+                    addTextField(datasetBuilder, id, password, view)
                     hasValue = true
                 }
             }
@@ -499,6 +497,28 @@ class AutofillUnlockActivity : FragmentActivity() {
     private fun closeFfi() {
         activeFfi?.lockAndFree()
         activeFfi = null
+    }
+
+    private fun addTextField(
+        builder: Dataset.Builder,
+        id: android.view.autofill.AutofillId,
+        value: String,
+        presentation: RemoteViews,
+    ) {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            val field = android.service.autofill.Field.Builder()
+                .setValue(AutofillValue.forText(value))
+                .setPresentations(
+                    android.service.autofill.Presentations.Builder()
+                        .setMenuPresentation(presentation)
+                        .build(),
+                )
+                .build()
+            builder.setField(id, field)
+        } else {
+            @Suppress("DEPRECATION")
+            builder.setValue(id, AutofillValue.forText(value), presentation)
+        }
     }
 
     private fun finishCanceled() {

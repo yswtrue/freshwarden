@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/models.dart';
+import '../l10n/app_localizations.dart';
 import '../state/providers.dart';
 
 /// Displays a prominent read-only warning banner whenever the agent is offline.
@@ -22,6 +23,7 @@ class OfflineBanner extends ConsumerWidget {
     if (session.online) {
       return const SizedBox.shrink();
     }
+    final l10n = AppLocalizations.of(context);
 
     final scheme = Theme.of(context).colorScheme;
     final bgColor = scheme.tertiaryContainer;
@@ -49,7 +51,7 @@ class OfflineBanner extends ConsumerWidget {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
-                    'Offline Read-Only Mode',
+                    l10n.offlineBannerTitle,
                     style: Theme.of(context).textTheme.titleSmall?.copyWith(
                           color: fgColor,
                           fontWeight: FontWeight.w600,
@@ -57,7 +59,7 @@ class OfflineBanner extends ConsumerWidget {
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    'Browse, search, copy secrets, and TOTP codes remain available; writes disabled while offline.',
+                    l10n.offlineBannerBody,
                     style: Theme.of(context).textTheme.bodySmall?.copyWith(
                           color: fgColor,
                         ),
@@ -72,7 +74,7 @@ class OfflineBanner extends ConsumerWidget {
                 onPressed:
                     session.isBusy ? null : () => _handleRetrySync(ref),
                 icon: const Icon(Icons.sync, size: 16),
-                label: const Text('Retry Sync'),
+                label: Text(l10n.retrySync),
               ),
             ],
           ],

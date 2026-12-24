@@ -349,7 +349,8 @@ void main() {
     await tapKey(tester, const Key('editor_type_dropdown'));
     final option = find.byKey(Key('editor_type_option_${type.name}')).last;
     await tester.ensureVisible(option);
-    await tester.tap(option);
+    await tester.pumpAndSettle();
+    await tester.tap(option, warnIfMissed: false);
     await tester.pumpAndSettle();
   }
 
@@ -388,7 +389,8 @@ void main() {
       await tapKey(tester, const Key('editor_uri_match_0'));
       final matchOption = find.byKey(const Key('uri_match_option_exact')).last;
       await tester.ensureVisible(matchOption);
-      await tester.tap(matchOption);
+      await tester.pumpAndSettle();
+      await tester.tap(matchOption, warnIfMissed: false);
       await tester.pumpAndSettle();
 
       await enterEditorText(
@@ -404,7 +406,10 @@ void main() {
 
       // Add a folder & favorite
       await tapKey(tester, const Key('editor_folder_dropdown'));
-      await tester.tap(find.byKey(const Key('editor_folder_option_folder-work')).last);
+      await tester.tap(
+        find.byKey(const Key('editor_folder_option_folder-work')).last,
+        warnIfMissed: false,
+      );
       await tester.pumpAndSettle();
       await tapKey(tester, const Key('editor_favorite_switch'));
 
@@ -422,7 +427,10 @@ void main() {
       );
       await tapKey(tester, const Key('editor_add_custom_field_button'));
       await tapKey(tester, const Key('editor_custom_field_type_1'));
-      await tester.tap(find.byKey(const Key('custom_field_type_option_1')).last);
+      await tester.tap(
+        find.byKey(const Key('custom_field_type_option_1')).last,
+        warnIfMissed: false,
+      );
       await tester.pumpAndSettle();
       await enterEditorText(
         tester,
@@ -461,7 +469,10 @@ void main() {
       await enterEditorText(tester, const Key('editor_notes_field'), '');
       await enterEditorText(tester, const Key('editor_login_totp_field'), '');
       await tapKey(tester, const Key('editor_folder_dropdown'));
-      await tester.tap(find.byKey(const Key('editor_folder_option_none')).last);
+      await tester.tap(
+        find.byKey(const Key('editor_folder_option_none')).last,
+        warnIfMissed: false,
+      );
       await tester.pumpAndSettle();
       await tapKey(tester, const Key('editor_custom_field_remove_1'));
       await tapKey(tester, const Key('editor_save_button'));

@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
+import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
 import '../../theme/desktop_theme.dart';
 import '../../widgets/offline_banner.dart';
@@ -118,11 +119,12 @@ class _MobileShellState extends ConsumerState<MobileShell> {
     }
 
     final nav = Navigator.of(navigatorContext ?? context);
+    final l10n = AppLocalizations.of(context);
     nav.push(
       MaterialPageRoute<void>(
         builder: (editorContext) => Scaffold(
           appBar: AppBar(
-            title: Text(editingItem == null ? 'New Item' : 'Edit Item'),
+            title: Text(editingItem == null ? l10n.newItem : l10n.editItem),
           ),
           body: ItemEditorPane(
             editingItem: editingItem,
@@ -139,22 +141,23 @@ class _MobileShellState extends ConsumerState<MobileShell> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final session = ref.watch(sessionProvider);
 
     return Scaffold(
       appBar: _tabIndex == 0
           ? AppBar(
-              title: const Text('FreshWarden'),
+              title: Text(l10n.appTitle),
               actions: [
                 IconButton(
                   key: const Key('mobile_sync_button'),
-                  tooltip: 'Sync Vault',
+                  tooltip: l10n.syncVault,
                   onPressed: session.isBusy ? null : _syncVault,
                   icon: const Icon(Icons.sync),
                 ),
                 IconButton(
                   key: const Key('mobile_lock_button'),
-                  tooltip: 'Lock Vault',
+                  tooltip: l10n.lock,
                   onPressed: _lockVault,
                   icon: const Icon(Icons.lock_outline),
                 ),
@@ -173,8 +176,8 @@ class _MobileShellState extends ConsumerState<MobileShell> {
           ? FloatingActionButton(
               key: const Key('mobile_new_item_fab'),
               tooltip: session.online
-                  ? 'Create a new vault item'
-                  : 'Disabled in offline read-only mode',
+                  ? l10n.newItem
+                  : l10n.offlineWritesDisabled,
               onPressed: session.online ? () => _openEditor() : null,
               child: const Icon(Icons.add),
             )
@@ -183,24 +186,24 @@ class _MobileShellState extends ConsumerState<MobileShell> {
         key: const Key('mobile_navigation_bar'),
         selectedIndex: _tabIndex,
         onDestinationSelected: (index) => setState(() => _tabIndex = index),
-        destinations: const [
+        destinations: [
           NavigationDestination(
-            key: Key('mobile_nav_vault'),
-            icon: Icon(Icons.lock_outline),
-            selectedIcon: Icon(Icons.lock),
-            label: 'Vault',
+            key: const Key('mobile_nav_vault'),
+            icon: const Icon(Icons.lock_outline),
+            selectedIcon: const Icon(Icons.lock),
+            label: l10n.navVault,
           ),
           NavigationDestination(
-            key: Key('mobile_nav_generator'),
-            icon: Icon(Icons.auto_fix_high_outlined),
-            selectedIcon: Icon(Icons.auto_fix_high),
-            label: 'Generator',
+            key: const Key('mobile_nav_generator'),
+            icon: const Icon(Icons.auto_fix_high_outlined),
+            selectedIcon: const Icon(Icons.auto_fix_high),
+            label: l10n.navGenerator,
           ),
           NavigationDestination(
-            key: Key('mobile_nav_settings'),
-            icon: Icon(Icons.settings_outlined),
-            selectedIcon: Icon(Icons.settings),
-            label: 'Settings',
+            key: const Key('mobile_nav_settings'),
+            icon: const Icon(Icons.settings_outlined),
+            selectedIcon: const Icon(Icons.settings),
+            label: l10n.navSettings,
           ),
         ],
       ),
@@ -219,6 +222,7 @@ class _MobileVaultTab extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final l10n = AppLocalizations.of(context);
     final vault = ref.watch(vaultProvider);
     final filter = vault.filter;
     final items = filterAndRankVaultItems(vault);
@@ -234,11 +238,11 @@ class _MobileVaultTab extends ConsumerWidget {
             key: const Key('mobile_search_field'),
             controller: searchController,
             decoration: InputDecoration(
-              hintText: 'Search vault',
+              hintText: l10n.searchVault,
               prefixIcon: const Icon(Icons.search, size: 20),
               suffixIcon: filter.searchQuery.isNotEmpty
                   ? IconButton(
-                      tooltip: 'Clear search',
+                      tooltip: l10n.close,
                       onPressed: () {
                         searchController.clear();
                         notifier.setSearchQuery('');
@@ -257,7 +261,7 @@ class _MobileVaultTab extends ConsumerWidget {
             padding: const EdgeInsets.symmetric(horizontal: 12),
             children: [
               _FilterChip(
-                label: 'All',
+                label: l10n.filterAll,
                 selected: !filter.inTrash &&
                     !filter.favoritesOnly &&
                     filter.cipherType == null &&
@@ -266,43 +270,43 @@ class _MobileVaultTab extends ConsumerWidget {
                 onSelected: notifier.clearFilters,
               ),
               _FilterChip(
-                label: 'Favorites',
+                label: l10n.filterFavorites,
                 selected: filter.favoritesOnly && !filter.inTrash,
                 onSelected: () => notifier.setFavoritesOnly(true),
               ),
               _FilterChip(
-                label: 'Logins',
+                label: l10n.filterLogins,
                 selected: filter.cipherType == CipherType.login && !filter.inTrash,
                 onSelected: () =>
                     notifier.setCipherTypeFilter(CipherType.login),
               ),
               _FilterChip(
-                label: 'Cards',
+                label: l10n.filterCards,
                 selected: filter.cipherType == CipherType.card && !filter.inTrash,
                 onSelected: () => notifier.setCipherTypeFilter(CipherType.card),
               ),
               _FilterChip(
-                label: 'Identities',
+                label: l10n.filterIdentities,
                 selected:
                     filter.cipherType == CipherType.identity && !filter.inTrash,
                 onSelected: () =>
                     notifier.setCipherTypeFilter(CipherType.identity),
               ),
               _FilterChip(
-                label: 'Notes',
+                label: l10n.filterNotes,
                 selected:
                     filter.cipherType == CipherType.secureNote && !filter.inTrash,
                 onSelected: () =>
                     notifier.setCipherTypeFilter(CipherType.secureNote),
               ),
               _FilterChip(
-                label: 'SSH',
+                label: l10n.filterSsh,
                 selected: filter.cipherType == CipherType.sshKey && !filter.inTrash,
                 onSelected: () =>
                     notifier.setCipherTypeFilter(CipherType.sshKey),
               ),
               _FilterChip(
-                label: 'Trash',
+                label: l10n.filterTrash,
                 selected: filter.inTrash,
                 onSelected: () => notifier.setInTrash(true),
               ),
@@ -316,7 +320,7 @@ class _MobileVaultTab extends ConsumerWidget {
                   child: Padding(
                     padding: const EdgeInsets.all(24),
                     child: Text(
-                      'No vault items match the current filter.',
+                      l10n.noItemsFound,
                       textAlign: TextAlign.center,
                       style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                             color: scheme.onSurfaceVariant,
@@ -513,28 +517,29 @@ class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final scheme = Theme.of(context).colorScheme;
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Generator')),
+      appBar: AppBar(title: Text(l10n.generatorTitle)),
       body: SingleChildScrollView(
         padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             SegmentedButton<_MobileGeneratorMode>(
-              segments: const [
+              segments: [
                 ButtonSegment(
                   value: _MobileGeneratorMode.password,
-                  label: Text('Password'),
+                  label: Text(l10n.generatorPasswordTab),
                 ),
                 ButtonSegment(
                   value: _MobileGeneratorMode.passphrase,
-                  label: Text('Phrase'),
+                  label: Text(l10n.generatorPassphraseTab),
                 ),
                 ButtonSegment(
                   value: _MobileGeneratorMode.username,
-                  label: Text('Username'),
+                  label: Text(l10n.generatorUsernameTab),
                 ),
               ],
               selected: {_mode},

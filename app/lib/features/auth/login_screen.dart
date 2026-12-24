@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
+import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
 import '../../widgets/offline_banner.dart';
 import 'new_device_otp_dialog.dart';
@@ -226,6 +227,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final session = ref.watch(sessionProvider);
     final scheme = Theme.of(context).colorScheme;
     final errorMessage = _validationError ?? session.error?.message;
@@ -258,7 +260,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                               const SizedBox(width: 10),
                               Expanded(
                                 child: Text(
-                                  'FreshWarden — Sign In',
+                                  l10n.signInTitle,
                                   style:
                                       Theme.of(context).textTheme.headlineSmall,
                                 ),
@@ -267,28 +269,28 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                           ),
                           const SizedBox(height: 4),
                           Text(
-                            'Connect to Bitwarden Cloud or your self-hosted Vaultwarden server.',
+                            l10n.signInSubtitle,
                             style: Theme.of(context).textTheme.bodySmall,
                           ),
                           const SizedBox(height: 14),
                           Text(
-                            'Server',
+                            l10n.serverLabel,
                             style: Theme.of(context).textTheme.labelLarge,
                           ),
                           const SizedBox(height: 6),
                           SegmentedButton<_ServerPreset>(
-                            segments: const [
+                            segments: [
                               ButtonSegment(
                                 value: _ServerPreset.us,
-                                label: Text('US'),
+                                label: Text(l10n.serverUs),
                               ),
                               ButtonSegment(
                                 value: _ServerPreset.eu,
-                                label: Text('EU'),
+                                label: Text(l10n.serverEu),
                               ),
                               ButtonSegment(
                                 value: _ServerPreset.selfHosted,
-                                label: Text('Self-hosted'),
+                                label: Text(l10n.serverSelfHosted),
                               ),
                             ],
                             selected: {_serverPreset},
@@ -313,8 +315,8 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                               autocorrect: false,
                               enableSuggestions: false,
                               keyboardType: TextInputType.url,
-                              decoration: const InputDecoration(
-                                labelText: 'Server URL',
+                              decoration: InputDecoration(
+                                labelText: l10n.serverUrlLabel,
                                 hintText: 'https://vault.example.com',
                               ),
                             ),
@@ -328,8 +330,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                               maxLines: 2,
                               minLines: 1,
                               decoration: InputDecoration(
-                                labelText:
-                                    'Custom CA Certificate (PEM, optional)',
+                                labelText: l10n.customCaLabel,
                                 hintText: '-----BEGIN CERTIFICATE-----',
                                 suffixIcon: _customCaController.text.isEmpty
                                     ? null
@@ -348,14 +349,14 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                           ],
                           const SizedBox(height: 12),
                           SegmentedButton<_LoginAuthMethod>(
-                            segments: const [
+                            segments: [
                               ButtonSegment(
                                 value: _LoginAuthMethod.password,
-                                label: Text('Master Password'),
+                                label: Text(l10n.masterPassword),
                               ),
                               ButtonSegment(
                                 value: _LoginAuthMethod.apiKey,
-                                label: Text('API Key'),
+                                label: Text(l10n.authMethodApiKey),
                               ),
                             ],
                             selected: {_authMethod},
@@ -497,7 +498,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                                       strokeWidth: 2,
                                     ),
                                   )
-                                : const Text('Sign In'),
+                                : Text(l10n.signInButton),
                           ),
                         ],
                       ),

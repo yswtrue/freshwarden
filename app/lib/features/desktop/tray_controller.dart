@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:tray_manager/tray_manager.dart';
 
+import '../../l10n/app_localizations.dart';
 import '../mobile/mobile_platform_channel.dart';
 import 'window_lifecycle.dart';
 
@@ -182,6 +183,18 @@ class TrayController {
       label: '退出界面（仅留 fw-agent）',
     ),
   ];
+
+  /// Builds locale-aware tray menu entries while preserving exact action IDs.
+  static List<TrayMenuEntry> localizedMenuEntries(AppLocalizations l10n) => [
+        TrayMenuEntry(id: TrayActionId.openWindow, label: l10n.trayOpenWindow),
+        TrayMenuEntry(
+          id: TrayActionId.quickAccess,
+          label: l10n.trayQuickAccess,
+        ),
+        TrayMenuEntry(id: TrayActionId.lockNow, label: l10n.trayLockNow),
+        const TrayMenuEntry.separator(),
+        TrayMenuEntry(id: TrayActionId.quitUiOnly, label: l10n.trayQuitUiOnly),
+      ];
 
   Future<void> initialize() async {
     trayHost.setCallbacks(

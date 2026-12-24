@@ -16,6 +16,7 @@ import 'features/desktop/window_lifecycle.dart';
 import 'features/mobile/mobile_platform_channel.dart';
 import 'features/mobile/mobile_shell.dart';
 import 'features/vault/desktop_shell.dart';
+import 'l10n/app_localizations.dart';
 import 'state/providers.dart';
 import 'state/session_notifier.dart';
 import 'state/settings_notifier.dart';
@@ -416,6 +417,12 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
         navigatorKey: _navigatorKey,
         title: 'FreshWarden',
         debugShowCheckedModeBanner: false,
+        locale: settings.language.toLocale(),
+        supportedLocales: AppLocalizations.supportedLocales,
+        localizationsDelegates: const [
+          AppLocalizations.delegate,
+          ...GlobalMaterialLocalizations.delegates,
+        ],
         theme: FreshWardenTheme.light(),
         darkTheme: FreshWardenTheme.dark(),
         themeMode: themeMode,

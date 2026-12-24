@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../features/desktop/window_lifecycle.dart';
+import '../l10n/app_localizations.dart';
 import 'providers.dart';
 
 enum AppThemeMode {
@@ -118,6 +119,7 @@ class AutoTypeStatusInfo {
 class AppSettings {
   const AppSettings({
     this.themeMode = AppThemeMode.system,
+    this.language = AppLanguage.system,
     this.autoLockTimeoutSeconds = 300,
     this.clipboardClearSeconds = 30,
     this.biometricUnlockEnabled = false,
@@ -126,6 +128,7 @@ class AppSettings {
   });
 
   final AppThemeMode themeMode;
+  final AppLanguage language;
   final int autoLockTimeoutSeconds;
   final int clipboardClearSeconds;
   final bool biometricUnlockEnabled;
@@ -140,6 +143,7 @@ class AppSettings {
 
   Map<String, Object?> toJson() => {
         'themeMode': themeMode.name,
+        'language': language.name,
         'autoLockTimeoutSeconds': autoLockTimeoutSeconds,
         'clipboardClearSeconds': clipboardClearSeconds,
         'globalHotkey': globalHotkey,
@@ -148,6 +152,7 @@ class AppSettings {
 
   AppSettings copyWith({
     AppThemeMode? themeMode,
+    AppLanguage? language,
     int? autoLockTimeoutSeconds,
     int? clipboardClearSeconds,
     bool? biometricUnlockEnabled,
@@ -156,6 +161,7 @@ class AppSettings {
   }) {
     return AppSettings(
       themeMode: themeMode ?? this.themeMode,
+      language: language ?? this.language,
       autoLockTimeoutSeconds:
           autoLockTimeoutSeconds ?? this.autoLockTimeoutSeconds,
       clipboardClearSeconds:
@@ -185,6 +191,12 @@ class SettingsNotifier extends Notifier<AppSettings> {
             .firstOrNull ??
         state.themeMode;
 
+    final languageName = raw['language'];
+    final language = AppLanguage.values
+            .where((l) => l.name == languageName)
+            .firstOrNull ??
+        state.language;
+
     final autoLockRaw = raw['autoLockTimeoutSeconds'];
     final autoLock = autoLockRaw is num
         ? autoLockRaw.toInt().clamp(30, 86400)
@@ -207,6 +219,7 @@ class SettingsNotifier extends Notifier<AppSettings> {
 
     state = state.copyWith(
       themeMode: themeMode,
+      language: language,
       autoLockTimeoutSeconds: autoLock,
       clipboardClearSeconds: clipSecs,
       globalHotkey: hotkey,
@@ -218,6 +231,11 @@ class SettingsNotifier extends Notifier<AppSettings> {
 
   void setThemeMode(AppThemeMode mode) {
     state = state.copyWith(themeMode: mode);
+    _persist();
+  }
+
+  void setLanguage(AppLanguage language) {
+    state = state.copyWith(language: language);
     _persist();
   }
 

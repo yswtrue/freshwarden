@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
+import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
 import '../../widgets/offline_banner.dart';
 
@@ -83,6 +84,7 @@ class _LockScreenState extends ConsumerState<LockScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final session = ref.watch(sessionProvider);
     final scheme = Theme.of(context).colorScheme;
     final bio = session.biometricCapability;
@@ -120,7 +122,7 @@ class _LockScreenState extends ConsumerState<LockScreen> {
                               const SizedBox(width: 10),
                               Expanded(
                                 child: Text(
-                                  'FreshWarden — Locked',
+                                  l10n.lockTitle,
                                   style:
                                       Theme.of(context).textTheme.headlineSmall,
                                 ),
@@ -130,8 +132,8 @@ class _LockScreenState extends ConsumerState<LockScreen> {
                           const SizedBox(height: 8),
                           Text(
                             session.email != null
-                                ? 'Locked account: ${session.email}'
-                                : 'Vault locked.',
+                                ? l10n.lockedAccountPrefix(session.email!)
+                                : l10n.lockTitle,
                             style: Theme.of(context).textTheme.bodyMedium,
                           ),
                           if (session.serverUrl != null) ...[
@@ -188,11 +190,11 @@ class _LockScreenState extends ConsumerState<LockScreen> {
                             enableSuggestions: false,
                             autocorrect: false,
                             decoration: InputDecoration(
-                              labelText: 'Master Password',
+                              labelText: l10n.masterPassword,
                               suffixIcon: IconButton(
                                 tooltip: _obscurePassword
-                                    ? 'Show password'
-                                    : 'Hide password',
+                                    ? l10n.showPassword
+                                    : l10n.hidePassword,
                                 onPressed: () {
                                   setState(() {
                                     _obscurePassword = !_obscurePassword;
@@ -251,7 +253,7 @@ class _LockScreenState extends ConsumerState<LockScreen> {
                                       strokeWidth: 2,
                                     ),
                                   )
-                                : const Text('Unlock'),
+                                : Text(l10n.unlock),
                           ),
                           if (showBiometrics) ...[
                             const SizedBox(height: 10),
@@ -306,7 +308,7 @@ class _LockScreenState extends ConsumerState<LockScreen> {
                                 : () => ref
                                     .read(sessionProvider.notifier)
                                     .logout(),
-                            child: const Text('Log Out'),
+                            child: Text(l10n.logOut),
                           ),
                         ],
                       ),

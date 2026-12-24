@@ -3,6 +3,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
+import '../../l10n/app_localizations.dart';
+import '../../l10n/platform_copy.dart';
 import '../../state/providers.dart';
 import '../../state/session_notifier.dart';
 import '../../widgets/offline_banner.dart';
@@ -275,6 +277,8 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final platform = Theme.of(context).platform;
     final session = ref.watch(sessionProvider);
 
     ref.listen<SessionState>(sessionProvider, (prev, next) {
@@ -313,18 +317,18 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
         autofocus: true,
         child: Scaffold(
           appBar: AppBar(
-            title: const Text('FreshWarden — Vault Unlocked'),
+            title: Text(l10n.desktopVaultUnlockedTitle),
             actions: [
               IconButton(
                 key: const Key('appbar_quick_access_button'),
-                tooltip: 'Quick Access',
+                tooltip: l10n.quickAccess,
                 onPressed: widget.onOpenQuickAccess ??
                     () => showQuickAccessDialog(context),
                 icon: const Icon(Icons.bolt_outlined),
               ),
               IconButton(
                 key: const Key('appbar_generator_button'),
-                tooltip: 'Open Generator',
+                tooltip: l10n.openGenerator,
                 onPressed: () {
                   showDialog<void>(
                     context: context,
@@ -335,13 +339,13 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
               ),
               IconButton(
                 key: const Key('sync_vault_button'),
-                tooltip: 'Sync Vault',
+                tooltip: l10n.syncVault,
                 onPressed: session.isBusy ? null : _syncVault,
                 icon: const Icon(Icons.sync),
               ),
               IconButton(
                 key: const Key('appbar_settings_button'),
-                tooltip: 'Settings',
+                tooltip: l10n.settingsTitle,
                 onPressed: widget.onOpenSettings ??
                     () {
                       Navigator.of(context).push(
@@ -354,7 +358,9 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
               ),
               IconButton(
                 key: const Key('lock_vault_button'),
-                tooltip: 'Lock Vault (Ctrl+L)',
+                tooltip: l10n.lockVaultWithShortcut(
+                  PlatformCopy.shortcutLabel(platform, 'L'),
+                ),
                 onPressed: _lockVault,
                 icon: const Icon(Icons.lock_outline),
               ),

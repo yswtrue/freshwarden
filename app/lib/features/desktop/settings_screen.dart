@@ -5,6 +5,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
+import '../../l10n/app_localizations.dart';
+import '../../l10n/platform_copy.dart';
 import '../../state/providers.dart';
 import '../../state/settings_notifier.dart';
 import '../mobile/mobile_platform_channel.dart';
@@ -56,19 +58,19 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   void _saveTimeouts() {
+    final l10n = AppLocalizations.of(context);
     final autoLock = int.tryParse(_autoLockController.text.trim());
     final clipClear = int.tryParse(_clipboardClearController.text.trim());
     if (autoLock == null || autoLock < 30 || autoLock > 86400) {
       setState(() {
-        _errorMessage = 'Auto-lock timeout must be between 30 and 86400 seconds.';
+        _errorMessage = l10n.timeoutAutoLockError;
         _statusMessage = null;
       });
       return;
     }
     if (clipClear == null || clipClear < 5 || clipClear > 300) {
       setState(() {
-        _errorMessage =
-            'Clipboard auto-clear delay must be between 5 and 300 seconds.';
+        _errorMessage = l10n.timeoutClipboardError;
         _statusMessage = null;
       });
       return;
@@ -78,23 +80,25 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     notifier.setClipboardClearSeconds(clipClear);
     setState(() {
       _errorMessage = null;
-      _statusMessage = 'Timeout preferences saved.';
+      _statusMessage = l10n.timeoutSaved;
     });
   }
 
   void _applyHotkey() {
+    final l10n = AppLocalizations.of(context);
+    final platform = Theme.of(context).platform;
+    final example = PlatformCopy.hotkeyExample(platform);
     final hotkey = _hotkeyController.text.trim();
     if (hotkey.isEmpty) {
       setState(() {
-        _errorMessage = 'Global hotkey cannot be empty.';
+        _errorMessage = l10n.hotkeyEmptyError;
         _statusMessage = null;
       });
       return;
     }
     if (parseHotkeyAccelerator(hotkey) == null) {
       setState(() {
-        _errorMessage =
-            'Invalid hotkey "$hotkey". Use modifiers plus a supported key (e.g., Ctrl+Shift+Space or Alt+F12).';
+        _errorMessage = l10n.hotkeyInvalidError(hotkey, example);
         _statusMessage = null;
       });
       return;
@@ -103,16 +107,17 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     widget.onHotkeyChanged?.call(hotkey);
     setState(() {
       _errorMessage = null;
-      _statusMessage = 'Global hotkey updated to "$hotkey".';
+      _statusMessage = l10n.hotkeyUpdatedStatus(hotkey);
     });
   }
 
   Future<void> _copySshSocketPath(String socketPath) async {
     await Clipboard.setData(ClipboardData(text: socketPath));
     if (!mounted) return;
+    final l10n = AppLocalizations.of(context);
     setState(() {
       _errorMessage = null;
-      _statusMessage = 'Copied SSH_AUTH_SOCK path to clipboard.';
+      _statusMessage = l10n.sshSocketCopied;
     });
   }
 
@@ -126,10 +131,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           .read(settingsProvider.notifier)
           .setBiometricUnlockEnabled(enabled);
       if (!mounted) return;
+      final l10n = AppLocalizations.of(context);
       setState(() {
         _statusMessage = enabled
-            ? 'Biometric unlock enabled for this account.'
-            : 'Biometric unlock disabled.';
+            ? l10n.biometricEnabledStatus
+            : l10n.biometricDisabledStatus;
       });
     } on FreshWardenException catch (e) {
       if (!mounted) return;
@@ -141,6 +147,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final platform = Theme.of(context).platform;
+    final hotkeyExample = PlatformCopy.hotkeyExample(platform);
     final settings = ref.watch(settingsProvider);
     final session = ref.watch(sessionProvider);
     final showMobileLayout = widget.isMobile ?? isMobileViewport(context);
@@ -160,7 +169,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Settings'),
+        title: Text(l10n.settingsTitle),
       ),
       body: SingleChildScrollView(
         padding: const EdgeInsets.all(20),
@@ -193,7 +202,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         Text(
-                          'Security & Timeouts',
+                          l10n.securityAndTimeouts,
                           style: Theme.of(context).textTheme.titleMedium,
                         ),
                         const SizedBox(height: 12),
@@ -205,9 +214,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 key: const Key('settings_auto_lock_field'),
                                 controller: _autoLockController,
                                 keyboardType: TextInputType.number,
-                                decoration: const InputDecoration(
-                                  labelText: 'Auto-lock idle timeout (seconds)',
-                                  helperText: '30 – 86400 seconds',
+                                decoration: InputDecoration(
+                                  labelText: l10n.autoLockTimeoutLabel,
+                                  helperText: l10n.autoLockTimeoutHelper,
                                 ),
                               ),
                               const SizedBox(height: 12),
@@ -215,9 +224,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 key: const Key('settings_clipboard_clear_field'),
                                 controller: _clipboardClearController,
                                 keyboardType: TextInputType.number,
-                                decoration: const InputDecoration(
-                                  labelText: 'Clipboard auto-clear (seconds)',
-                                  helperText: '5 – 300 seconds',
+                                decoration: InputDecoration(
+                                  labelText: l10n.clipboardClearLabel,
+                                  helperText: l10n.clipboardClearHelper,
                                 ),
                               ),
                               const SizedBox(height: 8),
@@ -226,10 +235,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                   'settings_mobile_lock_background_toggle',
                                 ),
                                 contentPadding: EdgeInsets.zero,
-                                title: const Text('Lock vault in background'),
-                                subtitle: const Text(
-                                  'Locks automatically when the app is paused or hidden.',
-                                ),
+                                title: Text(l10n.lockInBackgroundTitle),
+                                subtitle: Text(l10n.lockInBackgroundSubtitle),
                                 value: lockOnBackground,
                                 onChanged: (value) => ref
                                     .read(mobileLockOnBackgroundProvider.notifier)
@@ -245,9 +252,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                   key: const Key('settings_auto_lock_field'),
                                   controller: _autoLockController,
                                   keyboardType: TextInputType.number,
-                                  decoration: const InputDecoration(
-                                    labelText: 'Auto-lock idle timeout (seconds)',
-                                    helperText: '30 – 86400 seconds',
+                                  decoration: InputDecoration(
+                                    labelText: l10n.autoLockTimeoutLabel,
+                                    helperText: l10n.autoLockTimeoutHelper,
                                   ),
                                 ),
                               ),
@@ -257,9 +264,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                   key: const Key('settings_clipboard_clear_field'),
                                   controller: _clipboardClearController,
                                   keyboardType: TextInputType.number,
-                                  decoration: const InputDecoration(
-                                    labelText: 'Clipboard auto-clear (seconds)',
-                                    helperText: '5 – 300 seconds',
+                                  decoration: InputDecoration(
+                                    labelText: l10n.clipboardClearLabel,
+                                    helperText: l10n.clipboardClearHelper,
                                   ),
                                 ),
                               ),
@@ -271,7 +278,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           child: FilledButton(
                             key: const Key('settings_save_timeouts_button'),
                             onPressed: _saveTimeouts,
-                            child: const Text('Save Timeouts'),
+                            child: Text(l10n.saveTimeouts),
                           ),
                         ),
                         const SizedBox(height: 12),
@@ -290,7 +297,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                               const SizedBox(width: 8),
                               Expanded(
                                 child: Text(
-                                  'Restart policy: FreshWarden never persists your master password or vault decryption key. Restarting the app or fw-agent always requires your master password by default.',
+                                  PlatformCopy.restartPolicyNotice(
+                                    platform,
+                                    l10n,
+                                    isMobile: showMobileLayout,
+                                  ),
                                   style: Theme.of(context).textTheme.bodySmall,
                                 ),
                               ),
@@ -309,18 +320,20 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         Text(
-                          'Biometric Unlock (Opt-In)',
+                          l10n.biometricSectionTitle,
                           style: Theme.of(context).textTheme.titleMedium,
                         ),
                         const SizedBox(height: 8),
                         SwitchListTile(
                           key: const Key('settings_biometric_toggle'),
                           contentPadding: EdgeInsets.zero,
-                          title: const Text('Enable biometric unlock'),
+                          title: Text(l10n.enableBiometricTitle),
                           subtitle: Text(
-                            isBioAvailable
-                                ? 'Disabled by default. Opt in to unlock after OS verification.'
-                                : 'Biometric unlock is unavailable on this device.',
+                            PlatformCopy.biometricEnableSubtitle(
+                              platform,
+                              l10n,
+                              available: isBioAvailable,
+                            ),
                           ),
                           value: isBioEnabled,
                           onChanged: isBioAvailable ? _toggleBiometrics : null,
@@ -347,7 +360,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 Expanded(
                                   child: Text(
                                     bio?.notice ??
-                                        'Linux fingerprint/Polkit biometric unlock is software-gated and provides lower security assurance than hardware-bound biometrics (Touch ID / Windows Hello).',
+                                        PlatformCopy
+                                            .softwareGatedBiometricNotice(
+                                          platform,
+                                          l10n,
+                                        ),
                                     style: Theme.of(context)
                                         .textTheme
                                         .bodySmall
@@ -373,17 +390,17 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
                           Text(
-                            'Desktop Tray, Hotkey & Auto-Type',
+                            l10n.desktopSectionTitle,
                             style: Theme.of(context).textTheme.titleMedium,
                           ),
                           const SizedBox(height: 8),
                           SwitchListTile(
                             key: const Key('settings_close_to_tray_toggle'),
                             contentPadding: EdgeInsets.zero,
-                            title: const Text('Hide window to tray on close [X]'),
-                            subtitle: const Text(
-                              'Keeps tray icon, global hotkey, Quick Access, and clipboard auto-clear active.',
+                            title: Text(
+                              PlatformCopy.closeToTrayTitle(platform, l10n),
                             ),
+                            subtitle: Text(l10n.closeToTraySubtitle),
                             value: settings.closeToTray,
                             onChanged: (value) => ref
                                 .read(settingsProvider.notifier)
@@ -396,9 +413,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 child: TextField(
                                   key: const Key('settings_hotkey_field'),
                                   controller: _hotkeyController,
-                                  decoration: const InputDecoration(
-                                    labelText: 'Global Quick Access hotkey',
-                                    helperText: 'Example: Ctrl+Shift+Space',
+                                  decoration: InputDecoration(
+                                    labelText: l10n.globalHotkeyLabel,
+                                    helperText:
+                                        l10n.hotkeyHelper(hotkeyExample),
                                   ),
                                 ),
                               ),
@@ -406,7 +424,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                               FilledButton.tonal(
                                 key: const Key('settings_hotkey_apply_button'),
                                 onPressed: _applyHotkey,
-                                child: const Text('Apply'),
+                                child: Text(l10n.apply),
                               ),
                             ],
                           ),
@@ -644,23 +662,23 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'Appearance',
+                          l10n.appearanceTitle,
                           style: Theme.of(context).textTheme.titleMedium,
                         ),
                         const SizedBox(height: 10),
                         SegmentedButton<AppThemeMode>(
-                          segments: const [
+                          segments: [
                             ButtonSegment(
                               value: AppThemeMode.system,
-                              label: Text('System'),
+                              label: Text(l10n.themeSystem),
                             ),
                             ButtonSegment(
                               value: AppThemeMode.light,
-                              label: Text('Light'),
+                              label: Text(l10n.themeLight),
                             ),
                             ButtonSegment(
                               value: AppThemeMode.dark,
-                              label: Text('Dark'),
+                              label: Text(l10n.themeDark),
                             ),
                           ],
                           selected: {settings.themeMode},
@@ -668,6 +686,35 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                             ref
                                 .read(settingsProvider.notifier)
                                 .setThemeMode(selection.first);
+                          },
+                        ),
+                        const SizedBox(height: 16),
+                        Text(
+                          l10n.languageTitle,
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                        const SizedBox(height: 10),
+                        SegmentedButton<AppLanguage>(
+                          key: const Key('settings_language_segmented'),
+                          segments: [
+                            ButtonSegment(
+                              value: AppLanguage.system,
+                              label: Text(l10n.languageSystem),
+                            ),
+                            ButtonSegment(
+                              value: AppLanguage.en,
+                              label: Text(l10n.languageEnglish),
+                            ),
+                            ButtonSegment(
+                              value: AppLanguage.zh,
+                              label: Text(l10n.languageChinese),
+                            ),
+                          ],
+                          selected: {settings.language},
+                          onSelectionChanged: (selection) {
+                            ref
+                                .read(settingsProvider.notifier)
+                                .setLanguage(selection.first);
                           },
                         ),
                       ],

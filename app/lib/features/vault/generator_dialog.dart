@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
+import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
 import '../../theme/desktop_theme.dart';
 
@@ -146,10 +147,11 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final scheme = Theme.of(context).colorScheme;
 
     return AlertDialog(
-      title: const Text('Generator'),
+      title: Text(l10n.generatorTitle),
       content: SizedBox(
         width: 480,
         child: SingleChildScrollView(
@@ -158,21 +160,30 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               SegmentedButton<_GeneratorMode>(
-                segments: const [
+                segments: [
                   ButtonSegment<_GeneratorMode>(
                     value: _GeneratorMode.password,
-                    label: Text('Password', key: Key('gen_tab_password')),
-                    icon: Icon(Icons.password_outlined, size: 16),
+                    label: Text(
+                      l10n.generatorPasswordTab,
+                      key: const Key('gen_tab_password'),
+                    ),
+                    icon: const Icon(Icons.password_outlined, size: 16),
                   ),
                   ButtonSegment<_GeneratorMode>(
                     value: _GeneratorMode.passphrase,
-                    label: Text('Passphrase', key: Key('gen_tab_passphrase')),
-                    icon: Icon(Icons.short_text_outlined, size: 16),
+                    label: Text(
+                      l10n.generatorPassphraseTab,
+                      key: const Key('gen_tab_passphrase'),
+                    ),
+                    icon: const Icon(Icons.short_text_outlined, size: 16),
                   ),
                   ButtonSegment<_GeneratorMode>(
                     value: _GeneratorMode.username,
-                    label: Text('Username', key: Key('gen_tab_username')),
-                    icon: Icon(Icons.alternate_email, size: 16),
+                    label: Text(
+                      l10n.generatorUsernameTab,
+                      key: const Key('gen_tab_username'),
+                    ),
+                    icon: const Icon(Icons.alternate_email, size: 16),
                   ),
                 ],
                 selected: {_mode},

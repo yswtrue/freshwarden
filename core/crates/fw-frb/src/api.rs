@@ -51,18 +51,22 @@ async fn get_client() -> Result<Arc<dyn CoreClient>, FrbError> {
             return Ok(Arc::clone(client));
         }
     }
-    let mut guard = client_slot().write().await;
-    if let Some(client) = guard.as_ref() {
-        return Ok(Arc::clone(client));
-    }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
+        let mut guard = client_slot().write().await;
+        if let Some(client) = guard.as_ref() {
+            return Ok(Arc::clone(client));
+        }
         let client: Arc<dyn CoreClient> = Arc::new(DesktopAgentClient::default_local()?);
         *guard = Some(Arc::clone(&client));
         Ok(client)
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
+        let guard = client_slot().write().await;
+        if let Some(client) = guard.as_ref() {
+            return Ok(Arc::clone(client));
+        }
         Err(FrbError::PlatformUnavailable {
             message: "embedded client is not configured; call configure_embedded_client first"
                 .to_string(),
