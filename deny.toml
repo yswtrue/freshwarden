@@ -8,6 +8,8 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
+    # Required by transitive foldhash (via rqrr -> lru -> hashbrown / indexmap) and zlib-rs (via image/png -> flate2)
+    "Zlib",
     "Unicode-3.0",
     "BSL-1.0",
     "Unlicense",

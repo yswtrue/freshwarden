@@ -1,0 +1,753 @@
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use fw_agent::protocol::MAX_ATTACHMENT_BYTES;
+use fw_agent::{AgentClient, AgentError, AgentRequest, AgentResponse, TwoFactorDto};
+use fw_core::WORDLIST;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde_json::{json, Value};
+use tokio::process::Command;
+use tokio::sync::{mpsc, Mutex};
+use zeroize::Zeroizing;
+
+use crate::client::CoreClient;
+use crate::dto::{
+    biometric_status_from_wire, collection_from_wire, folder_from_wire, item_from_wire,
+    item_to_wire, new_item_to_wire, organization_from_wire, summary_from_wire, totp_from_wire,
+    BiometricStatusDto, CollectionDto, DownloadedAttachmentDto, FolderDto, FrbError,
+    LoginApiKeyRequest, LoginPasswordRequest, NewVaultItemDto, OrganizationDto,
+    PasskeyAssertionRequestDto, PasskeyAssertionResponseDto, PasskeyCreateRequestDto,
+    PasskeyCreateResponseDto, PassphraseGenOptionsDto, PasswordGenOptionsDto, SessionStatusDto,
+    TotpCodeDto, UnlockRequest, UploadAttachmentRequest, UsernameGenOptionsDto, VaultItemDto,
+    VaultItemSummaryDto,
+};
+use crate::events::{VaultEventStream, VaultUiEvent};
+
+const EVENT_BUFFER_CAPACITY: usize = 128;
+const MAX_PASSPHRASE_WORDS: usize = 64;
+
+/// Configuration for [`DesktopAgentClient`].
+#[derive(Debug, Clone)]
+pub struct DesktopAgentConfig {
+    pub primary_endpoint: PathBuf,
+    pub nm_endpoint: Option<PathBuf>,
+    /// Optional `fw-agent` binary path spawned automatically when the endpoint is missing.
+    pub agent_binary: Option<PathBuf>,
+    pub db_path: Option<PathBuf>,
+    pub server_url: Option<String>,
+    pub max_connect_attempts: u32,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+}
+
+impl DesktopAgentConfig {
+    /// Creates a config targeting a specific endpoint without auto-spawning `fw-agent`.
+    pub fn with_endpoint(endpoint: impl Into<PathBuf>) -> Self {
+        Self {
+            primary_endpoint: endpoint.into(),
+            nm_endpoint: None,
+            agent_binary: None,
+            db_path: None,
+            server_url: None,
+            max_connect_attempts: 5,
+            initial_backoff: Duration::from_millis(25),
+            max_backoff: Duration::from_millis(250),
+        }
+    }
+}
+
+/// Returns the default user-private primary IPC endpoint matching `fw-agent`.
+pub fn default_primary_endpoint() -> Result<PathBuf, FrbError> {
+    default_endpoint("agent.sock", "freshwarden-agent")
+}
+
+/// Returns the default user-private Native Messaging IPC endpoint matching `fw-agent`.
+pub fn default_nm_endpoint() -> Result<PathBuf, FrbError> {
+    default_endpoint("nm.sock", "freshwarden-nm")
+}
+
+fn default_endpoint(unix_file: &str, windows_prefix: &str) -> Result<PathBuf, FrbError> {
+    #[cfg(unix)]
+    {
+        let _ = windows_prefix;
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+            .ok_or_else(|| FrbError::PlatformUnavailable {
+                message: "neither XDG_RUNTIME_DIR nor HOME is set".to_string(),
+            })?;
+        Ok(base.join("freshwarden").join(unix_file))
+    }
+    #[cfg(windows)]
+    {
+        let _ = unix_file;
+        let sid = fw_agent::transport::current_user_sid().map_err(|err| {
+            FrbError::PlatformUnavailable {
+                message: format!("failed to determine current user SID: {err}"),
+            }
+        })?;
+        let sanitized: String = sid
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        Ok(PathBuf::from(format!(
+            r"\\.\pipe\{windows_prefix}-{sanitized}"
+        )))
+    }
+}
+
+/// [`CoreClient`] implementation talking to the local `fw-agent` primary user endpoint.
+pub struct DesktopAgentClient {
+    config: DesktopAgentConfig,
+    rpc: Mutex<Option<AgentClient>>,
+}
+
+impl DesktopAgentClient {
+    pub fn new(config: DesktopAgentConfig) -> Self {
+        Self {
+            config,
+            rpc: Mutex::new(None),
+        }
+    }
+
+    pub fn with_endpoint(endpoint: impl Into<PathBuf>) -> Self {
+        Self::new(DesktopAgentConfig::with_endpoint(endpoint))
+    }
+
+    /// Creates a client targeting the default user-private endpoint with auto-spawn enabled.
+    pub fn default_local() -> Result<Self, FrbError> {
+        let primary_endpoint = default_primary_endpoint()?;
+        let nm_endpoint = default_nm_endpoint()?;
+        let sibling = std::env::current_exe().ok().and_then(|exe| {
+            let dir = exe.parent()?;
+            #[cfg(windows)]
+            let candidate = dir.join("fw-agent.exe");
+            #[cfg(not(windows))]
+            let candidate = dir.join("fw-agent");
+            candidate.exists().then_some(candidate)
+        });
+        Ok(Self::new(DesktopAgentConfig {
+            primary_endpoint,
+            nm_endpoint: Some(nm_endpoint),
+            agent_binary: sibling.or_else(|| Some(PathBuf::from("fw-agent"))),
+            db_path: None,
+            server_url: None,
+            max_connect_attempts: 10,
+            initial_backoff: Duration::from_millis(50),
+            max_backoff: Duration::from_millis(500),
+        }))
+    }
+
+    async fn connect_raw(&self) -> Result<AgentClient, FrbError> {
+        let attempts = self.config.max_connect_attempts.max(1);
+        let mut backoff = self.config.initial_backoff;
+        let mut spawned = false;
+        let mut last_err = None;
+
+        for attempt in 0..attempts {
+            match AgentClient::connect(&self.config.primary_endpoint).await {
+                Ok(client) => return Ok(client),
+                Err(err) => {
+                    let should_spawn = !spawned
+                        && self.config.agent_binary.is_some()
+                        && is_endpoint_missing_or_refused(&err);
+                    if should_spawn {
+                        if let Some(binary) = &self.config.agent_binary {
+                            self.spawn_agent(binary)?;
+                            spawned = true;
+                        }
+                    }
+                    last_err = Some(err);
+                    if attempt + 1 < attempts {
+                        tokio::time::sleep(backoff).await;
+                        backoff = backoff.saturating_mul(2).min(self.config.max_backoff);
+                    }
+                }
+            }
+        }
+
+        Err(last_err
+            .map(FrbError::from)
+            .unwrap_or_else(|| FrbError::PlatformUnavailable {
+                message: "failed to connect to fw-agent".to_string(),
+            }))
+    }
+
+    fn spawn_agent(&self, binary: &std::path::Path) -> Result<(), FrbError> {
+        let mut cmd = Command::new(binary);
+        cmd.arg("--primary").arg(&self.config.primary_endpoint);
+        if let Some(nm) = &self.config.nm_endpoint {
+            cmd.arg("--nm").arg(nm);
+        }
+        if let Some(db) = &self.config.db_path {
+            cmd.arg("--db").arg(db);
+        }
+        if let Some(url) = &self.config.server_url {
+            cmd.arg("--server-url").arg(url);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _child = cmd.spawn().map_err(|err| FrbError::PlatformUnavailable {
+            message: format!("failed to spawn fw-agent ({}): {err}", binary.display()),
+        })?;
+        Ok(())
+    }
+
+    async fn request(&self, req: AgentRequest) -> Result<Value, FrbError> {
+        let mut guard = self.rpc.lock().await;
+        if guard.is_none() {
+            *guard = Some(self.connect_raw().await?);
+        }
+        let client = guard.as_mut().expect("rpc client initialized");
+        let resp = match client.call(req).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                if matches!(err, AgentError::Io(_) | AgentError::ConnectionClosed) {
+                    *guard = None;
+                }
+                return Err(FrbError::from(err));
+            }
+        };
+        drop(guard);
+
+        match resp {
+            AgentResponse::Ok(val) => Ok(val),
+            AgentResponse::Err { code, message } => {
+                Err(FrbError::from_agent_error_code(&code, message))
+            }
+            AgentResponse::VersionMismatch { expected, got } => Err(FrbError::VersionMismatch {
+                message: format!("protocol version mismatch: expected {expected}, got {got}"),
+            }),
+            AgentResponse::Event(_) => Err(FrbError::Internal {
+                message: "unexpected event frame received on RPC channel".to_string(),
+            }),
+        }
+    }
+
+    async fn status_from_value(
+        &self,
+        val: Value,
+        fallback_account_id: Option<String>,
+    ) -> Result<SessionStatusDto, FrbError> {
+        let unlocked = val
+            .get("unlocked")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| FrbError::Internal {
+                message: "agent response missing `unlocked` field".to_string(),
+            })?;
+        let protocol_version = match val.get("protocol_version").and_then(Value::as_u64) {
+            Some(v) => v as u32,
+            None => fw_agent::AGENT_PROTOCOL_VERSION,
+        };
+        let account_id = val
+            .get("account_id")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or(fallback_account_id);
+        Ok(SessionStatusDto {
+            unlocked,
+            protocol_version,
+            account_id,
+        })
+    }
+}
+
+fn is_endpoint_missing_or_refused(err: &AgentError) -> bool {
+    matches!(
+        err,
+        AgentError::Io(io_err)
+            if matches!(
+                io_err.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            )
+    )
+}
+
+fn parse_summary_list(val: Value) -> Result<Vec<VaultItemSummaryDto>, FrbError> {
+    let arr = val.as_array().ok_or_else(|| FrbError::Internal {
+        message: "expected JSON array of vault item summaries".to_string(),
+    })?;
+    arr.iter().map(summary_from_wire).collect()
+}
+
+fn random_index(rng: &SystemRandom, upper: usize) -> Result<usize, FrbError> {
+    if upper == 0 {
+        return Err(FrbError::InvalidInput {
+            message: "random upper bound must be > 0".to_string(),
+        });
+    }
+    let upper_u64 = upper as u64;
+    let zone = u64::MAX - (u64::MAX % upper_u64);
+    let mut buf = [0u8; 8];
+    loop {
+        rng.fill(&mut buf)
+            .map_err(|_| FrbError::PlatformUnavailable {
+                message: "OS CSPRNG unavailable".to_string(),
+            })?;
+        let val = u64::from_le_bytes(buf);
+        if val < zone {
+            return Ok((val % upper_u64) as usize);
+        }
+    }
+}
+
+pub(crate) fn generate_passphrase_local(
+    opts: &PassphraseGenOptionsDto,
+) -> Result<String, FrbError> {
+    if opts.num_words > MAX_PASSPHRASE_WORDS {
+        return Err(FrbError::InvalidInput {
+            message: format!("num_words must be <= {MAX_PASSPHRASE_WORDS}"),
+        });
+    }
+    let rng = SystemRandom::new();
+    let count = opts.num_words.max(1);
+    let mut words = Vec::with_capacity(count);
+    for _ in 0..count {
+        let idx = random_index(&rng, WORDLIST.len())?;
+        let word = WORDLIST[idx];
+        if opts.capitalize {
+            let mut chars = word.chars();
+            let mut cap = String::with_capacity(word.len());
+            if let Some(first) = chars.next() {
+                cap.push(first.to_ascii_uppercase());
+                cap.push_str(chars.as_str());
+            }
+            words.push(cap);
+        } else {
+            words.push(word.to_string());
+        }
+    }
+    if opts.include_number {
+        let idx = random_index(&rng, words.len())?;
+        let digit = random_index(&rng, 10)? as u32;
+        words[idx].push(char::from_digit(digit, 10).expect("0..10 is a valid digit"));
+    }
+    Ok(words.join(&opts.separator))
+}
+
+pub(crate) fn generate_username_local(opts: &UsernameGenOptionsDto) -> Result<String, FrbError> {
+    const ALPH: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let rng = SystemRandom::new();
+    match opts {
+        UsernameGenOptionsDto::PlusAddressedEmail { base_email } => {
+            let mut tag = String::with_capacity(8);
+            for _ in 0..8 {
+                let idx = random_index(&rng, ALPH.len())?;
+                tag.push(ALPH[idx] as char);
+            }
+            match base_email.trim().split_once('@') {
+                Some((local, domain)) if !local.is_empty() && !domain.is_empty() => {
+                    Ok(format!("{local}+{tag}@{domain}"))
+                }
+                _ => Ok(format!("{tag}@example.com")),
+            }
+        }
+        UsernameGenOptionsDto::CatchAllEmail { domain } => {
+            let word = WORDLIST[random_index(&rng, WORDLIST.len())?];
+            let suffix = random_index(&rng, 10_000)?;
+            Ok(format!("{word}{suffix}@{}", domain.trim()))
+        }
+        UsernameGenOptionsDto::RandomWord { include_number } => {
+            let mut word = WORDLIST[random_index(&rng, WORDLIST.len())?].to_string();
+            if *include_number {
+                word.push_str(&format!("{:04}", random_index(&rng, 10_000)?));
+            }
+            Ok(word)
+        }
+    }
+}
+
+#[async_trait]
+impl CoreClient for DesktopAgentClient {
+    async fn status(&self) -> Result<SessionStatusDto, FrbError> {
+        let val = self.request(AgentRequest::Status).await?;
+        self.status_from_value(val, None).await
+    }
+
+    async fn login_password(
+        &self,
+        req: LoginPasswordRequest,
+    ) -> Result<SessionStatusDto, FrbError> {
+        let val = self
+            .request(AgentRequest::LoginPassword {
+                server_url: req.server_url,
+                custom_ca_pem: req.custom_ca_pem,
+                email: req.email,
+                password: req.password.clone(),
+                two_factor: req.two_factor.as_ref().map(|tf| TwoFactorDto {
+                    provider: tf.provider,
+                    token: tf.token.clone(),
+                    remember: tf.remember,
+                }),
+                new_device_otp: req
+                    .new_device_otp
+                    .as_ref()
+                    .map(|otp| otp.as_str().to_string()),
+            })
+            .await?;
+        self.status_from_value(val, None).await
+    }
+
+    async fn login_api_key(&self, req: LoginApiKeyRequest) -> Result<SessionStatusDto, FrbError> {
+        let val = self
+            .request(AgentRequest::LoginApiKey {
+                server_url: req.server_url,
+                custom_ca_pem: req.custom_ca_pem,
+                client_id: req.client_id,
+                client_secret: req.client_secret.clone(),
+            })
+            .await?;
+        self.status_from_value(val, None).await
+    }
+
+    async fn logout(&self) -> Result<(), FrbError> {
+        self.request(AgentRequest::Logout).await?;
+        Ok(())
+    }
+
+    async fn unlock(&self, req: UnlockRequest) -> Result<SessionStatusDto, FrbError> {
+        let account_id = req.account_id;
+        let val = self
+            .request(AgentRequest::Unlock {
+                account_id: account_id.clone(),
+                password: req.password.as_str().to_string(),
+            })
+            .await?;
+        self.status_from_value(val, Some(account_id)).await
+    }
+
+    async fn unlock_with_biometrics(&self, account_id: &str) -> Result<SessionStatusDto, FrbError> {
+        let val = self
+            .request(AgentRequest::UnlockWithBiometrics {
+                account_id: account_id.to_string(),
+            })
+            .await?;
+        self.status_from_value(val, Some(account_id.to_string()))
+            .await
+    }
+
+    async fn lock(&self) -> Result<(), FrbError> {
+        self.request(AgentRequest::Lock).await?;
+        Ok(())
+    }
+
+    async fn sync(&self) -> Result<(), FrbError> {
+        self.request(AgentRequest::Sync).await?;
+        Ok(())
+    }
+
+    async fn list_items(&self) -> Result<Vec<VaultItemSummaryDto>, FrbError> {
+        let val = self.request(AgentRequest::List).await?;
+        parse_summary_list(val)
+    }
+
+    async fn search_items(&self, query: &str) -> Result<Vec<VaultItemSummaryDto>, FrbError> {
+        let val = self
+            .request(AgentRequest::Search {
+                query: query.to_string(),
+            })
+            .await?;
+        parse_summary_list(val)
+    }
+
+    async fn match_uris(&self, url: &str) -> Result<Vec<VaultItemSummaryDto>, FrbError> {
+        let val = self
+            .request(AgentRequest::MatchUris {
+                url: url.to_string(),
+            })
+            .await?;
+        parse_summary_list(val)
+    }
+
+    async fn get_item(&self, id: &str) -> Result<VaultItemDto, FrbError> {
+        let val = self
+            .request(AgentRequest::Get { id: id.to_string() })
+            .await?;
+        item_from_wire(&val)
+    }
+
+    async fn create_item(&self, item: NewVaultItemDto) -> Result<VaultItemDto, FrbError> {
+        let val = self
+            .request(AgentRequest::Create {
+                item: new_item_to_wire(&item),
+            })
+            .await?;
+        item_from_wire(&val)
+    }
+
+    async fn update_item(&self, id: &str, item: VaultItemDto) -> Result<VaultItemDto, FrbError> {
+        let val = self
+            .request(AgentRequest::Update {
+                id: id.to_string(),
+                item: item_to_wire(&item),
+            })
+            .await?;
+        item_from_wire(&val)
+    }
+
+    async fn move_item_to_org(
+        &self,
+        id: &str,
+        org_id: &str,
+        collection_ids: Vec<String>,
+        confirm_v1_downgrade: bool,
+    ) -> Result<VaultItemDto, FrbError> {
+        let val = self
+            .request(AgentRequest::MoveToOrg {
+                id: id.to_string(),
+                org_id: org_id.to_string(),
+                collection_ids,
+                confirm_v1_downgrade,
+            })
+            .await?;
+        item_from_wire(&val)
+    }
+
+    async fn trash_item(&self, id: &str) -> Result<(), FrbError> {
+        self.request(AgentRequest::Trash { id: id.to_string() })
+            .await?;
+        Ok(())
+    }
+
+    async fn restore_item(&self, id: &str) -> Result<VaultItemDto, FrbError> {
+        let val = self
+            .request(AgentRequest::Restore { id: id.to_string() })
+            .await?;
+        item_from_wire(&val)
+    }
+
+    async fn delete_item(&self, id: &str) -> Result<(), FrbError> {
+        self.request(AgentRequest::Delete { id: id.to_string() })
+            .await?;
+        Ok(())
+    }
+
+    async fn list_folders(&self) -> Result<Vec<FolderDto>, FrbError> {
+        let val = self.request(AgentRequest::ListFolders).await?;
+        let arr = val.as_array().ok_or_else(|| FrbError::Internal {
+            message: "expected JSON array of folders".to_string(),
+        })?;
+        arr.iter().map(folder_from_wire).collect()
+    }
+
+    async fn create_folder(&self, name: &str) -> Result<FolderDto, FrbError> {
+        let val = self
+            .request(AgentRequest::CreateFolder {
+                name: name.to_string(),
+            })
+            .await?;
+        folder_from_wire(&val)
+    }
+
+    async fn update_folder(&self, id: &str, name: &str) -> Result<FolderDto, FrbError> {
+        let val = self
+            .request(AgentRequest::UpdateFolder {
+                id: id.to_string(),
+                name: name.to_string(),
+            })
+            .await?;
+        folder_from_wire(&val)
+    }
+
+    async fn delete_folder(&self, id: &str) -> Result<(), FrbError> {
+        self.request(AgentRequest::DeleteFolder { id: id.to_string() })
+            .await?;
+        Ok(())
+    }
+
+    async fn list_collections(&self) -> Result<Vec<CollectionDto>, FrbError> {
+        let val = self.request(AgentRequest::ListCollections).await?;
+        let arr = val.as_array().ok_or_else(|| FrbError::Internal {
+            message: "expected JSON array of collections".to_string(),
+        })?;
+        arr.iter().map(collection_from_wire).collect()
+    }
+
+    async fn list_organizations(&self) -> Result<Vec<OrganizationDto>, FrbError> {
+        let val = self.request(AgentRequest::ListOrganizations).await?;
+        let arr = val.as_array().ok_or_else(|| FrbError::Internal {
+            message: "expected JSON array of organizations".to_string(),
+        })?;
+        arr.iter().map(organization_from_wire).collect()
+    }
+
+    async fn upload_attachment(
+        &self,
+        req: UploadAttachmentRequest,
+    ) -> Result<VaultItemDto, FrbError> {
+        if req.bytes.len() > MAX_ATTACHMENT_BYTES {
+            return Err(FrbError::InvalidInput {
+                message: format!(
+                    "attachment exceeds maximum allowed size ({MAX_ATTACHMENT_BYTES} bytes)"
+                ),
+            });
+        }
+        let encoded = Zeroizing::new(STANDARD.encode(req.bytes.as_slice()));
+        let val = self
+            .request(AgentRequest::UploadAttachment {
+                cipher_id: req.cipher_id,
+                file_name: req.file_name,
+                bytes_base64: encoded.as_str().to_string(),
+            })
+            .await?;
+        item_from_wire(&val)
+    }
+
+    async fn download_attachment(
+        &self,
+        cipher_id: &str,
+        attachment_id: &str,
+    ) -> Result<DownloadedAttachmentDto, FrbError> {
+        let val = self
+            .request(AgentRequest::DownloadAttachment {
+                cipher_id: cipher_id.to_string(),
+                attachment_id: attachment_id.to_string(),
+            })
+            .await?;
+        let b64 = val
+            .get("bytes_base64")
+            .and_then(Value::as_str)
+            .ok_or_else(|| FrbError::Internal {
+                message: "attachment response missing bytes_base64".to_string(),
+            })?;
+        let decoded =
+            Zeroizing::new(
+                STANDARD
+                    .decode(b64.as_bytes())
+                    .map_err(|_| FrbError::Internal {
+                        message: "invalid base64 in attachment response".to_string(),
+                    })?,
+            );
+        let size = decoded.len();
+        Ok(DownloadedAttachmentDto {
+            cipher_id: cipher_id.to_string(),
+            attachment_id: attachment_id.to_string(),
+            bytes: decoded,
+            size,
+        })
+    }
+
+    async fn biometric_status(&self) -> Result<BiometricStatusDto, FrbError> {
+        let val = self.request(AgentRequest::BiometricStatus).await?;
+        biometric_status_from_wire(&val)
+    }
+
+    async fn set_biometric_unlock(&self, enabled: bool) -> Result<BiometricStatusDto, FrbError> {
+        let val = self
+            .request(AgentRequest::SetBiometricUnlock { enabled })
+            .await?;
+        biometric_status_from_wire(&val)
+    }
+
+    async fn compute_totp(&self, secret_or_uri: &str) -> Result<TotpCodeDto, FrbError> {
+        let val = self
+            .request(AgentRequest::Totp {
+                secret_or_uri: secret_or_uri.to_string(),
+            })
+            .await?;
+        totp_from_wire(&val)
+    }
+
+    async fn generate_password(&self, opts: PasswordGenOptionsDto) -> Result<String, FrbError> {
+        let val = self
+            .request(AgentRequest::GeneratePassword {
+                opts: json!({
+                    "length": opts.length,
+                    "uppercase": opts.uppercase,
+                    "lowercase": opts.lowercase,
+                    "numbers": opts.numbers,
+                    "special": opts.special,
+                    "min_numbers": opts.min_numbers,
+                    "min_special": opts.min_special,
+                    "avoid_ambiguous": opts.avoid_ambiguous,
+                }),
+            })
+            .await?;
+        val.get("password")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .ok_or_else(|| FrbError::Internal {
+                message: "password generator response missing `password`".to_string(),
+            })
+    }
+
+    async fn generate_passphrase(&self, opts: PassphraseGenOptionsDto) -> Result<String, FrbError> {
+        // `fw-core` does not yet re-export `generate_passphrase` and `fw-agent` has no IPC
+        // variant for it, so generate offline using `fw_core::WORDLIST` and OS CSPRNG.
+        generate_passphrase_local(&opts)
+    }
+
+    async fn generate_username(&self, opts: UsernameGenOptionsDto) -> Result<String, FrbError> {
+        // `fw-core` does not yet re-export `generate_username` and `fw-agent` has no IPC
+        // variant for it, so generate offline using `fw_core::WORDLIST` and OS CSPRNG.
+        generate_username_local(&opts)
+    }
+
+    async fn passkey_create(
+        &self,
+        req: PasskeyCreateRequestDto,
+    ) -> Result<PasskeyCreateResponseDto, FrbError> {
+        let val = self
+            .request(AgentRequest::PasskeyCreate {
+                req: serde_json::to_value(req).map_err(|e| FrbError::InvalidInput {
+                    message: format!("invalid passkey create request: {e}"),
+                })?,
+            })
+            .await?;
+        serde_json::from_value(val).map_err(|e| FrbError::Internal {
+            message: format!("invalid passkey create response: {e}"),
+        })
+    }
+
+    async fn passkey_assert(
+        &self,
+        req: PasskeyAssertionRequestDto,
+    ) -> Result<PasskeyAssertionResponseDto, FrbError> {
+        let val = self
+            .request(AgentRequest::PasskeyAssert {
+                req: serde_json::to_value(req).map_err(|e| FrbError::InvalidInput {
+                    message: format!("invalid passkey assertion request: {e}"),
+                })?,
+            })
+            .await?;
+        serde_json::from_value(val).map_err(|e| FrbError::Internal {
+            message: format!("invalid passkey assertion response: {e}"),
+        })
+    }
+
+    async fn subscribe_events(&self) -> Result<VaultEventStream, FrbError> {
+        let client = self.connect_raw().await?;
+        let mut stream = client.subscribe_events().await.map_err(FrbError::from)?;
+        let (tx, rx) = mpsc::channel(EVENT_BUFFER_CAPACITY);
+
+        tokio::spawn(async move {
+            loop {
+                match stream.next().await {
+                    Ok(Some(ev)) => {
+                        if tx.send(VaultUiEvent::from(ev)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) | Err(_) => {
+                        let _ = tx.send(VaultUiEvent::Disconnected).await;
+                        return;
+                    }
+                }
+            }
+        });
+
+        Ok(VaultEventStream::new(rx))
+    }
+}

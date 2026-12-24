@@ -9,6 +9,7 @@ const WORKSPACE_CRATES: &[&str] = &[
     "fw-api",
     "fw-core",
     "fw-agent",
+    "fw-frb",
     "fw-cli",
 ];
 
@@ -21,6 +22,8 @@ const ALLOWED_LICENSES: &[&str] = &[
     "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
+    // Required by transitive foldhash (via rqrr -> lru -> hashbrown / indexmap) and zlib-rs (via image/png -> flate2)
+    "Zlib",
     "Unicode-3.0",
     "BSL-1.0",
     "Unlicense",
@@ -332,7 +335,7 @@ fn test_unidirectional_crate_dag() {
     {
         let dep_name = dep["name"].as_str().unwrap_or("");
         assert!(
-            dep_name != "fw-agent" && dep_name != "fw-cli",
+            dep_name != "fw-agent" && dep_name != "fw-frb" && dep_name != "fw-cli",
             "fw-core must not depend on upper-layer crate {dep_name}"
         );
     }
@@ -344,8 +347,22 @@ fn test_unidirectional_crate_dag() {
     {
         let dep_name = dep["name"].as_str().unwrap_or("");
         assert!(
-            dep_name != "fw-cli",
+            dep_name != "fw-frb" && dep_name != "fw-cli",
             "fw-agent must not depend on upper-layer crate {dep_name}"
+        );
+    }
+
+    let fw_frb = ws.get("fw-frb").expect("missing fw-frb crate");
+    for dep in fw_frb["dependencies"]
+        .as_array()
+        .expect("dependencies must be array")
+    {
+        let dep_name = dep["name"].as_str().unwrap_or("");
+        assert!(
+            dep_name != "fw-cli"
+                && !dep_name.starts_with("bitwarden-")
+                && !dep_name.starts_with("bitwarden_"),
+            "fw-frb must not depend on {dep_name}"
         );
     }
 }
@@ -366,9 +383,23 @@ fn test_dependency_licenses_allowlist() {
             Some(expr) => violations.push(format!("{name} {version}: disallowed license `{expr}`")),
             None => {
                 let license_file = pkg["license_file"].as_str().unwrap_or("<none>");
-                violations.push(format!(
-                    "{name} {version}: missing SPDX license field (license_file={license_file})"
-                ));
+                // Audited exception: `allo-isolate` (required by `flutter_rust_bridge =2.13.0`)
+                // omits the SPDX `license` field in Cargo.toml while shipping the Apache-2.0 LICENSE file.
+                let is_audited_allo_isolate = name == "allo-isolate"
+                    && license_file == "LICENSE"
+                    && pkg["manifest_path"]
+                        .as_str()
+                        .and_then(|mp| Path::new(mp).parent())
+                        .and_then(|dir| std::fs::read_to_string(dir.join(license_file)).ok())
+                        .is_some_and(|text| {
+                            text.contains("Apache License")
+                                && text.contains("Version 2.0, January 2004")
+                        });
+                if !is_audited_allo_isolate {
+                    violations.push(format!(
+                        "{name} {version}: missing SPDX license field (license_file={license_file})"
+                    ));
+                }
             }
         }
     }

@@ -1,0 +1,32 @@
+[package]
+name = "fw-frb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.23"
+data-encoding = "2"
+flutter_rust_bridge = "=2.13.0"
+fw-agent = { path = "../fw-agent" }
+fw-core = { path = "../fw-core" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+ring = "0.17"
+rqrr = { version = "0.11", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["process", "rt", "sync", "time"] }
+zeroize = { version = "1", features = ["serde"] }
+
+[dev-dependencies]
+fw-api = { path = "../fw-api" }
+fw-crypto = { path = "../fw-crypto" }
+fw-storage = { path = "../fw-storage" }
+qrcode = { version = "0.15", default-features = false }
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
+wiremock = "0.6"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
