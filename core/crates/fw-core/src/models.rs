@@ -1,6 +1,7 @@
 use std::fmt;
 
 use fw_crypto::{EncryptionProfile, SignatureStatus};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Bitwarden cipher type discriminator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -95,6 +96,23 @@ pub struct Fido2Credential {
     pub creation_date: String,
 }
 
+impl Zeroize for Fido2Credential {
+    fn zeroize(&mut self) {
+        self.key_value.zeroize();
+        self.user_handle.zeroize();
+        self.user_name.zeroize();
+        self.user_display_name.zeroize();
+    }
+}
+
+impl Drop for Fido2Credential {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Fido2Credential {}
+
 impl fmt::Debug for Fido2Credential {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Fido2Credential")
@@ -115,6 +133,30 @@ pub struct LoginData {
     pub uris: Vec<LoginUri>,
     pub fido2_credentials: Vec<Fido2Credential>,
 }
+
+impl Zeroize for LoginUri {
+    fn zeroize(&mut self) {
+        self.uri.zeroize();
+    }
+}
+
+impl Zeroize for LoginData {
+    fn zeroize(&mut self) {
+        self.username.zeroize();
+        self.password.zeroize();
+        self.totp.zeroize();
+        self.uris.zeroize();
+        self.fido2_credentials.zeroize();
+    }
+}
+
+impl Drop for LoginData {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for LoginData {}
 
 impl fmt::Debug for LoginData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -138,6 +180,25 @@ pub struct CardData {
     pub exp_year: Option<String>,
     pub code: Option<String>,
 }
+
+impl Zeroize for CardData {
+    fn zeroize(&mut self) {
+        self.cardholder_name.zeroize();
+        self.brand.zeroize();
+        self.number.zeroize();
+        self.exp_month.zeroize();
+        self.exp_year.zeroize();
+        self.code.zeroize();
+    }
+}
+
+impl Drop for CardData {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for CardData {}
 
 impl fmt::Debug for CardData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -175,6 +236,37 @@ pub struct IdentityData {
     pub license_number: Option<String>,
 }
 
+impl Zeroize for IdentityData {
+    fn zeroize(&mut self) {
+        self.title.zeroize();
+        self.first_name.zeroize();
+        self.middle_name.zeroize();
+        self.last_name.zeroize();
+        self.address1.zeroize();
+        self.address2.zeroize();
+        self.address3.zeroize();
+        self.city.zeroize();
+        self.state.zeroize();
+        self.postal_code.zeroize();
+        self.country.zeroize();
+        self.company.zeroize();
+        self.email.zeroize();
+        self.phone.zeroize();
+        self.ssn.zeroize();
+        self.username.zeroize();
+        self.passport_number.zeroize();
+        self.license_number.zeroize();
+    }
+}
+
+impl Drop for IdentityData {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for IdentityData {}
+
 impl fmt::Debug for IdentityData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IdentityData")
@@ -208,6 +300,22 @@ pub struct SshKeyData {
     pub key_fingerprint: Option<String>,
 }
 
+impl Zeroize for SshKeyData {
+    fn zeroize(&mut self) {
+        self.private_key.zeroize();
+        self.public_key.zeroize();
+        self.key_fingerprint.zeroize();
+    }
+}
+
+impl Drop for SshKeyData {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SshKeyData {}
+
 impl fmt::Debug for SshKeyData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SshKeyData")
@@ -229,6 +337,21 @@ pub struct CustomField {
     pub value: Option<String>,
     pub linked_id: Option<u32>,
 }
+
+impl Zeroize for CustomField {
+    fn zeroize(&mut self) {
+        self.name.zeroize();
+        self.value.zeroize();
+    }
+}
+
+impl Drop for CustomField {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for CustomField {}
 
 impl fmt::Debug for CustomField {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -298,6 +421,34 @@ pub struct VaultItem {
     pub profile: EncryptionProfile,
     pub signature: SignatureStatus,
 }
+
+impl Zeroize for VaultItemData {
+    fn zeroize(&mut self) {
+        match self {
+            Self::Login(login) => login.zeroize(),
+            Self::SecureNote(_) => {}
+            Self::Card(card) => card.zeroize(),
+            Self::Identity(id) => id.zeroize(),
+            Self::SshKey(ssh) => ssh.zeroize(),
+        }
+    }
+}
+
+impl Zeroize for VaultItem {
+    fn zeroize(&mut self) {
+        self.notes.zeroize();
+        self.fields.zeroize();
+        self.data.zeroize();
+    }
+}
+
+impl Drop for VaultItem {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for VaultItem {}
 
 impl fmt::Debug for VaultItem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -395,6 +546,5 @@ impl VaultItem {
 
 #[derive(Debug, Clone)]
 pub(crate) struct CollectionInfo {
-    pub(crate) id: String,
     pub(crate) read_only: bool,
 }

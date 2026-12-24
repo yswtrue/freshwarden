@@ -2,7 +2,8 @@ use chrono::{SecondsFormat, Utc};
 use fw_api::RawCipherJson;
 use fw_crypto::{
     CipherKey, ContainerKey, CryptoEngine, CryptoError, DecryptContext, EncryptContext,
-    EncryptedBlob, EncryptionProfile, SignatureStatus, VerifyingKeyHandle, detect_profile,
+    EncryptedBlob, EncryptionProfile, SignatureStatus, SigningKeyHandle, VerifyingKeyHandle,
+    detect_profile,
 };
 use serde_json::{Map, Value};
 use zeroize::Zeroizing;
@@ -51,11 +52,11 @@ impl VaultCore {
                 extra: Map::new(),
             };
 
-            let signing_key = if container_profile == EncryptionProfile::V2 {
-                session.signing_key.as_ref()
-            } else {
-                None
-            };
+            let signing_key = resolve_signing_key(
+                session,
+                item.organization_id.as_deref(),
+                &container_profile,
+            );
             let mut sigs = Map::new();
             let wrap_key_ctx = EncryptContext {
                 container_profile: container_profile.clone(),
@@ -98,7 +99,7 @@ impl VaultCore {
                 profile: field_ctx.container_profile.clone(),
                 signature: SignatureStatus::Missing,
             };
-            encode_item_into_raw(crypto, &draft, &field_ctx, &mut raw, &mut sigs)?;
+            encode_item_into_raw(crypto, &draft, None, &field_ctx, &mut raw, &mut sigs)?;
             apply_signatures_map(&mut raw, sigs);
 
             (
@@ -117,6 +118,9 @@ impl VaultCore {
             .create_cipher(token.as_str(), &body)
             .await
             .map_err(map_write_api_error)?;
+        if self.check_idle_timeout() {
+            return Err(CoreError::Locked);
+        }
         let saved_id = saved
             .id
             .clone()
@@ -178,11 +182,11 @@ impl VaultCore {
             let verifying_key = resolve_verifying_key(session, existing.organization_id.as_deref());
             let (cipher_key, _) =
                 unwrap_cipher_key(crypto, original_raw, &container_key, verifying_key)?;
-            let signing_key = if target_profile == EncryptionProfile::V2 {
-                session.signing_key.as_ref()
-            } else {
-                None
-            };
+            let signing_key = resolve_signing_key(
+                session,
+                existing.organization_id.as_deref(),
+                &target_profile,
+            );
 
             let mut out = original_raw.clone();
             out.id = Some(id.to_string());
@@ -194,7 +198,15 @@ impl VaultCore {
             out.revision_date = existing.revision_date.clone();
             out.cipher_type = patch.data.cipher_type().as_u8();
 
-            let mut sigs = existing_signatures_map(original_raw);
+            if original_raw.cipher_type != out.cipher_type {
+                for type_key in ["login", "card", "identity", "secureNote", "sshKey"] {
+                    out.extra.remove(type_key);
+                }
+            }
+
+            // Rebuild fwSignatures cleanly from preserved metadata (key & attachments) plus
+            // freshly encrypted fields so removed indices or old cipher types never leave stale sigs.
+            let mut sigs = preserved_non_field_signatures(original_raw);
             let field_ctx = EncryptContext {
                 container_profile: target_profile,
                 container_key,
@@ -203,7 +215,7 @@ impl VaultCore {
                 signing_key,
                 allow_explicit_org_v1_downgrade: false,
             };
-            encode_item_into_raw(crypto, &patch, &field_ctx, &mut out, &mut sigs)?;
+            encode_item_into_raw(crypto, &patch, Some(existing), &field_ctx, &mut out, &mut sigs)?;
             apply_signatures_map(&mut out, sigs);
 
             (
@@ -222,6 +234,9 @@ impl VaultCore {
             .update_cipher(token.as_str(), id, &body)
             .await
             .map_err(map_write_api_error)?;
+        if self.check_idle_timeout() {
+            return Err(CoreError::Locked);
+        }
         let raw_json = serde_json::to_string(&saved)
             .map_err(|err| CoreError::InvalidInput(format!("failed to serialize cipher: {err}")))?;
         self.store.upsert_raw_cipher(&account_id, id, &raw_json)?;
@@ -286,11 +301,14 @@ impl VaultCore {
             let allow_downgrade = existing.profile == EncryptionProfile::V2
                 && org_profile == EncryptionProfile::V1
                 && confirm_v1_downgrade;
-            let signing_key = if org_profile == EncryptionProfile::V2 {
-                session.signing_key.as_ref()
-            } else {
-                None
-            };
+            let signing_key = resolve_signing_key(session, Some(org_id), &org_profile);
+
+            // Fail closed rather than stranding legacy attachments encrypted directly under the old cipher key.
+            if existing.attachments.iter().any(|att| att.key.is_none()) {
+                return Err(CoreError::InvalidInput(
+                    "cannot move item with legacy keyless attachment while rotating cipher key".into(),
+                ));
+            }
 
             let new_cipher_key = crypto.generate_cipher_key(&org_profile)?;
             let mut out = original_raw.clone();
@@ -324,8 +342,8 @@ impl VaultCore {
                 signing_key,
                 allow_explicit_org_v1_downgrade: allow_downgrade,
             };
-            encode_item_into_raw(crypto, existing, &field_ctx, &mut out, &mut sigs)?;
-            // Re-encrypt attachment metadata filenames/keys when present.
+            encode_item_into_raw(crypto, existing, Some(existing), &field_ctx, &mut out, &mut sigs)?;
+            // Re-encrypt attachment metadata filenames/keys matched by attachment ID (not index).
             if !existing.attachments.is_empty() {
                 let old_container = resolve_container(session, existing.organization_id.as_deref())?.0;
                 let old_vk = resolve_verifying_key(session, existing.organization_id.as_deref());
@@ -338,34 +356,42 @@ impl VaultCore {
                     require_signature_if_present: false,
                 };
                 if let Some(Value::Array(arr)) = out.extra.get_mut("attachments") {
-                    for (idx, att) in existing.attachments.iter().enumerate() {
-                        if let Some(Value::Object(att_obj)) = arr.get_mut(idx) {
-                            let enc_name = encrypt_wire_field(
+                    for (raw_idx, item_val) in arr.iter_mut().enumerate() {
+                        let Some(att_obj) = item_val.as_object_mut() else {
+                            continue;
+                        };
+                        let Some(att_id) = att_obj.get("id").and_then(Value::as_str).map(ToOwned::to_owned) else {
+                            continue;
+                        };
+                        let Some(att) = existing.attachments.iter().find(|a| a.id == att_id) else {
+                            continue;
+                        };
+                        let enc_name = encrypt_wire_field(
+                            crypto,
+                            att.file_name.as_bytes(),
+                            &field_ctx,
+                            &format!("attachments.{raw_idx}.fileName"),
+                            &mut sigs,
+                        )?;
+                        att_obj.insert("fileName".to_string(), Value::String(enc_name));
+                        if let Some(ref enc_att_key) = att.key {
+                            let att_key_blob = build_signed_blob(
+                                enc_att_key,
+                                &format!("attachments.{raw_idx}.key"),
+                                &old_sigs,
+                            );
+                            let dec_key = crypto.decrypt_auto(&att_key_blob, &old_dec_ctx)?;
+                            if matches!(dec_key.signature, SignatureStatus::Invalid(_)) {
+                                return Err(CoreError::SignatureInvalid);
+                            }
+                            let reenc_key = encrypt_wire_field(
                                 crypto,
-                                att.file_name.as_bytes(),
+                                dec_key.plaintext.as_slice(),
                                 &field_ctx,
-                                &format!("attachments.{idx}.fileName"),
+                                &format!("attachments.{raw_idx}.key"),
                                 &mut sigs,
                             )?;
-                            att_obj.insert("fileName".to_string(), Value::String(enc_name));
-                            if let Some(ref enc_att_key) = att.key {
-                                let att_key_blob = build_signed_blob(
-                                    enc_att_key,
-                                    &format!("attachments.{idx}.key"),
-                                    &old_sigs,
-                                );
-                                let raw_att_key = crypto
-                                    .decrypt_auto(&att_key_blob, &old_dec_ctx)?
-                                    .plaintext;
-                                let reenc_key = encrypt_wire_field(
-                                    crypto,
-                                    raw_att_key.as_slice(),
-                                    &field_ctx,
-                                    &format!("attachments.{idx}.key"),
-                                    &mut sigs,
-                                )?;
-                                att_obj.insert("key".to_string(), Value::String(reenc_key));
-                            }
+                            att_obj.insert("key".to_string(), Value::String(reenc_key));
                         }
                     }
                 }
@@ -388,6 +414,9 @@ impl VaultCore {
             .update_cipher(token.as_str(), id, &body)
             .await
             .map_err(map_write_api_error)?;
+        if self.check_idle_timeout() {
+            return Err(CoreError::Locked);
+        }
         let raw_json = serde_json::to_string(&saved)
             .map_err(|err| CoreError::InvalidInput(format!("failed to serialize cipher: {err}")))?;
         self.store.upsert_raw_cipher(&account_id, id, &raw_json)?;
@@ -424,6 +453,9 @@ impl VaultCore {
             .soft_delete_cipher(token.as_str(), id)
             .await
             .map_err(map_write_api_error)?;
+        if self.check_idle_timeout() {
+            return Err(CoreError::Locked);
+        }
 
         let deleted_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
         let session = self.session.as_mut().ok_or(CoreError::Locked)?;
@@ -466,6 +498,9 @@ impl VaultCore {
             .restore_cipher(token.as_str(), id)
             .await
             .map_err(map_write_api_error)?;
+        if self.check_idle_timeout() {
+            return Err(CoreError::Locked);
+        }
         let raw_json = serde_json::to_string(&saved)
             .map_err(|err| CoreError::InvalidInput(format!("failed to serialize cipher: {err}")))?;
         self.store.upsert_raw_cipher(&account_id, id, &raw_json)?;
@@ -502,6 +537,9 @@ impl VaultCore {
             .delete_cipher_permanent(token.as_str(), id)
             .await
             .map_err(map_write_api_error)?;
+        if self.check_idle_timeout() {
+            return Err(CoreError::Locked);
+        }
         self.store.delete_raw_cipher(&account_id, id)?;
 
         let session = self.session.as_mut().ok_or(CoreError::Locked)?;
@@ -598,6 +636,9 @@ impl VaultCore {
             )
             .await
             .map_err(map_write_api_error)?;
+        if self.check_idle_timeout() {
+            return Err(CoreError::Locked);
+        }
         let raw_json = serde_json::to_string(&saved)
             .map_err(|err| CoreError::InvalidInput(format!("failed to serialize cipher: {err}")))?;
         self.store
@@ -632,6 +673,9 @@ impl VaultCore {
         let (account_id, att_profile, enc_att_key, cached, token_opt) = {
             let session = self.require_unlocked()?;
             let item = session.items.get(cipher_id).ok_or(CoreError::NotFound)?;
+            if matches!(item.signature, SignatureStatus::Invalid(_)) {
+                return Err(CoreError::SignatureInvalid);
+            }
             let att = item
                 .attachments
                 .iter()
@@ -661,6 +705,9 @@ impl VaultCore {
                     .download_attachment(token.as_str(), cipher_id, attachment_id)
                     .await
                     .map_err(map_write_api_error)?;
+                if self.check_idle_timeout() {
+                    return Err(CoreError::Locked);
+                }
                 self.store.put_encrypted_attachment(
                     &account_id,
                     cipher_id,
@@ -688,11 +735,17 @@ impl VaultCore {
                 verifying_key,
                 require_signature_if_present: false,
             };
-            let key_bytes = self
-                .crypto
-                .decrypt_auto(&EncryptedBlob(enc_key.clone()), &dec_ctx)?
-                .plaintext;
-            Some(CipherKey::new(key_bytes.to_vec()))
+            let sig_meta = existing_signatures_map(raw);
+            let att_raw_idx = find_attachment_index_by_id(raw, attachment_id);
+            let key_blob = match att_raw_idx {
+                Some(idx) => build_signed_blob(enc_key, &format!("attachments.{idx}.key"), &sig_meta),
+                None => EncryptedBlob(enc_key.clone()),
+            };
+            let dec_key = self.crypto.decrypt_auto(&key_blob, &dec_ctx)?;
+            if matches!(dec_key.signature, SignatureStatus::Invalid(_)) {
+                return Err(CoreError::SignatureInvalid);
+            }
+            Some(CipherKey::new(dec_key.plaintext.to_vec()))
         } else {
             cipher_key
         };
@@ -811,6 +864,16 @@ pub(crate) fn decrypt_cipher(
                 )?
                 .unwrap_or_default();
                 let key = get_str(obj, "key").map(ToOwned::to_owned);
+                if let Some(ref enc_key) = key {
+                    let key_blob = build_signed_blob(
+                        enc_key,
+                        &format!("attachments.{idx}.key"),
+                        &sig_meta,
+                    );
+                    let dec_key = crypto.decrypt_auto(&key_blob, &dec_ctx)?;
+                    merge_profile(&mut detected_profile, dec_key.profile);
+                    merge_signature_status(&mut agg_sig, dec_key.signature);
+                }
                 let size = obj
                     .get("size")
                     .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok()));
@@ -1019,6 +1082,7 @@ pub(crate) fn decrypt_cipher(
 fn encode_item_into_raw(
     crypto: &dyn CryptoEngine,
     item: &VaultItem,
+    old_item: Option<&VaultItem>,
     ctx: &EncryptContext<'_>,
     out: &mut RawCipherJson,
     sigs: &mut Map<String, Value>,
@@ -1041,13 +1105,21 @@ fn encode_item_into_raw(
     )?;
 
     if !item.fields.is_empty() || out.extra.contains_key("fields") {
+        let old_raw_fields = out
+            .extra
+            .get("fields")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         let mut arr = Vec::with_capacity(item.fields.len());
         for (idx, field) in item.fields.iter().enumerate() {
-            let mut obj = out
-                .extra
-                .get("fields")
-                .and_then(Value::as_array)
-                .and_then(|a| a.get(idx))
+            let mut obj = old_item
+                .and_then(|old| {
+                    old.fields
+                        .iter()
+                        .position(|of| of.field_type == field.field_type && of.name == field.name)
+                })
+                .and_then(|old_idx| old_raw_fields.get(old_idx))
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
@@ -1085,12 +1157,20 @@ fn encode_item_into_raw(
             set_opt_enc_field(crypto, obj, "password", login.password.as_deref(), ctx, "login.password", sigs)?;
             set_opt_enc_field(crypto, obj, "totp", login.totp.as_deref(), ctx, "login.totp", sigs)?;
 
+            let old_raw_uris = obj
+                .get("uris")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let old_login_uris = old_item.and_then(|old| match &old.data {
+                VaultItemData::Login(l) => Some(l.uris.as_slice()),
+                _ => None,
+            });
             let mut uri_arr = Vec::with_capacity(login.uris.len());
             for (idx, u) in login.uris.iter().enumerate() {
-                let mut uo = obj
-                    .get("uris")
-                    .and_then(Value::as_array)
-                    .and_then(|a| a.get(idx))
+                let mut uo = old_login_uris
+                    .and_then(|olds| olds.iter().position(|ou| ou.uri == u.uri))
+                    .and_then(|old_idx| old_raw_uris.get(old_idx))
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
@@ -1115,13 +1195,20 @@ fn encode_item_into_raw(
             obj.insert("uris".to_string(), Value::Array(uri_arr));
 
             if !login.fido2_credentials.is_empty() || obj.contains_key("fido2Credentials") {
+                let old_raw_creds = obj
+                    .get("fido2Credentials")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
                 let mut cred_arr = Vec::with_capacity(login.fido2_credentials.len());
                 for (idx, cred) in login.fido2_credentials.iter().enumerate() {
-                    let mut co = obj
-                        .get("fido2Credentials")
-                        .and_then(Value::as_array)
-                        .and_then(|a| a.get(idx))
-                        .and_then(Value::as_object)
+                    let mut co = old_raw_creds
+                        .iter()
+                        .filter_map(Value::as_object)
+                        .find(|o| {
+                            o.get("credentialId").and_then(Value::as_str)
+                                == Some(cred.credential_id.as_str())
+                        })
                         .cloned()
                         .unwrap_or_default();
                     co.insert("credentialId".to_string(), Value::String(cred.credential_id.clone()));
@@ -1259,8 +1346,9 @@ fn decrypt_opt_field(
     merge_profile(detected_profile, dec.profile);
     merge_signature_status(agg_sig, dec.signature);
 
-    let text = String::from_utf8(dec.plaintext.to_vec())
-        .map_err(|_| CoreError::InvalidInput(format!("decrypted field {field_path} is not UTF-8")))?;
+    let text = std::str::from_utf8(dec.plaintext.as_slice())
+        .map_err(|_| CoreError::InvalidInput(format!("decrypted field {field_path} is not UTF-8")))?
+        .to_string();
     Ok(Some(text))
 }
 
@@ -1277,6 +1365,7 @@ fn merge_profile(current: &mut EncryptionProfile, incoming: EncryptionProfile) {
     match (&*current, incoming) {
         (EncryptionProfile::Unknown(_), _) => {}
         (_, EncryptionProfile::Unknown(tag)) => *current = EncryptionProfile::Unknown(tag),
+        (EncryptionProfile::V2, EncryptionProfile::V1) => {}
         (_, other) => *current = other,
     }
 }
@@ -1346,7 +1435,23 @@ fn resolve_verifying_key<'a>(
         .or(session.verifying_key.as_ref())
 }
 
-fn check_collections_writable(
+fn resolve_signing_key<'a>(
+    session: &'a UnlockedSession,
+    org_id: Option<&str>,
+    profile: &EncryptionProfile,
+) -> Option<&'a SigningKeyHandle> {
+    if *profile != EncryptionProfile::V2 {
+        return None;
+    }
+    // Never sign org items with the user's personal signing key because read-back verifies
+    // against the org verifying key (until org signing keys are provisioned).
+    if org_id.is_some() {
+        return None;
+    }
+    session.signing_key.as_ref()
+}
+
+pub(crate) fn check_collections_writable(
     session: &UnlockedSession,
     org_id: Option<&str>,
     collection_ids: &[String],
@@ -1355,15 +1460,35 @@ fn check_collections_writable(
         return Ok(());
     }
     for col_id in collection_ids {
-        if session
-            .collections
-            .get(col_id)
-            .is_some_and(|c| c.id == *col_id && c.read_only)
-        {
-            return Err(CoreError::ReadOnlyCollection);
+        match session.collections.get(col_id) {
+            Some(c) if !c.read_only => {}
+            _ => return Err(CoreError::ReadOnlyCollection),
         }
     }
     Ok(())
+}
+
+fn preserved_non_field_signatures(raw: &RawCipherJson) -> Map<String, Value> {
+    let mut kept = Map::new();
+    for (k, v) in existing_signatures_map(raw) {
+        if k == "key" || k.starts_with("attachments.") {
+            kept.insert(k, v);
+        }
+    }
+    kept
+}
+
+fn find_attachment_index_by_id(raw: &RawCipherJson, attachment_id: &str) -> Option<usize> {
+    raw.extra
+        .get("attachments")
+        .and_then(Value::as_array)?
+        .iter()
+        .position(|v| {
+            v.as_object()
+                .and_then(|o| o.get("id"))
+                .and_then(Value::as_str)
+                == Some(attachment_id)
+        })
 }
 
 fn existing_signatures_map(raw: &RawCipherJson) -> Map<String, Value> {

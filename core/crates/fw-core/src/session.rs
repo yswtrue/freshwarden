@@ -9,7 +9,7 @@ use fw_crypto::{
 };
 use fw_storage::{AccountId, SecretStore, StoredAccountProfile, SyncSnapshot, VaultStore};
 use serde_json::Value;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::clock::Clock;
 use crate::crud;
@@ -47,6 +47,15 @@ pub(crate) struct UnlockedSession {
     pub(crate) online: bool,
     pub(crate) raw_ciphers: HashMap<String, RawCipherJson>,
     pub(crate) items: HashMap<String, VaultItem>,
+}
+
+impl Drop for UnlockedSession {
+    fn drop(&mut self) {
+        for item in self.items.values_mut() {
+            item.zeroize();
+        }
+        self.items.clear();
+    }
 }
 
 /// Primary FreshWarden domain orchestrator managing session state, locking, sync, CRUD,
@@ -247,6 +256,9 @@ impl VaultCore {
             .sync(token.as_str())
             .await
             .map_err(map_write_api_error)?;
+        if self.check_idle_timeout() {
+            return Err(CoreError::Locked);
+        }
 
         let snapshot = self.build_sync_snapshot(
             &sync_resp,
@@ -399,11 +411,34 @@ impl VaultCore {
 
     /// Creates a new ES256 WebAuthn passkey and attaches it to an in-memory unlocked login item.
     ///
-    /// Plaintext credentials are never written to SQLite; persist online via `update_item` / `create_item`.
+    /// When `cipher_id` is `None`, creates an ephemeral in-memory login draft (never written to
+    /// SQLite; persist online via `create_item`). When `cipher_id` is `Some`, verifies the item
+    /// exists, has no invalid signature, belongs to writable collections, and is a Login item
+    /// before generating key material.
     pub fn passkey_create(
         &mut self,
         req: PasskeyCreateRequest,
     ) -> Result<PasskeyCreateResponse, CoreError> {
+        {
+            let session = self.require_unlocked_mut()?;
+            if let Some(ref cipher_id) = req.cipher_id {
+                let item = session.items.get(cipher_id).ok_or(CoreError::NotFound)?;
+                if matches!(item.signature, fw_crypto::SignatureStatus::Invalid(_)) {
+                    return Err(CoreError::SignatureInvalid);
+                }
+                crud::check_collections_writable(
+                    session,
+                    item.organization_id.as_deref(),
+                    &item.collection_ids,
+                )?;
+                if !matches!(item.data, VaultItemData::Login(_)) {
+                    return Err(CoreError::InvalidInput(
+                        "passkeys can only attach to Login items".into(),
+                    ));
+                }
+            }
+        }
+
         let response = passkey::create_passkey(&req)?;
         let session = self.require_unlocked_mut()?;
 
@@ -520,14 +555,17 @@ impl VaultCore {
         let user_profile = resolve_user_profile(
             &profile.encryption_profile_hint,
             &profile.encrypted_profile_key,
-        );
+        )?;
         let user_key = match user_profile {
             EncryptionProfile::V2 => {
-                let (key, _sig) = self.crypto.unwrap_user_key_v2(
+                let (key, sig_status) = self.crypto.unwrap_user_key_v2(
                     master_key,
                     &EncryptedBlob(profile.encrypted_profile_key.clone()),
                     verifying_key.as_ref(),
                 )?;
+                if matches!(sig_status, fw_crypto::SignatureStatus::Invalid(_)) {
+                    return Err(CoreError::SignatureInvalid);
+                }
                 key
             }
             EncryptionProfile::V1 => self.crypto.unwrap_user_key(
@@ -655,36 +693,49 @@ pub(crate) fn reload_session_from_store(
     store: &VaultStore,
     session: &mut UnlockedSession,
 ) -> Result<(), CoreError> {
-    session.org_keys.clear();
-    session.org_profiles.clear();
-    session.org_verifying_keys.clear();
-    session.collections.clear();
-    session.raw_ciphers.clear();
-    session.items.clear();
+    let mut new_org_keys = HashMap::new();
+    let mut new_org_profiles = HashMap::new();
+    let mut new_org_verifying_keys = HashMap::new();
+    let mut new_collections = HashMap::new();
+    let mut new_raw_ciphers = HashMap::new();
+    let mut new_items = HashMap::new();
 
     for raw_org in store.list_raw_organizations(&session.account_id)? {
-        let Ok(val) = serde_json::from_str::<Value>(&raw_org) else {
-            continue;
-        };
+        let val: Value = serde_json::from_str(&raw_org).map_err(|err| {
+            CoreError::InvalidInput(format!("corrupt stored organization JSON: {err}"))
+        })?;
         let obj = val.as_object();
-        let Some(org_id) = get_json_str(obj, &["id", "Id"]) else {
-            continue;
-        };
-        if let Some(vk_b64) = get_json_str(obj, &["verifyingKey", "VerifyingKey"]) {
-            if let Ok(bytes) = STANDARD.decode(vk_b64) {
-                session
-                    .org_verifying_keys
-                    .insert(org_id.clone(), VerifyingKeyHandle::new(bytes));
+        let org_id = get_json_str(obj, &["id", "Id"])
+            .ok_or_else(|| CoreError::InvalidInput("organization missing id".into()))?;
+        if let Some(vk_val) = obj.and_then(|o| o.get("verifyingKey").or_else(|| o.get("VerifyingKey"))) {
+            if !vk_val.is_null() {
+                let vk_b64 = vk_val.as_str().ok_or_else(|| {
+                    CoreError::InvalidInput("organization verifyingKey must be a string".into())
+                })?;
+                let bytes = STANDARD.decode(vk_b64).map_err(|_| {
+                    CoreError::InvalidInput("invalid organization verifyingKey base64".into())
+                })?;
+                new_org_verifying_keys.insert(org_id.clone(), VerifyingKeyHandle::new(bytes));
             }
         }
         let Some(enc_org_key) = get_json_str(obj, &["key", "Key"]) else {
             continue;
         };
-        let explicit_profile = get_json_str(obj, &["encryptionProfile", "encryption_profile"])
-            .and_then(|s| parse_profile_hint(&s));
-        let detected = explicit_profile.unwrap_or_else(|| detect_profile(&enc_org_key));
-        let org_vk = session
-            .org_verifying_keys
+        let detected = detect_profile(&enc_org_key);
+        if let Some(explicit_profile) =
+            get_json_str(obj, &["encryptionProfile", "encryption_profile"])
+                .and_then(|s| parse_profile_hint(&s))
+        {
+            if explicit_profile != detected {
+                if explicit_profile == EncryptionProfile::V2 && detected == EncryptionProfile::V1 {
+                    return Err(CoreError::Crypto(CryptoError::DowngradeBlocked));
+                }
+                return Err(CoreError::Crypto(CryptoError::UnsupportedEncryptionVersion(
+                    format!("org profile hint mismatch: hint={explicit_profile:?}, detected={detected:?}"),
+                )));
+            }
+        }
+        let org_vk = new_org_verifying_keys
             .get(&org_id)
             .or(session.verifying_key.as_ref());
 
@@ -696,12 +747,7 @@ pub(crate) fn reload_session_from_store(
                     .as_ref()
                     .map(|p| p.as_slice())
                     .ok_or(CoreError::Crypto(CryptoError::InvalidKey))?;
-                match crypto.unwrap_org_key_rsa(priv_bytes, &blob) {
-                    Ok(key) => key,
-                    Err(_) => crypto
-                        .unwrap_org_key_v2(&session.user_key, priv_bytes, &blob, org_vk)?
-                        .0,
-                }
+                crypto.unwrap_org_key_rsa(priv_bytes, &blob)?
             }
             EncryptionProfile::V2 => {
                 let priv_bytes = session
@@ -709,57 +755,106 @@ pub(crate) fn reload_session_from_store(
                     .as_ref()
                     .map(|p| p.as_slice())
                     .unwrap_or(&[]);
-                let (key, _sig) =
+                let (key, sig_status) =
                     crypto.unwrap_org_key_v2(&session.user_key, priv_bytes, &blob, org_vk)?;
+                if matches!(sig_status, fw_crypto::SignatureStatus::Invalid(_)) {
+                    return Err(CoreError::SignatureInvalid);
+                }
                 key
             }
             EncryptionProfile::Unknown(ref tag) => {
-                session
-                    .org_profiles
-                    .insert(org_id, EncryptionProfile::Unknown(tag.clone()));
+                new_org_profiles.insert(org_id, EncryptionProfile::Unknown(tag.clone()));
                 continue;
             }
         };
 
-        session.org_keys.insert(org_id.clone(), org_key);
-        session.org_profiles.insert(org_id, detected);
+        new_org_keys.insert(org_id.clone(), org_key);
+        new_org_profiles.insert(org_id, detected);
     }
 
     for raw_col in store.list_raw_collections(&session.account_id)? {
-        let Ok(val) = serde_json::from_str::<Value>(&raw_col) else {
-            continue;
-        };
+        let val: Value = serde_json::from_str(&raw_col).map_err(|err| {
+            CoreError::InvalidInput(format!("corrupt stored collection JSON: {err}"))
+        })?;
         let obj = val.as_object();
-        let Some(col_id) = get_json_str(obj, &["id", "Id"]) else {
-            continue;
+        let col_id = get_json_str(obj, &["id", "Id"])
+            .ok_or_else(|| CoreError::InvalidInput("collection missing id".into()))?;
+        let read_only = match obj.and_then(|o| o.get("readOnly").or_else(|| o.get("ReadOnly"))) {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(CoreError::InvalidInput(
+                    "collection readOnly flag must be a boolean".into(),
+                ));
+            }
         };
-        let read_only = obj
-            .and_then(|o| o.get("readOnly").or_else(|| o.get("ReadOnly")))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        session.collections.insert(
-            col_id.clone(),
-            CollectionInfo {
-                id: col_id,
-                read_only,
-            },
+        new_collections.insert(
+            col_id,
+            CollectionInfo { read_only },
         );
     }
+
+    let mut staging = UnlockedSession {
+        account_id: session.account_id.clone(),
+        user_key: UserKey::new(session.user_key.as_bytes().to_vec()),
+        user_profile: session.user_profile.clone(),
+        private_key: None,
+        signing_key: None,
+        verifying_key: session.verifying_key.clone(),
+        org_keys: new_org_keys,
+        org_profiles: new_org_profiles,
+        org_verifying_keys: new_org_verifying_keys,
+        collections: new_collections,
+        access_token: None,
+        refresh_token: None,
+        online: session.online,
+        raw_ciphers: HashMap::new(),
+        items: HashMap::new(),
+    };
 
     for raw_str in store.list_raw_ciphers(&session.account_id)? {
         let raw_cipher: RawCipherJson = serde_json::from_str(&raw_str)
             .map_err(|err| CoreError::InvalidInput(format!("corrupt stored cipher JSON: {err}")))?;
-        let item = crud::decrypt_cipher(crypto, session, &raw_cipher)?;
+        let item = crud::decrypt_cipher(crypto, &staging, &raw_cipher)?;
         let id = item.id.clone();
-        session.raw_ciphers.insert(id.clone(), raw_cipher);
-        session.items.insert(id, item);
+        new_raw_ciphers.insert(id.clone(), raw_cipher);
+        new_items.insert(id, item);
     }
+
+    // Swap atomically only after every org, collection, and cipher succeeded.
+    session.org_keys = std::mem::take(&mut staging.org_keys);
+    session.org_profiles = std::mem::take(&mut staging.org_profiles);
+    session.org_verifying_keys = std::mem::take(&mut staging.org_verifying_keys);
+    session.collections = std::mem::take(&mut staging.collections);
+    session.raw_ciphers = new_raw_ciphers;
+    let mut old_items = std::mem::replace(&mut session.items, new_items);
+    for item in old_items.values_mut() {
+        item.zeroize();
+    }
+    // Clear staging's temporary key copy explicitly on drop (already ZeroizeOnDrop).
+    drop(staging);
 
     Ok(())
 }
 
-fn resolve_user_profile(hint: &str, encrypted_key: &str) -> EncryptionProfile {
-    parse_profile_hint(hint).unwrap_or_else(|| detect_profile(encrypted_key))
+fn resolve_user_profile(hint: &str, encrypted_key: &str) -> Result<EncryptionProfile, CoreError> {
+    let detected = detect_profile(encrypted_key);
+    if let EncryptionProfile::Unknown(tag) = &detected {
+        return Err(CoreError::Crypto(CryptoError::UnsupportedEncryptionVersion(
+            tag.clone(),
+        )));
+    }
+    if let Some(hint_profile) = parse_profile_hint(hint) {
+        if hint_profile != detected {
+            if hint_profile == EncryptionProfile::V2 && detected == EncryptionProfile::V1 {
+                return Err(CoreError::Crypto(CryptoError::DowngradeBlocked));
+            }
+            return Err(CoreError::Crypto(CryptoError::UnsupportedEncryptionVersion(
+                format!("profile hint mismatch: hint={hint_profile:?}, detected={detected:?}"),
+            )));
+        }
+    }
+    Ok(detected)
 }
 
 fn parse_profile_hint(hint: &str) -> Option<EncryptionProfile> {

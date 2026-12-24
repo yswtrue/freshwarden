@@ -3,12 +3,14 @@ use url::Url;
 
 use crate::models::UriMatchType;
 
-const MULTI_PART_PUBLIC_SUFFIXES: &[&str] = &[
+pub(crate) const MULTI_PART_PUBLIC_SUFFIXES: &[&str] = &[
     "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "com.au", "net.au", "org.au", "edu.au",
     "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp", "co.nz", "net.nz", "org.nz", "com.br", "net.br",
     "org.br", "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "co.in", "net.in", "org.in",
     "co.kr", "or.kr", "com.tw", "net.tw", "org.tw", "com.hk", "com.sg", "co.za", "com.mx",
     "com.tr", "com.ar", "co.il", "com.pl",
+    // Multi-tenant hosting / user-content suffixes must never collapse into one login domain.
+    "github.io", "gitlab.io", "googleusercontent.com", "appspot.com", "pages.dev",
 ];
 
 const BUILTIN_EQUIVALENT_DOMAINS: &[&[&str]] = &[
@@ -16,7 +18,6 @@ const BUILTIN_EQUIVALENT_DOMAINS: &[&[&str]] = &[
         "google.com",
         "youtube.com",
         "gmail.com",
-        "googleusercontent.com",
         "google.co.uk",
         "google.de",
         "google.fr",
@@ -42,7 +43,6 @@ const BUILTIN_EQUIVALENT_DOMAINS: &[&[&str]] = &[
     ],
     &["facebook.com", "fb.com", "instagram.com", "messenger.com"],
     &["x.com", "twitter.com"],
-    &["github.com", "github.io"],
     &["reddit.com", "redd.it"],
     &["wikipedia.org", "wikimedia.org", "wiktionary.org"],
 ];
@@ -119,7 +119,8 @@ fn match_host(target: &str, saved: &str) -> bool {
     let (Some(t_host), Some(s_host)) = (t_url.host_str(), s_url.host_str()) else {
         return false;
     };
-    t_host.eq_ignore_ascii_case(s_host) && t_url.port() == s_url.port()
+    t_host.eq_ignore_ascii_case(s_host)
+        && t_url.port_or_known_default() == s_url.port_or_known_default()
 }
 
 fn match_base_domain(
@@ -159,7 +160,9 @@ fn extract_host(input: &str) -> Option<String> {
 
 fn parse_url_lenient(input: &str) -> Option<Url> {
     if let Ok(u) = Url::parse(input) {
-        return Some(u);
+        if u.host_str().is_some() {
+            return Some(u);
+        }
     }
-    Url::parse(&format!("https://{input}")).ok()
+    Url::parse(&format!("http://{input}")).ok()
 }

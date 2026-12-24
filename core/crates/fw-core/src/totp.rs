@@ -5,7 +5,7 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use data_encoding::BASE32_NOPAD;
 use ring::hmac;
 use url::Url;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::CoreError;
 
@@ -52,6 +52,14 @@ pub struct TotpCode {
     pub period: u64,
     pub remaining_secs: u64,
 }
+
+impl Drop for TotpCode {
+    fn drop(&mut self) {
+        self.code.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for TotpCode {}
 
 impl fmt::Debug for TotpCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

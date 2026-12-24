@@ -8,10 +8,12 @@ use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use serde_json::json;
+use url::Url;
 use zeroize::Zeroizing;
 
 use crate::error::CoreError;
 use crate::models::Fido2Credential;
+use crate::uri_match::MULTI_PART_PUBLIC_SUFFIXES;
 
 const CREDENTIAL_ID_BYTES: usize = 32;
 /// WebAuthn authenticator data flags: UP (0x01) | UV (0x04) | AT (0x40).
@@ -76,9 +78,7 @@ pub struct PasskeyAssertionResponse {
 
 /// Generates an ES256 (P-256 + SHA-256) WebAuthn credential and `none` attestation object.
 pub(crate) fn create_passkey(req: &PasskeyCreateRequest) -> Result<PasskeyCreateResponse, CoreError> {
-    if req.rp_id.trim().is_empty() {
-        return Err(CoreError::InvalidInput("rp_id must not be empty".into()));
-    }
+    let rp_id = validate_rp_and_origin(&req.rp_id, &req.origin)?;
 
     let rng = SystemRandom::new();
     let mut cred_id_bytes = [0u8; CREDENTIAL_ID_BYTES];
@@ -99,7 +99,7 @@ pub(crate) fn create_passkey(req: &PasskeyCreateRequest) -> Result<PasskeyCreate
     let public_key_sec1 = key_pair.public_key().as_ref().to_vec();
     let public_key_cose = encode_cose_es256_public_key(&public_key_sec1)?;
 
-    let rp_id_hash = digest::digest(&digest::SHA256, req.rp_id.as_bytes());
+    let rp_id_hash = digest::digest(&digest::SHA256, rp_id.as_bytes());
     let mut authenticator_data = Vec::with_capacity(37 + 18 + cred_id_bytes.len() + public_key_cose.len());
     authenticator_data.extend_from_slice(rp_id_hash.as_ref());
     authenticator_data.push(FLAGS_ATTESTED);
@@ -138,7 +138,7 @@ pub(crate) fn create_passkey(req: &PasskeyCreateRequest) -> Result<PasskeyCreate
         key_algorithm: "ECDSA".to_string(),
         key_curve: "P-256".to_string(),
         key_value: URL_SAFE_NO_PAD.encode(pkcs8_bytes.as_slice()),
-        rp_id: req.rp_id.clone(),
+        rp_id,
         rp_name: Some(req.rp_name.clone()),
         user_handle: URL_SAFE_NO_PAD.encode(&req.user_id),
         user_name: Some(req.user_name.clone()),
@@ -164,7 +164,8 @@ pub(crate) fn sign_assertion(
     cred: &Fido2Credential,
     req: &PasskeyAssertionRequest,
 ) -> Result<PasskeyAssertionResponse, CoreError> {
-    if !cred.rp_id.eq_ignore_ascii_case(&req.rp_id) {
+    let rp_id = validate_rp_and_origin(&req.rp_id, &req.origin)?;
+    if !cred.rp_id.eq_ignore_ascii_case(&rp_id) {
         return Err(CoreError::InvalidInput("passkey rp_id mismatch".into()));
     }
 
@@ -194,12 +195,12 @@ pub(crate) fn sign_assertion(
     }))
     .map_err(|err| CoreError::InvalidInput(format!("clientDataJSON encode failed: {err}")))?;
 
-    let next_counter = cred.counter.saturating_add(1);
-    let rp_id_hash = digest::digest(&digest::SHA256, req.rp_id.as_bytes());
+    // Synced passkeys whose counter increments are not persisted emit signCount = 0 per WebAuthn.
+    let rp_id_hash = digest::digest(&digest::SHA256, rp_id.as_bytes());
     let mut authenticator_data = Vec::with_capacity(37);
     authenticator_data.extend_from_slice(rp_id_hash.as_ref());
     authenticator_data.push(FLAGS_ASSERTED);
-    authenticator_data.extend_from_slice(&next_counter.to_be_bytes());
+    authenticator_data.extend_from_slice(&0u32.to_be_bytes());
 
     let client_data_hash = digest::digest(&digest::SHA256, &client_data_json);
     let mut signed_msg = Vec::with_capacity(authenticator_data.len() + 32);
@@ -218,6 +219,64 @@ pub(crate) fn sign_assertion(
         signature: signature.as_ref().to_vec(),
         public_key_sec1,
     })
+}
+
+fn validate_rp_and_origin(raw_rp_id: &str, raw_origin: &str) -> Result<String, CoreError> {
+    let rp_id = raw_rp_id.trim().to_ascii_lowercase();
+    if rp_id.is_empty()
+        || rp_id.starts_with('.')
+        || rp_id.ends_with('.')
+        || rp_id.bytes().any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b':' | b'?' | b'#'))
+    {
+        return Err(CoreError::InvalidInput("invalid WebAuthn rp_id".into()));
+    }
+    let is_ip = rp_id.parse::<std::net::IpAddr>().is_ok();
+    if rp_id != "localhost"
+        && !is_ip
+        && (!rp_id.contains('.') || MULTI_PART_PUBLIC_SUFFIXES.contains(&rp_id.as_str()))
+    {
+        return Err(CoreError::InvalidInput(
+            "rp_id must not be a bare public suffix".into(),
+        ));
+    }
+
+    let origin = Url::parse(raw_origin.trim())
+        .map_err(|err| CoreError::InvalidInput(format!("invalid WebAuthn origin: {err}")))?;
+    if !origin.username().is_empty()
+        || origin.password().is_some()
+        || origin.query().is_some()
+        || origin.fragment().is_some()
+        || !matches!(origin.path(), "" | "/")
+    {
+        return Err(CoreError::InvalidInput(
+            "WebAuthn origin must be a bare scheme://host[:port]".into(),
+        ));
+    }
+
+    let origin_host = origin
+        .host_str()
+        .ok_or_else(|| CoreError::InvalidInput("WebAuthn origin missing host".into()))?
+        .to_ascii_lowercase();
+    let is_loopback = matches!(origin_host.as_str(), "localhost" | "127.0.0.1" | "[::1]");
+    match origin.scheme() {
+        "https" => {}
+        "http" if is_loopback => {}
+        _ => {
+            return Err(CoreError::InvalidInput(
+                "WebAuthn origin must use https (or http for localhost/127.0.0.1)".into(),
+            ));
+        }
+    }
+
+    let domain_matches = origin_host == rp_id
+        || (!is_ip && origin_host.ends_with(&format!(".{rp_id}")));
+    if !domain_matches {
+        return Err(CoreError::InvalidInput(
+            "WebAuthn origin host does not match rp_id".into(),
+        ));
+    }
+
+    Ok(rp_id)
 }
 
 fn encode_cose_es256_public_key(sec1: &[u8]) -> Result<Vec<u8>, CoreError> {

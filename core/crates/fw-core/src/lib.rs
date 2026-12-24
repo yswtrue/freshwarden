@@ -13,7 +13,7 @@ mod uri_match;
 
 pub use clock::{Clock, MockClock, SystemClock};
 pub use error::CoreError;
-pub use generator::{PassphraseGenOptions, PasswordGenOptions, UsernameGenOptions};
+pub use generator::{PassphraseGenOptions, PasswordGenOptions, UsernameGenOptions, WORDLIST};
 pub use lock_policy::LockPolicy;
 pub use models::{
     AttachmentMeta, CardData, CipherType, CustomField, Fido2Credential, IdentityData, LoginData,
