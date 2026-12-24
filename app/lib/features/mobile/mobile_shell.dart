@@ -11,6 +11,7 @@ import '../editor/item_editor_pane.dart';
 import '../vault/item_detail_pane.dart';
 import '../vault/item_list_pane.dart';
 import '../vault/sidebar_nav.dart';
+import 'mobile_platform_channel.dart';
 
 /// Single-pane adaptive mobile vault shell with a bottom [NavigationBar]
 /// (`Vault`, `Generator`, `Settings`), search bar, item list, and pushed
@@ -125,7 +126,7 @@ class _MobileShellState extends ConsumerState<MobileShell> {
           ),
           body: ItemEditorPane(
             editingItem: editingItem,
-            isMobile: true,
+            isMobile: isMobilePlatform,
             onCancel: () => Navigator.of(editorContext).maybePop(),
             onSaved: (_) => Navigator.of(editorContext).maybePop(),
             pickAttachmentFile: widget.pickAttachmentFile,
@@ -259,7 +260,9 @@ class _MobileVaultTab extends ConsumerWidget {
                 label: 'All',
                 selected: !filter.inTrash &&
                     !filter.favoritesOnly &&
-                    filter.cipherType == null,
+                    filter.cipherType == null &&
+                    filter.folderId == null &&
+                    filter.organizationId == null,
                 onSelected: notifier.clearFilters,
               ),
               _FilterChip(
@@ -432,6 +435,7 @@ class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
   bool _usernameIncludeNumber = true;
   String _output = '';
   bool _isGenerating = false;
+  int _genRequestId = 0;
   String? _statusMessage;
 
   @override
@@ -441,6 +445,7 @@ class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
   }
 
   Future<void> _regenerate() async {
+    final requestId = ++_genRequestId;
     setState(() {
       _isGenerating = true;
       _statusMessage = null;
@@ -473,13 +478,13 @@ class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
             ),
           ),
       };
-      if (!mounted) return;
+      if (!mounted || requestId != _genRequestId) return;
       setState(() {
         _output = result;
         _isGenerating = false;
       });
     } on FreshWardenException catch (e) {
-      if (!mounted) return;
+      if (!mounted || requestId != _genRequestId) return;
       setState(() {
         _statusMessage = e.message;
         _isGenerating = false;
@@ -490,15 +495,20 @@ class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
   Future<void> _copyOutput() async {
     if (_output.isEmpty) return;
     final clearAfter = ref.read(settingsProvider).clipboardClearDuration;
-    await ref.read(bridgeProvider).copySensitive(
-          _output,
-          autoClearAfter: clearAfter,
-        );
-    if (!mounted) return;
-    setState(() {
-      _statusMessage =
-          'Copied — auto-clears in ${clearAfter.inSeconds}s';
-    });
+    try {
+      await ref.read(bridgeProvider).copySensitive(
+            _output,
+            autoClearAfter: clearAfter,
+          );
+      if (!mounted) return;
+      setState(() {
+        _statusMessage =
+            'Copied — auto-clears in ${clearAfter.inSeconds}s';
+      });
+    } on FreshWardenException catch (e) {
+      if (!mounted) return;
+      setState(() => _statusMessage = e.message);
+    }
   }
 
   @override

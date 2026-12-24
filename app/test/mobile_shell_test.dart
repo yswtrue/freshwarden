@@ -194,6 +194,7 @@ void main() {
             hotkeyHost: hotkeyHost,
             processExitHost: exitHost,
             enableDesktopHosts: true,
+            forceMobileMode: true,
           ),
         ),
       );
@@ -293,6 +294,64 @@ void main() {
   );
 
   testWidgets(
+    'test_narrow_desktop_window_keeps_hosts_and_skips_background_lock',
+    (tester) async {
+      _setViewport(tester, const Size(390, 844));
+
+      final bridge = FakeFreshWardenBridge.seeded(
+        initialAuthState: SessionAuthState.unlocked,
+      );
+      addTearDown(bridge.dispose);
+
+      final windowHost = _SpyWindowHost();
+      final trayHost = _SpyTrayHost();
+      final hotkeyHost = _SpyHotkeyHost();
+      final exitHost = _SpyProcessExitHost();
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            bridgeProvider.overrideWithValue(bridge),
+            settingsStorageProvider.overrideWithValue(InMemorySettingsStorage()),
+          ],
+          child: FreshWardenApp(
+            windowHost: windowHost,
+            trayHost: trayHost,
+            hotkeyHost: hotkeyHost,
+            processExitHost: exitHost,
+            enableDesktopHosts: true,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Visual layout adapts to MobileShell at narrow width...
+      expect(find.byType(MobileShell), findsOneWidget);
+      expect(find.byType(DesktopShell), findsNothing);
+      // ...while desktop platform hosts remain initialized.
+      expect(windowHost.initCalls, 1);
+      expect(trayHost.setIconCalls, 1);
+      expect(hotkeyHost.initCalls, 1);
+
+      // Minimizing / hiding a narrow desktop window must NOT lock the vault.
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(FreshWardenApp)),
+      );
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump();
+      expect(container.read(sessionProvider).authState, SessionAuthState.unlocked);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(find.byType(MobileShell), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
     'test_mobile_qr_sheet_parses_otpauth_and_rejects_invalid_payload',
     (tester) async {
       _setViewport(tester, const Size(390, 844));
@@ -319,6 +378,18 @@ void main() {
       expect(
         () => parseOtpAuthUri(
           'otpauth://totp/Acme:alice?secret=JBSWY3DPEHPK3PXP&period=0',
+        ),
+        throwsFormatException,
+      );
+      expect(
+        () => parseOtpAuthUri(
+          'otpauth://totp/Acme%ZZ:alice?secret=JBSWY3DPEHPK3PXP',
+        ),
+        throwsFormatException,
+      );
+      expect(
+        () => parseOtpAuthUri(
+          'otpauth://totp/Acme:alice?secret=JBSWY3DPEHPK3PXP&issuer=Ac%ZZ',
         ),
         throwsFormatException,
       );
@@ -363,10 +434,19 @@ void main() {
       expect(find.byType(MobileQrScannerSheet), findsOneWidget);
       expect(find.byKey(const Key('mobile_qr_error_text')), findsOneWidget);
 
-      // Invalid manual paste fallback also surfaces inline error.
+      // Invalid manual paste fallback (including malformed percent-encoding) surfaces inline error.
       await tester.enterText(
         find.byKey(const Key('mobile_qr_manual_input')),
         'ftp://wrong',
+      );
+      await tester.tap(find.byKey(const Key('mobile_qr_apply_button')));
+      await tester.pumpAndSettle();
+      expect(find.byType(MobileQrScannerSheet), findsOneWidget);
+      expect(find.byKey(const Key('mobile_qr_error_text')), findsOneWidget);
+
+      await tester.enterText(
+        find.byKey(const Key('mobile_qr_manual_input')),
+        'otpauth://totp/Acme%ZZ:alice?secret=JBSWY3DPEHPK3PXP',
       );
       await tester.tap(find.byKey(const Key('mobile_qr_apply_button')));
       await tester.pumpAndSettle();
@@ -513,6 +593,46 @@ void main() {
           'keystoreDelete',
         ],
       );
+      expect(recorded[1].arguments, {'reason': 'Unlock'});
+      expect(recorded[2].arguments, {'text': 's3cr3t', 'ttlSeconds': 30});
+      expect(recorded[4].arguments, {
+        'accountId': 'acct-1',
+        'key': 'refresh',
+        'bytes': sampleBytes,
+      });
+      expect(recorded[5].arguments, {'accountId': 'acct-1', 'key': 'refresh'});
+      expect(recorded[6].arguments, {'accountId': 'acct-1', 'key': 'refresh'});
+
+      // Fail-closed assurance parsing when assurance is missing or unrecognized.
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        return <String, Object?>{'available': true};
+      });
+      final missingAssurance = await mobile.biometricCapability();
+      expect(missingAssurance.available, isTrue);
+      expect(missingAssurance.assurance, BiometricAssurance.softwareGated);
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        return <String, Object?>{
+          'available': true,
+          'assurance': 'unknown_level',
+        };
+      });
+      final unknownAssurance = await mobile.biometricCapability();
+      expect(unknownAssurance.available, isTrue);
+      expect(unknownAssurance.assurance, BiometricAssurance.softwareGated);
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        return <String, Object?>{
+          'available': false,
+          'assurance': 'hardwareBound',
+        };
+      });
+      final unavailableCap = await mobile.biometricCapability();
+      expect(unavailableCap.available, isFalse);
+      expect(unavailableCap.assurance, BiometricAssurance.unavailable);
     },
   );
 }

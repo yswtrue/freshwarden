@@ -6,6 +6,7 @@ import '../../bridge/models.dart';
 import '../../state/providers.dart';
 
 final RegExp _base32Regex = RegExp(r'^[A-Z2-7]+=*$');
+final RegExp _invalidPercentEscapeRegex = RegExp(r'%(?![0-9A-Fa-f]{2})');
 
 /// Parses and validates an `otpauth://` provisioning URI into an [OtpAuthSpecDto].
 ///
@@ -14,6 +15,9 @@ OtpAuthSpecDto parseOtpAuthUri(String raw) {
   final trimmed = raw.trim();
   if (trimmed.isEmpty) {
     throw const FormatException('OTP URI cannot be empty.');
+  }
+  if (_invalidPercentEscapeRegex.hasMatch(trimmed)) {
+    throw const FormatException('Invalid percent-encoding in OTP URI.');
   }
   final uri = Uri.tryParse(trimmed);
   if (uri == null || uri.scheme.toLowerCase() != 'otpauth') {
@@ -28,7 +32,14 @@ OtpAuthSpecDto parseOtpAuthUri(String raw) {
   }
   final isHotp = type == 'hotp';
 
-  final secretRaw = uri.queryParameters['secret'];
+  final Map<String, String> params;
+  try {
+    params = uri.queryParameters;
+  } on ArgumentError {
+    throw const FormatException('Invalid percent-encoding in OTP URI parameters.');
+  }
+
+  final secretRaw = params['secret'];
   if (secretRaw == null || secretRaw.trim().isEmpty) {
     throw const FormatException('Missing required "secret" parameter.');
   }
@@ -40,7 +51,7 @@ OtpAuthSpecDto parseOtpAuthUri(String raw) {
     throw const FormatException('OTP secret must be valid Base32 text.');
   }
 
-  final algorithmRaw = uri.queryParameters['algorithm']?.toUpperCase();
+  final algorithmRaw = params['algorithm']?.toUpperCase();
   final algorithm = switch (algorithmRaw) {
     null || '' || 'SHA1' => OtpAlgorithm.sha1,
     'SHA256' => OtpAlgorithm.sha256,
@@ -49,7 +60,7 @@ OtpAuthSpecDto parseOtpAuthUri(String raw) {
   };
 
   var digits = 6;
-  final digitsRaw = uri.queryParameters['digits'];
+  final digitsRaw = params['digits'];
   if (digitsRaw != null && digitsRaw.isNotEmpty) {
     final parsedDigits = int.tryParse(digitsRaw);
     if (parsedDigits == null || (parsedDigits != 6 && parsedDigits != 7 && parsedDigits != 8)) {
@@ -59,7 +70,7 @@ OtpAuthSpecDto parseOtpAuthUri(String raw) {
   }
 
   var period = 30;
-  final periodRaw = uri.queryParameters['period'];
+  final periodRaw = params['period'];
   if (periodRaw != null && periodRaw.isNotEmpty) {
     final parsedPeriod = int.tryParse(periodRaw);
     if (parsedPeriod == null || parsedPeriod <= 0) {
@@ -70,7 +81,7 @@ OtpAuthSpecDto parseOtpAuthUri(String raw) {
 
   int? counter;
   if (isHotp) {
-    final counterRaw = uri.queryParameters['counter'];
+    final counterRaw = params['counter'];
     if (counterRaw == null || counterRaw.isEmpty) {
       counter = 0;
     } else {
@@ -82,9 +93,14 @@ OtpAuthSpecDto parseOtpAuthUri(String raw) {
     }
   }
 
-  final rawLabel = Uri.decodeComponent(
-    uri.path.startsWith('/') ? uri.path.substring(1) : uri.path,
-  ).trim();
+  final String rawLabel;
+  try {
+    rawLabel = Uri.decodeComponent(
+      uri.path.startsWith('/') ? uri.path.substring(1) : uri.path,
+    ).trim();
+  } on ArgumentError {
+    throw const FormatException('Invalid percent-encoding in OTP label.');
+  }
   String? labelIssuer;
   String? accountName;
   if (rawLabel.isNotEmpty) {
@@ -99,7 +115,7 @@ OtpAuthSpecDto parseOtpAuthUri(String raw) {
     }
   }
 
-  final queryIssuer = uri.queryParameters['issuer']?.trim();
+  final queryIssuer = params['issuer']?.trim();
   final issuer = (queryIssuer != null && queryIssuer.isNotEmpty)
       ? queryIssuer
       : labelIssuer;

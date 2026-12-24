@@ -646,7 +646,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
 
   Future<void> _scanQr() async {
     if (_isScanningQr) return;
-    final useMobileScanner = widget.isMobile || isMobileViewport(context);
+    final useMobileScanner = widget.isMobile || isMobilePlatform;
     if (useMobileScanner) {
       setState(() {
         _isScanningQr = true;

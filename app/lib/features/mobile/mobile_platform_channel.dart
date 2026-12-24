@@ -198,18 +198,17 @@ class MobilePlatformChannel implements MobilePlatformHost {
     Object? raw, {
     required bool available,
   }) {
+    if (!available) {
+      return BiometricAssurance.unavailable;
+    }
     if (raw is String) {
       return switch (raw.toLowerCase().replaceAll('_', '')) {
         'hardwarebound' => BiometricAssurance.hardwareBound,
         'softwaregated' => BiometricAssurance.softwareGated,
         'unavailable' => BiometricAssurance.unavailable,
-        _ => available
-            ? BiometricAssurance.hardwareBound
-            : BiometricAssurance.unavailable,
+        _ => BiometricAssurance.softwareGated,
       };
     }
-    return available
-        ? BiometricAssurance.hardwareBound
-        : BiometricAssurance.unavailable;
+    return BiometricAssurance.softwareGated;
   }
 }
