@@ -4,13 +4,53 @@ use url::Url;
 use crate::models::UriMatchType;
 
 pub(crate) const MULTI_PART_PUBLIC_SUFFIXES: &[&str] = &[
-    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "com.au", "net.au", "org.au", "edu.au",
-    "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp", "co.nz", "net.nz", "org.nz", "com.br", "net.br",
-    "org.br", "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "co.in", "net.in", "org.in",
-    "co.kr", "or.kr", "com.tw", "net.tw", "org.tw", "com.hk", "com.sg", "co.za", "com.mx",
-    "com.tr", "com.ar", "co.il", "com.pl",
+    "co.uk",
+    "org.uk",
+    "ac.uk",
+    "gov.uk",
+    "me.uk",
+    "com.au",
+    "net.au",
+    "org.au",
+    "edu.au",
+    "co.jp",
+    "ne.jp",
+    "or.jp",
+    "go.jp",
+    "ac.jp",
+    "co.nz",
+    "net.nz",
+    "org.nz",
+    "com.br",
+    "net.br",
+    "org.br",
+    "com.cn",
+    "net.cn",
+    "org.cn",
+    "gov.cn",
+    "edu.cn",
+    "co.in",
+    "net.in",
+    "org.in",
+    "co.kr",
+    "or.kr",
+    "com.tw",
+    "net.tw",
+    "org.tw",
+    "com.hk",
+    "com.sg",
+    "co.za",
+    "com.mx",
+    "com.tr",
+    "com.ar",
+    "co.il",
+    "com.pl",
     // Multi-tenant hosting / user-content suffixes must never collapse into one login domain.
-    "github.io", "gitlab.io", "googleusercontent.com", "appspot.com", "pages.dev",
+    "github.io",
+    "gitlab.io",
+    "googleusercontent.com",
+    "appspot.com",
+    "pages.dev",
 ];
 
 const BUILTIN_EQUIVALENT_DOMAINS: &[&[&str]] = &[
@@ -123,11 +163,7 @@ fn match_host(target: &str, saved: &str) -> bool {
         && t_url.port_or_known_default() == s_url.port_or_known_default()
 }
 
-fn match_base_domain(
-    target: &str,
-    saved: &str,
-    extra_equivalent_domains: &[Vec<String>],
-) -> bool {
+fn match_base_domain(target: &str, saved: &str, extra_equivalent_domains: &[Vec<String>]) -> bool {
     let (Some(t_base), Some(s_base)) = (extract_base_domain(target), extract_base_domain(saved))
     else {
         return false;
@@ -154,8 +190,7 @@ fn match_base_domain(
 }
 
 fn extract_host(input: &str) -> Option<String> {
-    parse_url_lenient(input)
-        .and_then(|u| u.host_str().map(ToOwned::to_owned))
+    parse_url_lenient(input).and_then(|u| u.host_str().map(ToOwned::to_owned))
 }
 
 fn parse_url_lenient(input: &str) -> Option<Url> {

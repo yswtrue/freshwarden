@@ -8,9 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderValue};
+use tokio_tungstenite::tungstenite::http::header::{HeaderValue, AUTHORIZATION};
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    connect_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream,
+};
 use url::Url;
 
 const SIGNALR_RECORD_SEPARATOR: char = '\x1e';
@@ -103,10 +105,7 @@ impl WebSocketNotificationStream {
                             }
                             // SignalR Ping
                             Some(6) => {
-                                let _ = self
-                                    .ws
-                                    .send(Message::Text(SIGNALR_PING_JSON.into()))
-                                    .await;
+                                let _ = self.ws.send(Message::Text(SIGNALR_PING_JSON.into())).await;
                             }
                             // SignalR Close
                             Some(7) => return Ok(None),

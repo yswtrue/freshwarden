@@ -3,29 +3,29 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use data_encoding::BASE32_NOPAD;
 use fw_api::{BitwardenApiClient, ServerEndpoints};
 use fw_core::{
-    CardData, CipherType, CoreError, CustomField, Fido2Credential, IdentityData, LoginData,
-    LoginUri, MockClock, NewVaultItem, PassphraseGenOptions, PasskeyAssertionRequest,
-    PasskeyCreateRequest, PasswordGenOptions, SecureNoteData, SshKeyData, TotpCode, UriMatchType,
-    UsernameGenOptions, VaultCore, VaultItem, VaultItemData, WORDLIST, uris_match,
+    uris_match, CardData, CipherType, CoreError, CustomField, Fido2Credential, IdentityData,
+    LoginData, LoginUri, MockClock, NewVaultItem, PasskeyAssertionRequest, PasskeyCreateRequest,
+    PassphraseGenOptions, PasswordGenOptions, SecureNoteData, SshKeyData, TotpCode, UriMatchType,
+    UsernameGenOptions, VaultCore, VaultItem, VaultItemData, WORDLIST,
 };
 use fw_crypto::{
+    generate_signing_keypair, generate_xaes256_gcm_key, wrap_org_key_v2, wrap_user_key_v2,
     ContainerKey, CryptoEngine, CryptoError, DefaultCryptoEngine, EncryptContext, EncryptedBlob,
-    EncryptionProfile, KdfConfig, OrgKey, SignatureStatus, UserKey, generate_signing_keypair,
-    generate_xaes256_gcm_key, wrap_org_key_v2, wrap_user_key_v2,
+    EncryptionProfile, KdfConfig, OrgKey, SignatureStatus, UserKey,
 };
-use zeroize::ZeroizeOnDrop;
 use fw_storage::{
     AccountId, InMemorySecretStore, SecretStore, StoredAccountProfile, SyncSnapshot, VaultStore,
 };
 use ring::digest;
-use ring::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
-use serde_json::{Value, json};
+use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
+use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+use zeroize::ZeroizeOnDrop;
 
 // Official Bitwarden SDK test vector PEM (matches fw-crypto/tests/v1_vectors.rs).
 const TEST_RSA_PRIVATE_KEY_PEM: &str = "\
@@ -109,7 +109,10 @@ impl V2TestFixtures {
             .expect("encrypt private key")
             .0;
         let v1_org_key = engine
-            .unwrap_org_key_rsa(&priv_der, &EncryptedBlob(TEST_RSA_OAEP_SHA1_TYPE4.to_string()))
+            .unwrap_org_key_rsa(
+                &priv_der,
+                &EncryptedBlob(TEST_RSA_OAEP_SHA1_TYPE4.to_string()),
+            )
             .expect("unwrap v1 org key fixture");
 
         let kdf_json = json!({
@@ -440,18 +443,29 @@ async fn test_cipher_edit_preserves_unknown_json_fields() {
         login.password = Some("new-strong-pass".to_string());
     }
 
-    let updated = core.update_item(cipher_id, item).await.expect("update item");
+    let updated = core
+        .update_item(cipher_id, item)
+        .await
+        .expect("update item");
     assert_eq!(updated.profile, EncryptionProfile::V2);
 
     let sent = captured.lock().unwrap();
     assert_eq!(sent.len(), 1);
     let body = &sent[0];
     assert_eq!(body["futureServerFlag"], json!(true));
-    assert_eq!(body["futureNested"], json!({ "alpha": 1, "beta": "keep-me" }));
-    assert_eq!(body["login"]["futureLoginField"], json!("preserve-login-extra"));
+    assert_eq!(
+        body["futureNested"],
+        json!({ "alpha": 1, "beta": "keep-me" })
+    );
+    assert_eq!(
+        body["login"]["futureLoginField"],
+        json!("preserve-login-extra")
+    );
     assert_eq!(body["revisionDate"], json!("2026-12-20T12:00:00.000Z"));
 
-    let new_pw_enc = body["login"]["password"].as_str().expect("encrypted password");
+    let new_pw_enc = body["login"]["password"]
+        .as_str()
+        .expect("encrypted password");
     assert!(
         new_pw_enc.starts_with("7."),
         "must preserve v2 encryption without downgrade, got {new_pw_enc}"
@@ -560,7 +574,10 @@ async fn test_v2_to_v1_org_move_requires_explicit_confirm() {
         "re-encrypted org item must use v1 format"
     );
     assert!(
-        sent[0]["login"]["password"].as_str().unwrap().starts_with("2."),
+        sent[0]["login"]["password"]
+            .as_str()
+            .unwrap()
+            .starts_with("2."),
         "re-encrypted login password must use v1 format"
     );
 }
@@ -624,7 +641,9 @@ async fn test_invalid_signature_blocks_update() {
         .await
         .expect("login");
 
-    let item = core.get_item(cipher_id).expect("read should expose warning");
+    let item = core
+        .get_item(cipher_id)
+        .expect("read should expose warning");
     assert!(
         matches!(item.signature, SignatureStatus::Invalid(_)),
         "expected Invalid signature status, got {:?}",
@@ -752,23 +771,43 @@ fn test_uri_matcher_rules_and_equivalent_domains() {
         ciphers: vec![
             (
                 "base".to_string(),
-                make_cipher("base", "BaseDomain", "https://auth.example.co.uk/login", Some(0))
-                    .to_string(),
+                make_cipher(
+                    "base",
+                    "BaseDomain",
+                    "https://auth.example.co.uk/login",
+                    Some(0),
+                )
+                .to_string(),
             ),
             (
                 "host".to_string(),
-                make_cipher("host", "HostRule", "https://sub.example.com:8443/app", Some(1))
-                    .to_string(),
+                make_cipher(
+                    "host",
+                    "HostRule",
+                    "https://sub.example.com:8443/app",
+                    Some(1),
+                )
+                .to_string(),
             ),
             (
                 "starts".to_string(),
-                make_cipher("starts", "StartsWith", "https://example.com/admin/", Some(2))
-                    .to_string(),
+                make_cipher(
+                    "starts",
+                    "StartsWith",
+                    "https://example.com/admin/",
+                    Some(2),
+                )
+                .to_string(),
             ),
             (
                 "exact".to_string(),
-                make_cipher("exact", "Exact", "https://exact.example.com/sso?v=1", Some(3))
-                    .to_string(),
+                make_cipher(
+                    "exact",
+                    "Exact",
+                    "https://exact.example.com/sso?v=1",
+                    Some(3),
+                )
+                .to_string(),
             ),
             (
                 "regex".to_string(),
@@ -786,8 +825,13 @@ fn test_uri_matcher_rules_and_equivalent_domains() {
             ),
             (
                 "equiv".to_string(),
-                make_cipher("equiv", "EquivGoogle", "https://accounts.google.com", Some(0))
-                    .to_string(),
+                make_cipher(
+                    "equiv",
+                    "EquivGoogle",
+                    "https://accounts.google.com",
+                    Some(0),
+                )
+                .to_string(),
             ),
         ],
         folders: vec![],
@@ -814,31 +858,90 @@ fn test_uri_matcher_rules_and_equivalent_domains() {
         out
     };
 
-    assert_eq!(names("https://portal.example.co.uk/home"), vec!["BaseDomain"]);
-    assert_eq!(names("https://sub.example.com:8443/other"), vec!["HostRule"]);
+    assert_eq!(
+        names("https://portal.example.co.uk/home"),
+        vec!["BaseDomain"]
+    );
+    assert_eq!(
+        names("https://sub.example.com:8443/other"),
+        vec!["HostRule"]
+    );
     assert!(names("https://sub.example.com:9443/other").is_empty());
     assert_eq!(names("https://example.com/admin/users"), vec!["StartsWith"]);
     assert!(names("https://example.com/public").is_empty());
     assert_eq!(names("https://exact.example.com/sso?v=1"), vec!["Exact"]);
     assert!(names("https://exact.example.com/sso?v=2").is_empty());
     assert_eq!(names("https://app-42.internal.test/login"), vec!["Regex"]);
-    assert_eq!(names("https://www.youtube.com/watch?v=1"), vec!["EquivGoogle"]);
+    assert_eq!(
+        names("https://www.youtube.com/watch?v=1"),
+        vec!["EquivGoogle"]
+    );
 
     assert_eq!(UriMatchType::from_code(None), UriMatchType::BaseDomain);
     // Regression checks (Finding 10): multi-tenant suffixes must never collapse or match parent.
-    assert!(!uris_match("https://attacker.github.io", "https://github.com", Some(UriMatchType::BaseDomain), &[]));
-    assert!(!uris_match("https://attacker.github.io", "https://victim.github.io", Some(UriMatchType::BaseDomain), &[]));
-    assert!(!uris_match("https://attacker.googleusercontent.com", "https://google.com", Some(UriMatchType::BaseDomain), &[]));
+    assert!(!uris_match(
+        "https://attacker.github.io",
+        "https://github.com",
+        Some(UriMatchType::BaseDomain),
+        &[]
+    ));
+    assert!(!uris_match(
+        "https://attacker.github.io",
+        "https://victim.github.io",
+        Some(UriMatchType::BaseDomain),
+        &[]
+    ));
+    assert!(!uris_match(
+        "https://attacker.googleusercontent.com",
+        "https://google.com",
+        Some(UriMatchType::BaseDomain),
+        &[]
+    ));
     // Host match must compare port_or_known_default().
-    assert!(!uris_match("http://example.com", "https://example.com", Some(UriMatchType::Host), &[]));
-    assert!(!uris_match("http://example.com/login", "https://example.com/login", Some(UriMatchType::Host), &[]));
-    assert!(uris_match("https://example.com:443/login", "https://example.com/other", Some(UriMatchType::Host), &[]));
+    assert!(!uris_match(
+        "http://example.com",
+        "https://example.com",
+        Some(UriMatchType::Host),
+        &[]
+    ));
+    assert!(!uris_match(
+        "http://example.com/login",
+        "https://example.com/login",
+        Some(UriMatchType::Host),
+        &[]
+    ));
+    assert!(uris_match(
+        "https://example.com:443/login",
+        "https://example.com/other",
+        Some(UriMatchType::Host),
+        &[]
+    ));
     // Scheme-less non-loopback hosts without explicit port default to https (443).
-    assert!(uris_match("https://example.com/login", "example.com", Some(UriMatchType::Host), &[]));
-    assert!(uris_match("https://example.com", "example.com", Some(UriMatchType::Exact), &[]));
+    assert!(uris_match(
+        "https://example.com/login",
+        "example.com",
+        Some(UriMatchType::Host),
+        &[]
+    ));
+    assert!(uris_match(
+        "https://example.com",
+        "example.com",
+        Some(UriMatchType::Exact),
+        &[]
+    ));
     // Bare host:port must parse cleanly instead of treating host as URL scheme.
-    assert!(uris_match("http://localhost:8080/login", "localhost:8080", Some(UriMatchType::Host), &[]));
-    assert!(!uris_match("http://localhost:9090/api", "localhost:8080", Some(UriMatchType::Host), &[]));
+    assert!(uris_match(
+        "http://localhost:8080/login",
+        "localhost:8080",
+        Some(UriMatchType::Host),
+        &[]
+    ));
+    assert!(!uris_match(
+        "http://localhost:9090/api",
+        "localhost:8080",
+        Some(UriMatchType::Host),
+        &[]
+    ));
     let _ = LoginData {
         username: None,
         password: None,
@@ -920,7 +1023,10 @@ fn test_totp_rfc6238_and_otpauth_parsing() {
     let migration_data = STANDARD.encode(&payload);
     let migration_uri = format!(
         "otpauth-migration://offline?data={}",
-        migration_data.replace('+', "%2B").replace('/', "%2F").replace('=', "%3D")
+        migration_data
+            .replace('+', "%2B")
+            .replace('/', "%2F")
+            .replace('=', "%3D")
     );
     let migrated = core
         .parse_otpauth_uri(&migration_uri)
@@ -952,12 +1058,7 @@ fn test_generators_produce_expected_constraints() {
     assert!(pw.chars().any(|c| c.is_ascii_uppercase()));
     assert!(pw.chars().any(|c| c.is_ascii_lowercase()));
     assert!(pw.chars().filter(|c| c.is_ascii_digit()).count() >= 3);
-    assert!(
-        pw.chars()
-            .filter(|c| !c.is_ascii_alphanumeric())
-            .count()
-            >= 2
-    );
+    assert!(pw.chars().filter(|c| !c.is_ascii_alphanumeric()).count() >= 2);
     assert!(
         !pw.chars().any(|c| matches!(c, 'I' | 'l' | '1' | 'O' | '0')),
         "avoid_ambiguous must exclude Il1O0, got {pw}"
@@ -971,7 +1072,9 @@ fn test_generators_produce_expected_constraints() {
     });
     let parts: Vec<&str> = phrase.split('.').collect();
     assert_eq!(parts.len(), 5);
-    assert!(parts.iter().all(|w| w.chars().next().unwrap().is_ascii_uppercase()));
+    assert!(parts
+        .iter()
+        .all(|w| w.chars().next().unwrap().is_ascii_uppercase()));
     assert!(parts.iter().any(|w| w.chars().any(|c| c.is_ascii_digit())));
 
     let username = core.generate_username(&UsernameGenOptions::PlusAddressedEmail {
@@ -987,7 +1090,11 @@ fn test_generators_produce_expected_constraints() {
         WORDLIST.len()
     );
     let unique: HashSet<&str> = WORDLIST.iter().copied().collect();
-    assert_eq!(unique.len(), WORDLIST.len(), "WORDLIST must contain no duplicates");
+    assert_eq!(
+        unique.len(),
+        WORDLIST.len(),
+        "WORDLIST must contain no duplicates"
+    );
     assert!(
         WORDLIST
             .iter()
@@ -1145,9 +1252,14 @@ async fn test_signed_v2_write_strips_detached_sig_into_metadata() {
     let body = &sent[0];
     let wire_name = body["name"].as_str().expect("wire name");
     assert!(wire_name.starts_with("7."));
-    assert!(!wire_name.contains('|'), "wire field must not carry local |sig framing");
     assert!(
-        body["fwSignatures"]["name"].as_str().is_some_and(|s| !s.is_empty()),
+        !wire_name.contains('|'),
+        "wire field must not carry local |sig framing"
+    );
+    assert!(
+        body["fwSignatures"]["name"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
         "detached signature must be placed in fwSignatures metadata"
     );
 }
@@ -1160,13 +1272,26 @@ async fn test_mixed_v2_v1_cipher_update_stays_v2() {
 
     struct MixedProfileCrypto(DefaultCryptoEngine);
     impl CryptoEngine for MixedProfileCrypto {
-        fn derive_master_key(&self, e: &str, p: &str, k: &KdfConfig) -> Result<fw_crypto::MasterKey, CryptoError> {
+        fn derive_master_key(
+            &self,
+            e: &str,
+            p: &str,
+            k: &KdfConfig,
+        ) -> Result<fw_crypto::MasterKey, CryptoError> {
             self.0.derive_master_key(e, p, k)
         }
-        fn hash_master_password(&self, p: &str, m: &fw_crypto::MasterKey) -> Result<String, CryptoError> {
+        fn hash_master_password(
+            &self,
+            p: &str,
+            m: &fw_crypto::MasterKey,
+        ) -> Result<String, CryptoError> {
             self.0.hash_master_password(p, m)
         }
-        fn unwrap_user_key(&self, m: &fw_crypto::MasterKey, b: &EncryptedBlob) -> Result<UserKey, CryptoError> {
+        fn unwrap_user_key(
+            &self,
+            m: &fw_crypto::MasterKey,
+            b: &EncryptedBlob,
+        ) -> Result<UserKey, CryptoError> {
             self.0.unwrap_user_key(m, b)
         }
         fn unwrap_org_key_rsa(&self, pk: &[u8], b: &EncryptedBlob) -> Result<OrgKey, CryptoError> {
@@ -1175,13 +1300,21 @@ async fn test_mixed_v2_v1_cipher_update_stays_v2() {
         fn encrypt_v1(&self, pt: &[u8], k: &[u8]) -> Result<EncryptedBlob, CryptoError> {
             self.0.encrypt_v1(pt, k)
         }
-        fn decrypt_v1(&self, b: &EncryptedBlob, k: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
+        fn decrypt_v1(
+            &self,
+            b: &EncryptedBlob,
+            k: &[u8],
+        ) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
             self.0.decrypt_v1(b, k)
         }
         fn encrypt_attachment_v1(&self, d: &[u8], k: &[u8]) -> Result<Vec<u8>, CryptoError> {
             self.0.encrypt_attachment_v1(d, k)
         }
-        fn decrypt_attachment_v1(&self, d: &[u8], k: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
+        fn decrypt_attachment_v1(
+            &self,
+            d: &[u8],
+            k: &[u8],
+        ) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
             self.0.decrypt_attachment_v1(d, k)
         }
         fn unwrap_user_key_v2(
@@ -1201,10 +1334,17 @@ async fn test_mixed_v2_v1_cipher_update_stays_v2() {
         ) -> Result<(OrgKey, SignatureStatus), CryptoError> {
             self.0.unwrap_org_key_v2(u, pk, b, vk)
         }
-        fn generate_cipher_key(&self, p: &EncryptionProfile) -> Result<fw_crypto::CipherKey, CryptoError> {
+        fn generate_cipher_key(
+            &self,
+            p: &EncryptionProfile,
+        ) -> Result<fw_crypto::CipherKey, CryptoError> {
             self.0.generate_cipher_key(p)
         }
-        fn encrypt_for_container(&self, pt: &[u8], ctx: &EncryptContext<'_>) -> Result<EncryptedBlob, CryptoError> {
+        fn encrypt_for_container(
+            &self,
+            pt: &[u8],
+            ctx: &EncryptContext<'_>,
+        ) -> Result<EncryptedBlob, CryptoError> {
             self.0.encrypt_for_container(pt, ctx)
         }
         fn decrypt_auto(
@@ -1218,7 +1358,11 @@ async fn test_mixed_v2_v1_cipher_update_stays_v2() {
             }
             Ok(dec)
         }
-        fn encrypt_attachment_auto(&self, d: &[u8], ctx: &EncryptContext<'_>) -> Result<Vec<u8>, CryptoError> {
+        fn encrypt_attachment_auto(
+            &self,
+            d: &[u8],
+            ctx: &EncryptContext<'_>,
+        ) -> Result<Vec<u8>, CryptoError> {
             self.0.encrypt_attachment_auto(d, ctx)
         }
         fn decrypt_attachment_auto(
@@ -1270,33 +1414,57 @@ async fn test_mixed_v2_v1_cipher_update_stays_v2() {
         .await;
 
     let endpoints = ServerEndpoints::self_hosted(&server.uri(), None).expect("endpoints");
-    let api = BitwardenApiClient::new(endpoints, "dev-1".to_string(), "FreshWarden".to_string()).unwrap();
+    let api =
+        BitwardenApiClient::new(endpoints, "dev-1".to_string(), "FreshWarden".to_string()).unwrap();
     let store = VaultStore::open(Path::new(":memory:")).expect("open store");
     let secrets = Arc::new(InMemorySecretStore::new());
     let clock = Arc::new(MockClock::new(1_700_000_000));
-    let mut core = VaultCore::new(Arc::new(MixedProfileCrypto(DefaultCryptoEngine)), store, secrets, api, clock, 300);
+    let mut core = VaultCore::new(
+        Arc::new(MixedProfileCrypto(DefaultCryptoEngine)),
+        store,
+        secrets,
+        api,
+        clock,
+        300,
+    );
 
-    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None).await.expect("login");
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .expect("login");
     let mut item = core.get_item(cipher_id).expect("get item");
-    assert_eq!(item.profile, EncryptionProfile::V2, "V2 must dominate V1 across mixed fields");
+    assert_eq!(
+        item.profile,
+        EncryptionProfile::V2,
+        "V2 must dominate V1 across mixed fields"
+    );
     if let VaultItemData::Login(ref mut l) = item.data {
         l.password = Some("updated-v2-pw".to_string());
     }
     let updated = core.update_item(cipher_id, item).await.expect("update");
     assert_eq!(updated.profile, EncryptionProfile::V2);
     let sent = captured.lock().unwrap();
-    assert!(sent[0]["login"]["password"].as_str().unwrap().starts_with("7."));
+    assert!(sent[0]["login"]["password"]
+        .as_str()
+        .unwrap()
+        .starts_with("7."));
 }
 
 #[test]
 fn test_tampered_user_or_org_key_signature_fails_closed() {
     let fixtures = V2TestFixtures::new();
     let (sk, vk) = generate_signing_keypair();
-    let kdf = KdfConfig::Pbkdf2Sha256 { iterations: TEST_KDF_ITERATIONS };
-    let master_key = fixtures.engine.derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf).unwrap();
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let master_key = fixtures
+        .engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .unwrap();
 
     // 1. Tampered wrapped user key signature
-    let signed_user_key = wrap_user_key_v2(&master_key, &fixtures.user_key, Some(&sk)).unwrap().0;
+    let signed_user_key = wrap_user_key_v2(&master_key, &fixtures.user_key, Some(&sk))
+        .unwrap()
+        .0;
     let (u_base, u_sig) = signed_user_key.split_once('|').unwrap();
     let mut u_sig_bytes = STANDARD.decode(u_sig).unwrap();
     let last = u_sig_bytes.len() - 1;
@@ -1314,7 +1482,9 @@ fn test_tampered_user_or_org_key_signature_fails_closed() {
             kdf_json: fixtures.kdf_json.clone(),
             encrypted_profile_key: tampered_user_key,
             encrypted_private_key: None,
-            user_decryption_options_json: Some(json!({ "verifyingKey": STANDARD.encode(vk.as_bytes()) }).to_string()),
+            user_decryption_options_json: Some(
+                json!({ "verifyingKey": STANDARD.encode(vk.as_bytes()) }).to_string(),
+            ),
             account_revision: None,
             encryption_profile_hint: "v2".to_string(),
             last_sync_utc: None,
@@ -1334,7 +1504,9 @@ fn test_tampered_user_or_org_key_signature_fails_closed() {
 
     // 2. Tampered wrapped org key signature
     let org_key = OrgKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
-    let signed_org_key = wrap_org_key_v2(&fixtures.user_key, &org_key, Some(&sk)).unwrap().0;
+    let signed_org_key = wrap_org_key_v2(&fixtures.user_key, &org_key, Some(&sk))
+        .unwrap()
+        .0;
     let (o_base, o_sig) = signed_org_key.split_once('|').unwrap();
     let mut o_sig_bytes = STANDARD.decode(o_sig).unwrap();
     let o_last = o_sig_bytes.len() - 1;
@@ -1415,7 +1587,9 @@ fn test_profile_hint_mismatch_and_org_key_mismatch_fail_closed() {
     );
     assert!(matches!(
         core.unlock_with_password(&account_id, TEST_PASSWORD),
-        Err(CoreError::Crypto(CryptoError::UnsupportedEncryptionVersion(_)))
+        Err(CoreError::Crypto(
+            CryptoError::UnsupportedEncryptionVersion(_)
+        ))
     ));
 
     // Org explicit "v2" hint on a V1 ("4.") org key must fail closed with DowngradeBlocked.
@@ -1581,9 +1755,14 @@ async fn test_corrupt_collection_json_and_org_verifying_key_fail_closed() {
         Arc::new(MockClock::new(1_700_000_000)),
         300,
     );
-    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None).await.unwrap();
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
     let item = core.get_item(cipher_id).unwrap();
-    assert_eq!(core.update_item(cipher_id, item).await, Err(CoreError::ReadOnlyCollection));
+    assert_eq!(
+        core.update_item(cipher_id, item).await,
+        Err(CoreError::ReadOnlyCollection)
+    );
 }
 
 #[test]
@@ -1626,7 +1805,8 @@ fn test_passkey_rejects_mismatched_origin_and_lowercases_rp_id_hash() {
         Arc::new(MockClock::new(1_700_000_000)),
         300,
     );
-    core.unlock_with_password(&account_id, TEST_PASSWORD).unwrap();
+    core.unlock_with_password(&account_id, TEST_PASSWORD)
+        .unwrap();
 
     // Mismatched origin rejected on create.
     assert!(matches!(
@@ -1695,7 +1875,9 @@ fn test_passkey_create_enforces_locked_signature_and_readonly_guards() {
                 kdf_json: fixtures.kdf_json.clone(),
                 encrypted_profile_key: fixtures.enc_user_key.clone(),
                 encrypted_private_key: Some(fixtures.enc_private_key.clone()),
-                user_decryption_options_json: Some(json!({ "verifyingKey": STANDARD.encode(vk.as_bytes()) }).to_string()),
+                user_decryption_options_json: Some(
+                    json!({ "verifyingKey": STANDARD.encode(vk.as_bytes()) }).to_string(),
+                ),
                 account_revision: None,
                 encryption_profile_hint: "v2".to_string(),
                 last_sync_utc: None,
@@ -1729,8 +1911,14 @@ fn test_passkey_create_enforces_locked_signature_and_readonly_guards() {
                 ),
             ],
             folders: vec![],
-            collections: vec![("col-ro".to_string(), json!({ "id": "col-ro", "organizationId": "org-ro", "readOnly": true }).to_string())],
-            organizations: vec![("org-ro".to_string(), json!({ "id": "org-ro", "key": TEST_RSA_OAEP_SHA1_TYPE4 }).to_string())],
+            collections: vec![(
+                "col-ro".to_string(),
+                json!({ "id": "col-ro", "organizationId": "org-ro", "readOnly": true }).to_string(),
+            )],
+            organizations: vec![(
+                "org-ro".to_string(),
+                json!({ "id": "org-ro", "key": TEST_RSA_OAEP_SHA1_TYPE4 }).to_string(),
+            )],
         })
         .unwrap();
 
@@ -1753,10 +1941,20 @@ fn test_passkey_create_enforces_locked_signature_and_readonly_guards() {
         cipher_id: Some(cid.to_string()),
     };
 
-    assert_eq!(core.passkey_create(req_for("bad-sig")).unwrap_err(), CoreError::Locked);
-    core.unlock_with_password(&account_id, TEST_PASSWORD).unwrap();
-    assert_eq!(core.passkey_create(req_for("bad-sig")).unwrap_err(), CoreError::SignatureInvalid);
-    assert_eq!(core.passkey_create(req_for("ro-login")).unwrap_err(), CoreError::ReadOnlyCollection);
+    assert_eq!(
+        core.passkey_create(req_for("bad-sig")).unwrap_err(),
+        CoreError::Locked
+    );
+    core.unlock_with_password(&account_id, TEST_PASSWORD)
+        .unwrap();
+    assert_eq!(
+        core.passkey_create(req_for("bad-sig")).unwrap_err(),
+        CoreError::SignatureInvalid
+    );
+    assert_eq!(
+        core.passkey_create(req_for("ro-login")).unwrap_err(),
+        CoreError::ReadOnlyCollection
+    );
 }
 
 #[tokio::test]
@@ -1798,7 +1996,9 @@ async fn test_move_item_rejects_legacy_keyless_attachment_and_matches_by_id() {
         Arc::new(MockClock::new(1_700_000_000)),
         300,
     );
-    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None).await.unwrap();
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
     let err = core
         .move_item_to_org(cipher_id, org_id, vec!["col-rw".to_string()], true)
         .await
@@ -1871,7 +2071,9 @@ async fn test_update_item_drops_stale_sigs_and_clears_old_type_on_switch() {
         Arc::new(MockClock::new(1_700_000_000)),
         300,
     );
-    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None).await.unwrap();
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
 
     // 1. Remove first URI: duplicates keep their own extras (dup-a / dup-b), skipped raw entry
     // causes no index shift, and last URI keeps "second-only"; stale sigs are dropped.
@@ -1884,7 +2086,10 @@ async fn test_update_item_drops_stale_sigs_and_clears_old_type_on_switch() {
         let sent = captured.lock().unwrap();
         assert_eq!(sent[0]["login"]["uris"][0]["uriExtra"], json!("dup-a"));
         assert_eq!(sent[0]["login"]["uris"][1]["uriExtra"], json!("dup-b"));
-        assert_eq!(sent[0]["login"]["uris"][2]["uriExtra"], json!("second-only"));
+        assert_eq!(
+            sent[0]["login"]["uris"][2]["uriExtra"],
+            json!("second-only")
+        );
         assert!(sent[0].get("fwSignatures").is_none());
     }
 
@@ -1968,7 +2173,9 @@ async fn test_sync_reload_is_atomic_and_post_await_idle_timeout_locks() {
         clock,
         300,
     );
-    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None).await.unwrap();
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
     assert_eq!(core.list_items().unwrap().len(), 1);
 
     // Failed sync reload must leave previous unlocked items intact.
@@ -1988,7 +2195,9 @@ async fn test_v2_org_item_write_not_signed_with_personal_key() {
     let (personal_sk, _personal_vk) = generate_signing_keypair();
     let (_org_sk, org_vk) = generate_signing_keypair();
     let v2_org_key = OrgKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
-    let wrapped_org_key = wrap_org_key_v2(&fixtures.user_key, &v2_org_key, None).unwrap().0;
+    let wrapped_org_key = wrap_org_key_v2(&fixtures.user_key, &v2_org_key, None)
+        .unwrap()
+        .0;
     let account_id = AccountId("acct-v2-org-sig".to_string());
     let org_id = "org-v2-1";
     let col_id = "col-v2-rw";
@@ -2031,7 +2240,9 @@ async fn test_v2_org_item_write_not_signed_with_personal_key() {
         .await;
 
     let secrets = Arc::new(InMemorySecretStore::new());
-    secrets.set_secret(&account_id, "signing_key", personal_sk.as_bytes()).unwrap();
+    secrets
+        .set_secret(&account_id, "signing_key", personal_sk.as_bytes())
+        .unwrap();
     let mut core = make_core(
         ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
         VaultStore::open(Path::new(":memory:")).unwrap(),
@@ -2039,7 +2250,9 @@ async fn test_v2_org_item_write_not_signed_with_personal_key() {
         Arc::new(MockClock::new(1_700_000_000)),
         300,
     );
-    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None).await.unwrap();
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
 
     let created = core
         .create_item(NewVaultItem {
@@ -2067,4 +2280,3 @@ async fn test_v2_org_item_write_not_signed_with_personal_key() {
     assert_eq!(updated.notes.as_deref(), Some("edited org note"));
     assert_eq!(updated.signature, SignatureStatus::Missing);
 }
-

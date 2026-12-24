@@ -23,7 +23,10 @@ pub fn is_request_allowed(endpoint: EndpointKind, req: &AgentRequest) -> bool {
 }
 
 /// Returns `Err(AgentResponse::Err { code: "FORBIDDEN_SCOPE", .. })` when denied.
-pub fn check_request_scope(endpoint: EndpointKind, req: &AgentRequest) -> Result<(), AgentResponse> {
+pub fn check_request_scope(
+    endpoint: EndpointKind,
+    req: &AgentRequest,
+) -> Result<(), AgentResponse> {
     if is_request_allowed(endpoint, req) {
         return Ok(());
     }

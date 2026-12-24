@@ -93,10 +93,10 @@ impl AsyncWrite for LocalStream {
 }
 
 #[cfg(unix)]
-pub use self::unix_impl::{LocalListener, bind, connect, current_uid};
+pub use self::unix_impl::{bind, connect, current_uid, LocalListener};
 
 #[cfg(windows)]
-pub use self::windows_impl::{LocalListener, bind, connect, current_user_sid};
+pub use self::windows_impl::{bind, connect, current_user_sid, LocalListener};
 
 #[cfg(windows)]
 enum WindowsPipeStream {
@@ -144,9 +144,7 @@ mod unix_impl {
         fn drop(&mut self) {
             // Unlink only if the path still refers to the exact socket inode we bound.
             if let Ok(meta) = fs::symlink_metadata(&self.path) {
-                if meta.file_type().is_socket()
-                    && meta.dev() == self.dev
-                    && meta.ino() == self.ino
+                if meta.file_type().is_socket() && meta.dev() == self.dev && meta.ino() == self.ino
                 {
                     let _ = fs::remove_file(&self.path);
                 }
@@ -321,14 +319,14 @@ mod windows_impl {
 
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
     use tokio::sync::Mutex;
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
         GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
     };
     use windows_sys::Win32::Security::{
-        EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-        SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        EqualSid, GetTokenInformation, TokenUser, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -552,7 +550,10 @@ mod windows_impl {
             ServerOptions::new()
                 .first_pipe_instance(first)
                 .reject_remote_clients(true)
-                .create_with_security_attributes_raw(pipe_name, (&mut sa as *mut SECURITY_ATTRIBUTES).cast())
+                .create_with_security_attributes_raw(
+                    pipe_name,
+                    (&mut sa as *mut SECURITY_ATTRIBUTES).cast(),
+                )
                 .map_err(AgentError::Io)
         }
     }

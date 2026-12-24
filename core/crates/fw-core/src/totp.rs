@@ -1,7 +1,7 @@
 use std::fmt;
 
-use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::Engine as _;
 use data_encoding::BASE32_NOPAD;
 use ring::hmac;
 use url::Url;
@@ -103,10 +103,7 @@ pub fn parse_otpauth_uri(uri: &str) -> Result<OtpAuthSpec, CoreError> {
 
     let raw_label = url_percent_decode(parsed.path().trim_start_matches('/'))?;
     let (label_issuer, account_name) = match raw_label.split_once(':') {
-        Some((iss, acct)) => (
-            non_empty_opt(iss.trim()),
-            non_empty_opt(acct.trim()),
-        ),
+        Some((iss, acct)) => (non_empty_opt(iss.trim()), non_empty_opt(acct.trim())),
         None => (None, non_empty_opt(raw_label.trim())),
     };
 
@@ -200,7 +197,9 @@ pub fn parse_otpauth_migration_uri(uri: &str) -> Result<Vec<OtpAuthSpec>, CoreEr
 /// Computes an RFC 6238 TOTP code from a raw Base32 secret, `otpauth://`, or `otpauth-migration://` URI.
 pub fn compute_totp(secret_or_uri: &str, unix_time: i64) -> Result<TotpCode, CoreError> {
     if unix_time < 0 {
-        return Err(CoreError::InvalidInput("unix_time must be non-negative".into()));
+        return Err(CoreError::InvalidInput(
+            "unix_time must be non-negative".into(),
+        ));
     }
 
     let trimmed = secret_or_uri.trim();
@@ -275,7 +274,9 @@ fn decode_base32_secret(raw: &str) -> Result<Zeroizing<Vec<u8>>, CoreError> {
         .map(|c| c.to_ascii_uppercase())
         .collect();
     if normalized.is_empty() {
-        return Err(CoreError::InvalidInput("OTP secret must not be empty".into()));
+        return Err(CoreError::InvalidInput(
+            "OTP secret must not be empty".into(),
+        ));
     }
     BASE32_NOPAD
         .decode(normalized.as_bytes())
@@ -340,8 +341,9 @@ fn decode_migration_entry(mut buf: &[u8]) -> Result<OtpAuthSpec, CoreError> {
                 secret = Some(Zeroizing::new(read_length_delimited(&mut buf)?.to_vec()));
             }
             (2, 2) => {
-                let s = std::str::from_utf8(read_length_delimited(&mut buf)?)
-                    .map_err(|_| CoreError::InvalidInput("invalid UTF-8 in migration name".into()))?;
+                let s = std::str::from_utf8(read_length_delimited(&mut buf)?).map_err(|_| {
+                    CoreError::InvalidInput("invalid UTF-8 in migration name".into())
+                })?;
                 name = non_empty_opt(s);
             }
             (3, 2) => {

@@ -7,10 +7,10 @@ use std::{
 };
 
 use bitwarden_crypto::{
-    BitwardenLegacyKeyBytes, EncString, KeyDecryptable, KeyEncryptable, KeyStore,
+    key_slot_ids, BitwardenLegacyKeyBytes, EncString, KeyDecryptable, KeyEncryptable, KeyStore,
     MasterKey as BwMasterKey, OctetStreamBytes, Pkcs8PrivateKeyBytes, PrivateKey,
     StreamingAttachmentDecryptor, StreamingAttachmentEncryptor, SymmetricCryptoKey,
-    SymmetricKeyAlgorithm, UnsignedSharedKey, key_slot_ids,
+    SymmetricKeyAlgorithm, UnsignedSharedKey,
 };
 use bitwarden_crypto_primitives::hmac::{HashAlg, Hmac};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -155,7 +155,12 @@ fn symmetric_key_from_v1_bytes(key: &[u8]) -> Result<SymmetricCryptoKey, CryptoE
         .map_err(|_| CryptoError::InvalidKey)
 }
 
-fn verify_hmac_sha256(mac_key: &[u8], iv: &[u8], ciphertext: &[u8], expected_mac: &[u8]) -> Result<(), CryptoError> {
+fn verify_hmac_sha256(
+    mac_key: &[u8],
+    iv: &[u8],
+    ciphertext: &[u8],
+    expected_mac: &[u8],
+) -> Result<(), CryptoError> {
     let mut hmac = Hmac::new(HashAlg::Sha256, mac_key);
     hmac.update(iv);
     hmac.update(ciphertext);
@@ -230,11 +235,13 @@ impl CryptoEngine for DefaultCryptoEngine {
             return Err(CryptoError::DecryptionFailed);
         };
         if prefix != "0" && prefix != "2" {
-            return Err(CryptoError::UnsupportedEncryptionVersion(prefix.to_string()));
+            return Err(CryptoError::UnsupportedEncryptionVersion(
+                prefix.to_string(),
+            ));
         }
 
-        let enc = EncString::parse_strict(&encrypted_key.0)
-            .map_err(|_| CryptoError::DecryptionFailed)?;
+        let enc =
+            EncString::parse_strict(&encrypted_key.0).map_err(|_| CryptoError::DecryptionFailed)?;
         let sym_key = bw_mk
             .decrypt_user_key(enc)
             .map_err(|_| CryptoError::DecryptionFailed)?;
@@ -255,7 +262,9 @@ impl CryptoEngine for DefaultCryptoEngine {
             ));
         };
         if prefix != "3" && prefix != "4" {
-            return Err(CryptoError::UnsupportedEncryptionVersion(prefix.to_string()));
+            return Err(CryptoError::UnsupportedEncryptionVersion(
+                prefix.to_string(),
+            ));
         }
 
         let shared_key = UnsignedSharedKey::from_str(&encrypted_org_key.0)
@@ -264,7 +273,9 @@ impl CryptoEngine for DefaultCryptoEngine {
             UnsignedSharedKey::Rsa2048_OaepSha256_B64 { .. }
             | UnsignedSharedKey::Rsa2048_OaepSha1_B64 { .. } => {}
             _ => {
-                return Err(CryptoError::UnsupportedEncryptionVersion(prefix.to_string()));
+                return Err(CryptoError::UnsupportedEncryptionVersion(
+                    prefix.to_string(),
+                ));
             }
         }
 
@@ -294,16 +305,21 @@ impl CryptoEngine for DefaultCryptoEngine {
             return Err(CryptoError::DecryptionFailed);
         };
         if prefix != "2" {
-            return Err(CryptoError::UnsupportedEncryptionVersion(prefix.to_string()));
+            return Err(CryptoError::UnsupportedEncryptionVersion(
+                prefix.to_string(),
+            ));
         }
 
-        let enc =
-            EncString::parse_strict(&blob.0).map_err(|_| CryptoError::DecryptionFailed)?;
+        let enc = EncString::parse_strict(&blob.0).map_err(|_| CryptoError::DecryptionFailed)?;
         match &enc {
             EncString::Aes256Cbc_HmacSha256_B64 { iv, mac, data } => {
                 verify_hmac_sha256(&key[V1_ENC_KEY_LEN..], iv, data, mac)?;
             }
-            _ => return Err(CryptoError::UnsupportedEncryptionVersion(prefix.to_string())),
+            _ => {
+                return Err(CryptoError::UnsupportedEncryptionVersion(
+                    prefix.to_string(),
+                ))
+            }
         }
 
         let plaintext: Vec<u8> = enc
@@ -418,7 +434,12 @@ impl CryptoEngine for DefaultCryptoEngine {
         encrypted_org_key: &EncryptedBlob,
         verifying_key: Option<&VerifyingKeyHandle>,
     ) -> Result<(OrgKey, SignatureStatus), CryptoError> {
-        v2::unwrap_org_key_v2(user_key, private_key_bytes, encrypted_org_key, verifying_key)
+        v2::unwrap_org_key_v2(
+            user_key,
+            private_key_bytes,
+            encrypted_org_key,
+            verifying_key,
+        )
     }
 
     fn generate_cipher_key(&self, profile: &EncryptionProfile) -> Result<CipherKey, CryptoError> {

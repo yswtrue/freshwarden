@@ -24,5 +24,8 @@ pub use passkey::{
     PasskeyAssertionRequest, PasskeyAssertionResponse, PasskeyCreateRequest, PasskeyCreateResponse,
 };
 pub use session::VaultCore;
-pub use totp::{OtpAlgorithm, OtpAuthSpec, TotpCode, compute_totp, parse_otpauth_migration_uri, parse_otpauth_uri};
+pub use totp::{
+    compute_totp, parse_otpauth_migration_uri, parse_otpauth_uri, OtpAlgorithm, OtpAuthSpec,
+    TotpCode,
+};
 pub use uri_match::{extract_base_domain, uris_match};

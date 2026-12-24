@@ -213,7 +213,10 @@ fn test_sdk_internal_isolated_to_fw_crypto() {
     let ws = workspace_packages(&metadata);
 
     for expected in WORKSPACE_CRATES {
-        assert!(ws.contains_key(*expected), "missing workspace crate {expected}");
+        assert!(
+            ws.contains_key(*expected),
+            "missing workspace crate {expected}"
+        );
     }
 
     for (name, pkg) in &ws {
@@ -310,7 +313,9 @@ fn test_unidirectional_crate_dag() {
     let ws_set: BTreeSet<&str> = WORKSPACE_CRATES.iter().copied().collect();
 
     for leaf in LEAF_CRATES {
-        let pkg = ws.get(*leaf).unwrap_or_else(|| panic!("missing leaf crate {leaf}"));
+        let pkg = ws
+            .get(*leaf)
+            .unwrap_or_else(|| panic!("missing leaf crate {leaf}"));
         let deps = pkg["dependencies"]
             .as_array()
             .expect("dependencies must be array");

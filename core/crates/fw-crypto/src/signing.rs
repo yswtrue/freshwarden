@@ -1,4 +1,4 @@
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bitwarden_crypto::{
     CoseKeyBytes, CoseSerializable, CoseSign1Bytes, Signature, SignatureAlgorithm, SigningKey,
     SigningNamespace, VerifyingKey,

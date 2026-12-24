@@ -5,8 +5,11 @@ use zeroize::Zeroizing;
 
 use crate::{
     error::CryptoError,
-    signing::{DOMAIN_ENC_DATA, sign_detached_payload, split_signed_blob, verify_detached_payload},
-    types::{DecryptContext, DecryptedPayload, EncryptContext, EncryptedBlob, EncryptionProfile, SignatureStatus},
+    signing::{sign_detached_payload, split_signed_blob, verify_detached_payload, DOMAIN_ENC_DATA},
+    types::{
+        DecryptContext, DecryptedPayload, EncryptContext, EncryptedBlob, EncryptionProfile,
+        SignatureStatus,
+    },
     v1::CryptoEngine,
     v2,
 };
@@ -162,7 +165,9 @@ pub(crate) fn decrypt_attachment_auto<E: CryptoEngine>(
     let key = select_decrypt_key(ctx);
 
     match profile {
-        EncryptionProfile::Unknown(tag) => Err(CryptoError::UnsupportedEncryptionVersion(tag.clone())),
+        EncryptionProfile::Unknown(tag) => {
+            Err(CryptoError::UnsupportedEncryptionVersion(tag.clone()))
+        }
         EncryptionProfile::V1 => {
             if data.first() != Some(&0x02) {
                 return match data.first() {

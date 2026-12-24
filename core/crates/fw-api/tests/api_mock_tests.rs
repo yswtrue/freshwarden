@@ -3,9 +3,7 @@ use fw_api::{
     TwoFactorProvider, TwoFactorSubmission,
 };
 use serde_json::json;
-use wiremock::matchers::{
-    body_string_contains, header, header_exists, method, path, query_param,
-};
+use wiremock::matchers::{body_string_contains, header, header_exists, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn make_client(base_url: &str) -> BitwardenApiClient {
@@ -297,10 +295,7 @@ fn test_raw_cipher_json_preserves_extra_fields() {
     );
 
     let serialized = serde_json::to_value(&parsed).expect("RawCipherJson should serialize");
-    assert_eq!(
-        serialized["futureCustomField"],
-        json!({ "nested": [1, 2] })
-    );
+    assert_eq!(serialized["futureCustomField"], json!({ "nested": [1, 2] }));
     assert_eq!(serialized["signature"], json!("cose-signature-value"));
     assert_eq!(serialized["type"], json!(1));
     assert_eq!(serialized["folderId"], json!("f-1"));
@@ -449,8 +444,14 @@ async fn test_cipher_crud_folder_crud_and_sync_passthrough() {
     let client = make_client(&server.uri());
 
     let sync = client.sync("tok").await.expect("sync should succeed");
-    assert_eq!(sync.profile["userDecryptionOptions"]["envelope"]["v"], json!(2));
-    assert_eq!(sync.ciphers[0].extra.get("unknownCipherField"), Some(&json!("keep-me")));
+    assert_eq!(
+        sync.profile["userDecryptionOptions"]["envelope"]["v"],
+        json!(2)
+    );
+    assert_eq!(
+        sync.ciphers[0].extra.get("unknownCipherField"),
+        Some(&json!("keep-me"))
+    );
     assert_eq!(sync.ciphers[0].collection_ids, Vec::<String>::new());
     assert_eq!(sync.folders[0]["folderExtra"], json!(true));
     assert_eq!(sync.collections[0]["colExtra"], json!(9));
@@ -554,7 +555,13 @@ async fn test_attachment_upload_v2_and_download_without_leaking_bearer() {
 
     let client = make_client(&api_server.uri());
     let updated = client
-        .upload_attachment("tok-att", "c-1", "2.file", "2.key", b"encrypted-blob".to_vec())
+        .upload_attachment(
+            "tok-att",
+            "c-1",
+            "2.file",
+            "2.key",
+            b"encrypted-blob".to_vec(),
+        )
         .await
         .expect("upload_attachment should succeed");
     assert_eq!(updated.id.as_deref(), Some("c-1"));

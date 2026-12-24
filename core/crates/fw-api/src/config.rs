@@ -117,9 +117,9 @@ impl ServerEndpoints {
             }
         }
 
-        builder
-            .build()
-            .map_err(|err| ApiError::NetworkUnavailable(format!("failed to build HTTP client: {err}")))
+        builder.build().map_err(|err| {
+            ApiError::NetworkUnavailable(format!("failed to build HTTP client: {err}"))
+        })
     }
 
     pub(crate) fn build_tls_client_config(&self) -> Result<rustls::ClientConfig, ApiError> {
@@ -222,8 +222,11 @@ impl BitwardenApiClient {
         if let Ok(abs) = Url::parse(raw) {
             return Ok(abs);
         }
-        let base = Url::parse(&format!("{}/", self.endpoints.api_url().trim_end_matches('/')))
-            .map_err(|err| ApiError::Decode(format!("invalid api_url: {err}")))?;
+        let base = Url::parse(&format!(
+            "{}/",
+            self.endpoints.api_url().trim_end_matches('/')
+        ))
+        .map_err(|err| ApiError::Decode(format!("invalid api_url: {err}")))?;
         base.join(raw)
             .map_err(|err| ApiError::Decode(format!("invalid URL '{raw}': {err}")))
     }

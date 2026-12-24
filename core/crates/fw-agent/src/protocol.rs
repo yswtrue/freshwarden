@@ -1,7 +1,7 @@
 use std::fmt;
 
-use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use fw_core::{
     AttachmentMeta, CardData, CipherType, CoreError, CustomField, Fido2Credential, IdentityData,
     LoginData, LoginUri, NewVaultItem, PasskeyAssertionRequest, PasskeyAssertionResponse,
@@ -11,7 +11,7 @@ use fw_core::{
 use fw_crypto::{EncryptionProfile, SignatureStatus};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::{Zeroize, Zeroizing};
@@ -43,29 +43,59 @@ pub struct AgentFrame<T> {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentRequest {
     Status,
-    Unlock { account_id: String, password: String },
+    Unlock {
+        account_id: String,
+        password: String,
+    },
     Lock,
     Sync,
     List,
-    Search { query: String },
-    MatchUris { url: String },
-    Get { id: String },
-    Create { item: Value },
-    Update { id: String, item: Value },
+    Search {
+        query: String,
+    },
+    MatchUris {
+        url: String,
+    },
+    Get {
+        id: String,
+    },
+    Create {
+        item: Value,
+    },
+    Update {
+        id: String,
+        item: Value,
+    },
     MoveToOrg {
         id: String,
         org_id: String,
         collection_ids: Vec<String>,
         confirm_v1_downgrade: bool,
     },
-    Trash { id: String },
-    Restore { id: String },
-    Delete { id: String },
-    Totp { secret_or_uri: String },
-    GeneratePassword { opts: Value },
-    PasskeyCreate { req: Value },
-    PasskeyAssert { req: Value },
-    RequestDesktopEdit { draft: Value },
+    Trash {
+        id: String,
+    },
+    Restore {
+        id: String,
+    },
+    Delete {
+        id: String,
+    },
+    Totp {
+        secret_or_uri: String,
+    },
+    GeneratePassword {
+        opts: Value,
+    },
+    PasskeyCreate {
+        req: Value,
+    },
+    PasskeyAssert {
+        req: Value,
+    },
+    RequestDesktopEdit {
+        draft: Value,
+    },
     ExportVault,
     ChangeMasterPassword,
     DeleteAccount,
@@ -329,13 +359,23 @@ where
 pub fn core_error_to_response(err: CoreError) -> AgentResponse {
     let (code, message) = match err {
         CoreError::Locked => ("LOCKED", "vault is locked".to_string()),
-        CoreError::NetworkRequired => ("NETWORK_REQUIRED", "network connection required".to_string()),
+        CoreError::NetworkRequired => (
+            "NETWORK_REQUIRED",
+            "network connection required".to_string(),
+        ),
         CoreError::DowngradeConfirmationRequired { from, to } => (
             "DOWNGRADE_CONFIRMATION_REQUIRED",
-            format!("explicit confirmation required to downgrade encryption from {from:?} to {to:?}"),
+            format!(
+                "explicit confirmation required to downgrade encryption from {from:?} to {to:?}"
+            ),
         ),
-        CoreError::ReadOnlyCollection => ("READ_ONLY_COLLECTION", "collection is read-only".to_string()),
-        CoreError::SignatureInvalid => ("SIGNATURE_INVALID", "item signature is invalid".to_string()),
+        CoreError::ReadOnlyCollection => (
+            "READ_ONLY_COLLECTION",
+            "collection is read-only".to_string(),
+        ),
+        CoreError::SignatureInvalid => {
+            ("SIGNATURE_INVALID", "item signature is invalid".to_string())
+        }
         CoreError::Conflict => ("CONFLICT", "revision conflict".to_string()),
         CoreError::NotFound => ("NOT_FOUND", "item not found".to_string()),
         CoreError::InvalidInput(msg) => ("INVALID_INPUT", msg),
@@ -998,7 +1038,9 @@ struct PasskeyCreateRequestDto {
     cipher_id: Option<String>,
 }
 
-pub(crate) fn parse_passkey_create_request(value: Value) -> Result<PasskeyCreateRequest, CoreError> {
+pub(crate) fn parse_passkey_create_request(
+    value: Value,
+) -> Result<PasskeyCreateRequest, CoreError> {
     let dto: PasskeyCreateRequestDto = serde_json::from_value(value)
         .map_err(|e| CoreError::InvalidInput(format!("invalid passkey create request: {e}")))?;
     Ok(PasskeyCreateRequest {

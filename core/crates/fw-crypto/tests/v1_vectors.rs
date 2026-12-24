@@ -1,4 +1,4 @@
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use fw_crypto::{
     CipherKey, CryptoEngine, CryptoError, DecryptedPayload, DefaultCryptoEngine, EncryptedBlob,
     EncryptionProfile, KdfConfig, MasterKey, OrgKey, SignatureStatus, UserKey,
@@ -149,8 +149,8 @@ fn test_argon2id_master_key_vector() {
     assert_eq!(
         mk.as_bytes(),
         &[
-            207, 240, 225, 177, 162, 19, 163, 76, 98, 106, 179, 175, 224, 9, 17, 240, 20, 147,
-            237, 47, 246, 150, 141, 184, 62, 225, 131, 242, 51, 53, 225, 242
+            207, 240, 225, 177, 162, 19, 163, 76, 98, 106, 179, 175, 224, 9, 17, 240, 20, 147, 237,
+            47, 246, 150, 141, 184, 62, 225, 131, 242, 51, 53, 225, 242
         ]
     );
 
@@ -392,7 +392,11 @@ fn test_v1_attachment_roundtrip() {
 
     // Test empty, small, and >8 KiB multi-chunk payloads
     let large_payload: Vec<u8> = (0..20_000).map(|i| (i % 251) as u8).collect();
-    for payload in [b"".as_slice(), b"attachment-bytes", large_payload.as_slice()] {
+    for payload in [
+        b"".as_slice(),
+        b"attachment-bytes",
+        large_payload.as_slice(),
+    ] {
         let encrypted = engine
             .encrypt_attachment_v1(payload, &key)
             .expect("encrypt_attachment_v1 should succeed");
@@ -428,7 +432,9 @@ fn test_v1_attachment_roundtrip() {
 
     // Truncated stream -> DecryptionFailed
     assert_eq!(
-        engine.decrypt_attachment_v1(&[0x02, 1, 2, 3], &key).unwrap_err(),
+        engine
+            .decrypt_attachment_v1(&[0x02, 1, 2, 3], &key)
+            .unwrap_err(),
         CryptoError::DecryptionFailed
     );
 }

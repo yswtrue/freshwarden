@@ -49,7 +49,11 @@ pub struct RawCipherJson {
         skip_serializing_if = "Option::is_none"
     )]
     pub deleted_date: Option<String>,
-    #[serde(alias = "Favorite", default, deserialize_with = "deserialize_null_default")]
+    #[serde(
+        alias = "Favorite",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub favorite: bool,
     #[serde(alias = "Reprompt", default, skip_serializing_if = "Option::is_none")]
     pub reprompt: Option<u8>,

@@ -3,14 +3,14 @@ use std::collections::HashSet;
 use chrono::{SecondsFormat, Utc};
 use fw_api::RawCipherJson;
 use fw_crypto::{
-    CipherKey, ContainerKey, CryptoEngine, CryptoError, DecryptContext, EncryptContext,
-    EncryptedBlob, EncryptionProfile, SignatureStatus, SigningKeyHandle, VerifyingKeyHandle,
-    detect_profile,
+    detect_profile, CipherKey, ContainerKey, CryptoEngine, CryptoError, DecryptContext,
+    EncryptContext, EncryptedBlob, EncryptionProfile, SignatureStatus, SigningKeyHandle,
+    VerifyingKeyHandle,
 };
 use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
-use crate::error::{CoreError, map_write_api_error};
+use crate::error::{map_write_api_error, CoreError};
 use crate::models::{
     AttachmentMeta, CardData, CipherType, CustomField, Fido2Credential, IdentityData, LoginData,
     LoginUri, NewVaultItem, SecureNoteData, SshKeyData, UriMatchType, VaultItem, VaultItemData,
@@ -28,14 +28,18 @@ impl VaultCore {
             }
             let crypto = self.crypto.as_ref();
             let session = require_online_ref(self.session.as_ref())?;
-            check_collections_writable(session, item.organization_id.as_deref(), &item.collection_ids)?;
+            check_collections_writable(
+                session,
+                item.organization_id.as_deref(),
+                &item.collection_ids,
+            )?;
 
             let (container_key, container_profile) =
                 resolve_container(session, item.organization_id.as_deref())?;
             if let EncryptionProfile::Unknown(tag) = &container_profile {
-                return Err(CoreError::Crypto(CryptoError::UnsupportedEncryptionVersion(
-                    tag.clone(),
-                )));
+                return Err(CoreError::Crypto(
+                    CryptoError::UnsupportedEncryptionVersion(tag.clone()),
+                ));
             }
 
             let cipher_key = crypto.generate_cipher_key(&container_profile)?;
@@ -54,11 +58,8 @@ impl VaultCore {
                 extra: Map::new(),
             };
 
-            let signing_key = resolve_signing_key(
-                session,
-                item.organization_id.as_deref(),
-                &container_profile,
-            );
+            let signing_key =
+                resolve_signing_key(session, item.organization_id.as_deref(), &container_profile);
             let mut sigs = Map::new();
             let wrap_key_ctx = EncryptContext {
                 container_profile: container_profile.clone(),
@@ -142,7 +143,11 @@ impl VaultCore {
 
     /// Updates an existing cipher while preserving unknown JSON fields, encryption profile,
     /// and `revisionDate`. Blocks invalid signatures and read-only collections fail-closed.
-    pub async fn update_item(&mut self, id: &str, patch: VaultItem) -> Result<VaultItem, CoreError> {
+    pub async fn update_item(
+        &mut self,
+        id: &str,
+        patch: VaultItem,
+    ) -> Result<VaultItem, CoreError> {
         let (account_id, token, body) = {
             if self.check_idle_timeout() {
                 return Err(CoreError::Locked);
@@ -162,18 +167,23 @@ impl VaultCore {
             )?;
             check_collections_writable(
                 session,
-                patch.organization_id.as_deref().or(existing.organization_id.as_deref()),
+                patch
+                    .organization_id
+                    .as_deref()
+                    .or(existing.organization_id.as_deref()),
                 &patch.collection_ids,
             )?;
 
             let (container_key, container_profile) =
                 resolve_container(session, existing.organization_id.as_deref())?;
             if let EncryptionProfile::Unknown(tag) = &existing.profile {
-                return Err(CoreError::Crypto(CryptoError::UnsupportedEncryptionVersion(
-                    tag.clone(),
-                )));
+                return Err(CoreError::Crypto(
+                    CryptoError::UnsupportedEncryptionVersion(tag.clone()),
+                ));
             }
-            if existing.profile == EncryptionProfile::V2 && container_profile == EncryptionProfile::V1 {
+            if existing.profile == EncryptionProfile::V2
+                && container_profile == EncryptionProfile::V1
+            {
                 return Err(CoreError::DowngradeConfirmationRequired {
                     from: EncryptionProfile::V2,
                     to: EncryptionProfile::V1,
@@ -217,7 +227,14 @@ impl VaultCore {
                 signing_key,
                 allow_explicit_org_v1_downgrade: false,
             };
-            encode_item_into_raw(crypto, &patch, Some(existing), &field_ctx, &mut out, &mut sigs)?;
+            encode_item_into_raw(
+                crypto,
+                &patch,
+                Some(existing),
+                &field_ctx,
+                &mut out,
+                &mut sigs,
+            )?;
             apply_signatures_map(&mut out, sigs);
 
             (
@@ -286,9 +303,9 @@ impl VaultCore {
                 .clone();
 
             if let EncryptionProfile::Unknown(tag) = &org_profile {
-                return Err(CoreError::Crypto(CryptoError::UnsupportedEncryptionVersion(
-                    tag.clone(),
-                )));
+                return Err(CoreError::Crypto(
+                    CryptoError::UnsupportedEncryptionVersion(tag.clone()),
+                ));
             }
             if existing.profile == EncryptionProfile::V2
                 && org_profile == EncryptionProfile::V1
@@ -308,7 +325,8 @@ impl VaultCore {
             // Fail closed rather than stranding legacy attachments encrypted directly under the old cipher key.
             if existing.attachments.iter().any(|att| att.key.is_none()) {
                 return Err(CoreError::InvalidInput(
-                    "cannot move item with legacy keyless attachment while rotating cipher key".into(),
+                    "cannot move item with legacy keyless attachment while rotating cipher key"
+                        .into(),
                 ));
             }
 
@@ -344,10 +362,18 @@ impl VaultCore {
                 signing_key,
                 allow_explicit_org_v1_downgrade: allow_downgrade,
             };
-            encode_item_into_raw(crypto, existing, Some(existing), &field_ctx, &mut out, &mut sigs)?;
+            encode_item_into_raw(
+                crypto,
+                existing,
+                Some(existing),
+                &field_ctx,
+                &mut out,
+                &mut sigs,
+            )?;
             // Re-encrypt attachment metadata filenames/keys matched by attachment ID (not index).
             if !existing.attachments.is_empty() {
-                let old_container = resolve_container(session, existing.organization_id.as_deref())?.0;
+                let old_container =
+                    resolve_container(session, existing.organization_id.as_deref())?.0;
                 let old_vk = resolve_verifying_key(session, existing.organization_id.as_deref());
                 let (old_ck, _) = unwrap_cipher_key(crypto, original_raw, &old_container, old_vk)?;
                 let old_sigs = existing_signatures_map(original_raw);
@@ -362,7 +388,11 @@ impl VaultCore {
                         let Some(att_obj) = item_val.as_object_mut() else {
                             continue;
                         };
-                        let Some(att_id) = att_obj.get("id").and_then(Value::as_str).map(ToOwned::to_owned) else {
+                        let Some(att_id) = att_obj
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                        else {
                             continue;
                         };
                         let Some(att) = existing.attachments.iter().find(|a| a.id == att_id) else {
@@ -661,7 +691,9 @@ impl VaultCore {
             )?;
         }
         session.raw_ciphers.insert(cipher_id.to_string(), saved);
-        session.items.insert(cipher_id.to_string(), decrypted.clone());
+        session
+            .items
+            .insert(cipher_id.to_string(), decrypted.clone());
         self.lock_policy.touch(self.clock.as_ref());
         Ok(decrypted)
     }
@@ -683,9 +715,11 @@ impl VaultCore {
                 .iter()
                 .find(|a| a.id == attachment_id)
                 .ok_or(CoreError::NotFound)?;
-            let cached =
-                self.store
-                    .get_encrypted_attachment(&session.account_id, cipher_id, attachment_id)?;
+            let cached = self.store.get_encrypted_attachment(
+                &session.account_id,
+                cipher_id,
+                attachment_id,
+            )?;
             (
                 session.account_id.clone(),
                 att.profile.clone(),
@@ -740,7 +774,9 @@ impl VaultCore {
             let sig_meta = existing_signatures_map(raw);
             let att_raw_idx = find_attachment_index_by_id(raw, attachment_id);
             let key_blob = match att_raw_idx {
-                Some(idx) => build_signed_blob(enc_key, &format!("attachments.{idx}.key"), &sig_meta),
+                Some(idx) => {
+                    build_signed_blob(enc_key, &format!("attachments.{idx}.key"), &sig_meta)
+                }
                 None => EncryptedBlob(enc_key.clone()),
             };
             let dec_key = self.crypto.decrypt_auto(&key_blob, &dec_ctx)?;
@@ -758,9 +794,9 @@ impl VaultCore {
             verifying_key,
             require_signature_if_present: false,
         };
-        let plaintext = self
-            .crypto
-            .decrypt_attachment_auto(&encrypted_bytes, &att_profile, &att_dec_ctx)?;
+        let plaintext =
+            self.crypto
+                .decrypt_attachment_auto(&encrypted_bytes, &att_profile, &att_dec_ctx)?;
         Ok(plaintext)
     }
 }
@@ -799,8 +835,16 @@ pub(crate) fn decrypt_cipher(
         .map(detect_profile)
         .unwrap_or(container_profile);
 
-    let name = decrypt_opt_field(crypto, raw.name.as_deref(), "name", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?
-        .unwrap_or_default();
+    let name = decrypt_opt_field(
+        crypto,
+        raw.name.as_deref(),
+        "name",
+        &sig_meta,
+        &dec_ctx,
+        &mut agg_sig,
+        &mut detected_profile,
+    )?
+    .unwrap_or_default();
     let notes = decrypt_opt_field(
         crypto,
         get_str(&raw.extra, "notes"),
@@ -867,11 +911,8 @@ pub(crate) fn decrypt_cipher(
                 .unwrap_or_default();
                 let key = get_str(obj, "key").map(ToOwned::to_owned);
                 if let Some(ref enc_key) = key {
-                    let key_blob = build_signed_blob(
-                        enc_key,
-                        &format!("attachments.{idx}.key"),
-                        &sig_meta,
-                    );
+                    let key_blob =
+                        build_signed_blob(enc_key, &format!("attachments.{idx}.key"), &sig_meta);
                     let dec_key = crypto.decrypt_auto(&key_blob, &dec_ctx)?;
                     merge_profile(&mut detected_profile, dec_key.profile);
                     merge_signature_status(&mut agg_sig, dec_key.signature);
@@ -937,7 +978,8 @@ pub(crate) fn decrypt_cipher(
                             &mut agg_sig,
                             &mut detected_profile,
                         )? {
-                            let match_code = uo.get("match").and_then(Value::as_u64).map(|n| n as u8);
+                            let match_code =
+                                uo.get("match").and_then(Value::as_u64).map(|n| n as u8);
                             uris.push(LoginUri {
                                 uri,
                                 match_type: match_code.map(|c| UriMatchType::from_code(Some(c))),
@@ -950,7 +992,8 @@ pub(crate) fn decrypt_cipher(
             if let Some(Value::Array(arr)) = obj.and_then(|o| o.get("fido2Credentials")) {
                 for (idx, c) in arr.iter().enumerate() {
                     if let Some(co) = c.as_object() {
-                        let credential_id = get_str(co, "credentialId").unwrap_or_default().to_string();
+                        let credential_id =
+                            get_str(co, "credentialId").unwrap_or_default().to_string();
                         let key_value = decrypt_opt_field(
                             crypto,
                             get_str(co, "keyValue"),
@@ -982,7 +1025,9 @@ pub(crate) fn decrypt_cipher(
                         fido2_credentials.push(Fido2Credential {
                             credential_id,
                             key_type: get_str(co, "keyType").unwrap_or("public-key").to_string(),
-                            key_algorithm: get_str(co, "keyAlgorithm").unwrap_or("ECDSA").to_string(),
+                            key_algorithm: get_str(co, "keyAlgorithm")
+                                .unwrap_or("ECDSA")
+                                .to_string(),
                             key_curve: get_str(co, "keyCurve").unwrap_or("P-256").to_string(),
                             key_value,
                             rp_id: get_str(co, "rpId").unwrap_or_default().to_string(),
@@ -995,7 +1040,9 @@ pub(crate) fn decrypt_cipher(
                                 .get("discoverable")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(true),
-                            creation_date: get_str(co, "creationDate").unwrap_or_default().to_string(),
+                            creation_date: get_str(co, "creationDate")
+                                .unwrap_or_default()
+                                .to_string(),
                         });
                     }
                 }
@@ -1021,43 +1068,259 @@ pub(crate) fn decrypt_cipher(
         CipherType::Card => {
             let obj = raw.extra.get("card").and_then(Value::as_object);
             VaultItemData::Card(CardData {
-                cardholder_name: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "cardholderName")), "card.cardholderName", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                brand: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "brand")), "card.brand", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                number: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "number")), "card.number", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                exp_month: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "expMonth")), "card.expMonth", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                exp_year: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "expYear")), "card.expYear", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                code: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "code")), "card.code", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
+                cardholder_name: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "cardholderName")),
+                    "card.cardholderName",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                brand: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "brand")),
+                    "card.brand",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                number: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "number")),
+                    "card.number",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                exp_month: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "expMonth")),
+                    "card.expMonth",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                exp_year: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "expYear")),
+                    "card.expYear",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                code: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "code")),
+                    "card.code",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
             })
         }
         CipherType::Identity => {
             let obj = raw.extra.get("identity").and_then(Value::as_object);
             VaultItemData::Identity(Box::new(IdentityData {
-                title: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "title")), "identity.title", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                first_name: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "firstName")), "identity.firstName", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                middle_name: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "middleName")), "identity.middleName", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                last_name: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "lastName")), "identity.lastName", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                address1: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "address1")), "identity.address1", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                address2: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "address2")), "identity.address2", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                address3: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "address3")), "identity.address3", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                city: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "city")), "identity.city", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                state: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "state")), "identity.state", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                postal_code: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "postalCode")), "identity.postalCode", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                country: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "country")), "identity.country", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                company: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "company")), "identity.company", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                email: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "email")), "identity.email", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                phone: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "phone")), "identity.phone", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                ssn: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "ssn")), "identity.ssn", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                username: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "username")), "identity.username", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                passport_number: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "passportNumber")), "identity.passportNumber", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                license_number: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "licenseNumber")), "identity.licenseNumber", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
+                title: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "title")),
+                    "identity.title",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                first_name: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "firstName")),
+                    "identity.firstName",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                middle_name: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "middleName")),
+                    "identity.middleName",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                last_name: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "lastName")),
+                    "identity.lastName",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                address1: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "address1")),
+                    "identity.address1",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                address2: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "address2")),
+                    "identity.address2",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                address3: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "address3")),
+                    "identity.address3",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                city: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "city")),
+                    "identity.city",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                state: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "state")),
+                    "identity.state",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                postal_code: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "postalCode")),
+                    "identity.postalCode",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                country: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "country")),
+                    "identity.country",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                company: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "company")),
+                    "identity.company",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                email: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "email")),
+                    "identity.email",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                phone: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "phone")),
+                    "identity.phone",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                ssn: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "ssn")),
+                    "identity.ssn",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                username: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "username")),
+                    "identity.username",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                passport_number: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "passportNumber")),
+                    "identity.passportNumber",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                license_number: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "licenseNumber")),
+                    "identity.licenseNumber",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
             }))
         }
         CipherType::SshKey => {
             let obj = raw.extra.get("sshKey").and_then(Value::as_object);
             VaultItemData::SshKey(SshKeyData {
-                private_key: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "privateKey")), "sshKey.privateKey", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                public_key: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "publicKey")), "sshKey.publicKey", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
-                key_fingerprint: decrypt_opt_field(crypto, obj.and_then(|o| get_str(o, "keyFingerprint")), "sshKey.keyFingerprint", &sig_meta, &dec_ctx, &mut agg_sig, &mut detected_profile)?,
+                private_key: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "privateKey")),
+                    "sshKey.privateKey",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                public_key: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "publicKey")),
+                    "sshKey.publicKey",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
+                key_fingerprint: decrypt_opt_field(
+                    crypto,
+                    obj.and_then(|o| get_str(o, "keyFingerprint")),
+                    "sshKey.keyFingerprint",
+                    &sig_meta,
+                    &dec_ctx,
+                    &mut agg_sig,
+                    &mut detected_profile,
+                )?,
             })
         }
     };
@@ -1170,9 +1433,33 @@ fn encode_item_into_raw(
     match &item.data {
         VaultItemData::Login(login) => {
             let obj = ensure_object_mut(&mut out.extra, "login");
-            set_opt_enc_field(crypto, obj, "username", login.username.as_deref(), ctx, "login.username", sigs)?;
-            set_opt_enc_field(crypto, obj, "password", login.password.as_deref(), ctx, "login.password", sigs)?;
-            set_opt_enc_field(crypto, obj, "totp", login.totp.as_deref(), ctx, "login.totp", sigs)?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "username",
+                login.username.as_deref(),
+                ctx,
+                "login.username",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "password",
+                login.password.as_deref(),
+                ctx,
+                "login.password",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "totp",
+                login.totp.as_deref(),
+                ctx,
+                "login.totp",
+                sigs,
+            )?;
 
             let old_raw_uris = obj
                 .get("uris")
@@ -1249,10 +1536,19 @@ fn encode_item_into_raw(
                         })
                         .cloned()
                         .unwrap_or_default();
-                    co.insert("credentialId".to_string(), Value::String(cred.credential_id.clone()));
+                    co.insert(
+                        "credentialId".to_string(),
+                        Value::String(cred.credential_id.clone()),
+                    );
                     co.insert("keyType".to_string(), Value::String(cred.key_type.clone()));
-                    co.insert("keyAlgorithm".to_string(), Value::String(cred.key_algorithm.clone()));
-                    co.insert("keyCurve".to_string(), Value::String(cred.key_curve.clone()));
+                    co.insert(
+                        "keyAlgorithm".to_string(),
+                        Value::String(cred.key_algorithm.clone()),
+                    );
+                    co.insert(
+                        "keyCurve".to_string(),
+                        Value::String(cred.key_curve.clone()),
+                    );
                     let enc_kv = encrypt_wire_field(
                         crypto,
                         cred.key_value.as_bytes(),
@@ -1265,7 +1561,10 @@ fn encode_item_into_raw(
                     if let Some(ref rn) = cred.rp_name {
                         co.insert("rpName".to_string(), Value::String(rn.clone()));
                     }
-                    co.insert("userHandle".to_string(), Value::String(cred.user_handle.clone()));
+                    co.insert(
+                        "userHandle".to_string(),
+                        Value::String(cred.user_handle.clone()),
+                    );
                     set_opt_enc_field(
                         crypto,
                         &mut co,
@@ -1286,7 +1585,10 @@ fn encode_item_into_raw(
                     )?;
                     co.insert("counter".to_string(), Value::from(cred.counter));
                     co.insert("discoverable".to_string(), Value::from(cred.discoverable));
-                    co.insert("creationDate".to_string(), Value::String(cred.creation_date.clone()));
+                    co.insert(
+                        "creationDate".to_string(),
+                        Value::String(cred.creation_date.clone()),
+                    );
                     cred_arr.push(Value::Object(co));
                 }
                 obj.insert("fido2Credentials".to_string(), Value::Array(cred_arr));
@@ -1298,39 +1600,255 @@ fn encode_item_into_raw(
         }
         VaultItemData::Card(card) => {
             let obj = ensure_object_mut(&mut out.extra, "card");
-            set_opt_enc_field(crypto, obj, "cardholderName", card.cardholder_name.as_deref(), ctx, "card.cardholderName", sigs)?;
-            set_opt_enc_field(crypto, obj, "brand", card.brand.as_deref(), ctx, "card.brand", sigs)?;
-            set_opt_enc_field(crypto, obj, "number", card.number.as_deref(), ctx, "card.number", sigs)?;
-            set_opt_enc_field(crypto, obj, "expMonth", card.exp_month.as_deref(), ctx, "card.expMonth", sigs)?;
-            set_opt_enc_field(crypto, obj, "expYear", card.exp_year.as_deref(), ctx, "card.expYear", sigs)?;
-            set_opt_enc_field(crypto, obj, "code", card.code.as_deref(), ctx, "card.code", sigs)?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "cardholderName",
+                card.cardholder_name.as_deref(),
+                ctx,
+                "card.cardholderName",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "brand",
+                card.brand.as_deref(),
+                ctx,
+                "card.brand",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "number",
+                card.number.as_deref(),
+                ctx,
+                "card.number",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "expMonth",
+                card.exp_month.as_deref(),
+                ctx,
+                "card.expMonth",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "expYear",
+                card.exp_year.as_deref(),
+                ctx,
+                "card.expYear",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "code",
+                card.code.as_deref(),
+                ctx,
+                "card.code",
+                sigs,
+            )?;
         }
         VaultItemData::Identity(id) => {
             let obj = ensure_object_mut(&mut out.extra, "identity");
-            set_opt_enc_field(crypto, obj, "title", id.title.as_deref(), ctx, "identity.title", sigs)?;
-            set_opt_enc_field(crypto, obj, "firstName", id.first_name.as_deref(), ctx, "identity.firstName", sigs)?;
-            set_opt_enc_field(crypto, obj, "middleName", id.middle_name.as_deref(), ctx, "identity.middleName", sigs)?;
-            set_opt_enc_field(crypto, obj, "lastName", id.last_name.as_deref(), ctx, "identity.lastName", sigs)?;
-            set_opt_enc_field(crypto, obj, "address1", id.address1.as_deref(), ctx, "identity.address1", sigs)?;
-            set_opt_enc_field(crypto, obj, "address2", id.address2.as_deref(), ctx, "identity.address2", sigs)?;
-            set_opt_enc_field(crypto, obj, "address3", id.address3.as_deref(), ctx, "identity.address3", sigs)?;
-            set_opt_enc_field(crypto, obj, "city", id.city.as_deref(), ctx, "identity.city", sigs)?;
-            set_opt_enc_field(crypto, obj, "state", id.state.as_deref(), ctx, "identity.state", sigs)?;
-            set_opt_enc_field(crypto, obj, "postalCode", id.postal_code.as_deref(), ctx, "identity.postalCode", sigs)?;
-            set_opt_enc_field(crypto, obj, "country", id.country.as_deref(), ctx, "identity.country", sigs)?;
-            set_opt_enc_field(crypto, obj, "company", id.company.as_deref(), ctx, "identity.company", sigs)?;
-            set_opt_enc_field(crypto, obj, "email", id.email.as_deref(), ctx, "identity.email", sigs)?;
-            set_opt_enc_field(crypto, obj, "phone", id.phone.as_deref(), ctx, "identity.phone", sigs)?;
-            set_opt_enc_field(crypto, obj, "ssn", id.ssn.as_deref(), ctx, "identity.ssn", sigs)?;
-            set_opt_enc_field(crypto, obj, "username", id.username.as_deref(), ctx, "identity.username", sigs)?;
-            set_opt_enc_field(crypto, obj, "passportNumber", id.passport_number.as_deref(), ctx, "identity.passportNumber", sigs)?;
-            set_opt_enc_field(crypto, obj, "licenseNumber", id.license_number.as_deref(), ctx, "identity.licenseNumber", sigs)?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "title",
+                id.title.as_deref(),
+                ctx,
+                "identity.title",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "firstName",
+                id.first_name.as_deref(),
+                ctx,
+                "identity.firstName",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "middleName",
+                id.middle_name.as_deref(),
+                ctx,
+                "identity.middleName",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "lastName",
+                id.last_name.as_deref(),
+                ctx,
+                "identity.lastName",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "address1",
+                id.address1.as_deref(),
+                ctx,
+                "identity.address1",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "address2",
+                id.address2.as_deref(),
+                ctx,
+                "identity.address2",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "address3",
+                id.address3.as_deref(),
+                ctx,
+                "identity.address3",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "city",
+                id.city.as_deref(),
+                ctx,
+                "identity.city",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "state",
+                id.state.as_deref(),
+                ctx,
+                "identity.state",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "postalCode",
+                id.postal_code.as_deref(),
+                ctx,
+                "identity.postalCode",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "country",
+                id.country.as_deref(),
+                ctx,
+                "identity.country",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "company",
+                id.company.as_deref(),
+                ctx,
+                "identity.company",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "email",
+                id.email.as_deref(),
+                ctx,
+                "identity.email",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "phone",
+                id.phone.as_deref(),
+                ctx,
+                "identity.phone",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "ssn",
+                id.ssn.as_deref(),
+                ctx,
+                "identity.ssn",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "username",
+                id.username.as_deref(),
+                ctx,
+                "identity.username",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "passportNumber",
+                id.passport_number.as_deref(),
+                ctx,
+                "identity.passportNumber",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "licenseNumber",
+                id.license_number.as_deref(),
+                ctx,
+                "identity.licenseNumber",
+                sigs,
+            )?;
         }
         VaultItemData::SshKey(ssh) => {
             let obj = ensure_object_mut(&mut out.extra, "sshKey");
-            set_opt_enc_field(crypto, obj, "privateKey", ssh.private_key.as_deref(), ctx, "sshKey.privateKey", sigs)?;
-            set_opt_enc_field(crypto, obj, "publicKey", ssh.public_key.as_deref(), ctx, "sshKey.publicKey", sigs)?;
-            set_opt_enc_field(crypto, obj, "keyFingerprint", ssh.key_fingerprint.as_deref(), ctx, "sshKey.keyFingerprint", sigs)?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "privateKey",
+                ssh.private_key.as_deref(),
+                ctx,
+                "sshKey.privateKey",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "publicKey",
+                ssh.public_key.as_deref(),
+                ctx,
+                "sshKey.publicKey",
+                sigs,
+            )?;
+            set_opt_enc_field(
+                crypto,
+                obj,
+                "keyFingerprint",
+                ssh.key_fingerprint.as_deref(),
+                ctx,
+                "sshKey.keyFingerprint",
+                sigs,
+            )?;
         }
     }
 
@@ -1460,7 +1978,10 @@ fn resolve_container<'a>(
                 .unwrap_or(EncryptionProfile::Unknown("unknown".to_string()));
             Ok((ContainerKey::Org(org_key), org_profile))
         }
-        None => Ok((ContainerKey::User(&session.user_key), session.user_profile.clone())),
+        None => Ok((
+            ContainerKey::User(&session.user_key),
+            session.user_profile.clone(),
+        )),
     }
 }
 
@@ -1570,10 +2091,7 @@ fn set_opt_enc_field(
     Ok(())
 }
 
-fn ensure_object_mut<'a>(
-    map: &'a mut Map<String, Value>,
-    key: &str,
-) -> &'a mut Map<String, Value> {
+fn ensure_object_mut<'a>(map: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
     let entry = map
         .entry(key.to_string())
         .or_insert_with(|| Value::Object(Map::new()));

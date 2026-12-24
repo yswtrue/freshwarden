@@ -3,23 +3,23 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use fw_agent::nm_scope::is_request_allowed;
 use fw_agent::transport;
 use fw_agent::{
-    AGENT_PROTOCOL_VERSION, AgentClient, AgentConfig, AgentEvent, AgentFrame, AgentRequest,
-    AgentResponse, AgentServer, EndpointKind, MAX_FRAME_LEN,
+    AgentClient, AgentConfig, AgentEvent, AgentFrame, AgentRequest, AgentResponse, AgentServer,
+    EndpointKind, AGENT_PROTOCOL_VERSION, MAX_FRAME_LEN,
 };
 use fw_api::{BitwardenApiClient, ServerEndpoints};
 use fw_core::{MockClock, VaultCore};
 use fw_crypto::{
-    ContainerKey, CryptoEngine, DefaultCryptoEngine, EncryptContext, EncryptionProfile, KdfConfig,
-    UserKey, generate_xaes256_gcm_key, wrap_user_key_v2,
+    generate_xaes256_gcm_key, wrap_user_key_v2, ContainerKey, CryptoEngine, DefaultCryptoEngine,
+    EncryptContext, EncryptionProfile, KdfConfig, UserKey,
 };
 use fw_storage::{AccountId, InMemorySecretStore, StoredAccountProfile, SyncSnapshot, VaultStore};
 use serde_json::json;
@@ -165,8 +165,12 @@ fn seed_core(idle_timeout_secs: u64) -> (Arc<Mutex<VaultCore>>, Arc<MockClock>) 
         .expect("seed snapshot");
 
     let endpoints = ServerEndpoints::self_hosted("http://127.0.0.1:9", None).expect("endpoints");
-    let api = BitwardenApiClient::new(endpoints, "dev-agent-1".to_string(), "FreshWarden".to_string())
-        .expect("api client");
+    let api = BitwardenApiClient::new(
+        endpoints,
+        "dev-agent-1".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .expect("api client");
     let clock = Arc::new(MockClock::new(1_700_000_000));
     let secrets = Arc::new(InMemorySecretStore::new());
     let core = VaultCore::new(
@@ -184,7 +188,11 @@ async fn spawn_server(
     dir: &TempEndpointDir,
     idle_timeout_secs: u64,
     lock_check_interval_ms: u64,
-) -> (Arc<AgentServer>, tokio::task::JoinHandle<()>, Arc<MockClock>) {
+) -> (
+    Arc<AgentServer>,
+    tokio::task::JoinHandle<()>,
+    Arc<MockClock>,
+) {
     let (core, clock) = seed_core(idle_timeout_secs);
     let server = Arc::new(
         AgentServer::bind(
@@ -486,7 +494,10 @@ async fn test_restricted_nm_endpoint_rejects_privileged_requests() {
                 v.get("key_value").is_none() && v.get("credential").is_none(),
                 "passkey_create IPC response must not expose private key material"
             );
-            v["credential_id"].as_str().expect("credential_id").to_string()
+            v["credential_id"]
+                .as_str()
+                .expect("credential_id")
+                .to_string()
         }
         other => panic!("unexpected passkey_create response: {other:?}"),
     };
@@ -523,10 +534,7 @@ async fn test_restricted_nm_endpoint_rejects_privileged_requests() {
         .expect("primary desktop edit timeout")
         .unwrap()
         .unwrap();
-    assert_eq!(
-        primary_ev,
-        AgentEvent::DesktopEditRequested { draft }
-    );
+    assert_eq!(primary_ev, AgentEvent::DesktopEditRequested { draft });
 
     // Lock emits Locked on both subscribers; NM must never have seen DesktopEditRequested
     let _ = primary.call(AgentRequest::Lock).await.expect("lock");
@@ -723,7 +731,10 @@ async fn test_unix_bind_refuses_to_overwrite_non_socket_file() {
         Err(e) => e,
     };
     assert!(matches!(err, fw_agent::AgentError::InsecureEndpoint(_)));
-    assert_eq!(fs::read(dir.primary()).expect("file preserved"), b"do-not-delete");
+    assert_eq!(
+        fs::read(dir.primary()).expect("file preserved"),
+        b"do-not-delete"
+    );
 }
 
 #[tokio::test]
@@ -778,18 +789,16 @@ async fn test_nm_ephemeral_passkey_creation_is_capped() {
     ));
 
     let mut nm = AgentClient::connect(&dir.nm()).await.expect("connect nm");
-    let make_req = || {
-        AgentRequest::PasskeyCreate {
-            req: json!({
-                "rp_id": "example.com",
-                "rp_name": "Example",
-                "user_id": URL_SAFE_NO_PAD.encode(b"user-cap"),
-                "user_name": "alice",
-                "user_display_name": "Alice",
-                "challenge": URL_SAFE_NO_PAD.encode(b"challenge-cap"),
-                "origin": "https://example.com"
-            }),
-        }
+    let make_req = || AgentRequest::PasskeyCreate {
+        req: json!({
+            "rp_id": "example.com",
+            "rp_name": "Example",
+            "user_id": URL_SAFE_NO_PAD.encode(b"user-cap"),
+            "user_name": "alice",
+            "user_display_name": "Alice",
+            "challenge": URL_SAFE_NO_PAD.encode(b"challenge-cap"),
+            "origin": "https://example.com"
+        }),
     };
 
     for i in 0..64 {

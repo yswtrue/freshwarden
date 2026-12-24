@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use fw_api::{BitwardenApiClient, PreloginResponse, RawCipherJson, SyncResponse, TwoFactorSubmission};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use fw_api::{
+    BitwardenApiClient, PreloginResponse, RawCipherJson, SyncResponse, TwoFactorSubmission,
+};
 use fw_crypto::{
-    ContainerKey, CryptoEngine, CryptoError, DecryptContext, EncryptedBlob, EncryptionProfile,
-    KdfConfig, MasterKey, OrgKey, SigningKeyHandle, UserKey, VerifyingKeyHandle, detect_profile,
+    detect_profile, ContainerKey, CryptoEngine, CryptoError, DecryptContext, EncryptedBlob,
+    EncryptionProfile, KdfConfig, MasterKey, OrgKey, SigningKeyHandle, UserKey, VerifyingKeyHandle,
 };
 use fw_storage::{AccountId, SecretStore, StoredAccountProfile, SyncSnapshot, VaultStore};
 use serde_json::Value;
@@ -13,10 +15,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::clock::Clock;
 use crate::crud;
-use crate::error::{CoreError, map_write_api_error};
-use crate::generator::{
-    self, PassphraseGenOptions, PasswordGenOptions, UsernameGenOptions,
-};
+use crate::error::{map_write_api_error, CoreError};
+use crate::generator::{self, PassphraseGenOptions, PasswordGenOptions, UsernameGenOptions};
 use crate::lock_policy::LockPolicy;
 use crate::models::{CollectionInfo, Fido2Credential, VaultItem, VaultItemData, VaultItemSummary};
 use crate::passkey::{
@@ -112,7 +112,9 @@ impl VaultCore {
     ) -> Result<AccountId, CoreError> {
         let prelogin = self.api.prelogin(email).await?;
         let kdf = kdf_from_prelogin(&prelogin)?;
-        let master_key = self.crypto.derive_master_key(email, master_password, &kdf)?;
+        let master_key = self
+            .crypto
+            .derive_master_key(email, master_password, &kdf)?;
         let password_hash = self
             .crypto
             .hash_master_password(master_password, &master_key)?;
@@ -133,8 +135,11 @@ impl VaultCore {
         let account_id = snapshot.profile.account_id.clone();
 
         self.store.replace_sync_snapshot(&snapshot)?;
-        self.secrets
-            .set_secret(&account_id, SECRET_ACCESS_TOKEN, tokens.access_token.as_bytes())?;
+        self.secrets.set_secret(
+            &account_id,
+            SECRET_ACCESS_TOKEN,
+            tokens.access_token.as_bytes(),
+        )?;
         if let Some(ref rt) = tokens.refresh_token {
             self.secrets
                 .set_secret(&account_id, SECRET_REFRESH_TOKEN, rt.as_bytes())?;
@@ -169,8 +174,11 @@ impl VaultCore {
         let account_id = snapshot.profile.account_id.clone();
 
         self.store.replace_sync_snapshot(&snapshot)?;
-        self.secrets
-            .set_secret(&account_id, SECRET_ACCESS_TOKEN, tokens.access_token.as_bytes())?;
+        self.secrets.set_secret(
+            &account_id,
+            SECRET_ACCESS_TOKEN,
+            tokens.access_token.as_bytes(),
+        )?;
         if let Some(ref rt) = tokens.refresh_token {
             self.secrets
                 .set_secret(&account_id, SECRET_REFRESH_TOKEN, rt.as_bytes())?;
@@ -366,12 +374,7 @@ impl VaultCore {
             }
             if let VaultItemData::Login(login) = &item.data {
                 if login.uris.iter().any(|u| {
-                    uri_match::uris_match(
-                        url,
-                        &u.uri,
-                        u.match_type,
-                        &self.extra_equivalent_domains,
-                    )
+                    uri_match::uris_match(url, &u.uri, u.match_type, &self.extra_equivalent_domains)
                 }) {
                     matches.push(item.to_summary());
                 }
@@ -446,7 +449,10 @@ impl VaultCore {
         let session = self.require_unlocked_mut()?;
 
         if let Some(ref cipher_id) = req.cipher_id {
-            let item = session.items.get_mut(cipher_id).ok_or(CoreError::NotFound)?;
+            let item = session
+                .items
+                .get_mut(cipher_id)
+                .ok_or(CoreError::NotFound)?;
             match &mut item.data {
                 VaultItemData::Login(login) => {
                     login.fido2_credentials.push(response.credential.clone());
@@ -558,9 +564,9 @@ impl VaultCore {
                 &EncryptedBlob(profile.encrypted_profile_key.clone()),
             )?,
             EncryptionProfile::Unknown(ref tag) => {
-                return Err(CoreError::Crypto(CryptoError::UnsupportedEncryptionVersion(
-                    tag.clone(),
-                )));
+                return Err(CoreError::Crypto(
+                    CryptoError::UnsupportedEncryptionVersion(tag.clone()),
+                ));
             }
         };
 
@@ -621,22 +627,27 @@ impl VaultCore {
             .ok_or_else(|| CoreError::InvalidInput("sync profile missing encrypted key".into()))?;
         let encrypted_private_key = get_json_str(profile_obj, &["privateKey", "PrivateKey"])
             .or_else(|| fallback_private_key.map(ToOwned::to_owned));
-        let kdf_json = fallback_kdf_json
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| serde_json::json!({ "kdf": 0, "kdfIterations": 600_000 }).to_string());
+        let kdf_json = fallback_kdf_json.map(ToOwned::to_owned).unwrap_or_else(|| {
+            serde_json::json!({ "kdf": 0, "kdfIterations": 600_000 }).to_string()
+        });
 
         let user_decryption_options_json = profile_obj
-            .and_then(|o| o.get("userDecryptionOptions").or_else(|| o.get("UserDecryptionOptions")))
+            .and_then(|o| {
+                o.get("userDecryptionOptions")
+                    .or_else(|| o.get("UserDecryptionOptions"))
+            })
             .map(|v| v.to_string());
         let account_revision = get_json_str(profile_obj, &["revisionDate", "RevisionDate"]);
 
-        let encryption_profile_hint =
-            get_json_str(profile_obj, &["encryptionProfileHint", "EncryptionProfileHint"])
-                .unwrap_or_else(|| match detect_profile(&encrypted_profile_key) {
-                    EncryptionProfile::V2 => "v2".to_string(),
-                    EncryptionProfile::V1 => "v1".to_string(),
-                    EncryptionProfile::Unknown(tag) => tag,
-                });
+        let encryption_profile_hint = get_json_str(
+            profile_obj,
+            &["encryptionProfileHint", "EncryptionProfileHint"],
+        )
+        .unwrap_or_else(|| match detect_profile(&encrypted_profile_key) {
+            EncryptionProfile::V2 => "v2".to_string(),
+            EncryptionProfile::V1 => "v1".to_string(),
+            EncryptionProfile::Unknown(tag) => tag,
+        });
 
         let ciphers = sync
             .ciphers
@@ -693,7 +704,9 @@ pub(crate) fn reload_session_from_store(
         let obj = val.as_object();
         let org_id = get_json_str(obj, &["id", "Id"])
             .ok_or_else(|| CoreError::InvalidInput("organization missing id".into()))?;
-        if let Some(vk_val) = obj.and_then(|o| o.get("verifyingKey").or_else(|| o.get("VerifyingKey"))) {
+        if let Some(vk_val) =
+            obj.and_then(|o| o.get("verifyingKey").or_else(|| o.get("VerifyingKey")))
+        {
             if !vk_val.is_null() {
                 let vk_b64 = vk_val.as_str().ok_or_else(|| {
                     CoreError::InvalidInput("organization verifyingKey must be a string".into())
@@ -774,10 +787,7 @@ pub(crate) fn reload_session_from_store(
                 ));
             }
         };
-        new_collections.insert(
-            col_id,
-            CollectionInfo { read_only },
-        );
+        new_collections.insert(col_id, CollectionInfo { read_only });
     }
 
     let mut staging = UnlockedSession {
@@ -827,18 +837,20 @@ pub(crate) fn reload_session_from_store(
 fn resolve_user_profile(hint: &str, encrypted_key: &str) -> Result<EncryptionProfile, CoreError> {
     let detected = detect_profile(encrypted_key);
     if let EncryptionProfile::Unknown(tag) = &detected {
-        return Err(CoreError::Crypto(CryptoError::UnsupportedEncryptionVersion(
-            tag.clone(),
-        )));
+        return Err(CoreError::Crypto(
+            CryptoError::UnsupportedEncryptionVersion(tag.clone()),
+        ));
     }
     if let Some(hint_profile) = parse_profile_hint(hint) {
         if hint_profile != detected {
             if hint_profile == EncryptionProfile::V2 && detected == EncryptionProfile::V1 {
                 return Err(CoreError::Crypto(CryptoError::DowngradeBlocked));
             }
-            return Err(CoreError::Crypto(CryptoError::UnsupportedEncryptionVersion(
-                format!("profile hint mismatch: hint={hint_profile:?}, detected={detected:?}"),
-            )));
+            return Err(CoreError::Crypto(
+                CryptoError::UnsupportedEncryptionVersion(format!(
+                    "profile hint mismatch: hint={hint_profile:?}, detected={detected:?}"
+                )),
+            ));
         }
     }
     Ok(detected)
@@ -892,9 +904,9 @@ fn kdf_from_prelogin(prelogin: &PreloginResponse) -> Result<KdfConfig, CoreError
             memory_mb: prelogin
                 .kdf_memory
                 .ok_or_else(|| CoreError::InvalidInput("Argon2id missing kdfMemory".into()))?,
-            parallelism: prelogin.kdf_parallelism.ok_or_else(|| {
-                CoreError::InvalidInput("Argon2id missing kdfParallelism".into())
-            })?,
+            parallelism: prelogin
+                .kdf_parallelism
+                .ok_or_else(|| CoreError::InvalidInput("Argon2id missing kdfParallelism".into()))?,
         }),
         other => Err(CoreError::InvalidInput(format!(
             "unsupported KDF type: {other}"

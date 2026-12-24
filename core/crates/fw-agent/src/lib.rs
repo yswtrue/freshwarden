@@ -6,7 +6,7 @@ pub mod server;
 pub mod transport;
 
 pub use protocol::{
-    AGENT_PROTOCOL_VERSION, AgentError, AgentEvent, AgentFrame, AgentRequest, AgentResponse,
-    EndpointKind, MAX_FRAME_LEN,
+    AgentError, AgentEvent, AgentFrame, AgentRequest, AgentResponse, EndpointKind,
+    AGENT_PROTOCOL_VERSION, MAX_FRAME_LEN,
 };
 pub use server::{AgentClient, AgentConfig, AgentServer, EventStream};

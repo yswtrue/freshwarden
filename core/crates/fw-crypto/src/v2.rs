@@ -7,15 +7,15 @@ use bitwarden_crypto::{
     UnsignedSharedKeyNamespace, XChaCha20Poly1305Key,
 };
 use bitwarden_crypto_primitives::hkdf;
-use coset::{RegisteredLabelWithPrivate, iana::KeyOperation};
+use coset::{iana::KeyOperation, RegisteredLabelWithPrivate};
 use zeroize::Zeroizing;
 
 use crate::{
     error::CryptoError,
     router::detect_profile,
     signing::{
-        DOMAIN_ORG_KEY, DOMAIN_USER_KEY, sign_detached_payload, split_signed_blob,
-        verify_detached_payload,
+        sign_detached_payload, split_signed_blob, verify_detached_payload, DOMAIN_ORG_KEY,
+        DOMAIN_USER_KEY,
     },
     types::{
         CipherKey, EncryptedBlob, EncryptionProfile, MasterKey, OrgKey, SignatureStatus,
@@ -51,8 +51,12 @@ pub fn generate_xchacha20_poly1305_key() -> CipherKey {
 pub fn generate_org_keypair_v2() -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), CryptoError> {
     let private_key = PrivateKey::make(PublicKeyEncryptionAlgorithm::MlKem1024EcdhP384);
     let public_key = private_key.to_public_key();
-    let pub_encoded = public_key.to_encoded().map_err(|_| CryptoError::InvalidKey)?;
-    let priv_encoded = private_key.to_encoded().map_err(|_| CryptoError::InvalidKey)?;
+    let pub_encoded = public_key
+        .to_encoded()
+        .map_err(|_| CryptoError::InvalidKey)?;
+    let priv_encoded = private_key
+        .to_encoded()
+        .map_err(|_| CryptoError::InvalidKey)?;
     Ok((pub_encoded, priv_encoded))
 }
 
@@ -62,7 +66,8 @@ pub fn encapsulate_org_key_v2(
     org_key: &OrgKey,
     signing_key: Option<&SigningKeyHandle>,
 ) -> Result<EncryptedBlob, CryptoError> {
-    let public_key = PublicKey::from_encoded(public_key_bytes).map_err(|_| CryptoError::InvalidKey)?;
+    let public_key =
+        PublicKey::from_encoded(public_key_bytes).map_err(|_| CryptoError::InvalidKey)?;
     let sym_org_key = symmetric_key_from_any_bytes(org_key.as_bytes())?;
 
     let key_store: KeyStore<KeyStoreIds> = KeyStore::default();
@@ -147,7 +152,9 @@ fn pkcs7_pad_cose_key(bytes: &mut Vec<u8>) {
     bytes.resize(bytes.len() + pad_len, pad_len as u8);
 }
 
-fn derive_master_wrapping_key_v2(master_key: &MasterKey) -> Result<SymmetricCryptoKey, CryptoError> {
+fn derive_master_wrapping_key_v2(
+    master_key: &MasterKey,
+) -> Result<SymmetricCryptoKey, CryptoError> {
     if master_key.as_bytes().len() != MASTER_KEY_LEN {
         return Err(CryptoError::InvalidKey);
     }
@@ -176,7 +183,9 @@ fn derive_master_wrapping_key_v2(master_key: &MasterKey) -> Result<SymmetricCryp
         .add_key_op(KeyOperation::WrapKey)
         .add_key_op(KeyOperation::UnwrapKey)
         .build();
-    cose_key.alg = Some(RegisteredLabelWithPrivate::PrivateUse(XAES_256_GCM_COSE_ALG));
+    cose_key.alg = Some(RegisteredLabelWithPrivate::PrivateUse(
+        XAES_256_GCM_COSE_ALG,
+    ));
 
     let mut serialized = Zeroizing::new(
         coset::CborSerializable::to_vec(cose_key).map_err(|_| CryptoError::InvalidKey)?,
@@ -253,7 +262,10 @@ pub(crate) fn unwrap_user_key_v2(
         EncryptionProfile::Unknown(tag) => Err(CryptoError::UnsupportedEncryptionVersion(tag)),
         EncryptionProfile::V1 => {
             if !base.starts_with("0.") && !base.starts_with("2.") {
-                let prefix = base.split_once('.').map(|(p, _)| format!("{p}.")).unwrap_or_default();
+                let prefix = base
+                    .split_once('.')
+                    .map(|(p, _)| format!("{p}."))
+                    .unwrap_or_default();
                 return Err(CryptoError::UnsupportedEncryptionVersion(prefix));
             }
             let bw_mk = BwMasterKey::try_from(master_key.as_bytes().to_vec())
@@ -269,7 +281,9 @@ pub(crate) fn unwrap_user_key_v2(
         }
         EncryptionProfile::V2 => {
             if !base.starts_with("7.") {
-                return Err(CryptoError::UnsupportedEncryptionVersion("cose-asymmetric".to_string()));
+                return Err(CryptoError::UnsupportedEncryptionVersion(
+                    "cose-asymmetric".to_string(),
+                ));
             }
             let wrapping_key = derive_master_wrapping_key_v2(master_key)?;
             let enc = EncString::parse_strict(base).map_err(|_| CryptoError::DecryptionFailed)?;
@@ -284,7 +298,10 @@ pub(crate) fn unwrap_user_key_v2(
                 }
                 None => SignatureStatus::Missing,
             };
-            Ok((UserKey::new(sym_key.to_encoded().as_ref().to_vec()), sig_status))
+            Ok((
+                UserKey::new(sym_key.to_encoded().as_ref().to_vec()),
+                sig_status,
+            ))
         }
     }
 }
@@ -320,7 +337,8 @@ fn decapsulate_org_key_asymmetric(
     let priv_encoded = decrypt_private_key_if_encrypted(user_key, private_key_bytes)?;
     let private_key =
         PrivateKey::from_encoded(priv_encoded.as_slice()).map_err(|_| CryptoError::InvalidKey)?;
-    let shared_key = UnsignedSharedKey::from_str(base).map_err(|_| CryptoError::DecryptionFailed)?;
+    let shared_key =
+        UnsignedSharedKey::from_str(base).map_err(|_| CryptoError::DecryptionFailed)?;
 
     let key_store: KeyStore<KeyStoreIds> = KeyStore::default();
     let mut ctx = key_store.context_mut();

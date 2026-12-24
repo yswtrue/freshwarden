@@ -4,17 +4,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fw_core::{CoreError, VaultCore};
 use fw_storage::AccountId;
-use serde_json::{Value, json};
-use tokio::sync::{Mutex, broadcast, watch};
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, watch, Mutex};
 use tokio::task::JoinSet;
 
 use crate::nm_scope::{check_request_scope, is_event_allowed};
 use crate::protocol::{
-    AGENT_PROTOCOL_VERSION, AgentError, AgentEvent, AgentFrame, AgentRequest, AgentResponse,
-    EndpointKind, core_error_to_response, parse_new_vault_item, parse_passkey_assertion_request,
+    core_error_to_response, parse_new_vault_item, parse_passkey_assertion_request,
     parse_passkey_create_request, parse_password_gen_options, parse_vault_item,
     passkey_assertion_response_to_json, passkey_create_response_to_json, read_frame,
-    summary_to_json, totp_to_json, vault_item_to_json, write_frame,
+    summary_to_json, totp_to_json, vault_item_to_json, write_frame, AgentError, AgentEvent,
+    AgentFrame, AgentRequest, AgentResponse, EndpointKind, AGENT_PROTOCOL_VERSION,
 };
 use crate::transport::{self, LocalListener, LocalStream};
 
@@ -62,7 +62,9 @@ impl AgentServer {
         let nm_listener = transport::bind(&config.nm_endpoint)?;
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let interval_ms = config.lock_check_interval_ms.max(MIN_LOCK_CHECK_INTERVAL_MS);
+        let interval_ms = config
+            .lock_check_interval_ms
+            .max(MIN_LOCK_CHECK_INTERVAL_MS);
 
         Ok(Self {
             primary_listener,
@@ -601,7 +603,8 @@ async fn dispatch_request(
             let result = {
                 let mut guard = core.lock().await;
                 let mut state = session_state.lock().await;
-                if is_ephemeral && state.ephemeral_passkeys_created >= MAX_EPHEMERAL_PASSKEYS_PER_SESSION
+                if is_ephemeral
+                    && state.ephemeral_passkeys_created >= MAX_EPHEMERAL_PASSKEYS_PER_SESSION
                 {
                     return AgentResponse::Err {
                         code: "RATE_LIMITED".to_string(),

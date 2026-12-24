@@ -278,7 +278,11 @@ fn parse_two_factor_challenge(val: &Value) -> Option<Vec<TwoFactorProvider>> {
             let parsed = item
                 .as_str()
                 .and_then(TwoFactorProvider::parse_code)
-                .or_else(|| item.as_u64().and_then(|n| u8::try_from(n).ok()).and_then(TwoFactorProvider::from_u8));
+                .or_else(|| {
+                    item.as_u64()
+                        .and_then(|n| u8::try_from(n).ok())
+                        .and_then(TwoFactorProvider::from_u8)
+                });
             if let Some(provider) = parsed {
                 if !providers.contains(&provider) {
                     providers.push(provider);

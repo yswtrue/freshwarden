@@ -1,12 +1,12 @@
 use std::fmt;
 
-use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use chrono::{SecondsFormat, Utc};
 use ciborium::value::Value as CborValue;
 use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
-use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 use serde_json::json;
 use url::Url;
 use zeroize::Zeroizing;
@@ -77,7 +77,9 @@ pub struct PasskeyAssertionResponse {
 }
 
 /// Generates an ES256 (P-256 + SHA-256) WebAuthn credential and `none` attestation object.
-pub(crate) fn create_passkey(req: &PasskeyCreateRequest) -> Result<PasskeyCreateResponse, CoreError> {
+pub(crate) fn create_passkey(
+    req: &PasskeyCreateRequest,
+) -> Result<PasskeyCreateResponse, CoreError> {
     let rp_id = validate_rp_and_origin(&req.rp_id, &req.origin)?;
 
     let rng = SystemRandom::new();
@@ -100,7 +102,8 @@ pub(crate) fn create_passkey(req: &PasskeyCreateRequest) -> Result<PasskeyCreate
     let public_key_cose = encode_cose_es256_public_key(&public_key_sec1)?;
 
     let rp_id_hash = digest::digest(&digest::SHA256, rp_id.as_bytes());
-    let mut authenticator_data = Vec::with_capacity(37 + 18 + cred_id_bytes.len() + public_key_cose.len());
+    let mut authenticator_data =
+        Vec::with_capacity(37 + 18 + cred_id_bytes.len() + public_key_cose.len());
     authenticator_data.extend_from_slice(rp_id_hash.as_ref());
     authenticator_data.push(FLAGS_ATTESTED);
     authenticator_data.extend_from_slice(&0u32.to_be_bytes()); // initial sign count
@@ -114,7 +117,10 @@ pub(crate) fn create_passkey(req: &PasskeyCreateRequest) -> Result<PasskeyCreate
             CborValue::Text("fmt".to_string()),
             CborValue::Text("none".to_string()),
         ),
-        (CborValue::Text("attStmt".to_string()), CborValue::Map(vec![])),
+        (
+            CborValue::Text("attStmt".to_string()),
+            CborValue::Map(vec![]),
+        ),
         (
             CborValue::Text("authData".to_string()),
             CborValue::Bytes(authenticator_data.clone()),
@@ -226,7 +232,9 @@ fn validate_rp_and_origin(raw_rp_id: &str, raw_origin: &str) -> Result<String, C
     if rp_id.is_empty()
         || rp_id.starts_with('.')
         || rp_id.ends_with('.')
-        || rp_id.bytes().any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b':' | b'?' | b'#'))
+        || rp_id
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b':' | b'?' | b'#'))
     {
         return Err(CoreError::InvalidInput("invalid WebAuthn rp_id".into()));
     }
@@ -268,8 +276,8 @@ fn validate_rp_and_origin(raw_rp_id: &str, raw_origin: &str) -> Result<String, C
         }
     }
 
-    let domain_matches = origin_host == rp_id
-        || (!is_ip && origin_host.ends_with(&format!(".{rp_id}")));
+    let domain_matches =
+        origin_host == rp_id || (!is_ip && origin_host.ends_with(&format!(".{rp_id}")));
     if !domain_matches {
         return Err(CoreError::InvalidInput(
             "WebAuthn origin host does not match rp_id".into(),
@@ -289,8 +297,14 @@ fn encode_cose_es256_public_key(sec1: &[u8]) -> Result<Vec<u8>, CoreError> {
     let y = sec1[33..65].to_vec();
     let map = CborValue::Map(vec![
         (CborValue::Integer(1.into()), CborValue::Integer(2.into())), // kty: EC2
-        (CborValue::Integer(3.into()), CborValue::Integer((-7).into())), // alg: ES256
-        (CborValue::Integer((-1).into()), CborValue::Integer(1.into())), // crv: P-256
+        (
+            CborValue::Integer(3.into()),
+            CborValue::Integer((-7).into()),
+        ), // alg: ES256
+        (
+            CborValue::Integer((-1).into()),
+            CborValue::Integer(1.into()),
+        ), // crv: P-256
         (CborValue::Integer((-2).into()), CborValue::Bytes(x)),
         (CborValue::Integer((-3).into()), CborValue::Bytes(y)),
     ]);
