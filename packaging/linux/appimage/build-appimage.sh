@@ -101,6 +101,7 @@ fi
 DESKTOP_SRC="${REPO_ROOT}/packaging/linux/deb/freshwarden.desktop"
 SERVICE_SRC="${REPO_ROOT}/packaging/linux/deb/fw-agent.service"
 ICON_SRC="${REPO_ROOT}/app/assets/icons/tray_icon.png"
+ICON_256_SRC="${REPO_ROOT}/app/assets/icons/app_icon_256.png"
 
 for req in \
   "${FLUTTER_BUNDLE}/freshwarden_app" \
@@ -127,6 +128,7 @@ mkdir -p \
   "${APPDIR}/usr/bin" \
   "${APPDIR}/usr/share/applications" \
   "${APPDIR}/usr/share/icons/hicolor/32x32/apps" \
+  "${APPDIR}/usr/share/icons/hicolor/256x256/apps" \
   "${APPDIR}/usr/lib/systemd/user" \
   "${APPDIR}/usr/share/freshwarden"
 
@@ -142,7 +144,12 @@ ln -sf "../lib/freshwarden/fw" "${APPDIR}/usr/bin/fw"
 install -m 0644 "${DESKTOP_SRC}" "${APPDIR}/usr/share/applications/com.freshwarden.freshwarden_app.desktop"
 install -m 0644 "${DESKTOP_SRC}" "${APPDIR}/freshwarden.desktop"
 install -m 0644 "${ICON_SRC}" "${APPDIR}/usr/share/icons/hicolor/32x32/apps/freshwarden.png"
-install -m 0644 "${ICON_SRC}" "${APPDIR}/freshwarden.png"
+if [[ -f "${ICON_256_SRC}" ]]; then
+  install -m 0644 "${ICON_256_SRC}" "${APPDIR}/usr/share/icons/hicolor/256x256/apps/freshwarden.png"
+  install -m 0644 "${ICON_256_SRC}" "${APPDIR}/freshwarden.png"
+else
+  install -m 0644 "${ICON_SRC}" "${APPDIR}/freshwarden.png"
+fi
 ln -sf "freshwarden.png" "${APPDIR}/.DirIcon"
 install -m 0644 "${SERVICE_SRC}" "${APPDIR}/usr/lib/systemd/user/fw-agent.service"
 

@@ -112,6 +112,7 @@ if [[ -z "${FLUTTER_BUNDLE}" ]]; then
 fi
 
 ICON_SRC="${REPO_ROOT}/app/assets/icons/tray_icon.png"
+ICON_256_SRC="${REPO_ROOT}/app/assets/icons/app_icon_256.png"
 DESKTOP_SRC="${SCRIPT_DIR}/freshwarden.desktop"
 SERVICE_SRC="${SCRIPT_DIR}/fw-agent.service"
 
@@ -141,6 +142,7 @@ mkdir -p \
   "${STAGE}/usr/bin" \
   "${STAGE}/usr/share/applications" \
   "${STAGE}/usr/share/icons/hicolor/32x32/apps" \
+  "${STAGE}/usr/share/icons/hicolor/256x256/apps" \
   "${STAGE}/usr/lib/systemd/user" \
   "${STAGE}/usr/share/doc/freshwarden"
 
@@ -157,6 +159,9 @@ ln -sf "../lib/freshwarden/fw" "${STAGE}/usr/bin/fw"
 
 install -m 0644 "${DESKTOP_SRC}" "${STAGE}/usr/share/applications/com.freshwarden.freshwarden_app.desktop"
 install -m 0644 "${ICON_SRC}" "${STAGE}/usr/share/icons/hicolor/32x32/apps/freshwarden.png"
+if [[ -f "${ICON_256_SRC}" ]]; then
+  install -m 0644 "${ICON_256_SRC}" "${STAGE}/usr/share/icons/hicolor/256x256/apps/freshwarden.png"
+fi
 install -m 0644 "${SERVICE_SRC}" "${STAGE}/usr/lib/systemd/user/fw-agent.service"
 
 if [[ -d "${BROWSER_DIST}/chrome" || -d "${BROWSER_DIST}/firefox" ]]; then

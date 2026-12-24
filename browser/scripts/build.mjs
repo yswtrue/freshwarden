@@ -76,6 +76,17 @@ function verifyReferencedAssets(targetDir, manifest) {
   if (manifest.background?.service_worker) referenced.add(manifest.background.service_worker);
   for (const script of manifest.background?.scripts ?? []) referenced.add(script);
   if (manifest.action?.default_popup) referenced.add(manifest.action.default_popup);
+  for (const iconPath of Object.values(manifest.icons ?? {})) {
+    referenced.add(iconPath);
+  }
+  const defaultIcon = manifest.action?.default_icon;
+  if (typeof defaultIcon === "string") {
+    referenced.add(defaultIcon);
+  } else if (defaultIcon && typeof defaultIcon === "object") {
+    for (const iconPath of Object.values(defaultIcon)) {
+      referenced.add(iconPath);
+    }
+  }
   for (const entry of manifest.content_scripts ?? []) {
     for (const jsFile of entry.js ?? []) referenced.add(jsFile);
     for (const cssFile of entry.css ?? []) referenced.add(cssFile);
@@ -98,6 +109,17 @@ function buildTarget(target, manifestFilename) {
 
   for (const file of COPY_FILES) {
     fs.copyFileSync(path.join(srcDir, file), path.join(outDir, file));
+  }
+
+  const iconsSrcDir = path.join(srcDir, "icons");
+  if (fs.existsSync(iconsSrcDir)) {
+    const iconsOutDir = path.join(outDir, "icons");
+    fs.mkdirSync(iconsOutDir, { recursive: true });
+    for (const entry of fs.readdirSync(iconsSrcDir)) {
+      if (entry.endsWith(".png")) {
+        fs.copyFileSync(path.join(iconsSrcDir, entry), path.join(iconsOutDir, entry));
+      }
+    }
   }
 
   for (const { src, out } of CLASSIC_SCRIPT_ENTRIES) {
