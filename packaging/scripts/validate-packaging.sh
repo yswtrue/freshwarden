@@ -46,9 +46,7 @@ REQUIRED_FILES=(
   "packaging/scripts/validate-packaging.sh"
   "docs/linux-flatpak-sandbox.md"
   "docs/release-and-updates.md"
-  ".github/workflows/m1-ci.yml"
-  ".github/workflows/m2-ci.yml"
-  ".github/workflows/m3-ci.yml"
+  ".github/workflows/ci.yml"
   ".github/workflows/release.yml"
   "browser/manifest.chrome.json"
   "browser/manifest.firefox.json"
@@ -436,7 +434,7 @@ for rel_str, keywords in [
 
 # GitHub workflows checks
 wf_dir = root / ".github/workflows"
-for wf_name in ("m1-ci.yml", "m2-ci.yml", "m3-ci.yml", "release.yml"):
+for wf_name in ("ci.yml", "release.yml"):
     p = wf_dir / wf_name
     if not p.is_file():
         continue
@@ -449,37 +447,63 @@ for wf_name in ("m1-ci.yml", "m2-ci.yml", "m3-ci.yml", "release.yml"):
         continue
     ok(f".github/workflows/{wf_name}: top-level keys present")
 
-    if wf_name == "m2-ci.yml":
-        if "fw_frb_artifact" in text:
-            fail("m2-ci.yml: unused fw_frb_artifact field should be removed")
+    if wf_name == "ci.yml":
+        top_section = text.split("\njobs:", 1)[0]
+        if re.search(r"(?m)^permissions:\s*\n\s+contents:\s*read\s*$", top_section):
+            ok("ci.yml: top-level permissions restricted to contents: read")
         else:
-            ok("m2-ci.yml: unused fw_frb_artifact removed")
-        m = re.search(r"name:\s*Build fw-frb native library \(release\)\s*\n(?P<body>(?:        .*\n|\n)*)", text)
-        if not m or "if: matrix.os != 'ubuntu-latest'" not in m.group("body"):
-            fail("m2-ci.yml: Linux duplicate fw-frb release build must be skipped with if: matrix.os != 'ubuntu-latest'")
-        else:
-            ok("m2-ci.yml: Linux duplicate fw-frb release build skipped")
+            fail("ci.yml: top-level permissions must be contents: read")
 
-    if wf_name == "m3-ci.yml":
-        req_m3 = (
+        expr_lines = []
+        in_run_block = False
+        run_indent = 0
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if not line.strip():
+                continue
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+            if in_run_block:
+                if indent > run_indent:
+                    if "${{" in line:
+                        expr_lines.append(lineno)
+                    continue
+                in_run_block = False
+            if re.match(r"^run:\s*[|>][+-]?\s*$", stripped):
+                in_run_block = True
+                run_indent = indent
+            elif stripped.startswith("run:") and "${{" in stripped:
+                expr_lines.append(lineno)
+        if expr_lines:
+            fail(f"ci.yml: inline ${{{{ }}}} interpolation inside run: at lines {expr_lines}")
+        else:
+            ok("ci.yml: zero inline ${{ }} interpolation in run: lines")
+
+        req_ci = (
             "ubuntu-latest",
-            "macos-latest",
-            "windows-latest",
-            "fw-ffi",
+            "validate-packaging.sh",
+            "validate-mobile.sh",
+            "ast-grep",
+            "cargo fmt",
+            "cargo clippy",
+            "cargo test",
+            "cargo-deny",
+            "dart analyze",
+            "flutter analyze",
+            "flutter test",
             "node-version: \"24\"",
             "scripts/build.mjs",
             "node --test",
-            "flutter analyze",
-            "flutter test",
-            "validate-packaging.sh",
-            "swiftc",
-            "AutoFillExtension",
         )
-        missing = [t for t in req_m3 if t not in text]
+        missing = [t for t in req_ci if t not in text]
         if missing:
-            fail(f"m3-ci.yml: missing required CI checks {missing}")
+            fail(f"ci.yml: missing required static/test checks {missing}")
         else:
-            ok("m3-ci.yml: covers full M3 CI matrix and checks")
+            ok("ci.yml: covers static checks and unit tests")
+
+        if "flutter build " in text:
+            fail("ci.yml: must stay static-checks/unit-tests only (no flutter build)")
+        else:
+            ok("ci.yml: excludes full flutter build jobs")
 
     if wf_name == "release.yml":
         req_rel = (
@@ -489,6 +513,8 @@ for wf_name in ("m1-ci.yml", "m2-ci.yml", "m3-ci.yml", "release.yml"):
             "build-appimage.sh",
             "build-dmg.sh",
             "build-msi.ps1",
+            "build-android",
+            "build-ios",
             "APPLE_CODESIGN_IDENTITY",
             "APPLE_NOTARY_KEYCHAIN_PROFILE",
             "WINDOWS_SIGN_CERT_BASE64",

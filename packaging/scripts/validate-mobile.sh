@@ -4,7 +4,7 @@ set -euo pipefail
 # Validates FreshWarden Milestone 4 mobile packaging scripts, Android XML
 # manifests, iOS/macOS plists & entitlements, fw-ffi C ABI parity,
 # com.freshwarden/mobile_platform MethodChannel parity, mobile docs, and
-# .github/workflows/m4-ci.yml without requiring Android NDK or macOS Xcode.
+# .github/workflows/ci.yml and .github/workflows/release.yml without requiring Android NDK or macOS Xcode.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -57,7 +57,8 @@ REQUIRED_FILES=(
   "app/macos/AutoFillExtension/FwFfiBridge.swift"
   "app/lib/features/mobile/mobile_platform_channel.dart"
   "docs/mobile-architecture-and-signing.md"
-  ".github/workflows/m4-ci.yml"
+  ".github/workflows/ci.yml"
+  ".github/workflows/release.yml"
 )
 
 for rel in "${REQUIRED_FILES[@]}"; do
@@ -521,7 +522,8 @@ for base in (
                 scan_targets.append(p)
 for single in (
     root / "docs/mobile-architecture-and-signing.md",
-    root / ".github/workflows/m4-ci.yml",
+    root / ".github/workflows/ci.yml",
+    root / ".github/workflows/release.yml",
 ):
     if single.is_file():
         scan_targets.append(single)
@@ -566,7 +568,7 @@ if doc_path.is_file():
     else:
         ok("docs/mobile-architecture-and-signing.md covers required architecture & signing topics")
 
-# --- .github/workflows/m4-ci.yml structural & security validation ---
+# --- .github/workflows/ci.yml & release.yml structural & security validation ---
 def check_yaml_structure(path: pathlib.Path) -> bool:
     rel = path.relative_to(root)
     lines = path.read_text(encoding="utf-8").splitlines()
@@ -609,22 +611,7 @@ def check_yaml_structure(path: pathlib.Path) -> bool:
     ok(f"YAML structure valid: {rel}")
     return True
 
-m4_wf = root / ".github/workflows/m4-ci.yml"
-if m4_wf.is_file() and check_yaml_structure(m4_wf):
-    wf_text = m4_wf.read_text(encoding="utf-8")
-    top_missing = [k for k in ("name:", "on:", "jobs:") if not re.search(rf"^{re.escape(k)}", wf_text, re.M)]
-    if top_missing:
-        fail(f"m4-ci.yml: missing top-level keys {top_missing}")
-    else:
-        ok("m4-ci.yml: top-level keys present")
-
-    top_section = wf_text.split("\njobs:", 1)[0]
-    if re.search(r"(?m)^permissions:\s*\n\s+contents:\s*read\s*$", top_section):
-        ok("m4-ci.yml: top-level permissions restricted to contents: read")
-    else:
-        fail("m4-ci.yml: top-level permissions must be contents: read")
-
-    # Reject any ${{ }} expression interpolation inside run: lines/blocks
+def check_no_inline_run_expr(label: str, wf_text: str) -> None:
     expr_lines = []
     in_run_block = False
     run_indent = 0
@@ -645,27 +632,54 @@ if m4_wf.is_file() and check_yaml_structure(m4_wf):
         elif stripped.startswith("run:") and "${{" in stripped:
             expr_lines.append(lineno)
     if expr_lines:
-        fail(f"m4-ci.yml: inline ${{{{ }}}} interpolation inside run: at lines {expr_lines}")
+        fail(f"{label}: inline ${{{{ }}}} interpolation inside run: at lines {expr_lines}")
     else:
-        ok("m4-ci.yml: zero inline ${{ }} interpolation in run: lines")
+        ok(f"{label}: zero inline ${{ }} interpolation in run: lines")
 
-    req_m4_tokens = (
-        "ubuntu-latest",
-        "macos-latest",
-        "fw-storage",
-        "fw-core",
-        "fw-ffi",
-        "fw-frb",
+ci_wf = root / ".github/workflows/ci.yml"
+if ci_wf.is_file() and check_yaml_structure(ci_wf):
+    wf_text = ci_wf.read_text(encoding="utf-8")
+    top_missing = [k for k in ("name:", "on:", "jobs:") if not re.search(rf"^{re.escape(k)}", wf_text, re.M)]
+    if top_missing:
+        fail(f"ci.yml: missing top-level keys {top_missing}")
+    else:
+        ok("ci.yml: top-level keys present")
+    top_section = wf_text.split("\njobs:", 1)[0]
+    if re.search(r"(?m)^permissions:\s*\n\s+contents:\s*read\s*$", top_section):
+        ok("ci.yml: top-level permissions restricted to contents: read")
+    else:
+        fail("ci.yml: top-level permissions must be contents: read")
+    check_no_inline_run_expr("ci.yml", wf_text)
+    req_ci_tokens = (
+        "validate-mobile.sh",
+        "cargo clippy",
+        "cargo test",
         "cargo-deny",
         "flutter analyze",
         "flutter test",
-        "validate-packaging.sh",
-        "validate-mobile.sh",
-        "android-build",
+    )
+    missing_ci = [t for t in req_ci_tokens if t not in wf_text]
+    if missing_ci:
+        fail(f"ci.yml: missing required mobile CI checks/tokens: {missing_ci}")
+    else:
+        ok("ci.yml: covers mobile validator, Rust, licenses, and Flutter checks")
+
+rel_wf = root / ".github/workflows/release.yml"
+if rel_wf.is_file() and check_yaml_structure(rel_wf):
+    wf_text = rel_wf.read_text(encoding="utf-8")
+    top_section = wf_text.split("\njobs:", 1)[0]
+    if re.search(r"(?m)^permissions:\s*\n\s+contents:\s*read\s*$", top_section):
+        ok("release.yml: top-level permissions restricted to contents: read")
+    else:
+        fail("release.yml: top-level permissions must be contents: read")
+    check_no_inline_run_expr("release.yml", wf_text)
+    req_rel_tokens = (
+        "build-android",
         "cargo-ndk",
         "aarch64-linux-android",
         "build-android.sh --abi arm64-v8a",
-        "ios-typecheck",
+        "fw_ffi_jni.c",
+        "build-ios",
         "aarch64-apple-ios",
         "aarch64-apple-ios-sim",
         "build-ios.sh --dry-run --team-id ABCDE12345",
@@ -674,12 +688,13 @@ if m4_wf.is_file() and check_yaml_structure(m4_wf):
         "iphonesimulator",
         "macosx",
         "freshwarden_ffi.h",
+        "flutter build ios --release --no-codesign",
     )
-    missing_wf = [t for t in req_m4_tokens if t not in wf_text]
-    if missing_wf:
-        fail(f"m4-ci.yml: missing required CI checks/tokens: {missing_wf}")
+    missing_rel = [t for t in req_rel_tokens if t not in wf_text]
+    if missing_rel:
+        fail(f"release.yml: missing required mobile release tokens: {missing_rel}")
     else:
-        ok("m4-ci.yml: covers Rust, licenses, Flutter, validators, Android build, and iOS/macOS Swift typecheck")
+        ok("release.yml: covers Android build and iOS/macOS Swift typecheck & unsigned iOS bundle")
 
 if errors:
     print(f"\nMobile Python validation failed: {len(errors)} error(s) across {checks} check(s).", file=sys.stderr)
