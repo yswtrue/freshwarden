@@ -14,10 +14,12 @@ use serde_json::{json, Map, Value};
 use zeroize::Zeroizing;
 
 use crate::native_messaging;
+use crate::nm_manifest::{self, BrowserTarget};
 use crate::output::{print_output, OutputKind};
 use crate::CliError;
 
 const AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_CA_CERT_BYTES: u64 = 1024 * 1024;
 
 /// Top-level `fw` CLI parser.
 #[derive(Debug, Parser)]
@@ -86,10 +88,32 @@ pub enum Command {
         #[command(subcommand)]
         action: AgentSubcommand,
     },
-    /// Run the browser Native Messaging stdio bridge (4-byte LE framing)
+    /// Run the browser Native Messaging stdio bridge (4-byte LE framing), or manage NM manifests
+    #[command(args_conflicts_with_subcommands = true)]
     NativeMessaging {
+        #[command(subcommand)]
+        action: Option<NativeMessagingSubcommand>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
         _browser_args: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NativeMessagingSubcommand {
+    /// Install browser Native Messaging host manifest(s) for FreshWarden
+    InstallManifest {
+        /// Target browser (chrome, chromium, edge, brave, firefox, or all)
+        #[arg(long, value_enum)]
+        browser: BrowserTarget,
+        /// Browser extension ID (Chromium ID or Firefox add-on ID)
+        #[arg(long)]
+        extension_id: String,
+        /// Override the manifest output directory
+        #[arg(long, value_name = "DIR")]
+        output_dir: Option<PathBuf>,
+        /// Print target paths and manifest JSON without writing files
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -107,6 +131,9 @@ pub struct LoginArgs {
     /// Self-hosted Bitwarden / Vaultwarden base URL
     #[arg(long)]
     pub server_url: Option<String>,
+    /// Path to a custom PEM CA certificate file for self-hosted servers
+    #[arg(long, value_name = "PATH")]
+    pub ca_cert: Option<PathBuf>,
     /// Two-factor verification code
     #[arg(long)]
     pub two_factor: Option<String>,
@@ -245,11 +272,26 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
     let custom_socket = cli.socket.is_some();
 
     match cli.command {
-        Command::NativeMessaging { .. } => {
+        Command::NativeMessaging {
+            action:
+                Some(NativeMessagingSubcommand::InstallManifest {
+                    browser,
+                    extension_id,
+                    output_dir,
+                    dry_run,
+                }),
+            ..
+        } => {
+            let payload = nm_manifest::install_manifests(
+                browser,
+                &extension_id,
+                output_dir.as_deref(),
+                dry_run,
+            )?;
+            print_output(json_mode, OutputKind::NmManifest, &payload)
+        }
+        Command::NativeMessaging { action: None, .. } => {
             let nm_endpoint = cli.socket.unwrap_or_else(|| defaults.nm.clone());
-            if !custom_socket {
-                let _ = ensure_nm_agent_running(&defaults.primary, &defaults.nm).await;
-            }
             native_messaging::run_stdio_bridge(
                 tokio::io::stdin(),
                 tokio::io::stdout(),
@@ -263,9 +305,10 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
         }
         Command::Login(args) => {
             validate_login_args(&args)?;
+            let custom_ca_pem = load_custom_ca_pem(args.ca_cert.as_deref())?;
             let primary = cli.socket.unwrap_or_else(|| defaults.primary.clone());
             let mut client = connect_client(&primary, !custom_socket, Some(&defaults.nm)).await?;
-            run_vault_command(json_mode, &mut client, Command::Login(args)).await
+            run_login_command(json_mode, &mut client, args, custom_ca_pem).await
         }
         other => {
             let primary = cli.socket.unwrap_or_else(|| defaults.primary.clone());
@@ -305,6 +348,37 @@ fn validate_login_args(args: &LoginArgs) -> Result<(), CliError> {
         )));
     }
     Ok(())
+}
+
+fn load_custom_ca_pem(path: Option<&Path>) -> Result<Option<String>, CliError> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let meta = fs::metadata(path).map_err(|err| {
+        CliError::InvalidInput(format!(
+            "failed to read --ca-cert '{}': {err}",
+            path.display()
+        ))
+    })?;
+    if meta.len() > MAX_CA_CERT_BYTES {
+        return Err(CliError::InvalidInput(format!(
+            "--ca-cert '{}' exceeds maximum size ({MAX_CA_CERT_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    let pem = fs::read_to_string(path).map_err(|err| {
+        CliError::InvalidInput(format!(
+            "failed to read --ca-cert '{}': {err}",
+            path.display()
+        ))
+    })?;
+    if !pem.contains("-----BEGIN CERTIFICATE-----") {
+        return Err(CliError::InvalidInput(format!(
+            "--ca-cert '{}' does not contain a valid PEM certificate",
+            path.display()
+        )));
+    }
+    Ok(Some(pem))
 }
 
 async fn run_agent_subcommand(
@@ -393,6 +467,47 @@ async fn run_agent_subcommand(
     }
 }
 
+async fn run_login_command(
+    json_mode: bool,
+    client: &mut AgentClient,
+    args: LoginArgs,
+    custom_ca_pem: Option<String>,
+) -> Result<(), CliError> {
+    let server_url = args.server_url.unwrap_or_default();
+    let req = if args.api_key {
+        let client_id = args.client_id.ok_or_else(|| {
+            CliError::InvalidInput("`--client-id` is required when using `--api-key`".into())
+        })?;
+        let client_secret = read_password_secure("API client secret: ", args.password_stdin)?;
+        AgentRequest::LoginApiKey {
+            server_url,
+            custom_ca_pem,
+            client_id,
+            client_secret,
+        }
+    } else {
+        let email = args.email.ok_or_else(|| {
+            CliError::InvalidInput("`--email` is required for master password login".into())
+        })?;
+        let password = read_password_secure("Master password: ", args.password_stdin)?;
+        let two_factor = args.two_factor.map(|code| TwoFactorDto {
+            provider: args.two_factor_provider,
+            token: Zeroizing::new(code),
+            remember: args.two_factor_remember,
+        });
+        AgentRequest::LoginPassword {
+            server_url,
+            custom_ca_pem,
+            email,
+            password,
+            two_factor,
+            new_device_otp: args.new_device_otp,
+        }
+    };
+    let val = call_agent(client, req).await?;
+    print_output(json_mode, OutputKind::Login, &val)
+}
+
 async fn run_vault_command(
     json_mode: bool,
     client: &mut AgentClient,
@@ -400,42 +515,8 @@ async fn run_vault_command(
 ) -> Result<(), CliError> {
     match command {
         Command::Login(args) => {
-            let server_url = args.server_url.unwrap_or_default();
-            let req = if args.api_key {
-                let client_id = args.client_id.ok_or_else(|| {
-                    CliError::InvalidInput(
-                        "`--client-id` is required when using `--api-key`".into(),
-                    )
-                })?;
-                let client_secret =
-                    read_password_secure("API client secret: ", args.password_stdin)?;
-                AgentRequest::LoginApiKey {
-                    server_url,
-                    custom_ca_pem: None,
-                    client_id,
-                    client_secret,
-                }
-            } else {
-                let email = args.email.ok_or_else(|| {
-                    CliError::InvalidInput("`--email` is required for master password login".into())
-                })?;
-                let password = read_password_secure("Master password: ", args.password_stdin)?;
-                let two_factor = args.two_factor.map(|code| TwoFactorDto {
-                    provider: args.two_factor_provider,
-                    token: Zeroizing::new(code),
-                    remember: args.two_factor_remember,
-                });
-                AgentRequest::LoginPassword {
-                    server_url,
-                    custom_ca_pem: None,
-                    email,
-                    password,
-                    two_factor,
-                    new_device_otp: args.new_device_otp,
-                }
-            };
-            let val = call_agent(client, req).await?;
-            print_output(json_mode, OutputKind::Login, &val)
+            let custom_ca_pem = load_custom_ca_pem(args.ca_cert.as_deref())?;
+            run_login_command(json_mode, client, args, custom_ca_pem).await
         }
         Command::Logout => {
             let val = call_agent(client, AgentRequest::Logout).await?;
@@ -836,12 +917,12 @@ fn read_password_no_echo_tty(prompt: &str) -> Result<Zeroizing<String>, CliError
     Ok(buf)
 }
 
-struct DefaultEndpoints {
-    primary: PathBuf,
-    nm: PathBuf,
+pub(crate) struct DefaultEndpoints {
+    pub(crate) primary: PathBuf,
+    pub(crate) nm: PathBuf,
 }
 
-fn default_endpoints() -> Result<DefaultEndpoints, CliError> {
+pub(crate) fn default_endpoints() -> Result<DefaultEndpoints, CliError> {
     #[cfg(unix)]
     {
         let runtime_dir = env::var_os("XDG_RUNTIME_DIR")
@@ -908,16 +989,7 @@ async fn connect_client(
     }
 }
 
-async fn ensure_nm_agent_running(primary: &Path, nm: &Path) -> Result<(), CliError> {
-    if AgentClient::connect(nm).await.is_ok() {
-        return Ok(());
-    }
-    spawn_and_wait_agent(primary, Some(nm), None, None, None)
-        .await
-        .map(|_| ())
-}
-
-fn is_unreachable_agent_error(err: &AgentError) -> bool {
+pub(crate) fn is_unreachable_agent_error(err: &AgentError) -> bool {
     match err {
         AgentError::Io(io_err) => matches!(
             io_err.kind(),
@@ -998,7 +1070,7 @@ fn spawn_agent_process(
     })
 }
 
-async fn spawn_and_wait_agent(
+pub(crate) async fn spawn_and_wait_agent(
     primary: &Path,
     nm: Option<&Path>,
     db: Option<&Path>,
@@ -1012,7 +1084,12 @@ async fn spawn_and_wait_agent(
     let mut delay = Duration::from_millis(15);
 
     loop {
-        if AgentClient::connect(primary).await.is_ok() {
+        let primary_ready = AgentClient::connect(primary).await.is_ok();
+        let nm_ready = match nm {
+            Some(nm_path) => AgentClient::connect(nm_path).await.is_ok(),
+            None => true,
+        };
+        if primary_ready && nm_ready {
             // Write the PID file only after our child (or a racing peer) is listening
             // so `fw-agent` has already created the private runtime directory (0700).
             if let Ok(None) = child.try_wait() {
@@ -1022,7 +1099,11 @@ async fn spawn_and_wait_agent(
         }
         if let Ok(Some(status)) = child.try_wait() {
             // Another concurrent fw-agent may have won the bind race.
-            if AgentClient::connect(primary).await.is_ok() {
+            let nm_ready = match nm {
+                Some(nm_path) => AgentClient::connect(nm_path).await.is_ok(),
+                None => true,
+            };
+            if AgentClient::connect(primary).await.is_ok() && nm_ready {
                 return Ok(pid);
             }
             return Err(CliError::Protocol(format!(

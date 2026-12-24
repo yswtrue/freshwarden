@@ -738,8 +738,10 @@ impl CoreClient for DesktopAgentClient {
             loop {
                 match stream.next().await {
                     Ok(Some(ev)) => {
-                        if tx.send(VaultUiEvent::from(ev)).await.is_err() {
-                            return;
+                        if let Some(ui_ev) = VaultUiEvent::from_agent_event(ev) {
+                            if tx.send(ui_ev).await.is_err() {
+                                return;
+                            }
                         }
                     }
                     Ok(None) | Err(_) => {

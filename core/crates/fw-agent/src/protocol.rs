@@ -186,6 +186,14 @@ pub enum AgentRequest {
     RequestDesktopEdit {
         draft: Value,
     },
+    RequestDesktopUnlock {
+        reason: String,
+    },
+    RespondPasskeyUv {
+        request_id: String,
+        approved: bool,
+        uv_verified: bool,
+    },
     ExportVault,
     ChangeMasterPassword,
     DeleteAccount,
@@ -229,6 +237,8 @@ impl AgentRequest {
             Self::PasskeyCreate { .. } => "PasskeyCreate",
             Self::PasskeyAssert { .. } => "PasskeyAssert",
             Self::RequestDesktopEdit { .. } => "RequestDesktopEdit",
+            Self::RequestDesktopUnlock { .. } => "RequestDesktopUnlock",
+            Self::RespondPasskeyUv { .. } => "RespondPasskeyUv",
             Self::ExportVault => "ExportVault",
             Self::ChangeMasterPassword => "ChangeMasterPassword",
             Self::DeleteAccount => "DeleteAccount",
@@ -395,6 +405,20 @@ impl fmt::Debug for AgentRequest {
                 .debug_struct("RequestDesktopEdit")
                 .field("draft", &"[REDACTED]")
                 .finish(),
+            Self::RequestDesktopUnlock { reason } => f
+                .debug_struct("RequestDesktopUnlock")
+                .field("reason", reason)
+                .finish(),
+            Self::RespondPasskeyUv {
+                request_id,
+                approved,
+                uv_verified,
+            } => f
+                .debug_struct("RespondPasskeyUv")
+                .field("request_id", request_id)
+                .field("approved", approved)
+                .field("uv_verified", uv_verified)
+                .finish(),
             Self::ExportVault => f.write_str("ExportVault"),
             Self::ChangeMasterPassword => f.write_str("ChangeMasterPassword"),
             Self::DeleteAccount => f.write_str("DeleteAccount"),
@@ -417,6 +441,15 @@ pub enum AgentEvent {
     DesktopEditRequested {
         draft: Value,
     },
+    PasskeyUvRequested {
+        request_id: String,
+        rp_id: String,
+        origin: String,
+        action: String,
+    },
+    DesktopUnlockRequested {
+        reason: String,
+    },
 }
 
 impl fmt::Debug for AgentEvent {
@@ -438,6 +471,22 @@ impl fmt::Debug for AgentEvent {
             Self::DesktopEditRequested { .. } => f
                 .debug_struct("DesktopEditRequested")
                 .field("draft", &"[REDACTED]")
+                .finish(),
+            Self::PasskeyUvRequested {
+                request_id,
+                rp_id,
+                origin,
+                action,
+            } => f
+                .debug_struct("PasskeyUvRequested")
+                .field("request_id", request_id)
+                .field("rp_id", rp_id)
+                .field("origin", origin)
+                .field("action", action)
+                .finish(),
+            Self::DesktopUnlockRequested { reason } => f
+                .debug_struct("DesktopUnlockRequested")
+                .field("reason", reason)
                 .finish(),
         }
     }
@@ -1337,22 +1386,35 @@ struct PasskeyCreateRequestDto {
     origin: String,
     #[serde(default)]
     cipher_id: Option<String>,
+    #[serde(default)]
+    user_verification: Option<String>,
+    #[serde(default)]
+    uv_verified: bool,
+}
+
+pub(crate) struct ParsedPasskeyCreateRequest {
+    pub(crate) request: PasskeyCreateRequest,
+    pub(crate) user_verification: Option<String>,
 }
 
 pub(crate) fn parse_passkey_create_request(
     value: Value,
-) -> Result<PasskeyCreateRequest, CoreError> {
+) -> Result<ParsedPasskeyCreateRequest, CoreError> {
     let dto: PasskeyCreateRequestDto = serde_json::from_value(value)
         .map_err(|e| CoreError::InvalidInput(format!("invalid passkey create request: {e}")))?;
-    Ok(PasskeyCreateRequest {
-        rp_id: dto.rp_id,
-        rp_name: dto.rp_name,
-        user_id: decode_b64(&dto.user_id, "user_id")?,
-        user_name: dto.user_name,
-        user_display_name: dto.user_display_name,
-        challenge: decode_b64(&dto.challenge, "challenge")?,
-        origin: dto.origin,
-        cipher_id: dto.cipher_id,
+    Ok(ParsedPasskeyCreateRequest {
+        request: PasskeyCreateRequest {
+            rp_id: dto.rp_id,
+            rp_name: dto.rp_name,
+            user_id: decode_b64(&dto.user_id, "user_id")?,
+            user_name: dto.user_name,
+            user_display_name: dto.user_display_name,
+            challenge: decode_b64(&dto.challenge, "challenge")?,
+            origin: dto.origin,
+            cipher_id: dto.cipher_id,
+            uv_verified: dto.uv_verified,
+        },
+        user_verification: dto.user_verification,
     })
 }
 
@@ -1364,17 +1426,30 @@ struct PasskeyAssertionRequestDto {
     origin: String,
     #[serde(default)]
     credential_id: Option<String>,
+    #[serde(default)]
+    user_verification: Option<String>,
+    #[serde(default)]
+    uv_verified: bool,
+}
+
+pub(crate) struct ParsedPasskeyAssertionRequest {
+    pub(crate) request: PasskeyAssertionRequest,
+    pub(crate) user_verification: Option<String>,
 }
 
 pub(crate) fn parse_passkey_assertion_request(
     value: Value,
-) -> Result<PasskeyAssertionRequest, CoreError> {
+) -> Result<ParsedPasskeyAssertionRequest, CoreError> {
     let dto: PasskeyAssertionRequestDto = serde_json::from_value(value)
         .map_err(|e| CoreError::InvalidInput(format!("invalid passkey assertion request: {e}")))?;
-    Ok(PasskeyAssertionRequest {
-        rp_id: dto.rp_id,
-        challenge: decode_b64(&dto.challenge, "challenge")?,
-        origin: dto.origin,
-        credential_id: dto.credential_id,
+    Ok(ParsedPasskeyAssertionRequest {
+        request: PasskeyAssertionRequest {
+            rp_id: dto.rp_id,
+            challenge: decode_b64(&dto.challenge, "challenge")?,
+            origin: dto.origin,
+            credential_id: dto.credential_id,
+            uv_verified: dto.uv_verified,
+        },
+        user_verification: dto.user_verification,
     })
 }

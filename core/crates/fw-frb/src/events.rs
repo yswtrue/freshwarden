@@ -45,24 +45,29 @@ impl fmt::Debug for VaultUiEvent {
     }
 }
 
-impl From<AgentEvent> for VaultUiEvent {
-    fn from(event: AgentEvent) -> Self {
+impl VaultUiEvent {
+    /// Converts an [`AgentEvent`] into a [`VaultUiEvent`], returning `None` for events not yet
+    /// exposed in the generated FRB enum (wired in Milestone 3 Task 4).
+    pub(crate) fn from_agent_event(event: AgentEvent) -> Option<Self> {
         match event {
-            AgentEvent::Locked => Self::Locked,
-            AgentEvent::Unlocked => Self::Unlocked,
-            AgentEvent::SyncCompleted => Self::SyncCompleted,
-            AgentEvent::DesktopEditRequested { draft } => Self::DesktopEditRequested {
+            AgentEvent::Locked => Some(Self::Locked),
+            AgentEvent::Unlocked => Some(Self::Unlocked),
+            AgentEvent::SyncCompleted => Some(Self::SyncCompleted),
+            AgentEvent::DesktopEditRequested { draft } => Some(Self::DesktopEditRequested {
                 draft_json: serde_json::to_string(&draft).unwrap_or_else(|_| "{}".to_string()),
-            },
+            }),
             AgentEvent::SshApprovalRequested {
                 request_id,
                 key_name,
                 host,
-            } => Self::SshApprovalRequested {
+            } => Some(Self::SshApprovalRequested {
                 request_id,
                 key_name,
                 host,
-            },
+            }),
+            AgentEvent::PasskeyUvRequested { .. } | AgentEvent::DesktopUnlockRequested { .. } => {
+                None
+            }
         }
     }
 }

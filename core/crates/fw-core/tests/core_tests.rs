@@ -1141,8 +1141,10 @@ fn test_passkey_create_and_assertion_signature_verifies() {
             challenge: b"reg-challenge-xyz".to_vec(),
             origin: "https://example.com".to_string(),
             cipher_id: None,
+            uv_verified: false,
         })
         .expect("passkey_create");
+    assert_eq!(created.authenticator_data[32], 0x41);
     assert!(!created.credential_id.is_empty());
     assert_eq!(created.public_key_sec1.len(), 65);
     assert_eq!(created.public_key_sec1[0], 0x04);
@@ -1160,8 +1162,10 @@ fn test_passkey_create_and_assertion_signature_verifies() {
             challenge: b"auth-challenge-456".to_vec(),
             origin: "https://example.com".to_string(),
             credential_id: Some(created.credential_id.clone()),
+            uv_verified: true,
         })
         .expect("passkey_get_assertion");
+    assert_eq!(assertion.authenticator_data[32], 0x05);
     assert_eq!(assertion.credential_id, created.credential_id);
     assert_eq!(assertion.user_handle, b"user-handle-123".to_vec());
 
@@ -1819,6 +1823,7 @@ fn test_passkey_rejects_mismatched_origin_and_lowercases_rp_id_hash() {
             challenge: b"c1".to_vec(),
             origin: "https://evil.com".to_string(),
             cipher_id: None,
+            uv_verified: false,
         }),
         Err(CoreError::InvalidInput(_))
     ));
@@ -1834,10 +1839,12 @@ fn test_passkey_rejects_mismatched_origin_and_lowercases_rp_id_hash() {
             challenge: b"c2".to_vec(),
             origin: "https://app.example.com".to_string(),
             cipher_id: None,
+            uv_verified: true,
         })
         .unwrap();
     let expected_hash = digest::digest(&digest::SHA256, b"example.com");
     assert_eq!(&created.authenticator_data[..32], expected_hash.as_ref());
+    assert_eq!(created.authenticator_data[32], 0x45);
 
     let assertion = core
         .passkey_get_assertion(PasskeyAssertionRequest {
@@ -1845,9 +1852,11 @@ fn test_passkey_rejects_mismatched_origin_and_lowercases_rp_id_hash() {
             challenge: b"c3".to_vec(),
             origin: "https://example.com".to_string(),
             credential_id: Some(created.credential_id),
+            uv_verified: false,
         })
         .unwrap();
     assert_eq!(&assertion.authenticator_data[..32], expected_hash.as_ref());
+    assert_eq!(assertion.authenticator_data[32], 0x01);
     assert_eq!(&assertion.authenticator_data[33..37], &0u32.to_be_bytes());
 }
 
@@ -1939,6 +1948,7 @@ fn test_passkey_create_enforces_locked_signature_and_readonly_guards() {
         challenge: b"c".to_vec(),
         origin: "https://example.com".to_string(),
         cipher_id: Some(cid.to_string()),
+        uv_verified: false,
     };
 
     assert_eq!(

@@ -16,10 +16,12 @@ use crate::models::Fido2Credential;
 use crate::uri_match::MULTI_PART_PUBLIC_SUFFIXES;
 
 const CREDENTIAL_ID_BYTES: usize = 32;
-/// WebAuthn authenticator data flags: UP (0x01) | UV (0x04) | AT (0x40).
-const FLAGS_ATTESTED: u8 = 0x45;
-/// WebAuthn authenticator data flags: UP (0x01) | UV (0x04).
-const FLAGS_ASSERTED: u8 = 0x05;
+/// WebAuthn authenticator data flag: User Present (bit 0).
+pub const FLAGS_UP: u8 = 0x01;
+/// WebAuthn authenticator data flag: User Verified (bit 2).
+pub const FLAGS_UV: u8 = 0x04;
+/// WebAuthn authenticator data flag: Attested credential data included (bit 6).
+pub const FLAGS_AT: u8 = 0x40;
 
 /// Request payload for creating a WebAuthn ES256 passkey credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +34,7 @@ pub struct PasskeyCreateRequest {
     pub challenge: Vec<u8>,
     pub origin: String,
     pub cipher_id: Option<String>,
+    pub uv_verified: bool,
 }
 
 /// Output produced by [`create_passkey`].
@@ -63,6 +66,7 @@ pub struct PasskeyAssertionRequest {
     pub challenge: Vec<u8>,
     pub origin: String,
     pub credential_id: Option<String>,
+    pub uv_verified: bool,
 }
 
 /// WebAuthn assertion output returned by [`sign_assertion`].
@@ -105,7 +109,8 @@ pub(crate) fn create_passkey(
     let mut authenticator_data =
         Vec::with_capacity(37 + 18 + cred_id_bytes.len() + public_key_cose.len());
     authenticator_data.extend_from_slice(rp_id_hash.as_ref());
-    authenticator_data.push(FLAGS_ATTESTED);
+    let flags = FLAGS_UP | FLAGS_AT | if req.uv_verified { FLAGS_UV } else { 0 };
+    authenticator_data.push(flags);
     authenticator_data.extend_from_slice(&0u32.to_be_bytes()); // initial sign count
     authenticator_data.extend_from_slice(&[0u8; 16]); // AAGUID
     authenticator_data.extend_from_slice(&(cred_id_bytes.len() as u16).to_be_bytes());
@@ -205,7 +210,8 @@ pub(crate) fn sign_assertion(
     let rp_id_hash = digest::digest(&digest::SHA256, rp_id.as_bytes());
     let mut authenticator_data = Vec::with_capacity(37);
     authenticator_data.extend_from_slice(rp_id_hash.as_ref());
-    authenticator_data.push(FLAGS_ASSERTED);
+    let flags = FLAGS_UP | if req.uv_verified { FLAGS_UV } else { 0 };
+    authenticator_data.push(flags);
     authenticator_data.extend_from_slice(&0u32.to_be_bytes());
 
     let client_data_hash = digest::digest(&digest::SHA256, &client_data_json);

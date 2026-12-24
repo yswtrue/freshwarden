@@ -1068,3 +1068,157 @@ async fn test_cli_login_and_logout_via_agent() {
     server.shutdown();
     let _ = task.await;
 }
+
+#[tokio::test]
+async fn test_nm_manifest_install_chrome_and_firefox_dry_run_and_write() {
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let chrome_dir = temp.path().join("chrome");
+    let firefox_dir = temp.path().join("firefox");
+    let all_dir = temp.path().join("all");
+    let chrome_id = "abcdefghijklmnopabcdefghijklmnop";
+    let firefox_id = "freshwarden@example.org";
+
+    // Dry-run must succeed, print valid JSON schema, and write no files.
+    let dry_out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "native-messaging".into(),
+            "install-manifest".into(),
+            "--browser".into(),
+            "chrome".into(),
+            "--extension-id".into(),
+            chrome_id.into(),
+            "--output-dir".into(),
+            chrome_dir.to_string_lossy().into_owned(),
+            "--dry-run".into(),
+        ],
+        None,
+    )
+    .await;
+    let dry_json = parse_json_stdout(&dry_out);
+    assert_eq!(dry_json["dry_run"], json!(true));
+    assert_eq!(
+        dry_json["manifests"][0]["manifest"]["allowed_origins"],
+        json!([format!("chrome-extension://{chrome_id}/")])
+    );
+    assert!(!chrome_dir.exists(), "--dry-run must not create output dir");
+
+    // Write Chrome manifest.
+    let chrome_out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "native-messaging".into(),
+            "install-manifest".into(),
+            "--browser".into(),
+            "chrome".into(),
+            "--extension-id".into(),
+            chrome_id.into(),
+            "--output-dir".into(),
+            chrome_dir.to_string_lossy().into_owned(),
+        ],
+        None,
+    )
+    .await;
+    let chrome_json = parse_json_stdout(&chrome_out);
+    assert_eq!(chrome_json["dry_run"], json!(false));
+    let chrome_manifest_path = chrome_dir.join("com.freshwarden.nm.json");
+    let chrome_manifest: Value = serde_json::from_slice(
+        &std::fs::read(&chrome_manifest_path).expect("read chrome manifest"),
+    )
+    .expect("parse chrome manifest");
+    assert_eq!(chrome_manifest["name"], json!("com.freshwarden.nm"));
+    assert_eq!(chrome_manifest["type"], json!("stdio"));
+    assert_eq!(
+        chrome_manifest["allowed_origins"],
+        json!([format!("chrome-extension://{chrome_id}/")])
+    );
+    assert!(chrome_manifest.get("allowed_extensions").is_none());
+    let wrapper_path = PathBuf::from(chrome_manifest["path"].as_str().expect("wrapper path"));
+    assert!(wrapper_path.exists(), "NM wrapper script must exist");
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(&wrapper_path)
+            .expect("wrapper metadata")
+            .permissions()
+            .mode()
+            & 0o111;
+        assert_ne!(mode, 0, "NM wrapper script must be executable");
+    }
+
+    // Write Firefox manifest.
+    let firefox_out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "native-messaging".into(),
+            "install-manifest".into(),
+            "--browser".into(),
+            "firefox".into(),
+            "--extension-id".into(),
+            firefox_id.into(),
+            "--output-dir".into(),
+            firefox_dir.to_string_lossy().into_owned(),
+        ],
+        None,
+    )
+    .await;
+    let firefox_json = parse_json_stdout(&firefox_out);
+    assert_eq!(firefox_json["dry_run"], json!(false));
+    let firefox_manifest_path = firefox_dir.join("com.freshwarden.nm.json");
+    let firefox_manifest: Value =
+        serde_json::from_slice(&std::fs::read(&firefox_manifest_path).expect("read ff manifest"))
+            .expect("parse firefox manifest");
+    assert_eq!(firefox_manifest["name"], json!("com.freshwarden.nm"));
+    assert_eq!(firefox_manifest["type"], json!("stdio"));
+    assert_eq!(firefox_manifest["allowed_extensions"], json!([firefox_id]));
+    assert!(firefox_manifest.get("allowed_origins").is_none());
+
+    // Write all browsers under per-browser subdirectories.
+    let all_out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "native-messaging".into(),
+            "install-manifest".into(),
+            "--browser".into(),
+            "all".into(),
+            "--extension-id".into(),
+            chrome_id.into(),
+            "--output-dir".into(),
+            all_dir.to_string_lossy().into_owned(),
+            "--dry-run".into(),
+        ],
+        None,
+    )
+    .await;
+    let all_json = parse_json_stdout(&all_out);
+    assert_eq!(
+        all_json["manifests"].as_array().expect("manifests").len(),
+        5
+    );
+}
+
+#[tokio::test]
+async fn test_fw_login_ca_cert_flag_rejects_missing_file() {
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "login".into(),
+            "--email".into(),
+            TEST_EMAIL.into(),
+            "--server-url".into(),
+            "https://vault.internal.example".into(),
+            "--ca-cert".into(),
+            "/nonexistent.pem".into(),
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !out.status.success(),
+        "expected non-zero exit for missing CA cert"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("ca-cert") || stderr.contains("/nonexistent.pem"),
+        "expected clear error mentioning ca-cert, got: {stderr}"
+    );
+}

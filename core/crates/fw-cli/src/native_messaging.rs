@@ -28,7 +28,7 @@ pub async fn run_stdio_bridge(
     tokio::pin!(reader);
     tokio::pin!(writer);
 
-    let mut client = AgentClient::connect(nm_endpoint).await?;
+    let mut client = connect_nm_client(nm_endpoint).await?;
 
     while let Some(raw_bytes) = read_nm_frame(&mut reader).await? {
         let response = process_nm_message(&mut client, raw_bytes.as_slice()).await?;
@@ -36,6 +36,29 @@ pub async fn run_stdio_bridge(
     }
 
     Ok(())
+}
+
+async fn connect_nm_client(nm_endpoint: &Path) -> Result<AgentClient, CliError> {
+    match AgentClient::connect(nm_endpoint).await {
+        Ok(client) => Ok(client),
+        Err(err) if crate::commands::is_unreachable_agent_error(&err) => {
+            if let Ok(defaults) = crate::commands::default_endpoints() {
+                if nm_endpoint == defaults.nm.as_path() {
+                    crate::commands::spawn_and_wait_agent(
+                        &defaults.primary,
+                        Some(&defaults.nm),
+                        None,
+                        None,
+                        None,
+                    )
+                    .await?;
+                    return Ok(AgentClient::connect(nm_endpoint).await?);
+                }
+            }
+            Err(CliError::Agent(err))
+        }
+        Err(err) => Err(CliError::Agent(err)),
+    }
 }
 
 async fn process_nm_message(client: &mut AgentClient, raw_bytes: &[u8]) -> Result<Value, CliError> {

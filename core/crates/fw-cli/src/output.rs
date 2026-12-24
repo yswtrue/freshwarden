@@ -22,6 +22,7 @@ pub enum OutputKind {
     AgentStatus,
     AgentStart,
     AgentStop,
+    NmManifest,
 }
 
 /// Prints a successful command result to stdout in JSON or human-readable format.
@@ -126,6 +127,22 @@ pub fn print_output(json_mode: bool, kind: OutputKind, value: &Value) -> Result<
                 writeln!(stdout, "fw-agent stopped ({endpoint}).")?;
             } else {
                 writeln!(stdout, "fw-agent is not running ({endpoint}).")?;
+            }
+        }
+        OutputKind::NmManifest => {
+            let dry_run = value["dry_run"].as_bool().unwrap_or(false);
+            let manifests = value["manifests"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            for entry in manifests {
+                let browser = entry["browser"].as_str().unwrap_or("-");
+                let path = entry["manifest_path"].as_str().unwrap_or("-");
+                if dry_run {
+                    writeln!(stdout, "[dry-run] {browser}: {path}")?;
+                } else {
+                    writeln!(stdout, "Installed {browser} manifest: {path}")?;
+                }
             }
         }
     }

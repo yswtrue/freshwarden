@@ -2,12 +2,16 @@
 
 pub mod commands;
 pub mod native_messaging;
+pub mod nm_manifest;
 pub mod output;
 
 use thiserror::Error;
 
-pub use commands::{parse_cli_from, run_cli, AgentSubcommand, Cli, Command};
+pub use commands::{
+    parse_cli_from, run_cli, AgentSubcommand, Cli, Command, NativeMessagingSubcommand,
+};
 pub use native_messaging::BROWSER_PROTOCOL_VERSION;
+pub use nm_manifest::{BrowserTarget, NM_HOST_NAME, NM_MANIFEST_FILE};
 
 /// Unified error type returned by `fw-cli` commands and the Native Messaging bridge.
 #[derive(Debug, Error)]

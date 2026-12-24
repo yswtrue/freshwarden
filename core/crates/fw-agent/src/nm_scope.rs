@@ -11,6 +11,7 @@ pub fn is_request_allowed(endpoint: EndpointKind, req: &AgentRequest) -> bool {
             | AgentRequest::GeneratePassword { .. }
             | AgentRequest::PasskeyAssert { .. }
             | AgentRequest::RequestDesktopEdit { .. }
+            | AgentRequest::RequestDesktopUnlock { .. }
             | AgentRequest::SubscribeEvents => true,
             // NM callers may only create ephemeral passkeys (`cipher_id` absent or `null`);
             // attaching a passkey to an existing item requires desktop confirmation.

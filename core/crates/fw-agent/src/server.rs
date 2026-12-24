@@ -1,11 +1,13 @@
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fw_core::{CoreError, VaultCore};
 use fw_storage::AccountId;
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, watch, Mutex};
+use tokio::sync::{broadcast, oneshot, watch, Mutex};
 use tokio::task::JoinSet;
 
 use crate::nm_scope::{check_request_scope, is_event_allowed};
@@ -23,10 +25,56 @@ use crate::transport::{self, LocalListener, LocalStream};
 const EVENT_CHANNEL_CAPACITY: usize = 128;
 const MIN_LOCK_CHECK_INTERVAL_MS: u64 = 10;
 const MAX_EPHEMERAL_PASSKEYS_PER_SESSION: usize = 64;
+const PASSKEY_UV_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_PENDING_UV_APPROVALS: usize = 16;
+const DESKTOP_EDIT_TTL: Duration = Duration::from_secs(120);
+const MAX_PENDING_DESKTOP_EDITS: usize = 16;
+
+struct PasskeyUvDecision {
+    approved: bool,
+    uv_verified: bool,
+}
+
+struct PendingDesktopEdit {
+    draft: Value,
+    queued_at: Instant,
+}
 
 #[derive(Default)]
 struct SessionGuardState {
     ephemeral_passkeys_created: usize,
+    next_uv_request_id: u64,
+    pending_uv_approvals: HashMap<String, oneshot::Sender<PasskeyUvDecision>>,
+    pending_desktop_edits: VecDeque<PendingDesktopEdit>,
+    primary_subscribers: usize,
+}
+
+impl SessionGuardState {
+    fn reset_on_lock(&mut self) {
+        self.ephemeral_passkeys_created = 0;
+        self.pending_uv_approvals.clear();
+    }
+
+    fn prune_expired_desktop_edits(&mut self) {
+        while let Some(front) = self.pending_desktop_edits.front() {
+            if front.queued_at.elapsed() >= DESKTOP_EDIT_TTL {
+                self.pending_desktop_edits.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn queue_desktop_edit(&mut self, draft: Value) {
+        self.prune_expired_desktop_edits();
+        if self.pending_desktop_edits.len() >= MAX_PENDING_DESKTOP_EDITS {
+            self.pending_desktop_edits.pop_front();
+        }
+        self.pending_desktop_edits.push_back(PendingDesktopEdit {
+            draft,
+            queued_at: Instant::now(),
+        });
+    }
 }
 
 /// Configuration for the dual-endpoint `fw-agent` daemon.
@@ -242,7 +290,7 @@ async fn run_idle_lock_watcher(
                     let mut guard = core.lock().await;
                     let locked = guard.check_idle_timeout();
                     if locked {
-                        session_state.lock().await.ephemeral_passkeys_created = 0;
+                        session_state.lock().await.reset_on_lock();
                     }
                     locked
                 };
@@ -314,19 +362,56 @@ async fn handle_connection(
         }
 
         if matches!(frame.payload, AgentRequest::SubscribeEvents) {
-            // Subscribe before sending the acknowledgement so callers cannot miss subsequent events.
-            let mut rx = events_tx.subscribe();
+            // Subscribe (and drain queued desktop-edit drafts for the first primary subscriber)
+            // before sending the acknowledgement so callers cannot miss or duplicate events.
+            let (mut rx, replayed_drafts) = if endpoint == EndpointKind::PrimaryUser {
+                let mut state = session_state.lock().await;
+                let rx = events_tx.subscribe();
+                state.primary_subscribers += 1;
+                state.prune_expired_desktop_edits();
+                let drafts: Vec<Value> = state
+                    .pending_desktop_edits
+                    .drain(..)
+                    .map(|entry| entry.draft)
+                    .collect();
+                (rx, drafts)
+            } else {
+                (events_tx.subscribe(), Vec::new())
+            };
             let ack = AgentFrame {
                 protocol_version: AGENT_PROTOCOL_VERSION,
                 request_id,
                 payload: AgentResponse::Ok(json!({ "subscribed": true })),
             };
-            write_frame(&mut stream, &ack).await?;
-            return stream_events(&mut stream, endpoint, request_id, &mut rx, shutdown_rx).await;
+            let write_res = async {
+                write_frame(&mut stream, &ack).await?;
+                for draft in replayed_drafts {
+                    let frame = AgentFrame {
+                        protocol_version: AGENT_PROTOCOL_VERSION,
+                        request_id,
+                        payload: AgentResponse::Event(AgentEvent::DesktopEditRequested { draft }),
+                    };
+                    write_frame(&mut stream, &frame).await?;
+                }
+                stream_events(&mut stream, endpoint, request_id, &mut rx, shutdown_rx).await
+            }
+            .await;
+            if endpoint == EndpointKind::PrimaryUser {
+                let mut state = session_state.lock().await;
+                state.primary_subscribers = state.primary_subscribers.saturating_sub(1);
+            }
+            return write_res;
         }
 
-        let payload =
-            dispatch_request(endpoint, &core, &session_state, &events_tx, &frame.payload).await;
+        let payload = dispatch_request(
+            endpoint,
+            &core,
+            &session_state,
+            &events_tx,
+            shutdown_rx,
+            &frame.payload,
+        )
+        .await;
         let resp_frame = AgentFrame {
             protocol_version: AGENT_PROTOCOL_VERSION,
             request_id,
@@ -373,6 +458,7 @@ async fn dispatch_request(
     core: &Arc<Mutex<VaultCore>>,
     session_state: &Arc<Mutex<SessionGuardState>>,
     events_tx: &broadcast::Sender<AgentEvent>,
+    shutdown_rx: &mut watch::Receiver<bool>,
     req: &AgentRequest,
 ) -> AgentResponse {
     match req {
@@ -381,7 +467,7 @@ async fn dispatch_request(
                 let mut guard = core.lock().await;
                 let newly_locked = guard.check_idle_timeout();
                 if newly_locked {
-                    session_state.lock().await.ephemeral_passkeys_created = 0;
+                    session_state.lock().await.reset_on_lock();
                 }
                 (
                     guard.is_unlocked(),
@@ -420,14 +506,14 @@ async fn dispatch_request(
                         Err(err) => return core_error_to_response(err),
                     };
                 if locked_on_switch {
-                    session_state.lock().await.ephemeral_passkeys_created = 0;
+                    session_state.lock().await.reset_on_lock();
                     let _ = events_tx.send(AgentEvent::Locked);
                 }
                 let res = guard
                     .login_password(email, password.as_str(), tf, new_device_otp.as_deref())
                     .await;
                 if res.is_ok() {
-                    session_state.lock().await.ephemeral_passkeys_created = 0;
+                    session_state.lock().await.reset_on_lock();
                 }
                 (guard.is_online(), res)
             };
@@ -457,13 +543,13 @@ async fn dispatch_request(
                         Err(err) => return core_error_to_response(err),
                     };
                 if locked_on_switch {
-                    session_state.lock().await.ephemeral_passkeys_created = 0;
+                    session_state.lock().await.reset_on_lock();
                     let _ = events_tx.send(AgentEvent::Locked);
                 }
                 let was_unlocked = guard.is_unlocked();
                 let res = guard.login_api_key(client_id, client_secret.as_str()).await;
                 if res.is_ok() {
-                    session_state.lock().await.ephemeral_passkeys_created = 0;
+                    session_state.lock().await.reset_on_lock();
                 }
                 (was_unlocked, guard.is_online(), res)
             };
@@ -486,7 +572,7 @@ async fn dispatch_request(
                 let mut guard = core.lock().await;
                 let was_unlocked = guard.is_unlocked();
                 guard.logout();
-                session_state.lock().await.ephemeral_passkeys_created = 0;
+                session_state.lock().await.reset_on_lock();
                 was_unlocked
             };
             if was_unlocked {
@@ -505,7 +591,7 @@ async fn dispatch_request(
                 let mut guard = core.lock().await;
                 let res = guard.unlock_with_password(&AccountId(account_id.clone()), password);
                 if res.is_ok() {
-                    session_state.lock().await.ephemeral_passkeys_created = 0;
+                    session_state.lock().await.reset_on_lock();
                 }
                 (guard.is_online(), res)
             };
@@ -526,7 +612,7 @@ async fn dispatch_request(
                 let mut guard = core.lock().await;
                 let was_unlocked = guard.is_unlocked();
                 guard.lock();
-                session_state.lock().await.ephemeral_passkeys_created = 0;
+                session_state.lock().await.reset_on_lock();
                 was_unlocked
             };
             if was_unlocked {
@@ -545,6 +631,7 @@ async fn dispatch_request(
                     AgentResponse::Ok(json!({ "synced": true }))
                 }
                 Err(CoreError::Locked) => {
+                    session_state.lock().await.reset_on_lock();
                     let _ = events_tx.send(AgentEvent::Locked);
                     core_error_to_response(CoreError::Locked)
                 }
@@ -805,7 +892,7 @@ async fn dispatch_request(
                 let mut guard = core.lock().await;
                 let res = guard.unlock_with_biometrics(&AccountId(account_id.clone()));
                 if res.is_ok() {
-                    session_state.lock().await.ephemeral_passkeys_created = 0;
+                    session_state.lock().await.reset_on_lock();
                 }
                 (guard.is_online(), res)
             };
@@ -847,18 +934,54 @@ async fn dispatch_request(
             AgentResponse::Ok(json!({ "password": password }))
         }
         AgentRequest::PasskeyCreate { req } => {
-            let parsed = match parse_passkey_create_request(req.clone()) {
+            let mut parsed = match parse_passkey_create_request(req.clone()) {
                 Ok(r) => r,
                 Err(err) => return core_error_to_response(err),
             };
-            if endpoint == EndpointKind::RestrictedNativeMessaging && parsed.cipher_id.is_some() {
+            if endpoint == EndpointKind::RestrictedNativeMessaging {
+                if parsed.request.cipher_id.is_some() {
+                    return AgentResponse::Err {
+                        code: "FORBIDDEN_SCOPE".to_string(),
+                        message: "restricted native messaging endpoint cannot attach passkeys to existing items"
+                            .to_string(),
+                    };
+                }
+                // Never trust client-supplied UV verification claims from the NM endpoint.
+                parsed.request.uv_verified = false;
+            }
+            let is_ephemeral = parsed.request.cipher_id.is_none();
+            if let Some(err_resp) = check_locked_for_passkey(core, session_state, events_tx).await {
+                return err_resp;
+            }
+            if is_ephemeral
+                && session_state.lock().await.ephemeral_passkeys_created
+                    >= MAX_EPHEMERAL_PASSKEYS_PER_SESSION
+            {
                 return AgentResponse::Err {
-                    code: "FORBIDDEN_SCOPE".to_string(),
-                    message: "restricted native messaging endpoint cannot attach passkeys to existing items"
-                        .to_string(),
+                    code: "RATE_LIMITED".to_string(),
+                    message: format!(
+                        "ephemeral passkey creation limit ({MAX_EPHEMERAL_PASSKEYS_PER_SESSION}) reached for this session"
+                    ),
                 };
             }
-            let is_ephemeral = parsed.cipher_id.is_none();
+            if requires_uv(parsed.user_verification.as_deref())
+                && (endpoint == EndpointKind::RestrictedNativeMessaging
+                    || !parsed.request.uv_verified)
+            {
+                if let Err(err_resp) = await_passkey_uv(
+                    session_state,
+                    events_tx,
+                    shutdown_rx,
+                    &parsed.request.rp_id,
+                    &parsed.request.origin,
+                    "create",
+                )
+                .await
+                {
+                    return err_resp;
+                }
+                parsed.request.uv_verified = true;
+            }
             let result = {
                 let mut guard = core.lock().await;
                 let mut state = session_state.lock().await;
@@ -872,7 +995,7 @@ async fn dispatch_request(
                         ),
                     };
                 }
-                let res = guard.passkey_create(parsed);
+                let res = guard.passkey_create(parsed.request);
                 if res.is_ok() && is_ephemeral {
                     state.ephemeral_passkeys_created += 1;
                 }
@@ -884,24 +1007,110 @@ async fn dispatch_request(
             }
         }
         AgentRequest::PasskeyAssert { req } => {
-            let parsed = match parse_passkey_assertion_request(req.clone()) {
+            let mut parsed = match parse_passkey_assertion_request(req.clone()) {
                 Ok(r) => r,
                 Err(err) => return core_error_to_response(err),
             };
+            if endpoint == EndpointKind::RestrictedNativeMessaging {
+                parsed.request.uv_verified = false;
+            }
+            if let Some(err_resp) = check_locked_for_passkey(core, session_state, events_tx).await {
+                return err_resp;
+            }
+            if requires_uv(parsed.user_verification.as_deref())
+                && (endpoint == EndpointKind::RestrictedNativeMessaging
+                    || !parsed.request.uv_verified)
+            {
+                if let Err(err_resp) = await_passkey_uv(
+                    session_state,
+                    events_tx,
+                    shutdown_rx,
+                    &parsed.request.rp_id,
+                    &parsed.request.origin,
+                    "assert",
+                )
+                .await
+                {
+                    return err_resp;
+                }
+                parsed.request.uv_verified = true;
+            }
             let result = {
                 let guard = core.lock().await;
-                guard.passkey_get_assertion(parsed)
+                guard.passkey_get_assertion(parsed.request)
             };
             match result {
                 Ok(resp) => AgentResponse::Ok(passkey_assertion_response_to_json(&resp)),
                 Err(err) => core_error_to_response(err),
             }
         }
+        AgentRequest::RespondPasskeyUv {
+            request_id,
+            approved,
+            uv_verified,
+        } => {
+            let sender = session_state
+                .lock()
+                .await
+                .pending_uv_approvals
+                .remove(request_id);
+            match sender {
+                Some(tx) => {
+                    if tx
+                        .send(PasskeyUvDecision {
+                            approved: *approved,
+                            uv_verified: *uv_verified,
+                        })
+                        .is_ok()
+                    {
+                        AgentResponse::Ok(json!({ "accepted": true }))
+                    } else {
+                        AgentResponse::Err {
+                            code: "NOT_FOUND".to_string(),
+                            message: "pending passkey UV request not found or expired".to_string(),
+                        }
+                    }
+                }
+                None => AgentResponse::Err {
+                    code: "NOT_FOUND".to_string(),
+                    message: "pending passkey UV request not found or expired".to_string(),
+                },
+            }
+        }
         AgentRequest::RequestDesktopEdit { draft } => {
-            let _ = events_tx.send(AgentEvent::DesktopEditRequested {
-                draft: draft.clone(),
-            });
+            let should_launch = {
+                let mut state = session_state.lock().await;
+                if state.primary_subscribers == 0 {
+                    state.queue_desktop_edit(draft.clone());
+                    true
+                } else {
+                    let _ = events_tx.send(AgentEvent::DesktopEditRequested {
+                        draft: draft.clone(),
+                    });
+                    false
+                }
+            };
+            if should_launch {
+                maybe_launch_desktop_app();
+            }
             AgentResponse::Ok(json!({ "accepted": true }))
+        }
+        AgentRequest::RequestDesktopUnlock { reason } => {
+            let primary_connected = {
+                let state = session_state.lock().await;
+                let connected = state.primary_subscribers > 0;
+                let _ = events_tx.send(AgentEvent::DesktopUnlockRequested {
+                    reason: reason.clone(),
+                });
+                connected
+            };
+            if !primary_connected {
+                maybe_launch_desktop_app();
+            }
+            AgentResponse::Ok(json!({
+                "accepted": true,
+                "primary_connected": primary_connected,
+            }))
         }
         AgentRequest::ExportVault => AgentResponse::Err {
             code: "NOT_IMPLEMENTED".to_string(),
@@ -920,6 +1129,121 @@ async fn dispatch_request(
             message: "SubscribeEvents must be handled on the connection loop".to_string(),
         },
     }
+}
+
+fn requires_uv(user_verification: Option<&str>) -> bool {
+    user_verification.is_some_and(|v| v.eq_ignore_ascii_case("required"))
+}
+
+async fn check_locked_for_passkey(
+    core: &Arc<Mutex<VaultCore>>,
+    session_state: &Arc<Mutex<SessionGuardState>>,
+    events_tx: &broadcast::Sender<AgentEvent>,
+) -> Option<AgentResponse> {
+    let (unlocked, newly_locked) = {
+        let mut guard = core.lock().await;
+        let newly_locked = guard.check_idle_timeout();
+        if newly_locked {
+            session_state.lock().await.reset_on_lock();
+        }
+        (guard.is_unlocked(), newly_locked)
+    };
+    if newly_locked {
+        let _ = events_tx.send(AgentEvent::Locked);
+    }
+    if unlocked {
+        None
+    } else {
+        Some(core_error_to_response(CoreError::Locked))
+    }
+}
+
+async fn await_passkey_uv(
+    session_state: &Arc<Mutex<SessionGuardState>>,
+    events_tx: &broadcast::Sender<AgentEvent>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    rp_id: &str,
+    origin: &str,
+    action: &str,
+) -> Result<(), AgentResponse> {
+    let (tx, mut rx) = oneshot::channel();
+    let request_id = {
+        let mut state = session_state.lock().await;
+        if state.pending_uv_approvals.len() >= MAX_PENDING_UV_APPROVALS {
+            return Err(AgentResponse::Err {
+                code: "RATE_LIMITED".to_string(),
+                message: "too many pending passkey verification requests".to_string(),
+            });
+        }
+        state.next_uv_request_id = state.next_uv_request_id.wrapping_add(1);
+        let id = format!("pk-uv-{}", state.next_uv_request_id);
+        state.pending_uv_approvals.insert(id.clone(), tx);
+        let _ = events_tx.send(AgentEvent::PasskeyUvRequested {
+            request_id: id.clone(),
+            rp_id: rp_id.to_string(),
+            origin: origin.to_string(),
+            action: action.to_string(),
+        });
+        id
+    };
+
+    tokio::select! {
+        res = &mut rx => match res {
+            Ok(PasskeyUvDecision { approved: false, .. }) => Err(AgentResponse::Err {
+                code: "USER_CANCELLED".to_string(),
+                message: "passkey user verification was cancelled".to_string(),
+            }),
+            Ok(PasskeyUvDecision { approved: true, uv_verified: false }) => Err(AgentResponse::Err {
+                code: "UV_REQUIRED".to_string(),
+                message: "passkey operation requires completed user verification".to_string(),
+            }),
+            Ok(PasskeyUvDecision { approved: true, uv_verified: true }) => Ok(()),
+            Err(_) => Err(core_error_to_response(CoreError::Locked)),
+        },
+        _ = tokio::time::sleep(PASSKEY_UV_TIMEOUT) => {
+            session_state.lock().await.pending_uv_approvals.remove(&request_id);
+            Err(AgentResponse::Err {
+                code: "UV_TIMEOUT".to_string(),
+                message: "timed out awaiting passkey user verification".to_string(),
+            })
+        }
+        _ = shutdown_rx.changed() => {
+            session_state.lock().await.pending_uv_approvals.remove(&request_id);
+            Err(AgentResponse::Err {
+                code: "LOCKED".to_string(),
+                message: "agent is shutting down".to_string(),
+            })
+        }
+    }
+}
+
+fn maybe_launch_desktop_app() {
+    let Some(bin) = std::env::var_os("FW_DESKTOP_APP_BIN").filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let mut cmd = ProcessCommand::new(bin);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setsid` is async-signal-safe and detaches the launched desktop app.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+    }
+    let _ = cmd.spawn();
 }
 
 /// Async client for communicating with a local `fw-agent` endpoint.
