@@ -108,6 +108,7 @@ class _TwoFactorDialogState extends State<TwoFactorDialog> {
               DropdownButtonFormField<TwoFactorProvider>(
                 key: const Key('two_factor_provider_dropdown'),
                 initialValue: _selectedProvider,
+                isExpanded: true,
                 decoration: InputDecoration(
                   labelText: l10n.verificationMethodLabel,
                 ),

@@ -328,6 +328,31 @@ class _SpyBridge implements FreshWardenBridge {
       inner.deleteAccount(masterPassword: masterPassword);
 
   @override
+  Future<DebugLogsInfo> setDebugMode(bool enabled) =>
+      inner.setDebugMode(enabled);
+
+  @override
+  Future<DebugLogsInfo> getDebugLogs({int limit = 200}) =>
+      inner.getDebugLogs(limit: limit);
+
+  @override
+  Future<DebugLogsInfo> clearDebugLogs() => inner.clearDebugLogs();
+
+  @override
+  Future<NativeMessagingStatus> getNativeMessagingStatus() =>
+      inner.getNativeMessagingStatus();
+
+  @override
+  Future<NativeMessagingStatus> installNativeMessagingManifest({
+    required String browser,
+    required String extensionId,
+  }) =>
+      inner.installNativeMessagingManifest(
+        browser: browser,
+        extensionId: extensionId,
+      );
+
+  @override
   void dispose() => inner.dispose();
 }
 

@@ -1,6 +1,9 @@
 use std::path::Path;
 
-use fw_agent::{AgentClient, AgentRequest, AgentResponse};
+use fw_agent::{
+    append_line_0600, default_state_dir, env_or_marker_debug_enabled, AgentClient, AgentRequest,
+    AgentResponse,
+};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
@@ -9,6 +12,14 @@ use crate::CliError;
 
 /// Independent wire protocol version for browser Native Messaging exchanges.
 pub const BROWSER_PROTOCOL_VERSION: u32 = 1;
+
+fn nm_debug_log(message: &str) {
+    if !env_or_marker_debug_enabled() {
+        return;
+    }
+    let path = default_state_dir().join("logs").join("fw-nm.log");
+    append_line_0600(&path, message);
+}
 
 /// Maximum inbound Native Messaging frame size accepted from a browser (matches `fw-agent`).
 pub const MAX_NM_INBOUND_LEN: usize = fw_agent::MAX_FRAME_LEN;
@@ -28,6 +39,10 @@ pub async fn run_stdio_bridge(
     tokio::pin!(reader);
     tokio::pin!(writer);
 
+    nm_debug_log(&format!(
+        "fw-nm start endpoint={}",
+        nm_endpoint.to_string_lossy()
+    ));
     let mut client = connect_nm_client(nm_endpoint).await?;
 
     while let Some(raw_bytes) = read_nm_frame(&mut reader).await? {
@@ -35,6 +50,7 @@ pub async fn run_stdio_bridge(
         write_nm_response_bounded(&mut writer, &response).await?;
     }
 
+    nm_debug_log("fw-nm exit eof");
     Ok(())
 }
 
@@ -161,8 +177,19 @@ async fn process_nm_message(client: &mut AgentClient, raw_bytes: &[u8]) -> Resul
         ));
     }
 
+    let req_kind = req.kind_name();
+    nm_debug_log(&format!(
+        "fw-nm request kind={req_kind} bytes={}",
+        raw_bytes.len()
+    ));
     let resp = client.call(req).await?;
-    Ok(agent_response_to_nm_json(request_id, resp))
+    let out = agent_response_to_nm_json(request_id, resp);
+    let ok = out["ok"].as_bool().unwrap_or(false);
+    let err_code = out["error"]["code"].as_str().unwrap_or("-");
+    nm_debug_log(&format!(
+        "fw-nm response kind={req_kind} ok={ok} err={err_code}"
+    ));
+    Ok(out)
 }
 
 fn agent_response_to_nm_json(request_id: Value, resp: AgentResponse) -> Value {

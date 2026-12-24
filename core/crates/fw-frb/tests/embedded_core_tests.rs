@@ -329,6 +329,8 @@ async fn test_embedded_core_client_full_lifecycle_and_idle_lock() {
     ));
 
     // 5. Offline unlock
+    mock.reset().await;
+    drop(mock);
     let offline_status = client
         .unlock(UnlockRequest {
             account_id: TEST_ACCOUNT_ID.to_string(),

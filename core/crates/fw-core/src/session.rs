@@ -200,8 +200,17 @@ impl VaultCore {
         two_factor: Option<TwoFactorSubmission>,
         new_device_otp: Option<&str>,
     ) -> Result<AccountId, CoreError> {
+        let has_2fa = two_factor.is_some();
+        let has_new_device_otp = new_device_otp.is_some();
+        tracing::info!(
+            endpoint = %self.api.endpoints().api_url(),
+            has_2fa,
+            has_new_device_otp,
+            "login_password started"
+        );
         let prelogin = self.api.prelogin(email).await?;
         let kdf = kdf_from_prelogin(&prelogin)?;
+        tracing::debug!(?kdf, "prelogin KDF parameters received");
         let master_key = self
             .crypto
             .derive_master_key(email, master_password, &kdf)?;
@@ -240,6 +249,14 @@ impl VaultCore {
         session.refresh_token = tokens.refresh_token.map(Zeroizing::new);
         session.online = true;
 
+        tracing::info!(
+            account_id = %account_id.0,
+            ciphers = snapshot.ciphers.len(),
+            folders = snapshot.folders.len(),
+            orgs = snapshot.organizations.len(),
+            online = true,
+            "login_password succeeded"
+        );
         self.session = Some(session);
         self.last_account_id = Some(account_id.clone());
         self.lock_policy.touch(self.clock.as_ref());
@@ -293,6 +310,7 @@ impl VaultCore {
             self.store.list_account_ids().unwrap_or_default()
         };
 
+        tracing::info!(accounts = targets.len(), "logout requested");
         for account_id in targets {
             let _ = self.secrets.delete_secret(&account_id, SECRET_ACCESS_TOKEN);
             let _ = self
@@ -307,9 +325,18 @@ impl VaultCore {
             let _ = self
                 .secrets
                 .delete_secret(&account_id, SECRET_BIOMETRIC_WRAP_KEY);
+            let _ = self.store.delete_account(&account_id);
         }
         self.last_account_id = None;
         self.lock();
+    }
+
+    /// Returns `(account_id, email, base_server_url)` for the active or sole local account.
+    pub fn active_account_profile_summary(&self) -> Option<(String, String, String)> {
+        let account_id = self.active_account_id()?;
+        let profile = self.store.get_account_profile(&account_id).ok()??;
+        let base_url = base_url_from_api_url(&profile.server_url);
+        Some((profile.account_id.0, profile.email, base_url))
     }
 
     /// Unlocks an account purely offline from `VaultStore` in read-only mode.
@@ -330,10 +357,385 @@ impl VaultCore {
             .derive_master_key(&profile.email, master_password, &kdf)?;
 
         let session = self.open_session_with_master_key(&profile, &master_key)?;
+        tracing::info!(
+            account_id = %account_id.0,
+            online = false,
+            "unlocked account from local mirror"
+        );
         self.session = Some(session);
         self.last_account_id = Some(account_id.clone());
         self.lock_policy.touch(self.clock.as_ref());
         Ok(())
+    }
+
+    /// Unlocks with master password and attempts to restore an online session automatically.
+    ///
+    /// Falls back cleanly to offline read-only mode when the server is unreachable, tokens are
+    /// revoked with 2FA/new-device verification required, or keyring tokens are unavailable.
+    pub async fn unlock_with_password_and_reconnect(
+        &mut self,
+        account_id: &AccountId,
+        master_password: &str,
+    ) -> Result<(), CoreError> {
+        self.unlock_with_password(account_id, master_password)?;
+        if self.try_reconnect_online().await {
+            return Ok(());
+        }
+
+        // If stored tokens were missing or rejected (not a network outage), try a silent login
+        // using the verified master password. Keep the offline read-only session on any failure.
+        let profile = match self.store.get_account_profile(account_id) {
+            Ok(Some(p)) => p,
+            _ => return Ok(()),
+        };
+        if !self.ensure_api_for_profile(&profile) {
+            return Ok(());
+        }
+        let email = profile.email.clone();
+        tracing::debug!(
+            account_id = %account_id.0,
+            endpoint = %self.api.endpoints().api_url(),
+            "attempting silent online re-authentication on unlock"
+        );
+        let kdf = match parse_kdf_json(&profile.kdf_json) {
+            Ok(k) => k,
+            Err(_) => return Ok(()),
+        };
+        let master_key = match self.crypto.derive_master_key(&email, master_password, &kdf) {
+            Ok(mk) => mk,
+            Err(_) => return Ok(()),
+        };
+        let password_hash = match self
+            .crypto
+            .hash_master_password(master_password, &master_key)
+        {
+            Ok(h) => h,
+            Err(_) => return Ok(()),
+        };
+        let tokens = match self
+            .api
+            .login_password(&email, &password_hash, None, None)
+            .await
+        {
+            Ok(t) => t,
+            Err(err) => {
+                tracing::warn!(
+                    account_id = %account_id.0,
+                    error = %err,
+                    "silent re-authentication on unlock fell back to offline mode"
+                );
+                return Ok(());
+            }
+        };
+
+        let sync_resp = match self.api.sync(&tokens.access_token).await {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::warn!(
+                    account_id = %account_id.0,
+                    error = %err,
+                    "post-reauth sync failed; staying offline"
+                );
+                return Ok(());
+            }
+        };
+
+        let kdf_json = tokens.kdf_json.clone().unwrap_or_else(|| kdf_to_json(&kdf));
+        let snapshot = match self.build_sync_snapshot(
+            &sync_resp,
+            Some(&email),
+            Some(&kdf_json),
+            tokens.encrypted_key.as_deref(),
+            tokens.private_key.as_deref(),
+        ) {
+            Ok(snap) => snap,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to build sync snapshot after re-auth");
+                return Ok(());
+            }
+        };
+
+        let staged = match self.session.as_ref() {
+            Some(session) => match build_session_from_snapshot(
+                self.crypto.as_ref(),
+                session,
+                snapshot.organizations.iter().map(|(_, v)| v.as_str()),
+                snapshot.collections.iter().map(|(_, v)| v.as_str()),
+                snapshot.folders.iter().map(|(_, v)| v.as_str()),
+                snapshot.ciphers.iter().map(|(_, v)| v.as_str()),
+            ) {
+                Ok(st) => st,
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to decrypt snapshot after re-auth");
+                    return Ok(());
+                }
+            },
+            None => return Ok(()),
+        };
+
+        let _ = self.store.replace_sync_snapshot(&snapshot);
+        let _ = self.secrets.set_secret(
+            account_id,
+            SECRET_ACCESS_TOKEN,
+            tokens.access_token.as_bytes(),
+        );
+        if let Some(ref rt) = tokens.refresh_token {
+            let _ = self
+                .secrets
+                .set_secret(account_id, SECRET_REFRESH_TOKEN, rt.as_bytes());
+        }
+
+        if let Some(session) = self.session.as_mut() {
+            staged.apply_to(session);
+            session.access_token = Some(Zeroizing::new(tokens.access_token));
+            session.refresh_token = tokens.refresh_token.map(Zeroizing::new);
+            session.online = true;
+            tracing::info!(
+                account_id = %account_id.0,
+                online = true,
+                "unlock silently restored online session"
+            );
+        }
+        self.lock_policy.touch(self.clock.as_ref());
+        Ok(())
+    }
+
+    /// Unlocks with biometrics and attempts to restore an online session using stored tokens.
+    pub async fn unlock_with_biometrics_and_reconnect(
+        &mut self,
+        account_id: &AccountId,
+    ) -> Result<(), CoreError> {
+        self.unlock_with_biometrics(account_id)?;
+        let _ = self.try_reconnect_online().await;
+        Ok(())
+    }
+
+    /// Attempts to upgrade an unlocked offline session to online using stored `SecretStore`
+    /// access/refresh tokens against the account's persisted `server_url`.
+    ///
+    /// Returns `true` if the session is now online and freshly synced; leaves the session
+    /// unlocked in offline read-only mode and returns `false` otherwise.
+    pub async fn try_reconnect_online(&mut self) -> bool {
+        let account_id = match self.session.as_ref() {
+            Some(s) => {
+                if s.online && s.access_token.is_some() {
+                    return true;
+                }
+                s.account_id.clone()
+            }
+            None => return false,
+        };
+
+        let profile = match self.store.get_account_profile(&account_id) {
+            Ok(Some(p)) => p,
+            _ => return false,
+        };
+
+        if !self.ensure_api_for_profile(&profile) {
+            return false;
+        }
+
+        let access_token = self
+            .secrets
+            .get_secret(&account_id, SECRET_ACCESS_TOKEN)
+            .ok()
+            .flatten()
+            .and_then(|b| String::from_utf8(b).ok())
+            .filter(|s| !s.is_empty())
+            .map(Zeroizing::new);
+        let refresh_token = self
+            .secrets
+            .get_secret(&account_id, SECRET_REFRESH_TOKEN)
+            .ok()
+            .flatten()
+            .and_then(|b| String::from_utf8(b).ok())
+            .filter(|s| !s.is_empty())
+            .map(Zeroizing::new);
+
+        if access_token.is_none() && refresh_token.is_none() {
+            tracing::debug!(
+                account_id = %account_id.0,
+                "no stored access/refresh token available for online reconnect"
+            );
+            return false;
+        }
+
+        let mut active_access = access_token;
+        let mut active_refresh = refresh_token;
+
+        let sync_resp = if let Some(ref at) = active_access {
+            match self.api.sync(at.as_str()).await {
+                Ok(resp) => Ok(resp),
+                Err(ApiError::Unauthorized) => {
+                    tracing::debug!(
+                        account_id = %account_id.0,
+                        "stored access token rejected (401); trying refresh token"
+                    );
+                    Err(ApiError::Unauthorized)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        account_id = %account_id.0,
+                        error = %err,
+                        "online reconnect sync failed; remaining offline"
+                    );
+                    return false;
+                }
+            }
+        } else {
+            Err(ApiError::Unauthorized)
+        };
+
+        let sync_resp = match sync_resp {
+            Ok(resp) => resp,
+            Err(ApiError::Unauthorized) => {
+                let Some(ref rt) = active_refresh else {
+                    tracing::debug!(
+                        account_id = %account_id.0,
+                        "no refresh token available after 401; remaining offline"
+                    );
+                    return false;
+                };
+                let refreshed = match self.api.refresh_token(rt.as_str()).await {
+                    Ok(toks) => toks,
+                    Err(err) => {
+                        tracing::warn!(
+                            account_id = %account_id.0,
+                            error = %err,
+                            "refresh token failed during reconnect"
+                        );
+                        return false;
+                    }
+                };
+                let new_at = Zeroizing::new(refreshed.access_token);
+                let new_rt = refreshed
+                    .refresh_token
+                    .map(Zeroizing::new)
+                    .or_else(|| active_refresh.clone());
+                let resp = match self.api.sync(new_at.as_str()).await {
+                    Ok(r) => r,
+                    Err(err) => {
+                        tracing::warn!(
+                            account_id = %account_id.0,
+                            error = %err,
+                            "sync failed after token refresh during reconnect"
+                        );
+                        return false;
+                    }
+                };
+                let _ =
+                    self.secrets
+                        .set_secret(&account_id, SECRET_ACCESS_TOKEN, new_at.as_bytes());
+                if let Some(ref rt_new) = new_rt {
+                    let _ = self.secrets.set_secret(
+                        &account_id,
+                        SECRET_REFRESH_TOKEN,
+                        rt_new.as_bytes(),
+                    );
+                }
+                active_access = Some(new_at);
+                active_refresh = new_rt;
+                resp
+            }
+            Err(_) => return false,
+        };
+
+        let snapshot = match self.build_sync_snapshot(
+            &sync_resp,
+            Some(profile.email.as_str()),
+            Some(profile.kdf_json.as_str()),
+            Some(profile.encrypted_profile_key.as_str()),
+            profile.encrypted_private_key.as_deref(),
+        ) {
+            Ok(snap) => snap,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to build snapshot on reconnect");
+                return false;
+            }
+        };
+
+        let staged = match self.session.as_ref() {
+            Some(session) => match build_session_from_snapshot(
+                self.crypto.as_ref(),
+                session,
+                snapshot.organizations.iter().map(|(_, v)| v.as_str()),
+                snapshot.collections.iter().map(|(_, v)| v.as_str()),
+                snapshot.folders.iter().map(|(_, v)| v.as_str()),
+                snapshot.ciphers.iter().map(|(_, v)| v.as_str()),
+            ) {
+                Ok(st) => st,
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to decrypt snapshot on reconnect");
+                    return false;
+                }
+            },
+            None => return false,
+        };
+
+        let _ = self.store.replace_sync_snapshot(&snapshot);
+        if let Some(session) = self.session.as_mut() {
+            staged.apply_to(session);
+            session.access_token = active_access;
+            session.refresh_token = active_refresh;
+            session.online = true;
+            tracing::info!(
+                account_id = %account_id.0,
+                ciphers = snapshot.ciphers.len(),
+                online = true,
+                "reconnected unlocked session online"
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    fn ensure_api_for_profile(&mut self, profile: &StoredAccountProfile) -> bool {
+        let desired_api_url = profile.server_url.trim().trim_end_matches('/');
+        if desired_api_url.is_empty() {
+            return false;
+        }
+        if self.api.endpoints().api_url().trim_end_matches('/') == desired_api_url {
+            return true;
+        }
+
+        let endpoints = if desired_api_url.eq_ignore_ascii_case("https://api.bitwarden.com") {
+            ServerEndpoints::official_us()
+        } else if desired_api_url.eq_ignore_ascii_case("https://api.bitwarden.eu") {
+            ServerEndpoints::official_eu()
+        } else {
+            let base = base_url_from_api_url(desired_api_url);
+            match ServerEndpoints::self_hosted(&base, None) {
+                Ok(ep) => ep,
+                Err(err) => {
+                    tracing::warn!(
+                        server_url = %desired_api_url,
+                        error = %err,
+                        "invalid stored server_url for reconnect"
+                    );
+                    return false;
+                }
+            }
+        };
+
+        match BitwardenApiClient::new(
+            endpoints,
+            self.api.device_id().to_string(),
+            self.api.device_name().to_string(),
+        ) {
+            Ok(client) => {
+                tracing::debug!(
+                    api_url = %client.endpoints().api_url(),
+                    "reconfigured API client from stored account profile"
+                );
+                self.api = client;
+                true
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to build API client for stored profile");
+                false
+            }
+        }
     }
 
     /// Returns whether `SecretStore` is reachable and biometric quick-unlock is opted in.
@@ -653,7 +1055,19 @@ impl VaultCore {
     }
 
     /// Refreshes the ciphertext mirror from `GET /api/sync` and reloads the unlocked session.
+    ///
+    /// If the session is unlocked in offline mode, attempts [`Self::try_reconnect_online`] first
+    /// before failing closed with [`CoreError::NetworkRequired`].
     pub async fn sync(&mut self) -> Result<(), CoreError> {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| !s.online || s.access_token.is_none())
+            && self.try_reconnect_online().await
+        {
+            self.lock_policy.touch(self.clock.as_ref());
+            return Ok(());
+        }
         let (account_id, token) = {
             let session = self.require_online_session()?;
             (
@@ -1904,4 +2318,15 @@ pub(crate) fn find_matching_passkey_by_rp<'a>(
         }
     }
     Err(CoreError::NotFound)
+}
+
+fn base_url_from_api_url(api_url: &str) -> String {
+    let trimmed = api_url.trim().trim_end_matches('/');
+    if trimmed.eq_ignore_ascii_case("https://api.bitwarden.com") {
+        "https://vault.bitwarden.com".to_string()
+    } else if trimmed.eq_ignore_ascii_case("https://api.bitwarden.eu") {
+        "https://vault.bitwarden.eu".to_string()
+    } else {
+        trimmed.strip_suffix("/api").unwrap_or(trimmed).to_string()
+    }
 }

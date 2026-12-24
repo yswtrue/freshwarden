@@ -17,6 +17,7 @@ pub mod dto;
 pub mod embedded_core;
 pub mod events;
 pub mod ffi_types;
+pub mod nm_host;
 pub mod platform;
 pub mod qr;
 
@@ -27,15 +28,16 @@ pub use desktop_agent::{
 };
 pub use dto::{
     AttachmentMetaDto, BiometricStatusDto, CardDataDto, CipherTypeDto, CollectionDto,
-    CustomFieldDto, DownloadedAttachmentDto, EncryptionProfileDto, ExportFormatDto,
+    CustomFieldDto, DebugLogsDto, DownloadedAttachmentDto, EncryptionProfileDto, ExportFormatDto,
     ExportVaultResultDto, Fido2CredentialDto, FolderDto, FrbError, IdentityDataDto,
-    LoginApiKeyRequest, LoginDataDto, LoginPasswordRequest, LoginUriDto, NewVaultItemDto,
-    OrganizationDto, OtpAlgorithmDto, OtpAuthSpecDto, PasskeyAssertionRequestDto,
-    PasskeyAssertionResponseDto, PasskeyCreateRequestDto, PasskeyCreateResponseDto,
-    PassphraseGenOptionsDto, PasswordGenOptionsDto, SecureNoteDataDto, SessionStatusDto,
-    SignatureStatusDto, SshAgentStatusDto, SshKeyDataDto, TotpCodeDto, TwoFactorSubmissionDto,
-    UnlockRequest, UploadAttachmentRequest, UriMatchTypeDto, UsernameGenOptionsDto,
-    VaultItemDataDto, VaultItemDto, VaultItemSummaryDto,
+    LoginApiKeyRequest, LoginDataDto, LoginPasswordRequest, LoginUriDto,
+    NativeMessagingBrowserStatusDto, NativeMessagingStatusDto, NewVaultItemDto, OrganizationDto,
+    OtpAlgorithmDto, OtpAuthSpecDto, PasskeyAssertionRequestDto, PasskeyAssertionResponseDto,
+    PasskeyCreateRequestDto, PasskeyCreateResponseDto, PassphraseGenOptionsDto,
+    PasswordGenOptionsDto, SecureNoteDataDto, SessionStatusDto, SignatureStatusDto,
+    SshAgentStatusDto, SshKeyDataDto, TotpCodeDto, TwoFactorSubmissionDto, UnlockRequest,
+    UploadAttachmentRequest, UriMatchTypeDto, UsernameGenOptionsDto, VaultItemDataDto,
+    VaultItemDto, VaultItemSummaryDto,
 };
 pub use embedded_core::{EmbeddedCoreClient, EmbeddedCoreConfig};
 pub use events::{VaultEventStream, VaultUiEvent};

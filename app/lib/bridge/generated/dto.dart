@@ -77,6 +77,32 @@ class CollectionDto {
           manage == other.manage;
 }
 
+/// Snapshot of runtime diagnostic logs and debug mode status.
+class DebugLogsDto {
+  final bool debugMode;
+  final String? logFilePath;
+  final List<String> entries;
+
+  const DebugLogsDto({
+    required this.debugMode,
+    this.logFilePath,
+    required this.entries,
+  });
+
+  @override
+  int get hashCode =>
+      debugMode.hashCode ^ logFilePath.hashCode ^ entries.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DebugLogsDto &&
+          runtimeType == other.runtimeType &&
+          debugMode == other.debugMode &&
+          logFilePath == other.logFilePath &&
+          entries == other.entries;
+}
+
 @freezed
 sealed class EncryptionProfileDto with _$EncryptionProfileDto {
   const EncryptionProfileDto._();
@@ -159,6 +185,65 @@ class LoginUriDto {
           runtimeType == other.runtimeType &&
           uri == other.uri &&
           matchType == other.matchType;
+}
+
+/// Status of a single browser's Native Messaging host manifest.
+class NativeMessagingBrowserStatusDto {
+  final String browser;
+  final bool installed;
+  final String manifestPath;
+  final String? hostPath;
+  final bool hostExecutableExists;
+  final List<String> allowedIds;
+
+  const NativeMessagingBrowserStatusDto({
+    required this.browser,
+    required this.installed,
+    required this.manifestPath,
+    this.hostPath,
+    required this.hostExecutableExists,
+    required this.allowedIds,
+  });
+
+  @override
+  int get hashCode =>
+      browser.hashCode ^
+      installed.hashCode ^
+      manifestPath.hashCode ^
+      hostPath.hashCode ^
+      hostExecutableExists.hashCode ^
+      allowedIds.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is NativeMessagingBrowserStatusDto &&
+          runtimeType == other.runtimeType &&
+          browser == other.browser &&
+          installed == other.installed &&
+          manifestPath == other.manifestPath &&
+          hostPath == other.hostPath &&
+          hostExecutableExists == other.hostExecutableExists &&
+          allowedIds == other.allowedIds;
+}
+
+/// Overall desktop Native Messaging host status reported to Settings UI.
+class NativeMessagingStatusDto {
+  final String? fwBinaryPath;
+  final List<NativeMessagingBrowserStatusDto> browsers;
+
+  const NativeMessagingStatusDto({this.fwBinaryPath, required this.browsers});
+
+  @override
+  int get hashCode => fwBinaryPath.hashCode ^ browsers.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is NativeMessagingStatusDto &&
+          runtimeType == other.runtimeType &&
+          fwBinaryPath == other.fwBinaryPath &&
+          browsers == other.browsers;
 }
 
 /// Organization metadata with encryption profile.
@@ -488,12 +573,16 @@ class SessionStatusDto {
   final bool online;
   final int protocolVersion;
   final String? accountId;
+  final String? email;
+  final String? serverUrl;
 
   const SessionStatusDto({
     required this.unlocked,
     required this.online,
     required this.protocolVersion,
     this.accountId,
+    this.email,
+    this.serverUrl,
   });
 
   @override
@@ -501,7 +590,9 @@ class SessionStatusDto {
       unlocked.hashCode ^
       online.hashCode ^
       protocolVersion.hashCode ^
-      accountId.hashCode;
+      accountId.hashCode ^
+      email.hashCode ^
+      serverUrl.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -511,7 +602,9 @@ class SessionStatusDto {
           unlocked == other.unlocked &&
           online == other.online &&
           protocolVersion == other.protocolVersion &&
-          accountId == other.accountId;
+          accountId == other.accountId &&
+          email == other.email &&
+          serverUrl == other.serverUrl;
 }
 
 @freezed

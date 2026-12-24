@@ -838,6 +838,49 @@ class AppLocalizations {
       );
   String get cancelAction => _t('Cancel', '取消');
   String get saveAction => _t('Save', '保存');
+
+  // Browser extension / Native Messaging host installer
+  String get browserExtensionTitle =>
+      _t('Browser Extension (Native Messaging)', '浏览器扩展连接（Native Messaging）');
+  String get browserExtensionSubtitle => _t(
+        'Register FreshWarden so Chromium, Chrome, Brave, Edge, or Firefox extensions can connect.',
+        '注册 FreshWarden 宿主配置，解决浏览器扩展提示“Specified native messaging host not found”问题。',
+      );
+  String get nmBrowserLabel => _t('Browser', '浏览器');
+  String get nmExtensionIdLabel => _t('Extension ID', '扩展 ID');
+  String get nmExtensionIdHelper => _t(
+        'Copy the 32-character ID from chrome://extensions (or Gecko ID for Firefox).',
+        '请从 chrome://extensions 复制 32 位扩展 ID（Firefox 填写 Gecko ID）。',
+      );
+  String get nmInstallButton =>
+      _t('Install / Update Host Config', '安装 / 更新宿主配置');
+  String get nmInstalledLabel => _t('Installed', '已安装');
+  String get nmNotInstalledLabel => _t('Not installed', '未安装');
+  String nmInstalledSuccess(String browser) => _t(
+        'Installed Native Messaging manifest for $browser. Restart the browser extension to connect.',
+        '已为 $browser 安装 Native Messaging 宿主配置，请在浏览器中重新加载扩展。',
+      );
+  String nmFwPathLabel(String? path) => path == null
+      ? _t('fw CLI binary: not found', 'fw CLI 可执行文件：未找到')
+      : _t('fw CLI binary: $path', 'fw CLI 可执行文件：$path');
+
+  // Diagnostics & debug mode
+  String get diagnosticsTitle => _t('Diagnostics & Debug Mode', '日志与调试模式');
+  String get debugModeTitle => _t('Enable Debug Mode', '启用调试模式');
+  String get debugModeSubtitle => _t(
+        'Outputs secret-free verbose logs from the vault core, HTTP API, and UI.',
+        '输出不含任何密码或令牌的详细调试日志（涵盖核心、HTTP 接口与界面）。',
+      );
+  String get refreshLogsButton => _t('Refresh Logs', '刷新日志');
+  String get copyLogsButton => _t('Copy Logs', '复制日志');
+  String get clearLogsButton => _t('Clear Logs', '清空日志');
+  String get logsCopiedStatus =>
+      _t('Diagnostic logs copied to clipboard.', '诊断日志已复制到剪贴板。');
+  String get logsClearedStatus =>
+      _t('Diagnostic logs cleared.', '诊断日志已清空。');
+  String get noLogsYet =>
+      _t('No diagnostic logs recorded yet.', '暂无诊断日志。');
+  String logFileLabel(String path) => _t('Log file: $path', '日志文件：$path');
 }
 
 class _AppLocalizationsDelegate

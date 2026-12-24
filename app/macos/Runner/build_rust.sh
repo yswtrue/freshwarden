@@ -52,36 +52,42 @@ if [[ "${#REQUESTED_ARCHS[@]}" -eq 1 ]]; then
   REQ_NORM="$(normalize_arch "${REQUESTED_ARCHS[0]}")"
   if [[ "${REQ_NORM}" == "${HOST_NORM}" ]]; then
     if [[ "${SKIP_CARGO}" != "1" ]]; then
-      cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" -p fw-frb -p fw-agent ${CARGO_PROFILE_FLAGS[@]+"${CARGO_PROFILE_FLAGS[@]}"}
+      cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" -p fw-frb -p fw-agent -p fw-cli ${CARGO_PROFILE_FLAGS[@]+"${CARGO_PROFILE_FLAGS[@]}"}
     fi
     FRB_SRC="${CARGO_TARGET_ROOT}/${PROFILE_DIR}/libfw_frb.dylib"
     AGENT_SRC="${CARGO_TARGET_ROOT}/${PROFILE_DIR}/fw-agent"
+    CLI_SRC="${CARGO_TARGET_ROOT}/${PROFILE_DIR}/fw"
   else
     TRIPLE="$(map_arch_to_triple "${REQ_NORM}")"
     if [[ "${SKIP_CARGO}" != "1" ]]; then
-      cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --target "${TRIPLE}" -p fw-frb -p fw-agent ${CARGO_PROFILE_FLAGS[@]+"${CARGO_PROFILE_FLAGS[@]}"}
+      cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --target "${TRIPLE}" -p fw-frb -p fw-agent -p fw-cli ${CARGO_PROFILE_FLAGS[@]+"${CARGO_PROFILE_FLAGS[@]}"}
     fi
     FRB_SRC="${CARGO_TARGET_ROOT}/${TRIPLE}/${PROFILE_DIR}/libfw_frb.dylib"
     AGENT_SRC="${CARGO_TARGET_ROOT}/${TRIPLE}/${PROFILE_DIR}/fw-agent"
+    CLI_SRC="${CARGO_TARGET_ROOT}/${TRIPLE}/${PROFILE_DIR}/fw"
   fi
   cp "${FRB_SRC}" "${FRAMEWORKS_DEST}/libfw_frb.dylib"
   cp "${AGENT_SRC}" "${BIN_DEST}/fw-agent"
+  cp "${CLI_SRC}" "${BIN_DEST}/fw"
 else
   FRB_INPUTS=()
   AGENT_INPUTS=()
+  CLI_INPUTS=()
   for arch in "${REQUESTED_ARCHS[@]}"; do
     TRIPLE="$(map_arch_to_triple "${arch}")"
     if [[ "${SKIP_CARGO}" != "1" ]]; then
-      cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --target "${TRIPLE}" -p fw-frb -p fw-agent ${CARGO_PROFILE_FLAGS[@]+"${CARGO_PROFILE_FLAGS[@]}"}
+      cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --target "${TRIPLE}" -p fw-frb -p fw-agent -p fw-cli ${CARGO_PROFILE_FLAGS[@]+"${CARGO_PROFILE_FLAGS[@]}"}
     fi
     FRB_INPUTS+=("${CARGO_TARGET_ROOT}/${TRIPLE}/${PROFILE_DIR}/libfw_frb.dylib")
     AGENT_INPUTS+=("${CARGO_TARGET_ROOT}/${TRIPLE}/${PROFILE_DIR}/fw-agent")
+    CLI_INPUTS+=("${CARGO_TARGET_ROOT}/${TRIPLE}/${PROFILE_DIR}/fw")
   done
   lipo -create "${FRB_INPUTS[@]}" -output "${FRAMEWORKS_DEST}/libfw_frb.dylib"
   lipo -create "${AGENT_INPUTS[@]}" -output "${BIN_DEST}/fw-agent"
+  lipo -create "${CLI_INPUTS[@]}" -output "${BIN_DEST}/fw"
 fi
 
 if command -v install_name_tool >/dev/null 2>&1; then
   install_name_tool -id "@rpath/libfw_frb.dylib" "${FRAMEWORKS_DEST}/libfw_frb.dylib" || true
 fi
-chmod +x "${BIN_DEST}/fw-agent"
+chmod +x "${BIN_DEST}/fw-agent" "${BIN_DEST}/fw"

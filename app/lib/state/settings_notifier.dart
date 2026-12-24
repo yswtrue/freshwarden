@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../features/desktop/window_lifecycle.dart';
 import '../l10n/app_localizations.dart';
+import 'debug_log.dart';
 import 'providers.dart';
 
 enum AppThemeMode {
@@ -125,6 +126,7 @@ class AppSettings {
     this.biometricUnlockEnabled = false,
     this.globalHotkey = 'Ctrl+Shift+Space',
     this.closeToTray = true,
+    this.debugMode = false,
   });
 
   final AppThemeMode themeMode;
@@ -134,6 +136,7 @@ class AppSettings {
   final bool biometricUnlockEnabled;
   final String globalHotkey;
   final bool closeToTray;
+  final bool debugMode;
 
   Duration get clipboardClearDuration =>
       Duration(seconds: clipboardClearSeconds);
@@ -148,6 +151,7 @@ class AppSettings {
         'clipboardClearSeconds': clipboardClearSeconds,
         'globalHotkey': globalHotkey,
         'closeToTray': closeToTray,
+        'debugMode': debugMode,
       };
 
   AppSettings copyWith({
@@ -158,6 +162,7 @@ class AppSettings {
     bool? biometricUnlockEnabled,
     String? globalHotkey,
     bool? closeToTray,
+    bool? debugMode,
   }) {
     return AppSettings(
       themeMode: themeMode ?? this.themeMode,
@@ -170,6 +175,7 @@ class AppSettings {
           biometricUnlockEnabled ?? this.biometricUnlockEnabled,
       globalHotkey: globalHotkey ?? this.globalHotkey,
       closeToTray: closeToTray ?? this.closeToTray,
+      debugMode: debugMode ?? this.debugMode,
     );
   }
 }
@@ -217,6 +223,17 @@ class SettingsNotifier extends Notifier<AppSettings> {
     final closeRaw = raw['closeToTray'];
     final closeToTray = closeRaw is bool ? closeRaw : state.closeToTray;
 
+    final debugRaw = raw['debugMode'];
+    final debugMode = debugRaw is bool ? debugRaw : state.debugMode;
+    AppDebugLog.debugMode.value = debugMode;
+    if (debugMode) {
+      try {
+        await ref.read(bridgeProvider).setDebugMode(true);
+      } catch (_) {
+        // Ignore if backing agent is unavailable during early startup.
+      }
+    }
+
     state = state.copyWith(
       themeMode: themeMode,
       language: language,
@@ -224,6 +241,7 @@ class SettingsNotifier extends Notifier<AppSettings> {
       clipboardClearSeconds: clipSecs,
       globalHotkey: hotkey,
       closeToTray: closeToTray,
+      debugMode: debugMode,
     );
   }
 
@@ -266,5 +284,17 @@ class SettingsNotifier extends Notifier<AppSettings> {
   void setCloseToTray(bool closeToTray) {
     state = state.copyWith(closeToTray: closeToTray);
     _persist();
+  }
+
+  Future<void> setDebugMode(bool enabled) async {
+    AppDebugLog.debugMode.value = enabled;
+    AppDebugLog.record('settings', 'debug mode set to $enabled');
+    state = state.copyWith(debugMode: enabled);
+    await _persist();
+    try {
+      await ref.read(bridgeProvider).setDebugMode(enabled);
+    } catch (_) {
+      // Surfacing agent IPC errors is handled directly inside SettingsScreen.
+    }
   }
 }

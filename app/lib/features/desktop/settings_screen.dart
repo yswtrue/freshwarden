@@ -9,6 +9,7 @@ import '../../bridge/bridge.dart';
 import '../../bridge/models.dart';
 import '../../l10n/app_localizations.dart';
 import '../../l10n/platform_copy.dart';
+import '../../state/debug_log.dart';
 import '../../state/providers.dart';
 import '../../state/settings_notifier.dart';
 import '../mobile/mobile_platform_channel.dart';
@@ -35,6 +36,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   late final TextEditingController _autoLockController;
   late final TextEditingController _clipboardClearController;
   late final TextEditingController _hotkeyController;
+  final TextEditingController _nmExtensionIdController = TextEditingController();
+  String _nmBrowser = 'chromium';
+  NativeMessagingStatus? _nmStatus;
+  DebugLogsInfo? _debugLogs;
+  bool _nmBusy = false;
+  bool _logsBusy = false;
   String? _statusMessage;
   String? _errorMessage;
 
@@ -49,6 +56,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       text: settings.clipboardClearSeconds.toString(),
     );
     _hotkeyController = TextEditingController(text: settings.globalHotkey);
+    unawaited(_refreshNmStatus());
+    unawaited(_refreshDebugLogs());
   }
 
   @override
@@ -56,7 +65,113 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     _autoLockController.dispose();
     _clipboardClearController.dispose();
     _hotkeyController.dispose();
+    _nmExtensionIdController.dispose();
     super.dispose();
+  }
+
+  Future<void> _refreshNmStatus() async {
+    if (widget.isMobile == true) return;
+    try {
+      final status = await ref.read(bridgeProvider).getNativeMessagingStatus();
+      if (!mounted) return;
+      setState(() {
+        _nmStatus = status;
+      });
+    } on FreshWardenException {
+      // Surface gracefully when running on mobile or unavailable host.
+    }
+  }
+
+  Future<void> _installNmManifest() async {
+    final l10n = AppLocalizations.of(context);
+    final extId = _nmExtensionIdController.text.trim();
+    if (extId.isEmpty) {
+      setState(() {
+        _errorMessage = l10n.nmExtensionIdHelper;
+        _statusMessage = null;
+      });
+      return;
+    }
+    setState(() {
+      _nmBusy = true;
+      _errorMessage = null;
+      _statusMessage = null;
+    });
+    try {
+      final updated = await ref
+          .read(bridgeProvider)
+          .installNativeMessagingManifest(
+            browser: _nmBrowser,
+            extensionId: extId,
+          );
+      if (!mounted) return;
+      setState(() {
+        _nmBusy = false;
+        _nmStatus = updated;
+        _statusMessage = l10n.nmInstalledSuccess(_nmBrowser);
+      });
+    } on FreshWardenException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _nmBusy = false;
+        _errorMessage = e.message;
+      });
+    }
+  }
+
+  Future<void> _refreshDebugLogs() async {
+    setState(() => _logsBusy = true);
+    try {
+      final logs = await ref.read(bridgeProvider).getDebugLogs(limit: 200);
+      if (!mounted) return;
+      setState(() {
+        _debugLogs = logs;
+        _logsBusy = false;
+      });
+    } on FreshWardenException {
+      if (!mounted) return;
+      setState(() => _logsBusy = false);
+    }
+  }
+
+  Future<void> _toggleDebugMode(bool enabled) async {
+    setState(() {
+      _errorMessage = null;
+      _statusMessage = null;
+    });
+    await ref.read(settingsProvider.notifier).setDebugMode(enabled);
+    await _refreshDebugLogs();
+  }
+
+  Future<void> _copyDebugLogs() async {
+    final l10n = AppLocalizations.of(context);
+    final combined = [
+      ...(_debugLogs?.entries ?? const <String>[]),
+      ...AppDebugLog.entries(),
+    ].join('\n');
+    await ref.read(bridgeProvider).copySensitive(combined);
+    if (!mounted) return;
+    setState(() {
+      _errorMessage = null;
+      _statusMessage = l10n.logsCopiedStatus;
+    });
+  }
+
+  Future<void> _clearDebugLogs() async {
+    final l10n = AppLocalizations.of(context);
+    AppDebugLog.clear();
+    try {
+      final cleared = await ref.read(bridgeProvider).clearDebugLogs();
+      if (!mounted) return;
+      setState(() {
+        _debugLogs = cleared;
+        _errorMessage = null;
+        _statusMessage = l10n.logsClearedStatus;
+      });
+    } on FreshWardenException catch (e) {
+      if (!mounted) return;
+      setState(() => _errorMessage = e.message);
+    }
   }
 
   void _saveTimeouts() {
@@ -772,6 +887,210 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     ),
                   ),
                 ],
+                if (!showMobileLayout) ...[
+                  const SizedBox(height: 16),
+                  Card(
+                    key: const Key('settings_nm_card'),
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text(
+                            l10n.browserExtensionTitle,
+                            style: Theme.of(context).textTheme.titleMedium,
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            l10n.browserExtensionSubtitle,
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                          if (_nmStatus != null) ...[
+                            const SizedBox(height: 8),
+                            Text(
+                              l10n.nmFwPathLabel(_nmStatus!.fwBinaryPath),
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .bodySmall
+                                  ?.copyWith(fontFamily: 'monospace'),
+                            ),
+                            const SizedBox(height: 8),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              children: _nmStatus!.browsers
+                                  .map(
+                                    (b) => Chip(
+                                      key: Key('nm_status_chip_${b.browser}'),
+                                      avatar: Icon(
+                                        b.installed
+                                            ? Icons.check_circle_outline
+                                            : Icons.cancel_outlined,
+                                        size: 16,
+                                      ),
+                                      label: Text(
+                                        '${b.browser}: ${b.installed ? l10n.nmInstalledLabel : l10n.nmNotInstalledLabel}',
+                                      ),
+                                    ),
+                                  )
+                                  .toList(growable: false),
+                            ),
+                          ],
+                          const SizedBox(height: 12),
+                          DropdownButtonFormField<String>(
+                            key: const Key('nm_browser_dropdown'),
+                            initialValue: _nmBrowser,
+                            isExpanded: true,
+                            decoration: InputDecoration(
+                              labelText: l10n.nmBrowserLabel,
+                            ),
+                            items: const [
+                              DropdownMenuItem(
+                                value: 'chromium',
+                                child: Text('Chromium'),
+                              ),
+                              DropdownMenuItem(
+                                value: 'chrome',
+                                child: Text('Google Chrome'),
+                              ),
+                              DropdownMenuItem(
+                                value: 'brave',
+                                child: Text('Brave'),
+                              ),
+                              DropdownMenuItem(
+                                value: 'edge',
+                                child: Text('Microsoft Edge'),
+                              ),
+                              DropdownMenuItem(
+                                value: 'firefox',
+                                child: Text('Firefox'),
+                              ),
+                            ],
+                            onChanged: _nmBusy
+                                ? null
+                                : (value) {
+                                    if (value != null) {
+                                      setState(() => _nmBrowser = value);
+                                    }
+                                  },
+                          ),
+                          const SizedBox(height: 10),
+                          TextField(
+                            key: const Key('nm_extension_id_field'),
+                            controller: _nmExtensionIdController,
+                            enabled: !_nmBusy,
+                            autocorrect: false,
+                            enableSuggestions: false,
+                            decoration: InputDecoration(
+                              labelText: l10n.nmExtensionIdLabel,
+                              helperText: l10n.nmExtensionIdHelper,
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          Align(
+                            alignment: Alignment.centerRight,
+                            child: FilledButton.tonalIcon(
+                              key: const Key('nm_install_button'),
+                              onPressed: _nmBusy ? null : _installNmManifest,
+                              icon: const Icon(Icons.extension_outlined),
+                              label: Text(l10n.nmInstallButton),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 16),
+                Card(
+                  key: const Key('settings_diagnostics_card'),
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          l10n.diagnosticsTitle,
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                        const SizedBox(height: 8),
+                        SwitchListTile(
+                          key: const Key('settings_debug_mode_toggle'),
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(l10n.debugModeTitle),
+                          subtitle: Text(l10n.debugModeSubtitle),
+                          value: settings.debugMode,
+                          onChanged: _toggleDebugMode,
+                        ),
+                        if (_debugLogs?.logFilePath != null) ...[
+                          const SizedBox(height: 4),
+                          SelectableText(
+                            l10n.logFileLabel(_debugLogs!.logFilePath!),
+                            style: Theme.of(context)
+                                .textTheme
+                                .bodySmall
+                                ?.copyWith(fontFamily: 'monospace'),
+                          ),
+                        ],
+                        const SizedBox(height: 10),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            OutlinedButton.icon(
+                              key: const Key('settings_logs_refresh_button'),
+                              onPressed: _logsBusy ? null : _refreshDebugLogs,
+                              icon: const Icon(Icons.refresh, size: 16),
+                              label: Text(l10n.refreshLogsButton),
+                            ),
+                            OutlinedButton.icon(
+                              key: const Key('settings_logs_copy_button'),
+                              onPressed: _copyDebugLogs,
+                              icon: const Icon(Icons.copy, size: 16),
+                              label: Text(l10n.copyLogsButton),
+                            ),
+                            OutlinedButton.icon(
+                              key: const Key('settings_logs_clear_button'),
+                              onPressed: _clearDebugLogs,
+                              icon: const Icon(Icons.delete_outline, size: 16),
+                              label: Text(l10n.clearLogsButton),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        Container(
+                          key: const Key('settings_logs_viewer'),
+                          constraints: const BoxConstraints(
+                            minHeight: 80,
+                            maxHeight: 220,
+                          ),
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: scheme.surfaceContainerHighest,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: SingleChildScrollView(
+                            child: SelectableText(
+                              (() {
+                                final lines = [
+                                  ...(_debugLogs?.entries ?? const <String>[]),
+                                  ...AppDebugLog.entries(),
+                                ];
+                                return lines.isEmpty
+                                    ? l10n.noLogsYet
+                                    : lines.join('\n');
+                              })(),
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .bodySmall
+                                  ?.copyWith(fontFamily: 'monospace'),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
                 const SizedBox(height: 16),
                 Card(
                   child: Padding(

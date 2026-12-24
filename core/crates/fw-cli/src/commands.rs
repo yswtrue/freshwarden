@@ -33,6 +33,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
+    /// Enable verbose diagnostic logging (also honors FW_DEBUG=1)
+    #[arg(long, global = true)]
+    pub debug: bool,
+
     /// Override the fw-agent IPC endpoint path
     #[arg(long, global = true, value_name = "PATH")]
     pub socket: Option<PathBuf>,

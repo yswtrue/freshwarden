@@ -11,6 +11,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{broadcast, oneshot, watch, Mutex};
 use tokio::task::JoinSet;
 
+use crate::logging::AgentLogController;
 use crate::nm_scope::{check_request_scope, is_event_allowed};
 use crate::protocol::{
     biometric_status_to_json, collection_to_json, core_error_to_response, decode_attachment_base64,
@@ -632,18 +633,63 @@ async fn dispatch_request(
     shutdown_rx: &mut watch::Receiver<bool>,
     req: &AgentRequest,
 ) -> AgentResponse {
+    let dispatch_start = Instant::now();
+    let req_kind = req.kind_name();
+    tracing::debug!(?endpoint, request = req_kind, "ipc request start");
+    let response = dispatch_request_inner(
+        stream,
+        endpoint,
+        core,
+        session_state,
+        events_tx,
+        ssh_info,
+        shutdown_rx,
+        req,
+    )
+    .await;
+    let elapsed_ms = dispatch_start.elapsed().as_millis() as u64;
+    match &response {
+        AgentResponse::Ok(_) => {
+            tracing::debug!(?endpoint, request = req_kind, elapsed_ms, "ipc request ok");
+        }
+        AgentResponse::Err { code, .. } => {
+            tracing::warn!(?endpoint, request = req_kind, code = %code, elapsed_ms, "ipc request error");
+        }
+        _ => {}
+    }
+    response
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_request_inner(
+    stream: &mut LocalStream,
+    endpoint: EndpointKind,
+    core: &Arc<Mutex<VaultCore>>,
+    session_state: &Arc<Mutex<SessionGuardState>>,
+    events_tx: &broadcast::Sender<AgentEvent>,
+    ssh_info: Option<&SshEndpointInfo>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    req: &AgentRequest,
+) -> AgentResponse {
     match req {
         AgentRequest::Status => {
-            let (unlocked, online, account_id, newly_locked) = {
+            let (unlocked, online, account_id, email, server_url, newly_locked) = {
                 let mut guard = core.lock().await;
                 let newly_locked = guard.check_idle_timeout();
                 if newly_locked {
                     session_state.lock().await.reset_on_lock();
                 }
+                let summary = guard.active_account_profile_summary();
+                let (acct, email, server_url) = match summary {
+                    Some((id, mail, url)) => (Some(id), Some(mail), Some(url)),
+                    None => (guard.active_account_id().map(|id| id.0), None, None),
+                };
                 (
                     guard.is_unlocked(),
                     guard.is_online(),
-                    guard.active_account_id().map(|id| id.0),
+                    acct,
+                    email,
+                    server_url,
                     newly_locked,
                 )
             };
@@ -654,6 +700,8 @@ async fn dispatch_request(
                 "unlocked": unlocked,
                 "online": online,
                 "account_id": account_id,
+                "email": email,
+                "server_url": server_url,
                 "protocol_version": AGENT_PROTOCOL_VERSION,
                 "client_version": fw_api::effective_client_version(),
                 "pid": std::process::id(),
@@ -800,7 +848,9 @@ async fn dispatch_request(
         } => {
             let (online, result) = {
                 let mut guard = core.lock().await;
-                let res = guard.unlock_with_password(&AccountId(account_id.clone()), password);
+                let res = guard
+                    .unlock_with_password_and_reconnect(&AccountId(account_id.clone()), password)
+                    .await;
                 if res.is_ok() {
                     session_state.lock().await.reset_on_lock();
                 }
@@ -1101,7 +1151,9 @@ async fn dispatch_request(
             // verification (`LocalAuthentication` / Windows Hello / software-gated `fprintd`).
             let (online, result) = {
                 let mut guard = core.lock().await;
-                let res = guard.unlock_with_biometrics(&AccountId(account_id.clone()));
+                let res = guard
+                    .unlock_with_biometrics_and_reconnect(&AccountId(account_id.clone()))
+                    .await;
                 if res.is_ok() {
                     session_state.lock().await.reset_on_lock();
                 }
@@ -1507,6 +1559,32 @@ async fn dispatch_request(
                 }
                 Err(err) => core_error_to_response(err),
             }
+        }
+        AgentRequest::SetDebugMode { enabled } => {
+            let logger = AgentLogController::standalone();
+            logger.set_debug_mode(*enabled);
+            AgentResponse::Ok(json!({
+                "debug_mode": logger.is_debug_mode(),
+                "log_file_path": logger.log_file_path(),
+            }))
+        }
+        AgentRequest::GetDebugLogs { limit } => {
+            let logger = AgentLogController::standalone();
+            let entries = logger.recent_entries(limit.unwrap_or(200));
+            AgentResponse::Ok(json!({
+                "debug_mode": logger.is_debug_mode(),
+                "log_file_path": logger.log_file_path(),
+                "entries": entries,
+            }))
+        }
+        AgentRequest::ClearDebugLogs => {
+            let logger = AgentLogController::standalone();
+            logger.clear_entries();
+            AgentResponse::Ok(json!({
+                "cleared": true,
+                "debug_mode": logger.is_debug_mode(),
+                "log_file_path": logger.log_file_path(),
+            }))
         }
         AgentRequest::SubscribeEvents => AgentResponse::Err {
             code: "INVALID_REQUEST".to_string(),

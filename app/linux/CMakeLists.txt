@@ -79,10 +79,11 @@ if(TARGET hotkey_manager_linux_plugin)
   target_compile_options(hotkey_manager_linux_plugin PRIVATE -Wno-sometimes-uninitialized)
 endif()
 
-# Build and bundle fw-frb Rust shared library and fw-agent alongside the Linux executable.
+# Build and bundle fw-frb Rust shared library, fw-agent, and fw CLI alongside the Linux executable.
 set(FW_WORKSPACE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 set(FW_FRB_LIB_NAME "libfw_frb.so")
 set(FW_AGENT_BIN_NAME "fw-agent")
+set(FW_CLI_BIN_NAME "fw")
 if(CMAKE_BUILD_TYPE MATCHES "Debug")
   set(FW_CARGO_PROFILE_DIR "debug")
   set(FW_CARGO_FLAGS "")
@@ -92,18 +93,19 @@ else()
 endif()
 set(FW_FRB_LIB_PATH "${FW_WORKSPACE_ROOT}/target/${FW_CARGO_PROFILE_DIR}/${FW_FRB_LIB_NAME}")
 set(FW_AGENT_BIN_PATH "${FW_WORKSPACE_ROOT}/target/${FW_CARGO_PROFILE_DIR}/${FW_AGENT_BIN_NAME}")
+set(FW_CLI_BIN_PATH "${FW_WORKSPACE_ROOT}/target/${FW_CARGO_PROFILE_DIR}/${FW_CLI_BIN_NAME}")
 
 option(FW_SKIP_CARGO_BUILD "Skip invoking cargo during CMake build (use prebuilt Rust artifacts)" OFF)
 set(FW_SKIP_CARGO_ENV "$ENV{FW_SKIP_CARGO_BUILD}")
 if(FW_SKIP_CARGO_BUILD OR (DEFINED ENV{FW_SKIP_CARGO_BUILD} AND NOT FW_SKIP_CARGO_ENV STREQUAL "" AND NOT FW_SKIP_CARGO_ENV STREQUAL "0"))
-  message(STATUS "Skipping cargo build for fw-frb and fw-agent (FW_SKIP_CARGO_BUILD is set)")
+  message(STATUS "Skipping cargo build for fw-frb, fw-agent, and fw (FW_SKIP_CARGO_BUILD is set)")
 else()
   find_program(CARGO_EXECUTABLE cargo REQUIRED)
   add_custom_target(fw_frb_build ALL
-    COMMAND ${CARGO_EXECUTABLE} build -p fw-frb -p fw-agent ${FW_CARGO_FLAGS}
+    COMMAND ${CARGO_EXECUTABLE} build -p fw-frb -p fw-agent -p fw-cli ${FW_CARGO_FLAGS}
     WORKING_DIRECTORY "${FW_WORKSPACE_ROOT}"
-    BYPRODUCTS "${FW_FRB_LIB_PATH}" "${FW_AGENT_BIN_PATH}"
-    COMMENT "Building fw-frb and fw-agent Rust artifacts (${FW_CARGO_PROFILE_DIR})"
+    BYPRODUCTS "${FW_FRB_LIB_PATH}" "${FW_AGENT_BIN_PATH}" "${FW_CLI_BIN_PATH}"
+    COMMENT "Building fw-frb, fw-agent, and fw Rust artifacts (${FW_CARGO_PROFILE_DIR})"
   )
   add_dependencies(${BINARY_NAME} fw_frb_build)
 endif()
@@ -137,6 +139,9 @@ install(FILES "${FW_FRB_LIB_PATH}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
 
 install(PROGRAMS "${FW_AGENT_BIN_PATH}" DESTINATION "${CMAKE_INSTALL_PREFIX}"
+  COMPONENT Runtime)
+
+install(PROGRAMS "${FW_CLI_BIN_PATH}" DESTINATION "${CMAKE_INSTALL_PREFIX}"
   COMPONENT Runtime)
 
 foreach(bundled_library ${PLUGIN_BUNDLED_LIBRARIES})

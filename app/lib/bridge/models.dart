@@ -1041,3 +1041,49 @@ class ExportVaultResult {
   @override
   String toString() => 'ExportVaultResult(format: $format, data: [REDACTED])';
 }
+
+/// Runtime diagnostic log snapshot from the backing agent/core.
+@immutable
+class DebugLogsInfo {
+  const DebugLogsInfo({
+    required this.debugMode,
+    this.logFilePath,
+    this.entries = const [],
+  });
+
+  final bool debugMode;
+  final String? logFilePath;
+  final List<String> entries;
+}
+
+/// Installation status for a single browser's Native Messaging host manifest.
+@immutable
+class NativeMessagingBrowserStatus {
+  const NativeMessagingBrowserStatus({
+    required this.browser,
+    required this.installed,
+    required this.manifestPath,
+    this.hostPath,
+    this.hostExecutableExists = false,
+    this.allowedIds = const [],
+  });
+
+  final String browser;
+  final bool installed;
+  final String manifestPath;
+  final String? hostPath;
+  final bool hostExecutableExists;
+  final List<String> allowedIds;
+}
+
+/// Overall desktop Native Messaging host status.
+@immutable
+class NativeMessagingStatus {
+  const NativeMessagingStatus({
+    this.fwBinaryPath,
+    this.browsers = const [],
+  });
+
+  final String? fwBinaryPath;
+  final List<NativeMessagingBrowserStatus> browsers;
+}

@@ -302,23 +302,81 @@ impl BitwardenApiClient {
         &self,
         req: reqwest::RequestBuilder,
     ) -> Result<T, ApiError> {
-        let resp = req.send().await.map_err(map_reqwest_error)?;
+        let start = std::time::Instant::now();
+        let built = req.build().map_err(map_reqwest_error)?;
+        let method = built.method().clone();
+        let path = built.url().path().to_string();
+        tracing::debug!(method = %method, path = %path, "http request start");
+        let resp = self.http.execute(built).await.map_err(|err| {
+            tracing::warn!(
+                method = %method,
+                path = %path,
+                elapsed_ms = start.elapsed().as_millis() as u64,
+                error = %err,
+                "http request failed"
+            );
+            map_reqwest_error(err)
+        })?;
         let status = resp.status();
         let body = resp.text().await.map_err(map_reqwest_error)?;
+        let elapsed_ms = start.elapsed().as_millis() as u64;
         if !status.is_success() {
+            tracing::warn!(
+                method = %method,
+                path = %path,
+                status = status.as_u16(),
+                elapsed_ms,
+                "http request error status"
+            );
             return Err(map_status_error(status.as_u16(), &body));
         }
+        tracing::debug!(
+            method = %method,
+            path = %path,
+            status = status.as_u16(),
+            elapsed_ms,
+            "http request ok"
+        );
         serde_json::from_str(&body)
             .map_err(|err| ApiError::Decode(format!("invalid JSON response: {err}")))
     }
 
     pub(crate) async fn send_empty(&self, req: reqwest::RequestBuilder) -> Result<(), ApiError> {
-        let resp = req.send().await.map_err(map_reqwest_error)?;
+        let start = std::time::Instant::now();
+        let built = req.build().map_err(map_reqwest_error)?;
+        let method = built.method().clone();
+        let path = built.url().path().to_string();
+        tracing::debug!(method = %method, path = %path, "http request start");
+        let resp = self.http.execute(built).await.map_err(|err| {
+            tracing::warn!(
+                method = %method,
+                path = %path,
+                elapsed_ms = start.elapsed().as_millis() as u64,
+                error = %err,
+                "http request failed"
+            );
+            map_reqwest_error(err)
+        })?;
         let status = resp.status();
+        let elapsed_ms = start.elapsed().as_millis() as u64;
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
+            tracing::warn!(
+                method = %method,
+                path = %path,
+                status = status.as_u16(),
+                elapsed_ms,
+                "http request error status"
+            );
             return Err(map_status_error(status.as_u16(), &body));
         }
+        tracing::debug!(
+            method = %method,
+            path = %path,
+            status = status.as_u16(),
+            elapsed_ms,
+            "http request ok"
+        );
         Ok(())
     }
 }

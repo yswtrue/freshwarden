@@ -32,7 +32,7 @@ use zeroize::Zeroizing;
 use crate::client::{generate_passphrase_local, generate_username_local, CoreClient};
 use crate::dto::{
     AttachmentMetaDto, BiometricStatusDto, CardDataDto, CipherTypeDto, CollectionDto,
-    CustomFieldDto, DownloadedAttachmentDto, EncryptionProfileDto, ExportFormatDto,
+    CustomFieldDto, DebugLogsDto, DownloadedAttachmentDto, EncryptionProfileDto, ExportFormatDto,
     ExportVaultResultDto, Fido2CredentialDto, FolderDto, FrbError, IdentityDataDto,
     LoginApiKeyRequest, LoginDataDto, LoginPasswordRequest, LoginUriDto, NewVaultItemDto,
     OrganizationDto, PasskeyAssertionRequestDto, PasskeyAssertionResponseDto,
@@ -212,11 +212,18 @@ impl EmbeddedCoreClient {
     }
 
     fn status_snapshot(guard: &VaultCore) -> SessionStatusDto {
+        let summary = guard.active_account_profile_summary();
+        let (account_id, email, server_url) = match summary {
+            Some((id, mail, url)) => (Some(id), Some(mail), Some(url)),
+            None => (guard.active_account_id().map(|id| id.0), None, None),
+        };
         SessionStatusDto {
             unlocked: guard.is_unlocked(),
             online: guard.is_online(),
             protocol_version: EMBEDDED_PROTOCOL_VERSION,
-            account_id: guard.active_account_id().map(|id| id.0),
+            account_id,
+            email,
+            server_url,
         }
     }
 
@@ -355,7 +362,12 @@ impl CoreClient for EmbeddedCoreClient {
     async fn unlock(&self, req: UnlockRequest) -> Result<SessionStatusDto, FrbError> {
         let (result, snapshot) = {
             let mut guard = self.core.lock().await;
-            let res = guard.unlock_with_password(&AccountId(req.account_id), req.password.as_str());
+            let res = guard
+                .unlock_with_password_and_reconnect(
+                    &AccountId(req.account_id),
+                    req.password.as_str(),
+                )
+                .await;
             (res, Self::status_snapshot(&guard))
         };
         result.map_err(FrbError::from)?;
@@ -366,7 +378,9 @@ impl CoreClient for EmbeddedCoreClient {
     async fn unlock_with_biometrics(&self, account_id: &str) -> Result<SessionStatusDto, FrbError> {
         let (result, snapshot) = {
             let mut guard = self.core.lock().await;
-            let res = guard.unlock_with_biometrics(&AccountId(account_id.to_string()));
+            let res = guard
+                .unlock_with_biometrics_and_reconnect(&AccountId(account_id.to_string()))
+                .await;
             (res, Self::status_snapshot(&guard))
         };
         result.map_err(FrbError::from)?;
@@ -844,6 +858,30 @@ impl CoreClient for EmbeddedCoreClient {
         res.map_err(FrbError::from)?;
         let _ = self.events_tx.send(VaultUiEvent::Locked);
         Ok(())
+    }
+
+    async fn set_debug_mode(&self, enabled: bool) -> Result<DebugLogsDto, FrbError> {
+        Ok(DebugLogsDto {
+            debug_mode: enabled,
+            log_file_path: None,
+            entries: vec![format!("embedded debug mode set to {enabled}")],
+        })
+    }
+
+    async fn get_debug_logs(&self, _limit: u32) -> Result<DebugLogsDto, FrbError> {
+        Ok(DebugLogsDto {
+            debug_mode: false,
+            log_file_path: None,
+            entries: Vec::new(),
+        })
+    }
+
+    async fn clear_debug_logs(&self) -> Result<DebugLogsDto, FrbError> {
+        Ok(DebugLogsDto {
+            debug_mode: false,
+            log_file_path: None,
+            entries: Vec::new(),
+        })
     }
 
     async fn subscribe_events(&self) -> Result<VaultEventStream, FrbError> {

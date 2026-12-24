@@ -232,20 +232,51 @@ impl BitwardenApiClient {
 
     async fn post_token_form(&self, form: &[(&str, String)]) -> Result<AuthTokens, ApiError> {
         let url = self.identity_url_for(&["connect", "token"])?;
-        let resp = self
-            .http
-            .post(url)
-            .form(form)
-            .send()
-            .await
-            .map_err(map_reqwest_error)?;
+        let path = url.path().to_string();
+        let start = std::time::Instant::now();
+        let grant = form
+            .iter()
+            .find(|(k, _)| *k == "grant_type")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("unknown");
+        tracing::debug!(method = "POST", path = %path, grant_type = grant, "token request start");
+        let resp = self.http.post(url).form(form).send().await.map_err(|err| {
+            tracing::warn!(
+                method = "POST",
+                path = %path,
+                grant_type = grant,
+                elapsed_ms = start.elapsed().as_millis() as u64,
+                error = %err,
+                "token request failed"
+            );
+            map_reqwest_error(err)
+        })?;
         let status = resp.status();
         let body = resp.text().await.map_err(map_reqwest_error)?;
+        let elapsed_ms = start.elapsed().as_millis() as u64;
 
         if !status.is_success() {
-            return Err(parse_token_error(status.as_u16(), &body));
+            let mapped = parse_token_error(status.as_u16(), &body);
+            tracing::warn!(
+                method = "POST",
+                path = %path,
+                grant_type = grant,
+                status = status.as_u16(),
+                elapsed_ms,
+                challenge = ?std::mem::discriminant(&mapped),
+                "token request returned non-success"
+            );
+            return Err(mapped);
         }
 
+        tracing::debug!(
+            method = "POST",
+            path = %path,
+            grant_type = grant,
+            status = status.as_u16(),
+            elapsed_ms,
+            "token request ok"
+        );
         parse_auth_tokens(&body)
     }
 }

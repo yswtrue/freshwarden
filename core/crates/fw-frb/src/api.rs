@@ -17,13 +17,13 @@ use crate::client::{generate_passphrase_local, generate_username_local, CoreClie
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::desktop_agent::DesktopAgentClient;
 use crate::dto::{
-    BiometricStatusDto, CollectionDto, ExportFormatDto, ExportVaultResultDto, FolderDto, FrbError,
-    LoginApiKeyRequest, LoginPasswordRequest, NewVaultItemDto, OrganizationDto, OtpAlgorithmDto,
-    OtpAuthSpecDto, PasskeyAssertionRequestDto, PasskeyAssertionResponseDto,
-    PasskeyCreateRequestDto, PasskeyCreateResponseDto, PassphraseGenOptionsDto,
-    PasswordGenOptionsDto, SessionStatusDto, SshAgentStatusDto, TotpCodeDto,
-    TwoFactorSubmissionDto, UnlockRequest, UploadAttachmentRequest, UsernameGenOptionsDto,
-    VaultItemDto, VaultItemSummaryDto,
+    BiometricStatusDto, CollectionDto, DebugLogsDto, ExportFormatDto, ExportVaultResultDto,
+    FolderDto, FrbError, LoginApiKeyRequest, LoginPasswordRequest, NativeMessagingStatusDto,
+    NewVaultItemDto, OrganizationDto, OtpAlgorithmDto, OtpAuthSpecDto, PasskeyAssertionRequestDto,
+    PasskeyAssertionResponseDto, PasskeyCreateRequestDto, PasskeyCreateResponseDto,
+    PassphraseGenOptionsDto, PasswordGenOptionsDto, SessionStatusDto, SshAgentStatusDto,
+    TotpCodeDto, TwoFactorSubmissionDto, UnlockRequest, UploadAttachmentRequest,
+    UsernameGenOptionsDto, VaultItemDto, VaultItemSummaryDto,
 };
 use crate::embedded_core::EmbeddedCoreClient;
 use crate::events::VaultEventStream;
@@ -751,6 +751,35 @@ pub async fn change_master_password(
 pub async fn delete_account(master_password: String) -> Result<(), FrbError> {
     let master_password = Zeroizing::new(master_password);
     get_client().await?.delete_account(master_password).await
+}
+
+/// Toggles verbose debug logging on the backing `fw-agent` daemon.
+pub async fn set_debug_mode(enabled: bool) -> Result<DebugLogsDto, FrbError> {
+    get_client().await?.set_debug_mode(enabled).await
+}
+
+/// Fetches recent non-secret diagnostic log lines from `fw-agent`.
+pub async fn get_debug_logs(limit: u32) -> Result<DebugLogsDto, FrbError> {
+    get_client().await?.get_debug_logs(limit).await
+}
+
+/// Clears the `fw-agent` diagnostic log buffer and truncates its log file.
+pub async fn clear_debug_logs() -> Result<DebugLogsDto, FrbError> {
+    get_client().await?.clear_debug_logs().await
+}
+
+/// Inspects installed browser Native Messaging host manifests (desktop only).
+#[frb(sync)]
+pub fn get_native_messaging_status() -> Result<NativeMessagingStatusDto, FrbError> {
+    crate::nm_host::get_native_messaging_status()
+}
+
+/// Installs or updates a browser Native Messaging host manifest via the bundled `fw` binary.
+pub async fn install_native_messaging_manifest(
+    browser: String,
+    extension_id: String,
+) -> Result<NativeMessagingStatusDto, FrbError> {
+    crate::nm_host::install_native_messaging_manifest(browser, extension_id).await
 }
 
 /// Subscribes to asynchronous agent events.

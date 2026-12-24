@@ -285,6 +285,31 @@ Future<void> changeMasterPassword({
 Future<void> deleteAccount({required String masterPassword}) =>
     RustLib.instance.api.crateApiDeleteAccount(masterPassword: masterPassword);
 
+/// Toggles verbose debug logging on the backing `fw-agent` daemon.
+Future<DebugLogsDto> setDebugMode({required bool enabled}) =>
+    RustLib.instance.api.crateApiSetDebugMode(enabled: enabled);
+
+/// Fetches recent non-secret diagnostic log lines from `fw-agent`.
+Future<DebugLogsDto> getDebugLogs({required int limit}) =>
+    RustLib.instance.api.crateApiGetDebugLogs(limit: limit);
+
+/// Clears the `fw-agent` diagnostic log buffer and truncates its log file.
+Future<DebugLogsDto> clearDebugLogs() =>
+    RustLib.instance.api.crateApiClearDebugLogs();
+
+/// Inspects installed browser Native Messaging host manifests (desktop only).
+NativeMessagingStatusDto getNativeMessagingStatus() =>
+    RustLib.instance.api.crateApiGetNativeMessagingStatus();
+
+/// Installs or updates a browser Native Messaging host manifest via the bundled `fw` binary.
+Future<NativeMessagingStatusDto> installNativeMessagingManifest({
+  required String browser,
+  required String extensionId,
+}) => RustLib.instance.api.crateApiInstallNativeMessagingManifest(
+  browser: browser,
+  extensionId: extensionId,
+);
+
 /// Streams asynchronous `fw-agent` UI events to Dart via an FRB v2 `StreamSink`.
 Stream<VaultUiEvent> subscribeEventsStream() =>
     RustLib.instance.api.crateApiSubscribeEventsStream();

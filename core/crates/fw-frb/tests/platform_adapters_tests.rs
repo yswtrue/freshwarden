@@ -441,6 +441,8 @@ impl CoreClient for MockBiometricClient {
             online: false,
             protocol_version: 1,
             account_id: Some(account_id.to_string()),
+            email: None,
+            server_url: None,
         })
     }
     async fn lock(&self) -> Result<(), FrbError> {
@@ -545,6 +547,15 @@ impl CoreClient for MockBiometricClient {
         &self,
         _master_password: zeroize::Zeroizing<String>,
     ) -> Result<(), FrbError> {
+        unimplemented!()
+    }
+    async fn set_debug_mode(&self, _enabled: bool) -> Result<fw_frb::DebugLogsDto, FrbError> {
+        unimplemented!()
+    }
+    async fn get_debug_logs(&self, _limit: u32) -> Result<fw_frb::DebugLogsDto, FrbError> {
+        unimplemented!()
+    }
+    async fn clear_debug_logs(&self) -> Result<fw_frb::DebugLogsDto, FrbError> {
         unimplemented!()
     }
     async fn compute_totp(&self, _secret_or_uri: &str) -> Result<TotpCodeDto, FrbError> {

@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../bridge/bridge.dart';
 import '../bridge/models.dart';
+import 'debug_log.dart';
 import 'providers.dart';
 
 @immutable
@@ -393,6 +394,11 @@ class SessionNotifier extends Notifier<SessionState> {
       encryptionProfile: status.encryptionProfile,
       clearPendingDesktopUnlockReason: status.isUnlocked,
       clearError: true,
+    );
+    AppDebugLog.record(
+      'session',
+      'authState=${status.authState.name} online=${status.online} account=${status.accountId ?? "-"}',
+      isDebug: true,
     );
   }
 

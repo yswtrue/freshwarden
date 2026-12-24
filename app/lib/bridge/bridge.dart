@@ -182,6 +182,24 @@ abstract class FreshWardenBridge {
     required String masterPassword,
   });
 
+  /// Enables or disables verbose debug logging on the backing `fw-agent`.
+  Future<DebugLogsInfo> setDebugMode(bool enabled);
+
+  /// Fetches recent non-secret diagnostic log lines from `fw-agent`.
+  Future<DebugLogsInfo> getDebugLogs({int limit = 200});
+
+  /// Clears diagnostic logs on `fw-agent`.
+  Future<DebugLogsInfo> clearDebugLogs();
+
+  /// Inspects installed browser Native Messaging host manifests (desktop only).
+  Future<NativeMessagingStatus> getNativeMessagingStatus();
+
+  /// Installs or updates a browser Native Messaging host manifest via `fw`.
+  Future<NativeMessagingStatus> installNativeMessagingManifest({
+    required String browser,
+    required String extensionId,
+  });
+
   /// Releases any resources owned by this bridge instance.
   void dispose() {}
 }

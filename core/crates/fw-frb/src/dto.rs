@@ -487,6 +487,34 @@ pub struct SessionStatusDto {
     pub online: bool,
     pub protocol_version: u32,
     pub account_id: Option<String>,
+    pub email: Option<String>,
+    pub server_url: Option<String>,
+}
+
+/// Snapshot of runtime diagnostic logs and debug mode status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebugLogsDto {
+    pub debug_mode: bool,
+    pub log_file_path: Option<String>,
+    pub entries: Vec<String>,
+}
+
+/// Status of a single browser's Native Messaging host manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeMessagingBrowserStatusDto {
+    pub browser: String,
+    pub installed: bool,
+    pub manifest_path: String,
+    pub host_path: Option<String>,
+    pub host_executable_exists: bool,
+    pub allowed_ids: Vec<String>,
+}
+
+/// Overall desktop Native Messaging host status reported to Settings UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeMessagingStatusDto {
+    pub fw_binary_path: Option<String>,
+    pub browsers: Vec<NativeMessagingBrowserStatusDto>,
 }
 
 /// A single saved URI entry on a login cipher.

@@ -17,13 +17,13 @@ use crate::client::{generate_passphrase_local, generate_username_local, CoreClie
 use crate::dto::{
     biometric_status_from_wire, collection_from_wire, folder_from_wire, item_from_wire,
     item_to_wire, new_item_to_wire, organization_from_wire, ssh_agent_status_from_wire,
-    summary_from_wire, totp_from_wire, BiometricStatusDto, CollectionDto, DownloadedAttachmentDto,
-    ExportFormatDto, ExportVaultResultDto, FolderDto, FrbError, LoginApiKeyRequest,
-    LoginPasswordRequest, NewVaultItemDto, OrganizationDto, PasskeyAssertionRequestDto,
-    PasskeyAssertionResponseDto, PasskeyCreateRequestDto, PasskeyCreateResponseDto,
-    PassphraseGenOptionsDto, PasswordGenOptionsDto, SessionStatusDto, SshAgentStatusDto,
-    TotpCodeDto, UnlockRequest, UploadAttachmentRequest, UsernameGenOptionsDto, VaultItemDto,
-    VaultItemSummaryDto,
+    summary_from_wire, totp_from_wire, BiometricStatusDto, CollectionDto, DebugLogsDto,
+    DownloadedAttachmentDto, ExportFormatDto, ExportVaultResultDto, FolderDto, FrbError,
+    LoginApiKeyRequest, LoginPasswordRequest, NewVaultItemDto, OrganizationDto,
+    PasskeyAssertionRequestDto, PasskeyAssertionResponseDto, PasskeyCreateRequestDto,
+    PasskeyCreateResponseDto, PassphraseGenOptionsDto, PasswordGenOptionsDto, SessionStatusDto,
+    SshAgentStatusDto, TotpCodeDto, UnlockRequest, UploadAttachmentRequest, UsernameGenOptionsDto,
+    VaultItemDto, VaultItemSummaryDto,
 };
 use crate::events::{VaultEventStream, VaultUiEvent};
 
@@ -340,11 +340,21 @@ impl DesktopAgentClient {
             .and_then(Value::as_str)
             .map(ToString::to_string)
             .or(fallback_account_id);
+        let email = val
+            .get("email")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let server_url = val
+            .get("server_url")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
         Ok(SessionStatusDto {
             unlocked,
             online,
             protocol_version,
             account_id,
+            email,
+            server_url,
         })
     }
 }
@@ -881,6 +891,59 @@ impl CoreClient for DesktopAgentClient {
         })
         .await?;
         Ok(())
+    }
+
+    async fn set_debug_mode(&self, enabled: bool) -> Result<DebugLogsDto, FrbError> {
+        self.request(AgentRequest::SetDebugMode { enabled }).await?;
+        self.get_debug_logs(200).await
+    }
+
+    async fn get_debug_logs(&self, limit: u32) -> Result<DebugLogsDto, FrbError> {
+        let val = self
+            .request(AgentRequest::GetDebugLogs {
+                limit: Some(limit as usize),
+            })
+            .await?;
+        let debug_mode = val
+            .get("debug_mode")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let log_file_path = val
+            .get("log_file_path")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let entries = val
+            .get("entries")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(DebugLogsDto {
+            debug_mode,
+            log_file_path,
+            entries,
+        })
+    }
+
+    async fn clear_debug_logs(&self) -> Result<DebugLogsDto, FrbError> {
+        let val = self.request(AgentRequest::ClearDebugLogs).await?;
+        let debug_mode = val
+            .get("debug_mode")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let log_file_path = val
+            .get("log_file_path")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        Ok(DebugLogsDto {
+            debug_mode,
+            log_file_path,
+            entries: Vec::new(),
+        })
     }
 
     async fn subscribe_events(&self) -> Result<VaultEventStream, FrbError> {

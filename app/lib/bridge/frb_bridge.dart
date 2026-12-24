@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
     show AnyhowException, ExternalLibrary, FrbException;
 
@@ -711,6 +711,66 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
       );
 
   @override
+  Future<DebugLogsInfo> setDebugMode(bool enabled) => _guard(() async {
+        final dto = await ffi_api.setDebugMode(enabled: enabled);
+        return _fromFfiDebugLogs(dto);
+      });
+
+  @override
+  Future<DebugLogsInfo> getDebugLogs({int limit = 200}) => _guard(() async {
+        final dto = await ffi_api.getDebugLogs(limit: limit);
+        return _fromFfiDebugLogs(dto);
+      });
+
+  @override
+  Future<DebugLogsInfo> clearDebugLogs() => _guard(() async {
+        final dto = await ffi_api.clearDebugLogs();
+        return _fromFfiDebugLogs(dto);
+      });
+
+  @override
+  Future<NativeMessagingStatus> getNativeMessagingStatus() => _guard(() async {
+        final dto = ffi_api.getNativeMessagingStatus();
+        return _fromFfiNmStatus(dto);
+      });
+
+  @override
+  Future<NativeMessagingStatus> installNativeMessagingManifest({
+    required String browser,
+    required String extensionId,
+  }) =>
+      _guard(() async {
+        final dto = await ffi_api.installNativeMessagingManifest(
+          browser: browser,
+          extensionId: extensionId,
+        );
+        return _fromFfiNmStatus(dto);
+      });
+
+  DebugLogsInfo _fromFfiDebugLogs(ffi_dto.DebugLogsDto dto) => DebugLogsInfo(
+        debugMode: dto.debugMode,
+        logFilePath: dto.logFilePath,
+        entries: dto.entries,
+      );
+
+  NativeMessagingStatus _fromFfiNmStatus(ffi_dto.NativeMessagingStatusDto dto) =>
+      NativeMessagingStatus(
+        fwBinaryPath: dto.fwBinaryPath,
+        browsers: dto.browsers
+            .map(
+              (b) => NativeMessagingBrowserStatus(
+                browser: b.browser,
+                installed: b.installed,
+                manifestPath: b.manifestPath,
+                hostPath: b.hostPath,
+                hostExecutableExists: b.hostExecutableExists,
+                allowedIds: b.allowedIds,
+              ),
+            )
+            .toList(growable: false),
+      );
+
+  @override
   void dispose() {
     _disposed = true;
     _eventSub?.cancel();
@@ -748,8 +808,8 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
     return SessionStatus(
       authState: authState,
       accountId: status.accountId,
-      email: email,
-      serverUrl: serverUrl,
+      email: email ?? status.email,
+      serverUrl: serverUrl ?? status.serverUrl,
       online: status.online,
       lastSyncUtc: lastSyncUtc,
     );
@@ -1127,6 +1187,7 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
           FreshWardenException(
             code: FreshWardenErrorCode.twoFactorRequired,
             message: message,
+            twoFactorProviders: parseTwoFactorProvidersFromMessage(message),
           ),
         ffi_dto.FrbError_NewDeviceVerificationRequired(:final message) =>
           FreshWardenException(
@@ -1190,4 +1251,43 @@ class _CachedItemMeta {
   final List<ffi_types.AttachmentMetaFfi> attachments;
   final ffi_dto.EncryptionProfileDto profile;
   final ffi_dto.SignatureStatusDto signature;
+}
+
+/// Parses Bitwarden 2FA provider identifiers from `fw-agent`/`fw-frb` error messages.
+///
+/// Expected formats include `providers: Authenticator (0), Email (1)` or bare provider names.
+@visibleForTesting
+List<TwoFactorProvider> parseTwoFactorProvidersFromMessage(String message) {
+  final idx = message.toLowerCase().indexOf('providers:');
+  if (idx == -1) return const [];
+  final rawList = message.substring(idx + 'providers:'.length);
+  final result = <TwoFactorProvider>[];
+  for (final token in rawList.split(',')) {
+    final trimmed = token.trim().toLowerCase();
+    if (trimmed.isEmpty) continue;
+    TwoFactorProvider? matched;
+    if (trimmed.startsWith('authenticator') || trimmed.contains('(0)')) {
+      matched = TwoFactorProvider.authenticator;
+    } else if (trimmed.startsWith('email') || trimmed.contains('(1)')) {
+      matched = TwoFactorProvider.email;
+    } else if (trimmed.startsWith('organizationduo') ||
+        trimmed.startsWith('organization_duo') ||
+        trimmed.contains('(6)')) {
+      matched = TwoFactorProvider.organizationDuo;
+    } else if (trimmed.startsWith('duo') || trimmed.contains('(2)')) {
+      matched = TwoFactorProvider.duo;
+    } else if (trimmed.startsWith('yubikey') || trimmed.contains('(3)')) {
+      matched = TwoFactorProvider.yubiKey;
+    } else if (trimmed.startsWith('u2f') || trimmed.contains('(4)')) {
+      matched = TwoFactorProvider.u2f;
+    } else if (trimmed.startsWith('remember') || trimmed.contains('(5)')) {
+      matched = TwoFactorProvider.remember;
+    } else if (trimmed.startsWith('webauthn') || trimmed.contains('(7)')) {
+      matched = TwoFactorProvider.webAuthn;
+    }
+    if (matched != null && !result.contains(matched)) {
+      result.add(matched);
+    }
+  }
+  return result;
 }

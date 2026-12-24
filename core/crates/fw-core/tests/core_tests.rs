@@ -3395,3 +3395,112 @@ async fn test_update_item_strips_stale_data_snapshot_fields() {
     assert_eq!(sent["creationDate"], json!("2026-12-24T00:00:00Z"));
     let _ = std::fs::remove_file(&temp_db);
 }
+
+#[tokio::test]
+async fn test_unlock_reconnects_online_and_logout_purges_local_account() {
+    let server = MockServer::start().await;
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let mk = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .unwrap();
+    let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let wrapped = engine.wrap_user_key(&mk, &user_key).unwrap();
+    let account_id = AccountId("acct-reconnect".to_string());
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-rec-1",
+            "refresh_token": "ref-rec-1",
+            "expires_in": 3600,
+            "Key": wrapped.0
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": account_id.0,
+                "email": TEST_EMAIL,
+                "key": wrapped.0
+            },
+            "folders": [],
+            "ciphers": [],
+            "collections": [],
+            "organizations": []
+        })))
+        .mount(&server)
+        .await;
+
+    let temp_db = std::env::temp_dir().join(format!("fw-core-rec-{}.db", uuid::Uuid::new_v4()));
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let api = BitwardenApiClient::new(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        "dev-rec".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .unwrap();
+    let mut core = VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        VaultStore::open(&temp_db).unwrap(),
+        Arc::clone(&secrets) as Arc<dyn SecretStore>,
+        api,
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+    core.lock();
+
+    // Simulate agent restart (fresh VaultCore pointing at official_us by default, same db & keyring).
+    let restarted_api = BitwardenApiClient::new(
+        ServerEndpoints::official_us(),
+        "dev-rec-2".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .unwrap();
+    let mut restarted = VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        VaultStore::open(&temp_db).unwrap(),
+        Arc::clone(&secrets) as Arc<dyn SecretStore>,
+        restarted_api,
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    let summary = restarted
+        .active_account_profile_summary()
+        .expect("profile summary available while locked");
+    assert_eq!(summary.0, account_id.0);
+    assert_eq!(summary.1, TEST_EMAIL);
+    assert_eq!(summary.2, server.uri());
+
+    restarted
+        .unlock_with_password_and_reconnect(&account_id, TEST_PASSWORD)
+        .await
+        .expect("unlock with reconnect");
+    assert!(restarted.is_unlocked());
+    assert!(
+        restarted.is_online(),
+        "restarted agent must restore online session from stored profile + keyring token"
+    );
+
+    // Explicit logout must remove local SQLite account so next launch shows LoginScreen.
+    restarted.logout();
+    assert!(!restarted.is_unlocked());
+    assert!(restarted.active_account_id().is_none());
+    assert!(restarted.active_account_profile_summary().is_none());
+    let _ = std::fs::remove_file(&temp_db);
+}

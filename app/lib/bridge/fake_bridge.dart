@@ -1197,6 +1197,98 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
     _eventsController.add(const VaultLockedEvent());
   }
 
+  bool _fakeDebugMode = false;
+  final List<String> _fakeDebugLogs = <String>[
+    'fw_agent: fake bridge initialized',
+  ];
+  NativeMessagingStatus _fakeNmStatus = const NativeMessagingStatus(
+    fwBinaryPath: '/usr/local/bin/fw',
+    browsers: [
+      NativeMessagingBrowserStatus(
+        browser: 'chromium',
+        installed: false,
+        manifestPath: '/home/user/.config/chromium/NativeMessagingHosts/com.freshwarden.nm.json',
+      ),
+      NativeMessagingBrowserStatus(
+        browser: 'chrome',
+        installed: false,
+        manifestPath: '/home/user/.config/google-chrome/NativeMessagingHosts/com.freshwarden.nm.json',
+      ),
+    ],
+  );
+
+  @override
+  Future<DebugLogsInfo> setDebugMode(bool enabled) async {
+    _fakeDebugMode = enabled;
+    _fakeDebugLogs.add('freshwarden::logging: debug mode set to $enabled');
+    return DebugLogsInfo(
+      debugMode: _fakeDebugMode,
+      logFilePath: '/tmp/freshwarden-debug.log',
+      entries: List<String>.from(_fakeDebugLogs),
+    );
+  }
+
+  @override
+  Future<DebugLogsInfo> getDebugLogs({int limit = 200}) async {
+    final start =
+        _fakeDebugLogs.length > limit ? _fakeDebugLogs.length - limit : 0;
+    return DebugLogsInfo(
+      debugMode: _fakeDebugMode,
+      logFilePath: '/tmp/freshwarden-debug.log',
+      entries: _fakeDebugLogs.sublist(start),
+    );
+  }
+
+  @override
+  Future<DebugLogsInfo> clearDebugLogs() async {
+    _fakeDebugLogs.clear();
+    return DebugLogsInfo(
+      debugMode: _fakeDebugMode,
+      logFilePath: '/tmp/freshwarden-debug.log',
+      entries: const [],
+    );
+  }
+
+  @override
+  Future<NativeMessagingStatus> getNativeMessagingStatus() async =>
+      _fakeNmStatus;
+
+  @override
+  Future<NativeMessagingStatus> installNativeMessagingManifest({
+    required String browser,
+    required String extensionId,
+  }) async {
+    if (!RegExp(r'^[a-p]{32}$').hasMatch(extensionId.trim()) &&
+        browser != 'firefox') {
+      throw const FreshWardenException(
+        code: FreshWardenErrorCode.invalidInput,
+        message: 'Expected a 32-character lowercase Chromium extension ID (a-p).',
+      );
+    }
+    final updated = _fakeNmStatus.browsers.map((b) {
+      if (b.browser == browser) {
+        return NativeMessagingBrowserStatus(
+          browser: b.browser,
+          installed: true,
+          manifestPath: b.manifestPath,
+          hostPath: '/usr/local/bin/freshwarden-nm-host.sh',
+          hostExecutableExists: true,
+          allowedIds: [
+            browser == 'firefox'
+                ? extensionId.trim()
+                : 'chrome-extension://${extensionId.trim()}/',
+          ],
+        );
+      }
+      return b;
+    }).toList(growable: false);
+    _fakeNmStatus = NativeMessagingStatus(
+      fwBinaryPath: _fakeNmStatus.fwBinaryPath,
+      browsers: updated,
+    );
+    return _fakeNmStatus;
+  }
+
   @override
   void dispose() {
     _eventsController.close();

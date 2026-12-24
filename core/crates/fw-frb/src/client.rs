@@ -3,7 +3,7 @@ use fw_core::WORDLIST;
 use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::dto::{
-    BiometricStatusDto, CollectionDto, DownloadedAttachmentDto, ExportFormatDto,
+    BiometricStatusDto, CollectionDto, DebugLogsDto, DownloadedAttachmentDto, ExportFormatDto,
     ExportVaultResultDto, FolderDto, FrbError, LoginApiKeyRequest, LoginPasswordRequest,
     NewVaultItemDto, OrganizationDto, PasskeyAssertionRequestDto, PasskeyAssertionResponseDto,
     PasskeyCreateRequestDto, PasskeyCreateResponseDto, PassphraseGenOptionsDto,
@@ -103,6 +103,9 @@ pub trait CoreClient: Send + Sync {
         &self,
         master_password: zeroize::Zeroizing<String>,
     ) -> Result<(), FrbError>;
+    async fn set_debug_mode(&self, enabled: bool) -> Result<DebugLogsDto, FrbError>;
+    async fn get_debug_logs(&self, limit: u32) -> Result<DebugLogsDto, FrbError>;
+    async fn clear_debug_logs(&self) -> Result<DebugLogsDto, FrbError>;
     async fn subscribe_events(&self) -> Result<VaultEventStream, FrbError>;
 }
 

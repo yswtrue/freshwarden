@@ -413,6 +413,9 @@ async fn test_restricted_nm_endpoint_rejects_privileged_requests() {
         AgentRequest::DeleteAccount {
             master_password: TEST_PASSWORD.to_string(),
         },
+        AgentRequest::SetDebugMode { enabled: true },
+        AgentRequest::GetDebugLogs { limit: Some(10) },
+        AgentRequest::ClearDebugLogs,
         AgentRequest::Delete {
             id: TEST_CIPHER_ID.to_string(),
         },
@@ -1569,7 +1572,8 @@ async fn test_agent_login_logout_folder_and_attachment_ipc() {
     {
         AgentResponse::Ok(v) => {
             assert_eq!(v["unlocked"], json!(true));
-            assert_eq!(v["online"], json!(false));
+            // Server is reachable and stored token is valid, so biometric unlock reconnects online.
+            assert_eq!(v["online"], json!(true));
             assert_eq!(v["account_id"], json!(TEST_ACCOUNT_ID));
         }
         other => panic!("unexpected bio unlock response: {other:?}"),
@@ -1890,6 +1894,22 @@ async fn test_primary_ipc_export_and_offline_account_lifecycle_guards() {
         matches!(delete_offline, AgentResponse::Err { ref code, .. } if code == "NETWORK_REQUIRED"),
         "expected NETWORK_REQUIRED offline, got {delete_offline:?}"
     );
+
+    let set_dbg = primary
+        .call(AgentRequest::SetDebugMode { enabled: true })
+        .await
+        .expect("set debug mode");
+    assert!(matches!(set_dbg, AgentResponse::Ok(v) if v["debug_mode"] == json!(true)));
+    let logs = primary
+        .call(AgentRequest::GetDebugLogs { limit: Some(20) })
+        .await
+        .expect("get debug logs");
+    assert!(matches!(logs, AgentResponse::Ok(v) if v["debug_mode"] == json!(true)));
+    let cleared = primary
+        .call(AgentRequest::ClearDebugLogs)
+        .await
+        .expect("clear debug logs");
+    assert!(matches!(cleared, AgentResponse::Ok(v) if v["cleared"] == json!(true)));
 
     server.shutdown();
 }

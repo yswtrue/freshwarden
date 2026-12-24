@@ -124,6 +124,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   CustomFieldFfi dco_decode_custom_field_ffi(dynamic raw);
 
   @protected
+  DebugLogsDto dco_decode_debug_logs_dto(dynamic raw);
+
+  @protected
   EncryptionProfileDto dco_decode_encryption_profile_dto(dynamic raw);
 
   @protected
@@ -169,6 +172,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<LoginUriDto> dco_decode_list_login_uri_dto(dynamic raw);
 
   @protected
+  List<NativeMessagingBrowserStatusDto>
+  dco_decode_list_native_messaging_browser_status_dto(dynamic raw);
+
+  @protected
   List<OrganizationDto> dco_decode_list_organization_dto(dynamic raw);
 
   @protected
@@ -185,6 +192,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   LoginUriDto dco_decode_login_uri_dto(dynamic raw);
+
+  @protected
+  NativeMessagingBrowserStatusDto
+  dco_decode_native_messaging_browser_status_dto(dynamic raw);
+
+  @protected
+  NativeMessagingStatusDto dco_decode_native_messaging_status_dto(dynamic raw);
 
   @protected
   NewVaultItemFfi dco_decode_new_vault_item_ffi(dynamic raw);
@@ -416,6 +430,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   CustomFieldFfi sse_decode_custom_field_ffi(SseDeserializer deserializer);
 
   @protected
+  DebugLogsDto sse_decode_debug_logs_dto(SseDeserializer deserializer);
+
+  @protected
   EncryptionProfileDto sse_decode_encryption_profile_dto(
     SseDeserializer deserializer,
   );
@@ -475,6 +492,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<LoginUriDto> sse_decode_list_login_uri_dto(SseDeserializer deserializer);
 
   @protected
+  List<NativeMessagingBrowserStatusDto>
+  sse_decode_list_native_messaging_browser_status_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<OrganizationDto> sse_decode_list_organization_dto(
     SseDeserializer deserializer,
   );
@@ -495,6 +518,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   LoginUriDto sse_decode_login_uri_dto(SseDeserializer deserializer);
+
+  @protected
+  NativeMessagingBrowserStatusDto
+  sse_decode_native_messaging_browser_status_dto(SseDeserializer deserializer);
+
+  @protected
+  NativeMessagingStatusDto sse_decode_native_messaging_status_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   NewVaultItemFfi sse_decode_new_vault_item_ffi(SseDeserializer deserializer);
@@ -775,6 +807,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_debug_logs_dto(DebugLogsDto self, SseSerializer serializer);
+
+  @protected
   void sse_encode_encryption_profile_dto(
     EncryptionProfileDto self,
     SseSerializer serializer,
@@ -853,6 +888,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_native_messaging_browser_status_dto(
+    List<NativeMessagingBrowserStatusDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_organization_dto(
     List<OrganizationDto> self,
     SseSerializer serializer,
@@ -878,6 +919,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_login_uri_dto(LoginUriDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_native_messaging_browser_status_dto(
+    NativeMessagingBrowserStatusDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_native_messaging_status_dto(
+    NativeMessagingStatusDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_new_vault_item_ffi(

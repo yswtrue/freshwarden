@@ -57,23 +57,24 @@ add_subdirectory("runner")
 # them to the application.
 include(flutter/generated_plugins.cmake)
 
-# Build and bundle fw-frb Rust shared library and fw-agent alongside the Windows executable.
+# Build and bundle fw-frb Rust shared library, fw-agent, and fw CLI alongside the Windows executable.
 set(FW_WORKSPACE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 set(FW_CARGO_PROFILE_EXPR "$<IF:$<CONFIG:Debug>,debug,release>")
 set(FW_FRB_LIB_PATH "${FW_WORKSPACE_ROOT}/target/${FW_CARGO_PROFILE_EXPR}/fw_frb.dll")
 set(FW_AGENT_BIN_PATH "${FW_WORKSPACE_ROOT}/target/${FW_CARGO_PROFILE_EXPR}/fw-agent.exe")
+set(FW_CLI_BIN_PATH "${FW_WORKSPACE_ROOT}/target/${FW_CARGO_PROFILE_EXPR}/fw.exe")
 
 option(FW_SKIP_CARGO_BUILD "Skip invoking cargo during CMake build (use prebuilt Rust artifacts)" OFF)
 set(FW_SKIP_CARGO_ENV "$ENV{FW_SKIP_CARGO_BUILD}")
 if(FW_SKIP_CARGO_BUILD OR (DEFINED ENV{FW_SKIP_CARGO_BUILD} AND NOT FW_SKIP_CARGO_ENV STREQUAL "" AND NOT FW_SKIP_CARGO_ENV STREQUAL "0"))
-  message(STATUS "Skipping cargo build for fw-frb and fw-agent (FW_SKIP_CARGO_BUILD is set)")
+  message(STATUS "Skipping cargo build for fw-frb, fw-agent, and fw (FW_SKIP_CARGO_BUILD is set)")
 else()
   find_program(CARGO_EXECUTABLE cargo REQUIRED)
   add_custom_target(fw_frb_build ALL
-    COMMAND ${CARGO_EXECUTABLE} build -p fw-frb -p fw-agent "$<$<NOT:$<CONFIG:Debug>>:--release>"
+    COMMAND ${CARGO_EXECUTABLE} build -p fw-frb -p fw-agent -p fw-cli "$<$<NOT:$<CONFIG:Debug>>:--release>"
     COMMAND_EXPAND_LISTS
     WORKING_DIRECTORY "${FW_WORKSPACE_ROOT}"
-    COMMENT "Building fw-frb and fw-agent Rust artifacts"
+    COMMENT "Building fw-frb, fw-agent, and fw Rust artifacts"
   )
   add_dependencies(${BINARY_NAME} fw_frb_build)
 endif()
@@ -106,6 +107,9 @@ install(FILES "${FW_FRB_LIB_PATH}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
 
 install(PROGRAMS "${FW_AGENT_BIN_PATH}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+  COMPONENT Runtime)
+
+install(PROGRAMS "${FW_CLI_BIN_PATH}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
 
 if(PLUGIN_BUNDLED_LIBRARIES)

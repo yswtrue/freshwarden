@@ -215,6 +215,14 @@ pub enum AgentRequest {
     DeleteAccount {
         master_password: String,
     },
+    SetDebugMode {
+        enabled: bool,
+    },
+    GetDebugLogs {
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    ClearDebugLogs,
     SubscribeEvents,
     Shutdown,
 }
@@ -263,6 +271,9 @@ impl AgentRequest {
             Self::ExportVault { .. } => "ExportVault",
             Self::ChangeMasterPassword { .. } => "ChangeMasterPassword",
             Self::DeleteAccount { .. } => "DeleteAccount",
+            Self::SetDebugMode { .. } => "SetDebugMode",
+            Self::GetDebugLogs { .. } => "GetDebugLogs",
+            Self::ClearDebugLogs => "ClearDebugLogs",
             Self::SubscribeEvents => "SubscribeEvents",
             Self::Shutdown => "Shutdown",
         }
@@ -486,6 +497,15 @@ impl fmt::Debug for AgentRequest {
                 .debug_struct("DeleteAccount")
                 .field("master_password", &"[REDACTED]")
                 .finish(),
+            Self::SetDebugMode { enabled } => f
+                .debug_struct("SetDebugMode")
+                .field("enabled", enabled)
+                .finish(),
+            Self::GetDebugLogs { limit } => f
+                .debug_struct("GetDebugLogs")
+                .field("limit", limit)
+                .finish(),
+            Self::ClearDebugLogs => f.write_str("ClearDebugLogs"),
             Self::SubscribeEvents => f.write_str("SubscribeEvents"),
             Self::Shutdown => f.write_str("Shutdown"),
         }

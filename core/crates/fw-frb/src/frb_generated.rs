@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1827068446;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 794170632;
 
 // Section: executor
 
@@ -119,6 +119,41 @@ fn wire__crate__api__change_master_password_impl(
                             api_new_hint,
                         )
                         .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__clear_debug_logs_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "clear_debug_logs",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::dto::FrbError>(
+                    (move || async move {
+                        let output_ok = crate::api::clear_debug_logs().await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -767,6 +802,42 @@ fn wire__crate__api__get_combined_biometric_capability_impl(
         },
     )
 }
+fn wire__crate__api__get_debug_logs_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "get_debug_logs",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_limit = <u32>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::dto::FrbError>(
+                    (move || async move {
+                        let output_ok = crate::api::get_debug_logs(api_limit).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__get_item_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -800,6 +871,35 @@ fn wire__crate__api__get_item_impl(
                     .await,
                 )
             }
+        },
+    )
+}
+fn wire__crate__api__get_native_messaging_status_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "get_native_messaging_status",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            transform_result_sse::<_, crate::dto::FrbError>((move || {
+                let output_ok = crate::api::get_native_messaging_status()?;
+                std::result::Result::Ok(output_ok)
+            })())
         },
     )
 }
@@ -895,6 +995,47 @@ fn wire__crate__api__init_desktop_agent_impl(
                 transform_result_sse::<_, crate::dto::FrbError>(
                     (move || async move {
                         let output_ok = crate::api::init_desktop_agent(api_endpoint).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__install_native_messaging_manifest_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "install_native_messaging_manifest",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_browser = <String>::sse_decode(&mut deserializer);
+            let api_extension_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::dto::FrbError>(
+                    (move || async move {
+                        let output_ok = crate::api::install_native_messaging_manifest(
+                            api_browser,
+                            api_extension_id,
+                        )
+                        .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -1629,6 +1770,42 @@ fn wire__crate__api__set_biometric_unlock_impl(
         },
     )
 }
+fn wire__crate__api__set_debug_mode_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "set_debug_mode",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_enabled = <bool>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::dto::FrbError>(
+                    (move || async move {
+                        let output_ok = crate::api::set_debug_mode(api_enabled).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__shutdown_agent_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -2180,6 +2357,20 @@ impl SseDecode for crate::ffi_types::CustomFieldFfi {
     }
 }
 
+impl SseDecode for crate::dto::DebugLogsDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_debugMode = <bool>::sse_decode(deserializer);
+        let mut var_logFilePath = <Option<String>>::sse_decode(deserializer);
+        let mut var_entries = <Vec<String>>::sse_decode(deserializer);
+        return crate::dto::DebugLogsDto {
+            debug_mode: var_debugMode,
+            log_file_path: var_logFilePath,
+            entries: var_entries,
+        };
+    }
+}
+
 impl SseDecode for crate::dto::EncryptionProfileDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2498,6 +2689,20 @@ impl SseDecode for Vec<crate::dto::LoginUriDto> {
     }
 }
 
+impl SseDecode for Vec<crate::dto::NativeMessagingBrowserStatusDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::dto::NativeMessagingBrowserStatusDto>::sse_decode(
+                deserializer,
+            ));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Vec<crate::dto::OrganizationDto> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2561,6 +2766,39 @@ impl SseDecode for crate::dto::LoginUriDto {
         return crate::dto::LoginUriDto {
             uri: var_uri,
             match_type: var_matchType,
+        };
+    }
+}
+
+impl SseDecode for crate::dto::NativeMessagingBrowserStatusDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_browser = <String>::sse_decode(deserializer);
+        let mut var_installed = <bool>::sse_decode(deserializer);
+        let mut var_manifestPath = <String>::sse_decode(deserializer);
+        let mut var_hostPath = <Option<String>>::sse_decode(deserializer);
+        let mut var_hostExecutableExists = <bool>::sse_decode(deserializer);
+        let mut var_allowedIds = <Vec<String>>::sse_decode(deserializer);
+        return crate::dto::NativeMessagingBrowserStatusDto {
+            browser: var_browser,
+            installed: var_installed,
+            manifest_path: var_manifestPath,
+            host_path: var_hostPath,
+            host_executable_exists: var_hostExecutableExists,
+            allowed_ids: var_allowedIds,
+        };
+    }
+}
+
+impl SseDecode for crate::dto::NativeMessagingStatusDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_fwBinaryPath = <Option<String>>::sse_decode(deserializer);
+        let mut var_browsers =
+            <Vec<crate::dto::NativeMessagingBrowserStatusDto>>::sse_decode(deserializer);
+        return crate::dto::NativeMessagingStatusDto {
+            fw_binary_path: var_fwBinaryPath,
+            browsers: var_browsers,
         };
     }
 }
@@ -2854,11 +3092,15 @@ impl SseDecode for crate::dto::SessionStatusDto {
         let mut var_online = <bool>::sse_decode(deserializer);
         let mut var_protocolVersion = <u32>::sse_decode(deserializer);
         let mut var_accountId = <Option<String>>::sse_decode(deserializer);
+        let mut var_email = <Option<String>>::sse_decode(deserializer);
+        let mut var_serverUrl = <Option<String>>::sse_decode(deserializer);
         return crate::dto::SessionStatusDto {
             unlocked: var_unlocked,
             online: var_online,
             protocol_version: var_protocolVersion,
             account_id: var_accountId,
+            email: var_email,
+            server_url: var_serverUrl,
         };
     }
 }
@@ -3201,62 +3443,71 @@ fn pde_ffi_dispatcher_primary_impl(
             data_len,
         ),
         2 => wire__crate__api__change_master_password_impl(port, ptr, rust_vec_len, data_len),
-        3 => wire__crate__api__clear_guarded_clipboard_if_unchanged_impl(
+        3 => wire__crate__api__clear_debug_logs_impl(port, ptr, rust_vec_len, data_len),
+        4 => wire__crate__api__clear_guarded_clipboard_if_unchanged_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        4 => wire__crate__api__compute_totp_impl(port, ptr, rust_vec_len, data_len),
-        5 => wire__crate__api__configure_embedded_client_impl(port, ptr, rust_vec_len, data_len),
-        6 => wire__crate__api__copy_sensitive_to_clipboard_impl(port, ptr, rust_vec_len, data_len),
-        7 => wire__crate__api__create_folder_impl(port, ptr, rust_vec_len, data_len),
-        8 => wire__crate__api__create_item_impl(port, ptr, rust_vec_len, data_len),
-        10 => wire__crate__api__delete_account_impl(port, ptr, rust_vec_len, data_len),
-        11 => wire__crate__api__delete_folder_impl(port, ptr, rust_vec_len, data_len),
-        12 => wire__crate__api__delete_item_impl(port, ptr, rust_vec_len, data_len),
-        13 => wire__crate__api__download_attachment_impl(port, ptr, rust_vec_len, data_len),
-        14 => wire__crate__api__export_vault_impl(port, ptr, rust_vec_len, data_len),
-        16 => wire__crate__api__generate_password_impl(port, ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__get_biometric_status_impl(port, ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__get_combined_biometric_capability_impl(
+        5 => wire__crate__api__compute_totp_impl(port, ptr, rust_vec_len, data_len),
+        6 => wire__crate__api__configure_embedded_client_impl(port, ptr, rust_vec_len, data_len),
+        7 => wire__crate__api__copy_sensitive_to_clipboard_impl(port, ptr, rust_vec_len, data_len),
+        8 => wire__crate__api__create_folder_impl(port, ptr, rust_vec_len, data_len),
+        9 => wire__crate__api__create_item_impl(port, ptr, rust_vec_len, data_len),
+        11 => wire__crate__api__delete_account_impl(port, ptr, rust_vec_len, data_len),
+        12 => wire__crate__api__delete_folder_impl(port, ptr, rust_vec_len, data_len),
+        13 => wire__crate__api__delete_item_impl(port, ptr, rust_vec_len, data_len),
+        14 => wire__crate__api__download_attachment_impl(port, ptr, rust_vec_len, data_len),
+        15 => wire__crate__api__export_vault_impl(port, ptr, rust_vec_len, data_len),
+        17 => wire__crate__api__generate_password_impl(port, ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__get_biometric_status_impl(port, ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__get_combined_biometric_capability_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        21 => wire__crate__api__get_item_impl(port, ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__get_status_impl(port, ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__init_desktop_agent_impl(port, ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__list_collections_impl(port, ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__list_folders_impl(port, ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__list_items_impl(port, ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__list_organizations_impl(port, ptr, rust_vec_len, data_len),
-        29 => wire__crate__api__lock_vault_impl(port, ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__login_api_key_impl(port, ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__login_password_impl(port, ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__logout_impl(port, ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__match_uris_impl(port, ptr, rust_vec_len, data_len),
-        34 => wire__crate__api__move_item_to_org_impl(port, ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__passkey_assert_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__passkey_create_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__perform_autotype_impl(port, ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__respond_passkey_uv_impl(port, ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__respond_ssh_approval_impl(port, ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__restore_item_impl(port, ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__scan_qr_from_screenshot_impl(port, ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__search_items_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__set_biometric_unlock_impl(port, ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__shutdown_agent_impl(port, ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__ssh_agent_status_impl(port, ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__subscribe_events_stream_impl(port, ptr, rust_vec_len, data_len),
-        47 => wire__crate__api__sync_vault_impl(port, ptr, rust_vec_len, data_len),
-        48 => wire__crate__api__trash_item_impl(port, ptr, rust_vec_len, data_len),
-        49 => wire__crate__api__unlock_with_biometrics_impl(port, ptr, rust_vec_len, data_len),
-        50 => wire__crate__api__unlock_with_password_impl(port, ptr, rust_vec_len, data_len),
-        51 => wire__crate__api__update_folder_impl(port, ptr, rust_vec_len, data_len),
-        52 => wire__crate__api__update_item_impl(port, ptr, rust_vec_len, data_len),
-        53 => wire__crate__api__upload_attachment_impl(port, ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__get_debug_logs_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__get_item_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__get_status_impl(port, ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__init_desktop_agent_impl(port, ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__install_native_messaging_manifest_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        29 => wire__crate__api__list_collections_impl(port, ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__list_folders_impl(port, ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__list_items_impl(port, ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__list_organizations_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__lock_vault_impl(port, ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__login_api_key_impl(port, ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__login_password_impl(port, ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__logout_impl(port, ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__match_uris_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__move_item_to_org_impl(port, ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__passkey_assert_impl(port, ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__passkey_create_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__perform_autotype_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__respond_passkey_uv_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__respond_ssh_approval_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__restore_item_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__scan_qr_from_screenshot_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__search_items_impl(port, ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__set_biometric_unlock_impl(port, ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__set_debug_mode_impl(port, ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__shutdown_agent_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__ssh_agent_status_impl(port, ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__subscribe_events_stream_impl(port, ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__sync_vault_impl(port, ptr, rust_vec_len, data_len),
+        53 => wire__crate__api__trash_item_impl(port, ptr, rust_vec_len, data_len),
+        54 => wire__crate__api__unlock_with_biometrics_impl(port, ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__unlock_with_password_impl(port, ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__update_folder_impl(port, ptr, rust_vec_len, data_len),
+        57 => wire__crate__api__update_item_impl(port, ptr, rust_vec_len, data_len),
+        58 => wire__crate__api__upload_attachment_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3269,11 +3520,12 @@ fn pde_ffi_dispatcher_sync_impl(
 ) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
-        9 => wire__crate__api__decode_otpauth_qr_png_impl(ptr, rust_vec_len, data_len),
-        15 => wire__crate__api__generate_passphrase_impl(ptr, rust_vec_len, data_len),
-        17 => wire__crate__api__generate_username_impl(ptr, rust_vec_len, data_len),
-        18 => wire__crate__api__get_autotype_status_impl(ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__get_platform_biometric_capability_impl(ptr, rust_vec_len, data_len),
+        10 => wire__crate__api__decode_otpauth_qr_png_impl(ptr, rust_vec_len, data_len),
+        16 => wire__crate__api__generate_passphrase_impl(ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__generate_username_impl(ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__get_autotype_status_impl(ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__get_native_messaging_status_impl(ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__get_platform_biometric_capability_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3474,6 +3726,23 @@ impl flutter_rust_bridge::IntoIntoDart<crate::ffi_types::CustomFieldFfi>
     for crate::ffi_types::CustomFieldFfi
 {
     fn into_into_dart(self) -> crate::ffi_types::CustomFieldFfi {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::dto::DebugLogsDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.debug_mode.into_into_dart().into_dart(),
+            self.log_file_path.into_into_dart().into_dart(),
+            self.entries.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::dto::DebugLogsDto {}
+impl flutter_rust_bridge::IntoIntoDart<crate::dto::DebugLogsDto> for crate::dto::DebugLogsDto {
+    fn into_into_dart(self) -> crate::dto::DebugLogsDto {
         self
     }
 }
@@ -3718,6 +3987,52 @@ impl flutter_rust_bridge::IntoDart for crate::dto::LoginUriDto {
 impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::dto::LoginUriDto {}
 impl flutter_rust_bridge::IntoIntoDart<crate::dto::LoginUriDto> for crate::dto::LoginUriDto {
     fn into_into_dart(self) -> crate::dto::LoginUriDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::dto::NativeMessagingBrowserStatusDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.browser.into_into_dart().into_dart(),
+            self.installed.into_into_dart().into_dart(),
+            self.manifest_path.into_into_dart().into_dart(),
+            self.host_path.into_into_dart().into_dart(),
+            self.host_executable_exists.into_into_dart().into_dart(),
+            self.allowed_ids.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::dto::NativeMessagingBrowserStatusDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::dto::NativeMessagingBrowserStatusDto>
+    for crate::dto::NativeMessagingBrowserStatusDto
+{
+    fn into_into_dart(self) -> crate::dto::NativeMessagingBrowserStatusDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::dto::NativeMessagingStatusDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.fw_binary_path.into_into_dart().into_dart(),
+            self.browsers.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::dto::NativeMessagingStatusDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::dto::NativeMessagingStatusDto>
+    for crate::dto::NativeMessagingStatusDto
+{
+    fn into_into_dart(self) -> crate::dto::NativeMessagingStatusDto {
         self
     }
 }
@@ -3991,6 +4306,8 @@ impl flutter_rust_bridge::IntoDart for crate::dto::SessionStatusDto {
             self.online.into_into_dart().into_dart(),
             self.protocol_version.into_into_dart().into_dart(),
             self.account_id.into_into_dart().into_dart(),
+            self.email.into_into_dart().into_dart(),
+            self.server_url.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -4453,6 +4770,15 @@ impl SseEncode for crate::ffi_types::CustomFieldFfi {
     }
 }
 
+impl SseEncode for crate::dto::DebugLogsDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.debug_mode, serializer);
+        <Option<String>>::sse_encode(self.log_file_path, serializer);
+        <Vec<String>>::sse_encode(self.entries, serializer);
+    }
+}
+
 impl SseEncode for crate::dto::EncryptionProfileDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -4687,6 +5013,16 @@ impl SseEncode for Vec<crate::dto::LoginUriDto> {
     }
 }
 
+impl SseEncode for Vec<crate::dto::NativeMessagingBrowserStatusDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::dto::NativeMessagingBrowserStatusDto>::sse_encode(item, serializer);
+        }
+    }
+}
+
 impl SseEncode for Vec<crate::dto::OrganizationDto> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -4733,6 +5069,26 @@ impl SseEncode for crate::dto::LoginUriDto {
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <String>::sse_encode(self.uri, serializer);
         <Option<crate::dto::UriMatchTypeDto>>::sse_encode(self.match_type, serializer);
+    }
+}
+
+impl SseEncode for crate::dto::NativeMessagingBrowserStatusDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.browser, serializer);
+        <bool>::sse_encode(self.installed, serializer);
+        <String>::sse_encode(self.manifest_path, serializer);
+        <Option<String>>::sse_encode(self.host_path, serializer);
+        <bool>::sse_encode(self.host_executable_exists, serializer);
+        <Vec<String>>::sse_encode(self.allowed_ids, serializer);
+    }
+}
+
+impl SseEncode for crate::dto::NativeMessagingStatusDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <Option<String>>::sse_encode(self.fw_binary_path, serializer);
+        <Vec<crate::dto::NativeMessagingBrowserStatusDto>>::sse_encode(self.browsers, serializer);
     }
 }
 
@@ -4937,6 +5293,8 @@ impl SseEncode for crate::dto::SessionStatusDto {
         <bool>::sse_encode(self.online, serializer);
         <u32>::sse_encode(self.protocol_version, serializer);
         <Option<String>>::sse_encode(self.account_id, serializer);
+        <Option<String>>::sse_encode(self.email, serializer);
+        <Option<String>>::sse_encode(self.server_url, serializer);
     }
 }
 

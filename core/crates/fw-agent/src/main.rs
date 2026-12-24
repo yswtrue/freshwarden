@@ -2,7 +2,7 @@ use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use fw_agent::{AgentConfig, AgentServer, SshAgentConfig};
+use fw_agent::{AgentConfig, AgentLogController, AgentServer, SshAgentConfig};
 use fw_api::{BitwardenApiClient, ServerEndpoints};
 use fw_core::{SystemClock, VaultCore};
 use fw_crypto::DefaultCryptoEngine;
@@ -22,6 +22,7 @@ struct CliArgs {
     lock_check_interval_ms: u64,
     idle_timeout_secs: u64,
     parent_pid: Option<u32>,
+    debug: bool,
 }
 
 fn default_endpoints_and_db() -> Result<(PathBuf, PathBuf, PathBuf), String> {
@@ -77,6 +78,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut lock_check_interval_ms = DEFAULT_LOCK_CHECK_INTERVAL_MS;
     let mut idle_timeout_secs = DEFAULT_IDLE_TIMEOUT_SECS;
     let mut parent_pid = None;
+    let mut debug = false;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -101,6 +103,9 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--disable-ssh-agent" => {
                 disable_ssh_agent = true;
+            }
+            "--debug" => {
+                debug = true;
             }
             "--db" => {
                 db_path = PathBuf::from(
@@ -160,6 +165,7 @@ fn parse_args() -> Result<CliArgs, String> {
         lock_check_interval_ms,
         idle_timeout_secs,
         parent_pid,
+        debug,
     })
 }
 
@@ -232,6 +238,18 @@ async fn main() {
             std::process::exit(2);
         }
     };
+
+    let logger = AgentLogController::init_global(args.debug, args.debug);
+    tracing::info!(
+        primary = %args.primary_endpoint.display(),
+        nm = %args.nm_endpoint.display(),
+        db = %args.db_path.display(),
+        client_version = %fw_api::effective_client_version(),
+        parent_pid = ?args.parent_pid,
+        debug_mode = logger.is_debug_mode(),
+        log_file = ?logger.log_file_path(),
+        "fw-agent starting"
+    );
 
     if let Some(parent) = args.db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         if !parent.exists() {
