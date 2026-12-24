@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FreshWarden</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="fw-header">
+      <div class="fw-brand">
+        <span class="fw-title">FreshWarden</span>
+        <span id="fw-status-badge" class="fw-badge fw-badge-muted">检测中…</span>
+      </div>
+      <button id="fw-refresh-btn" type="button" class="fw-btn fw-btn-ghost">刷新</button>
+    </header>
+
+    <section id="fw-version-banner" class="fw-banner fw-banner-error" hidden></section>
+    <section id="fw-error-banner" class="fw-banner fw-banner-warn" hidden></section>
+
+    <section id="fw-locked-panel" class="fw-card" hidden>
+      <p class="fw-hint">保险库已锁定，扩展不缓存任何密文或密码。</p>
+      <button id="fw-unlock-btn" type="button" class="fw-btn fw-btn-primary fw-btn-block">
+        解锁 FreshWarden
+      </button>
+    </section>
+
+    <main id="fw-main" class="fw-stack">
+      <section class="fw-card">
+        <div class="fw-section-head">
+          <h2>当前站点匹配</h2>
+          <button id="fw-desktop-edit-btn" type="button" class="fw-btn fw-btn-ghost">
+            在桌面端编辑
+          </button>
+        </div>
+        <p id="fw-current-url" class="fw-url"></p>
+        <ul id="fw-matches-list" class="fw-matches"></ul>
+        <p id="fw-matches-empty" class="fw-hint" hidden>当前站点暂无匹配登录项。</p>
+      </section>
+
+      <section id="fw-totp-section" class="fw-card" hidden>
+        <div class="fw-section-head">
+          <h2>实时 TOTP</h2>
+          <span id="fw-totp-remaining" class="fw-mono">--s</span>
+        </div>
+        <div class="fw-row">
+          <span id="fw-totp-code" class="fw-totp-code">------</span>
+          <button id="fw-totp-copy-btn" type="button" class="fw-btn fw-btn-secondary">
+            复制 TOTP
+          </button>
+        </div>
+      </section>
+
+      <section class="fw-card">
+        <div class="fw-section-head">
+          <h2>密码生成器</h2>
+          <span id="fw-gen-length-label" class="fw-mono">20</span>
+        </div>
+        <input id="fw-gen-length" type="range" min="8" max="64" value="20" class="fw-range" />
+        <div class="fw-checks">
+          <label><input id="fw-gen-upper" type="checkbox" checked /> A-Z</label>
+          <label><input id="fw-gen-lower" type="checkbox" checked /> a-z</label>
+          <label><input id="fw-gen-num" type="checkbox" checked /> 0-9</label>
+          <label><input id="fw-gen-sym" type="checkbox" checked /> 符号</label>
+          <label><input id="fw-gen-ambig" type="checkbox" /> 避免易混</label>
+        </div>
+        <div class="fw-row">
+          <code id="fw-gen-output" class="fw-gen-output">点击生成密码</code>
+          <button id="fw-gen-btn" type="button" class="fw-btn fw-btn-primary">生成</button>
+          <button id="fw-gen-copy-btn" type="button" class="fw-btn fw-btn-secondary">复制</button>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="popup.mjs"></script>
+  </body>
+</html>
