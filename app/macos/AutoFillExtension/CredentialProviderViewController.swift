@@ -1,0 +1,601 @@
+import AuthenticationServices
+import Cocoa
+import LocalAuthentication
+
+/// macOS Credential Provider Extension (`ASCredentialProviderViewController`) backed by
+/// `fw-ffi` in strictly read-only WAL mode.
+///
+/// Security invariants:
+/// - Zero Argon2id/PBKDF2 key derivation, zero network I/O, and zero SQLite writes.
+/// - Opens `vault.db` via `FwFfiBridge` (`fw_ffi_open_readonly`) and unlocks exclusively
+///   from the biometric-protected wrapped `UserKey` in `KeychainGroupStore`.
+/// - Never sets `uvVerified = true` unless `LAContext.evaluatePolicy` actually succeeded.
+/// - Always locks and zeroizes the `FwFfiBridge` handle on completion, cancellation, or error.
+final class CredentialProviderViewController: ASCredentialProviderViewController {
+    private let keychainStore = KeychainGroupStore()
+    private var activeBridge: FwFfiBridge?
+    private var currentMatches: [FfiItemSummary] = []
+    private var activeServiceIdentifiers: [ASCredentialServiceIdentifier] = []
+
+    private let statusLabel = NSTextField(wrappingLabelWithString: "")
+    private let primaryButton = NSButton(title: "Unlock with Touch ID", target: nil, action: nil)
+    private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
+    private let listStack = NSStackView()
+    private var primaryAction: (() -> Void)?
+    private var pendingAutoTrigger: (() -> Void)?
+    private var didAutoTriggerForCurrentPresentation = false
+
+    override func loadView() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 280))
+
+        let titleLabel = NSTextField(labelWithString: "FreshWarden AutoFill")
+        titleLabel.font = NSFont.boldSystemFont(ofSize: 15)
+
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.maximumNumberOfLines = 4
+
+        listStack.orientation = .vertical
+        listStack.alignment = .leading
+        listStack.spacing = 6
+        listStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let scrollView = NSScrollView()
+        scrollView.hasVerticalScroller = true
+        scrollView.borderType = .bezelBorder
+        scrollView.documentView = listStack
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        primaryButton.bezelStyle = .rounded
+        primaryButton.target = self
+        primaryButton.action = #selector(handlePrimaryButton)
+
+        cancelButton.bezelStyle = .rounded
+        cancelButton.target = self
+        cancelButton.action = #selector(handleCancelButton)
+
+        let buttonRow = NSStackView(views: [cancelButton, primaryButton])
+        buttonRow.orientation = .horizontal
+        buttonRow.spacing = 8
+        buttonRow.alignment = .centerY
+
+        let container = NSStackView(views: [titleLabel, statusLabel, scrollView, buttonRow])
+        container.orientation = .vertical
+        container.alignment = .leading
+        container.spacing = 12
+        container.translatesAutoresizingMaskIntoConstraints = false
+
+        root.addSubview(container)
+        NSLayoutConstraint.activate([
+            container.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            container.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+            container.topAnchor.constraint(equalTo: root.topAnchor, constant: 16),
+            container.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
+            scrollView.widthAnchor.constraint(equalTo: container.widthAnchor),
+            scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 120),
+            listStack.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor, constant: 6),
+            listStack.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor, constant: -6),
+            listStack.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor, constant: 6),
+            buttonRow.widthAnchor.constraint(equalTo: container.widthAnchor),
+        ])
+
+        self.view = root
+    }
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        guard !didAutoTriggerForCurrentPresentation, let action = pendingAutoTrigger else {
+            return
+        }
+        didAutoTriggerForCurrentPresentation = true
+        pendingAutoTrigger = nil
+        action()
+    }
+
+    override func viewWillDisappear() {
+        super.viewWillDisappear()
+        pendingAutoTrigger = nil
+    }
+
+    deinit {
+        cleanupSession()
+    }
+
+    // MARK: - ASCredentialProviderViewController (macOS 11+)
+
+    override func prepareCredentialList(for serviceIdentifiers: [ASCredentialServiceIdentifier]) {
+        super.prepareCredentialList(for: serviceIdentifiers)
+        activeServiceIdentifiers = serviceIdentifiers
+        clearAutoTrigger()
+        clearMatchButtons()
+        primaryButton.isHidden = false
+        primaryButton.title = "Unlock with Touch ID"
+        statusLabel.stringValue = "Authenticate to unlock matching credentials in read-only mode."
+        primaryAction = { [weak self] in
+            self?.unlockAndPopulateMatches()
+        }
+    }
+
+    override func provideCredentialWithoutUserInteraction(
+        for credentialIdentity: ASPasswordCredentialIdentity
+    ) {
+        let silentContext = LAContext()
+        silentContext.interactionNotAllowed = true
+
+        do {
+            let result = try openAndUnlockBridge(context: silentContext)
+            defer { result.bridge.lockAndFree() }
+            let credential = try resolvePasswordCredential(
+                bridge: result.bridge,
+                identity: credentialIdentity
+            )
+            extensionContext.completeRequest(withSelectedCredential: credential, completionHandler: nil)
+        } catch KeychainGroupStoreError.interactionRequired,
+                KeychainGroupStoreError.authFailed,
+                KeychainGroupStoreError.userCanceled {
+            extensionContext.cancelRequest(withError: Self.extensionError(.userInteractionRequired))
+        } catch KeychainGroupStoreError.keyNotFound, FwFfiError.notFound {
+            extensionContext.cancelRequest(withError: Self.extensionError(.credentialIdentityNotFound))
+        } catch {
+            extensionContext.cancelRequest(
+                withError: Self.extensionError(.failed, description: error.localizedDescription)
+            )
+        }
+    }
+
+    override func prepareInterfaceToProvideCredential(
+        for credentialIdentity: ASPasswordCredentialIdentity
+    ) {
+        super.prepareInterfaceToProvideCredential(for: credentialIdentity)
+        clearMatchButtons()
+        primaryButton.isHidden = false
+        primaryButton.title = "Authenticate & Fill"
+        statusLabel.stringValue = "Authenticate to provide credentials for \(credentialIdentity.user)."
+        let action: () -> Void = { [weak self] in
+            self?.authenticateAndProvidePassword(identity: credentialIdentity)
+        }
+        primaryAction = action
+        // Defer auto-prompting until viewDidAppear (once per presentation).
+        scheduleAutoTrigger(action)
+    }
+
+    override func prepareInterfaceForExtensionConfiguration() {
+        super.prepareInterfaceForExtensionConfiguration()
+        clearAutoTrigger()
+        clearMatchButtons()
+        primaryButton.isHidden = false
+        primaryButton.title = "Done"
+        primaryAction = { [weak self] in
+            self?.cleanupSession()
+            self?.extensionContext.completeExtensionConfigurationRequest()
+        }
+
+        let dbStatus: String
+        do {
+            let dbURL = try keychainStore.sharedVaultDatabaseURL()
+            let bridge = try FwFfiBridge(databasePath: dbURL.path)
+            defer { bridge.lockAndFree() }
+            let status = try bridge.sessionStatus()
+            dbStatus = status.readOnly
+                ? "Shared vault mirror found (read-only WAL mode)."
+                : "Shared vault mirror found."
+        } catch {
+            dbStatus = error.localizedDescription
+        }
+
+        let keyStatus: String
+        do {
+            if let _ = try keychainStore.findFirstStoredAccountID() {
+                keyStatus = "Biometric-protected wrapped UserKey is configured."
+            } else {
+                keyStatus = "Open FreshWarden and enable biometric AutoFill to enroll a wrapped UserKey."
+            }
+        } catch {
+            keyStatus = error.localizedDescription
+        }
+
+        statusLabel.stringValue = "\(dbStatus)\n\(keyStatus)"
+    }
+
+    // MARK: - ASCredentialProviderViewController (macOS 14+ Generalized Requests)
+
+    @available(macOS 14.0, *)
+    override func provideCredentialWithoutUserInteraction(
+        for credentialRequest: any ASCredentialRequest
+    ) {
+        if let passwordRequest = credentialRequest as? ASPasswordCredentialRequest {
+            guard let passwordIdentity = passwordRequest.credentialIdentity as? ASPasswordCredentialIdentity else {
+                extensionContext.cancelRequest(
+                    withError: Self.extensionError(
+                        .failed,
+                        description: "Unexpected credential identity type for password request."
+                    )
+                )
+                return
+            }
+            provideCredentialWithoutUserInteraction(for: passwordIdentity)
+            return
+        }
+
+        if let passkeyRequest = credentialRequest as? ASPasskeyCredentialRequest {
+            // Strictly refuse silent assertion whenever UV is required; never forge UV=1.
+            if passkeyRequest.userVerificationPreference == .required {
+                extensionContext.cancelRequest(withError: Self.extensionError(.userInteractionRequired))
+                return
+            }
+            // Current `fw_ffi_passkey_assert` ABI expects raw `challenge` + `origin`, whereas
+            // `ASPasskeyCredentialRequest` supplies only `clientDataHash`. Fail closed rather
+            // than synthesizing an invalid clientDataJSON payload.
+            extensionContext.cancelRequest(
+                withError: Self.extensionError(
+                    .failed,
+                    description: "Passkey clientDataHash signing requires fw_ffi_passkey_assert_client_data_hash."
+                )
+            )
+            return
+        }
+
+        extensionContext.cancelRequest(withError: Self.extensionError(.failed))
+    }
+
+    @available(macOS 14.0, *)
+    override func prepareInterfaceToProvideCredential(
+        for credentialRequest: any ASCredentialRequest
+    ) {
+        super.prepareInterfaceToProvideCredential(for: credentialRequest)
+        if let passwordRequest = credentialRequest as? ASPasswordCredentialRequest {
+            guard let passwordIdentity = passwordRequest.credentialIdentity as? ASPasswordCredentialIdentity else {
+                extensionContext.cancelRequest(
+                    withError: Self.extensionError(
+                        .failed,
+                        description: "Unexpected credential identity type for password request."
+                    )
+                )
+                return
+            }
+            prepareInterfaceToProvideCredential(for: passwordIdentity)
+            return
+        }
+
+        if let passkeyRequest = credentialRequest as? ASPasskeyCredentialRequest {
+            guard let passkeyIdentity = passkeyRequest.credentialIdentity as? ASPasskeyCredentialIdentity else {
+                extensionContext.cancelRequest(
+                    withError: Self.extensionError(
+                        .failed,
+                        description: "Unexpected credential identity type for passkey request."
+                    )
+                )
+                return
+            }
+            clearMatchButtons()
+            primaryButton.isHidden = false
+            primaryButton.title = "Verify & Sign Passkey"
+            statusLabel.stringValue =
+                "Verify your identity for passkey on \(passkeyIdentity.relyingPartyIdentifier)."
+            let action: () -> Void = { [weak self] in
+                self?.authenticateAndHandlePasskeyRequest(passkeyRequest, identity: passkeyIdentity)
+            }
+            primaryAction = action
+            // Defer auto-prompting until viewDidAppear (once per presentation).
+            scheduleAutoTrigger(action)
+            return
+        }
+
+        extensionContext.cancelRequest(withError: Self.extensionError(.failed))
+    }
+
+    // MARK: - Actions & Helpers
+
+    @objc private func handlePrimaryButton() {
+        didAutoTriggerForCurrentPresentation = true
+        pendingAutoTrigger = nil
+        primaryAction?()
+    }
+
+    @objc private func handleCancelButton() {
+        cleanupSession()
+        extensionContext.cancelRequest(withError: Self.extensionError(.userCanceled))
+    }
+
+    @objc private func handleMatchSelected(_ sender: NSButton) {
+        let index = sender.tag
+        guard index >= 0, index < currentMatches.count, let bridge = activeBridge else {
+            return
+        }
+        let summary = currentMatches[index]
+        do {
+            let item = try bridge.getCredential(cipherId: summary.id)
+            guard !item.signature.isInvalid else {
+                throw FwFfiError.signatureInvalid
+            }
+            guard case let .login(username, password, _, _, _) = item.data,
+                  let resolvedPassword = password else {
+                throw FwFfiError.notFound
+            }
+            let credential = ASPasswordCredential(
+                user: username ?? "",
+                password: resolvedPassword
+            )
+            cleanupSession()
+            extensionContext.completeRequest(withSelectedCredential: credential, completionHandler: nil)
+        } catch {
+            statusLabel.stringValue = error.localizedDescription
+        }
+    }
+
+    private func unlockAndPopulateMatches() {
+        evaluateUserVerification(
+            reason: "Unlock FreshWarden AutoFill credentials",
+            required: true
+        ) { [weak self] uvVerified, context in
+            guard let self else { return }
+            guard uvVerified else {
+                self.statusLabel.stringValue = "Authentication canceled or failed."
+                return
+            }
+            do {
+                self.cleanupSession()
+                let opened = try self.openAndUnlockBridge(context: context)
+                self.activeBridge = opened.bridge
+
+                var seen = Set<String>()
+                var matches: [FfiItemSummary] = []
+                for identifier in self.activeServiceIdentifiers {
+                    let queryURL = Self.normalizedURL(for: identifier)
+                    for item in try opened.bridge.matchDomain(url: queryURL) {
+                        guard !item.signature.isInvalid, seen.insert(item.id).inserted else {
+                            continue
+                        }
+                        matches.append(item)
+                    }
+                }
+                self.currentMatches = matches
+                self.renderMatchButtons(matches)
+                self.statusLabel.stringValue = matches.isEmpty
+                    ? "No matching logins found in the shared vault mirror."
+                    : "Select an account to AutoFill:"
+            } catch {
+                self.cleanupSession()
+                self.statusLabel.stringValue = error.localizedDescription
+            }
+        }
+    }
+
+    private func authenticateAndProvidePassword(identity: ASPasswordCredentialIdentity) {
+        evaluateUserVerification(
+            reason: "Fill password for \(identity.serviceIdentifier.identifier)",
+            required: true
+        ) { [weak self] uvVerified, context in
+            guard let self else { return }
+            guard uvVerified else {
+                self.cleanupSession()
+                self.extensionContext.cancelRequest(withError: Self.extensionError(.userCanceled))
+                return
+            }
+            do {
+                let opened = try self.openAndUnlockBridge(context: context)
+                defer { opened.bridge.lockAndFree() }
+                let credential = try self.resolvePasswordCredential(
+                    bridge: opened.bridge,
+                    identity: identity
+                )
+                self.extensionContext.completeRequest(
+                    withSelectedCredential: credential,
+                    completionHandler: nil
+                )
+            } catch {
+                self.cleanupSession()
+                self.statusLabel.stringValue = error.localizedDescription
+                self.extensionContext.cancelRequest(
+                    withError: Self.extensionError(.failed, description: error.localizedDescription)
+                )
+            }
+        }
+    }
+
+    @available(macOS 14.0, *)
+    private func authenticateAndHandlePasskeyRequest(
+        _ request: ASPasskeyCredentialRequest,
+        identity: ASPasskeyCredentialIdentity
+    ) {
+        let uvRequired = request.userVerificationPreference == .required
+        let rpID = identity.relyingPartyIdentifier
+
+        evaluateUserVerification(
+            reason: "Verify your identity to sign in to \(rpID)",
+            required: uvRequired
+        ) { [weak self] uvVerified, context in
+            guard let self else { return }
+
+            // Security invariant: never proceed with UV=true unless LAContext succeeded,
+            // and abort whenever userVerification == .required and verification failed.
+            if uvRequired && !uvVerified {
+                self.cleanupSession()
+                self.extensionContext.cancelRequest(withError: Self.extensionError(.userCanceled))
+                return
+            }
+
+            // Do not pass an already-failed LAContext into Keychain prompting when `!uvRequired`.
+            let keychainContext: LAContext
+            if uvVerified {
+                keychainContext = context
+            } else {
+                let silentContext = LAContext()
+                silentContext.interactionNotAllowed = true
+                keychainContext = silentContext
+            }
+
+            do {
+                let opened = try self.openAndUnlockBridge(context: keychainContext)
+                defer { opened.bridge.lockAndFree() }
+
+                // Verify the record exists and passes signature verification if mapped.
+                if let recordID = identity.recordIdentifier, !recordID.isEmpty {
+                    let item = try opened.bridge.getCredential(cipherId: recordID)
+                    guard !item.signature.isInvalid else {
+                        throw FwFfiError.signatureInvalid
+                    }
+                }
+
+                // `request.clientDataHash` is SHA-256(clientDataJSON); the raw `challenge` and
+                // `origin` are not exposed by AuthenticationServices on macOS/iOS. Because
+                // `fw_ffi_passkey_assert` (v1) expects raw `challenge` + `origin` rather than
+                // a pre-hashed `clientDataHash`, fail closed instead of inventing dummy inputs.
+                // Once `fw_ffi_passkey_assert_client_data_hash` is added to `fw-ffi`, pass
+                // `request.clientDataHash` and `uvVerified` directly and complete with
+                // `extensionContext.completeAssertionRequest(using: ASPasskeyAssertionCredential(...))`.
+                _ = uvVerified
+                self.cleanupSession()
+                self.extensionContext.cancelRequest(
+                    withError: Self.extensionError(
+                        .failed,
+                        description: "Passkey clientDataHash assertion awaits fw_ffi_passkey_assert_client_data_hash."
+                    )
+                )
+            } catch {
+                self.cleanupSession()
+                self.extensionContext.cancelRequest(
+                    withError: Self.extensionError(.failed, description: error.localizedDescription)
+                )
+            }
+        }
+    }
+
+    private func openAndUnlockBridge(context: LAContext) throws -> (bridge: FwFfiBridge, accountID: String) {
+        let dbURL = try keychainStore.sharedVaultDatabaseURL()
+        guard let accountID = try keychainStore.findFirstStoredAccountID() else {
+            throw KeychainGroupStoreError.keyNotFound
+        }
+        var wrappedKey = try keychainStore.loadWrappedUserKey(accountID: accountID, context: context)
+        defer {
+            if !wrappedKey.isEmpty {
+                wrappedKey.resetBytes(in: 0..<wrappedKey.count)
+            }
+        }
+        let bridge = try FwFfiBridge(databasePath: dbURL.path)
+        do {
+            try bridge.unlock(accountId: accountID, mutableUserKey: &wrappedKey)
+            return (bridge, accountID)
+        } catch {
+            bridge.lockAndFree()
+            throw error
+        }
+    }
+
+    private func resolvePasswordCredential(
+        bridge: FwFfiBridge,
+        identity: ASPasswordCredentialIdentity
+    ) throws -> ASPasswordCredential {
+        if let recordID = identity.recordIdentifier, !recordID.isEmpty {
+            let item = try bridge.getCredential(cipherId: recordID)
+            guard !item.signature.isInvalid else {
+                throw FwFfiError.signatureInvalid
+            }
+            if case let .login(username, password, _, _, _) = item.data,
+               let resolvedPassword = password {
+                return ASPasswordCredential(user: username ?? identity.user, password: resolvedPassword)
+            }
+            throw FwFfiError.notFound
+        }
+
+        let queryURL = Self.normalizedURL(for: identity.serviceIdentifier)
+        let summaries = try bridge.matchDomain(url: queryURL)
+        for summary in summaries where !summary.signature.isInvalid {
+            let item = try bridge.getCredential(cipherId: summary.id)
+            guard !item.signature.isInvalid else {
+                continue
+            }
+            if case let .login(username, password, _, _, _) = item.data,
+               let resolvedPassword = password,
+               (username ?? "").caseInsensitiveCompare(identity.user) == .orderedSame {
+                return ASPasswordCredential(user: username ?? identity.user, password: resolvedPassword)
+            }
+        }
+        throw FwFfiError.notFound
+    }
+
+    /// Evaluates `LAContext` policy aligned 1:1 with `KeychainGroupStore`'s `SecAccessControl`:
+    /// - `.userPresence` pairs with `.deviceOwnerAuthentication` (default; Touch ID / Watch / password).
+    /// - `.biometryCurrentSet` pairs with `.deviceOwnerAuthenticationWithBiometrics` (no passcode fallback).
+    ///
+    /// The completion handler passes `uvVerified = true` strictly when `evaluatePolicy` returned `true`.
+    private func evaluateUserVerification(
+        reason: String,
+        required: Bool,
+        requireCurrentBiometry: Bool = KeychainGroupStore.defaultRequiresCurrentBiometry,
+        completion: @escaping (Bool, LAContext) -> Void
+    ) {
+        let context = LAContext()
+        var authError: NSError?
+
+        let policy: LAPolicy = requireCurrentBiometry
+            ? .deviceOwnerAuthenticationWithBiometrics
+            : .deviceOwnerAuthentication
+        guard context.canEvaluatePolicy(policy, error: &authError) else {
+            DispatchQueue.main.async {
+                completion(false, context)
+            }
+            return
+        }
+
+        // Request verification even when `!required`; if denied/unavailable, `uvVerified` stays `false`.
+        _ = required
+        context.evaluatePolicy(policy, localizedReason: reason) { success, _ in
+            DispatchQueue.main.async {
+                completion(success, context)
+            }
+        }
+    }
+
+    private func renderMatchButtons(_ matches: [FfiItemSummary]) {
+        clearMatchButtons()
+        for (index, item) in matches.enumerated() {
+            let label = item.subtitle.map { "\(item.name) (\($0))" } ?? item.name
+            let button = NSButton(title: label, target: self, action: #selector(handleMatchSelected(_:)))
+            button.bezelStyle = .rounded
+            button.alignment = .left
+            button.tag = index
+            listStack.addArrangedSubview(button)
+        }
+    }
+
+    private func clearMatchButtons() {
+        for view in listStack.arrangedSubviews {
+            listStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        currentMatches.removeAll()
+    }
+
+    private func scheduleAutoTrigger(_ action: @escaping () -> Void) {
+        didAutoTriggerForCurrentPresentation = false
+        pendingAutoTrigger = action
+    }
+
+    private func clearAutoTrigger() {
+        didAutoTriggerForCurrentPresentation = false
+        pendingAutoTrigger = nil
+    }
+
+    private func cleanupSession() {
+        clearAutoTrigger()
+        activeBridge?.lockAndFree()
+        activeBridge = nil
+        currentMatches.removeAll()
+    }
+
+    private static func normalizedURL(for serviceIdentifier: ASCredentialServiceIdentifier) -> String {
+        let raw = serviceIdentifier.identifier
+        if serviceIdentifier.type == .URL || raw.contains("://") {
+            return raw
+        }
+        return "https://\(raw)"
+    }
+
+    private static func extensionError(
+        _ code: ASExtensionError.Code,
+        description: String? = nil
+    ) -> NSError {
+        let userInfo: [String: Any]? = description.map { [NSLocalizedDescriptionKey: $0] }
+        return NSError(domain: ASExtensionErrorDomain, code: code.rawValue, userInfo: userInfo)
+    }
+}
