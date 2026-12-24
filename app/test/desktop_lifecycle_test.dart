@@ -1,0 +1,592 @@
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:freshwarden_app/bridge/fake_bridge.dart';
+import 'package:freshwarden_app/bridge/models.dart';
+import 'package:freshwarden_app/features/desktop/quick_access_overlay.dart';
+import 'package:freshwarden_app/features/desktop/settings_screen.dart';
+import 'package:freshwarden_app/features/desktop/tray_controller.dart';
+import 'package:freshwarden_app/features/desktop/window_lifecycle.dart';
+import 'package:freshwarden_app/state/providers.dart';
+import 'package:freshwarden_app/state/settings_notifier.dart';
+import 'package:material_ui/material_ui.dart';
+
+class _FakeDesktopWindowHost implements DesktopWindowHost {
+  int initCalls = 0;
+  int setPreventCloseCalls = 0;
+  bool preventClose = false;
+  int showCalls = 0;
+  int hideCalls = 0;
+  int focusCalls = 0;
+  bool visible = true;
+  final List<VoidCallback> _closeListeners = [];
+
+  @override
+  Future<void> ensureInitialized() async {
+    initCalls++;
+  }
+
+  @override
+  Future<void> setPreventClose(bool value) async {
+    setPreventCloseCalls++;
+    preventClose = value;
+  }
+
+  @override
+  Future<void> showWindow() async {
+    showCalls++;
+    visible = true;
+  }
+
+  @override
+  Future<void> hideWindow() async {
+    hideCalls++;
+    visible = false;
+  }
+
+  @override
+  Future<void> focusWindow() async {
+    focusCalls++;
+  }
+
+  @override
+  Future<bool> isVisible() async => visible;
+
+  @override
+  void addCloseListener(VoidCallback onCloseRequested) {
+    _closeListeners.add(onCloseRequested);
+  }
+
+  @override
+  void removeCloseListener(VoidCallback onCloseRequested) {
+    _closeListeners.remove(onCloseRequested);
+  }
+
+  void simulateCloseButtonClick() {
+    for (final listener in List<VoidCallback>.of(_closeListeners)) {
+      listener();
+    }
+  }
+
+  @override
+  Future<void> dispose() async {
+    _closeListeners.clear();
+  }
+}
+
+class _FakeTrayHost implements TrayHost {
+  String? iconPath;
+  String? toolTip;
+  List<TrayMenuEntry> entries = const [];
+  VoidCallback? onTrayIconClick;
+  ValueChanged<String>? onMenuItemClick;
+  bool disposed = false;
+
+  @override
+  Future<void> setIcon(String path) async {
+    iconPath = path;
+  }
+
+  @override
+  Future<void> setToolTip(String tip) async {
+    toolTip = tip;
+  }
+
+  @override
+  Future<void> setContextMenu(List<TrayMenuEntry> menuEntries) async {
+    entries = List.unmodifiable(menuEntries);
+  }
+
+  @override
+  void setCallbacks({
+    VoidCallback? onTrayIconClick,
+    ValueChanged<String>? onMenuItemClick,
+  }) {
+    this.onTrayIconClick = onTrayIconClick;
+    this.onMenuItemClick = onMenuItemClick;
+  }
+
+  void clickMenuByLabel(String label) {
+    final entry = entries.firstWhere((e) => e.label == label);
+    onMenuItemClick?.call(entry.id);
+  }
+
+  @override
+  Future<void> dispose() async {
+    disposed = true;
+  }
+}
+
+class _FakeHotkeyHost implements HotkeyHost {
+  int initCalls = 0;
+  int unregisterAllCalls = 0;
+  final Map<String, VoidCallback> registered = {};
+
+  @override
+  Future<void> ensureInitialized() async {
+    initCalls++;
+  }
+
+  @override
+  Future<void> registerHotkey(String accelerator, VoidCallback onPressed) async {
+    registered
+      ..clear()
+      ..[accelerator] = onPressed;
+  }
+
+  @override
+  Future<void> unregisterAll() async {
+    unregisterAllCalls++;
+    registered.clear();
+  }
+
+  @override
+  Future<void> dispose() async {
+    registered.clear();
+  }
+}
+
+class _FakeProcessExitHost implements ProcessExitHost {
+  int exitCalls = 0;
+  int? lastExitCode;
+
+  @override
+  void exitUiProcess([int code = 0]) {
+    exitCalls++;
+    lastExitCode = code;
+  }
+}
+
+class _SpyBridge extends FakeFreshWardenBridge {
+  _SpyBridge._(FakeFreshWardenBridge inner)
+      : _inner = inner,
+        super();
+
+  factory _SpyBridge.seededUnlocked() {
+    return _SpyBridge._(
+      FakeFreshWardenBridge.seeded(initialAuthState: SessionAuthState.unlocked),
+    );
+  }
+
+  final FakeFreshWardenBridge _inner;
+  int lockCalls = 0;
+  int logoutCalls = 0;
+  int stopAgentCalls = 0;
+  String? currentClipboard;
+  String? lastCopiedDigest;
+  int clearClipboardCalls = 0;
+  Object? nextAutoTypeError;
+
+  @override
+  Stream<VaultUiEvent> get events => _inner.events;
+
+  @override
+  Future<SessionStatus> getStatus() => _inner.getStatus();
+
+  @override
+  Future<void> lock() async {
+    lockCalls++;
+    await _inner.lock();
+  }
+
+  @override
+  Future<void> logout() async {
+    logoutCalls++;
+    await _inner.logout();
+  }
+
+  @override
+  Future<List<VaultItemSummary>> listItems() => _inner.listItems();
+
+  @override
+  Future<VaultItem> getItem(String id) => _inner.getItem(id);
+
+  @override
+  Future<List<FolderDto>> listFolders() => _inner.listFolders();
+
+  @override
+  Future<List<CollectionDto>> listCollections() => _inner.listCollections();
+
+  @override
+  Future<List<OrganizationDto>> listOrganizations() => _inner.listOrganizations();
+
+  @override
+  Future<TotpCodeDto> computeTotp(String secretOrUri) =>
+      _inner.computeTotp(secretOrUri);
+
+  @override
+  Future<void> copySensitive(
+    String text, {
+    Duration autoClearAfter = const Duration(seconds: 30),
+  }) async {
+    currentClipboard = text;
+    lastCopiedDigest = text;
+    await _inner.copySensitive(text, autoClearAfter: autoClearAfter);
+  }
+
+  bool clearClipboardIfUnchanged() {
+    if (lastCopiedDigest != null && currentClipboard == lastCopiedDigest) {
+      currentClipboard = null;
+      lastCopiedDigest = null;
+      clearClipboardCalls++;
+      return true;
+    }
+    return false;
+  }
+
+  @override
+  Future<void> autoType({
+    required String username,
+    required String password,
+    bool submit = false,
+  }) async {
+    if (nextAutoTypeError != null) {
+      throw nextAutoTypeError!;
+    }
+    await _inner.autoType(
+      username: username,
+      password: password,
+      submit: submit,
+    );
+  }
+
+  @override
+  Future<BiometricCapabilityDto> getBiometricCapability() =>
+      _inner.getBiometricCapability();
+
+  @override
+  Future<BiometricCapabilityDto> setBiometricEnabled(bool enabled) =>
+      _inner.setBiometricEnabled(enabled);
+
+  @override
+  List<String> get copiedSensitiveHistory => _inner.copiedSensitiveHistory;
+
+  @override
+  Duration? get lastClipboardAutoClearAfter => _inner.lastClipboardAutoClearAfter;
+
+  @override
+  void dispose() {
+    _inner.dispose();
+  }
+}
+
+void main() {
+  group('Desktop Lifecycle, Tray, Quick Access & Settings', () {
+    test('test_close_hides_to_tray_and_quit_ui_preserves_agent', () async {
+      final windowHost = _FakeDesktopWindowHost();
+      final trayHost = _FakeTrayHost();
+      final hotkeyHost = _FakeHotkeyHost();
+      final exitHost = _FakeProcessExitHost();
+      final bridge = _SpyBridge.seededUnlocked();
+      addTearDown(bridge.dispose);
+
+      var quickAccessOpened = 0;
+      var closeToTray = true;
+
+      final lifecycle = WindowLifecycleController(
+        windowHost: windowHost,
+        hotkeyHost: hotkeyHost,
+        processExitHost: exitHost,
+        closeToTrayReader: () => closeToTray,
+      );
+      final tray = TrayController(
+        trayHost: trayHost,
+        windowHost: windowHost,
+        onOpenQuickAccess: () => quickAccessOpened++,
+        onLockVault: () => bridge.lock(),
+        onQuitUiOnly: lifecycle.quitUiOnly,
+      );
+
+      await lifecycle.initialize(globalHotkey: 'Ctrl+Shift+Space', onQuickAccess: () {
+        quickAccessOpened++;
+      });
+      await tray.initialize();
+
+      expect(windowHost.initCalls, 1);
+      expect(windowHost.preventClose, isTrue);
+      expect(hotkeyHost.registered.keys, contains('Ctrl+Shift+Space'));
+
+      final labels =
+          trayHost.entries.where((e) => !e.isSeparator).map((e) => e.label).toList();
+      expect(labels, [
+        '打开 FreshWarden',
+        'Quick Access',
+        '立即锁定',
+        '退出界面（仅留 fw-agent）',
+      ]);
+
+      // Clicking window [X] hides to tray without exiting or stopping fw-agent.
+      windowHost.simulateCloseButtonClick();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(windowHost.hideCalls, 1);
+      expect(windowHost.visible, isFalse);
+      expect(exitHost.exitCalls, 0);
+      expect(bridge.stopAgentCalls, 0);
+      expect(bridge.lockCalls, 0);
+      expect(trayHost.disposed, isFalse);
+
+      // Tray menu actions work while window is hidden.
+      trayHost.clickMenuByLabel('Quick Access');
+      expect(quickAccessOpened, 1);
+
+      trayHost.clickMenuByLabel('打开 FreshWarden');
+      await Future<void>.delayed(Duration.zero);
+      expect(windowHost.showCalls, 1);
+      expect(windowHost.focusCalls, 1);
+      expect(windowHost.visible, isTrue);
+
+      trayHost.clickMenuByLabel('立即锁定');
+      await Future<void>.delayed(Duration.zero);
+      expect(bridge.lockCalls, 1);
+
+      // Tray "退出界面（仅留 fw-agent）" exits Flutter UI process only; never stops agent or logs out.
+      trayHost.clickMenuByLabel('退出界面（仅留 fw-agent）');
+      expect(exitHost.exitCalls, 1);
+      expect(exitHost.lastExitCode, 0);
+      expect(bridge.stopAgentCalls, 0);
+      expect(bridge.logoutCalls, 0);
+
+      await tray.dispose();
+      await lifecycle.dispose();
+    });
+
+    testWidgets('test_quick_access_search_and_esc_hide', (tester) async {
+      final bridge = FakeFreshWardenBridge.seeded(
+        initialAuthState: SessionAuthState.unlocked,
+      );
+      addTearDown(bridge.dispose);
+
+      var dismissCount = 0;
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            bridgeProvider.overrideWithValue(bridge),
+          ],
+          child: MaterialApp(
+            home: Scaffold(
+              body: QuickAccessOverlay(
+                onDismiss: () => dismissCount++,
+              ),
+            ),
+          ),
+        ),
+      );
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(QuickAccessOverlay)),
+      );
+      await container.read(sessionProvider.notifier).initialize();
+      await tester.pumpAndSettle();
+
+      // Fuzzy search narrows down to GitHub login item.
+      await tester.enterText(
+        find.byKey(const Key('quick_access_search_field')),
+        'gthb',
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('GitHub'), findsOneWidget);
+
+      // Copy TOTP button fetches and copies code via guarded clipboard.
+      final totpFinder = find.byKey(const Key('quick_access_copy_totp_button'));
+      expect(totpFinder, findsOneWidget);
+      await tester.tap(totpFinder);
+      await tester.pumpAndSettle();
+      expect(bridge.copiedSensitiveHistory, isNotEmpty);
+      final copiedTotp = bridge.copiedSensitiveHistory.last;
+      expect(copiedTotp.length, 6);
+
+      // Pressing Enter copies the selected login password.
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(bridge.copiedSensitiveHistory.length, 2);
+      expect(bridge.copiedSensitiveHistory.last, isNot(equals(copiedTotp)));
+
+      // Pressing Escape hides the overlay.
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(dismissCount, 1);
+    });
+
+    testWidgets(
+        'test_clipboard_autoclear_skips_changed_content_and_wayland_autotype_degrades',
+        (tester) async {
+      final bridge = _SpyBridge.seededUnlocked();
+      addTearDown(bridge.dispose);
+      bridge.nextAutoTypeError = const AutoTypeError(
+        code: AutoTypeErrorCode.waylandRestricted,
+        message: 'Wayland compositor blocks cross-window synthetic input.',
+      );
+
+      // Verify clipboard auto-clear skips changed content.
+      await bridge.copySensitive(
+        'secret-password',
+        autoClearAfter: const Duration(seconds: 15),
+      );
+      expect(bridge.lastClipboardAutoClearAfter, const Duration(seconds: 15));
+      bridge.currentClipboard = 'user-copied-something-else';
+      expect(bridge.clearClipboardIfUnchanged(), isFalse);
+      expect(bridge.currentClipboard, 'user-copied-something-else');
+
+      // Now verify Wayland Auto-Type degradation banner + one-click copy fallback in Quick Access.
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            bridgeProvider.overrideWithValue(bridge),
+          ],
+          child: MaterialApp(
+            home: Scaffold(
+              body: QuickAccessOverlay(
+                onDismiss: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(QuickAccessOverlay)),
+      );
+      container.read(settingsProvider.notifier).setClipboardClearSeconds(20);
+      await container.read(sessionProvider.notifier).initialize();
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('quick_access_search_field')),
+        'GitHub',
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('quick_access_autotype_button')));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const Key('wayland_autotype_degradation_banner')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Wayland'), findsWidgets);
+
+      final fallbackButton =
+          find.byKey(const Key('quick_access_copy_fallback_button'));
+      expect(fallbackButton, findsOneWidget);
+
+      final priorCopies = bridge.copiedSensitiveHistory.length;
+      await tester.tap(fallbackButton);
+      await tester.pumpAndSettle();
+
+      expect(bridge.copiedSensitiveHistory.length, priorCopies + 1);
+      expect(bridge.lastClipboardAutoClearAfter, const Duration(seconds: 20));
+    });
+
+    testWidgets('test_settings_screen_persists_timeout_and_biometric_opt_in',
+        (tester) async {
+      final storage = InMemorySettingsStorage();
+      final bridge = FakeFreshWardenBridge.seeded(
+        initialAuthState: SessionAuthState.unlocked,
+        biometricCapability: const BiometricCapabilityDto(
+          available: true,
+          enabledByUser: false,
+          assurance: BiometricAssurance.softwareGated,
+          notice:
+              'Linux fingerprint/Polkit biometric unlock is software-gated and requires explicit opt-in.',
+        ),
+      );
+      addTearDown(bridge.dispose);
+
+      String? updatedHotkey;
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            bridgeProvider.overrideWithValue(bridge),
+            settingsStorageProvider.overrideWithValue(storage),
+            autoTypeStatusProvider.overrideWithValue(
+              const AutoTypeStatusInfo(
+                available: false,
+                session: 'wayland',
+                notice:
+                    'Wayland restricts synthetic cross-window input; use copy fallback.',
+              ),
+            ),
+          ],
+          child: MaterialApp(
+            home: SettingsScreen(
+              onHotkeyChanged: (hk) => updatedHotkey = hk,
+            ),
+          ),
+        ),
+      );
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(SettingsScreen)),
+      );
+      await container.read(sessionProvider.notifier).initialize();
+      await tester.pumpAndSettle();
+
+      // Default restart-requires-master-password explanation is present.
+      expect(find.textContaining('master password'), findsWidgets);
+
+      // Linux software-gated biometric warning is visible.
+      expect(
+        find.byKey(const Key('settings_biometric_software_warning')),
+        findsOneWidget,
+      );
+
+      // Wayland Auto-Type status card is visible.
+      expect(
+        find.byKey(const Key('settings_autotype_status_card')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('wayland'), findsWidgets);
+
+      // Persist auto-lock timeout & clipboard clear timeout.
+      await tester.enterText(
+        find.byKey(const Key('settings_auto_lock_field')),
+        '600',
+      );
+      await tester.enterText(
+        find.byKey(const Key('settings_clipboard_clear_field')),
+        '45',
+      );
+      await tester.tap(find.byKey(const Key('settings_save_timeouts_button')));
+      await tester.pumpAndSettle();
+
+      // Update global hotkey.
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_hotkey_field')),
+      );
+      await tester.enterText(
+        find.byKey(const Key('settings_hotkey_field')),
+        'Alt+Shift+Space',
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_hotkey_apply_button')),
+      );
+      await tester.tap(find.byKey(const Key('settings_hotkey_apply_button')));
+      await tester.pumpAndSettle();
+      expect(updatedHotkey, 'Alt+Shift+Space');
+
+      // Opt in to biometrics.
+      await tester.ensureVisible(find.byKey(const Key('settings_biometric_toggle')));
+      await tester.tap(find.byKey(const Key('settings_biometric_toggle')));
+      await tester.pumpAndSettle();
+
+      final bioAfter = await bridge.getBiometricCapability();
+      expect(bioAfter.enabledByUser, isTrue);
+
+      // Re-reading from a fresh container with the same storage restores persisted settings.
+      final freshContainer = ProviderContainer(
+        overrides: [
+          bridgeProvider.overrideWithValue(bridge),
+          settingsStorageProvider.overrideWithValue(storage),
+        ],
+      );
+      addTearDown(freshContainer.dispose);
+      await freshContainer.read(settingsProvider.notifier).loadFromStorage();
+
+      final persisted = freshContainer.read(settingsProvider);
+      expect(persisted.autoLockTimeoutSeconds, 600);
+      expect(persisted.clipboardClearSeconds, 45);
+      expect(persisted.globalHotkey, 'Alt+Shift+Space');
+    });
+  });
+}

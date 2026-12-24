@@ -247,6 +247,7 @@ impl AutoTypeProvider for LinuxAutoTypeProvider {
 }
 
 /// Default OS-specific [`AutoTypeProvider`].
+#[flutter_rust_bridge::frb(opaque)]
 #[derive(Debug, Default)]
 pub struct SystemAutoTypeProvider;
 

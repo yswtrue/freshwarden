@@ -5,11 +5,14 @@
 //! platform adapters in [`platform`], and `flutter_rust_bridge` v2 top-level entry points in
 //! [`api`].
 
+mod frb_generated; /* AUTO INJECTED BY flutter_rust_bridge. This line may not be accurate, and you can change it according to your needs. */
+
 pub mod api;
 pub mod client;
 pub mod desktop_agent;
 pub mod dto;
 pub mod events;
+pub mod ffi_types;
 pub mod platform;
 pub mod qr;
 

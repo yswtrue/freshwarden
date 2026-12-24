@@ -1,0 +1,5 @@
+rust_input: crate::api
+rust_root: core/crates/fw-frb/
+dart_output: app/lib/bridge/generated/
+dart_entrypoint_class_name: RustLib
+stop_on_error: true

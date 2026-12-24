@@ -1,28 +1,136 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
+    show AnyhowException, ExternalLibrary, FrbException;
+
+import '../state/settings_notifier.dart';
 import 'bridge.dart';
+import 'generated/api.dart' as ffi_api;
+import 'generated/dto.dart' as ffi_dto;
+import 'generated/events.dart' as ffi_events;
+import 'generated/ffi_types.dart' as ffi_types;
+import 'generated/frb_generated.dart';
+import 'generated/platform/autotype.dart' as ffi_autotype;
+import 'generated/platform/biometrics.dart' as ffi_bio;
 import 'models.dart';
 
-/// Placeholder `flutter_rust_bridge` v2 adapter wired to native symbols in Task 8.
+/// Production `flutter_rust_bridge` v2 adapter calling native `fw-frb` symbols.
 class FrbFreshWardenBridge implements FreshWardenBridge {
-  FrbFreshWardenBridge();
+  FrbFreshWardenBridge({this.endpoint});
+
+  /// Optional override for the `fw-agent` IPC socket / named-pipe endpoint.
+  final String? endpoint;
 
   final StreamController<VaultUiEvent> _eventsController =
       StreamController<VaultUiEvent>.broadcast();
 
-  Never _notWired(String operation) {
-    throw FreshWardenException(
-      code: FreshWardenErrorCode.notWired,
-      message:
-          'Native FRB binding for "$operation" is not wired yet (scheduled for Task 8 codegen integration).',
-    );
+  StreamSubscription<ffi_events.VaultUiEvent>? _eventSub;
+  Future<void>? _initFuture;
+  bool _initialized = false;
+  bool _disposed = false;
+
+  Set<String> _readOnlyCollectionIds = const {};
+
+  static bool _rustLibInitialized = false;
+
+  /// Initializes the underlying FRB dynamic library safely.
+  static Future<void> ensureRustLibInitialized() async {
+    if (_rustLibInitialized) return;
+    ExternalLibrary? bundled;
+    final exeDir = File(Platform.resolvedExecutable).parent.path;
+    final candidatePath = switch (Platform.operatingSystem) {
+      'linux' => '$exeDir/lib/libfw_frb.so',
+      'macos' =>
+        '${File(Platform.resolvedExecutable).parent.parent.path}/Frameworks/libfw_frb.dylib',
+      'windows' => '$exeDir\\fw_frb.dll',
+      _ => null,
+    };
+    if (candidatePath != null && File(candidatePath).existsSync()) {
+      bundled = ExternalLibrary.open(candidatePath);
+    }
+    await RustLib.init(externalLibrary: bundled);
+    _rustLibInitialized = true;
+  }
+
+  Future<void> _ensureInitialized() {
+    if (_initialized) return Future.value();
+    return _initFuture ??= _doInitialize();
+  }
+
+  Future<void> _doInitialize() async {
+    try {
+      await ensureRustLibInitialized();
+      if (endpoint != null) {
+        await ffi_api.initDesktopAgent(endpoint: endpoint);
+      }
+      _initialized = true;
+      _startEventStream();
+    } catch (err) {
+      _initFuture = null;
+      throw _mapError(err);
+    }
+  }
+
+  void _startEventStream() {
+    if (_disposed || _eventSub != null) return;
+    try {
+      _eventSub = ffi_api.subscribeEventsStream().listen(
+        (event) {
+          if (!_disposed) {
+            _eventsController.add(_fromFfiEvent(event));
+          }
+        },
+        onError: (_) {
+          if (!_disposed) {
+            _eventsController.add(const VaultUiEvent.disconnected());
+          }
+        },
+      );
+    } catch (_) {
+      // Event stream failures surface as offline/disconnected state on next call.
+    }
+  }
+
+  Future<T> _guard<T>(Future<T> Function() action) async {
+    await _ensureInitialized();
+    try {
+      return await action();
+    } catch (err) {
+      throw _mapError(err);
+    }
+  }
+
+  /// Probes OS Auto-Type availability and Wayland restriction state.
+  AutoTypeStatusInfo probeAutoTypeStatus() {
+    if (!_rustLibInitialized) {
+      return const AutoTypeStatusInfo(
+        available: false,
+        session: 'uninitialized',
+        notice: 'Native FreshWarden bridge is not initialized.',
+      );
+    }
+    try {
+      final status = ffi_api.getAutotypeStatus();
+      return _fromFfiAutoTypeStatus(status);
+    } catch (err) {
+      return AutoTypeStatusInfo(
+        available: false,
+        session: 'unknown',
+        notice: err.toString(),
+      );
+    }
   }
 
   @override
   Stream<VaultUiEvent> get events => _eventsController.stream;
 
   @override
-  Future<SessionStatus> getStatus() async => _notWired('getStatus');
+  Future<SessionStatus> getStatus() => _guard(() async {
+        final status = await ffi_api.getStatus();
+        return _fromFfiSessionStatus(status);
+      });
 
   @override
   Future<SessionStatus> loginPassword({
@@ -32,8 +140,24 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
     required String password,
     TwoFactorSubmission? twoFactor,
     String? newDeviceOtp,
-  }) async =>
-      _notWired('loginPassword');
+  }) =>
+      _guard(() async {
+        final status = await ffi_api.loginPassword(
+          serverUrl: serverUrl,
+          customCaPem: customCaPem,
+          email: email,
+          password: password,
+          twoFactor: twoFactor == null
+              ? null
+              : ffi_api.TwoFactorFfi(
+                  provider: twoFactor.provider.index,
+                  token: twoFactor.token,
+                  remember: twoFactor.remember,
+                ),
+          newDeviceOtp: newDeviceOtp,
+        );
+        return _fromFfiSessionStatus(status, email: email, serverUrl: serverUrl);
+      });
 
   @override
   Future<SessionStatus> loginApiKey({
@@ -41,43 +165,99 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
     String? customCaPem,
     required String clientId,
     required String clientSecret,
-  }) async =>
-      _notWired('loginApiKey');
+  }) =>
+      _guard(() async {
+        final status = await ffi_api.loginApiKey(
+          serverUrl: serverUrl,
+          customCaPem: customCaPem,
+          clientId: clientId,
+          clientSecret: clientSecret,
+        );
+        return _fromFfiSessionStatus(status, serverUrl: serverUrl);
+      });
 
   @override
-  Future<void> logout() async => _notWired('logout');
+  Future<void> logout() => _guard(() async {
+        _readOnlyCollectionIds = const {};
+        await ffi_api.logout();
+      });
 
   @override
   Future<SessionStatus> unlockWithPassword({
     required String accountId,
     required String password,
-  }) async =>
-      _notWired('unlockWithPassword');
+  }) =>
+      _guard(() async {
+        final status = await ffi_api.unlockWithPassword(
+          accountId: accountId,
+          password: password,
+        );
+        return _fromFfiSessionStatus(status);
+      });
 
   @override
   Future<SessionStatus> unlockWithBiometrics({
     required String accountId,
-  }) async =>
-      _notWired('unlockWithBiometrics');
+  }) =>
+      _guard(() async {
+        // Delegates directly to fw-frb's gated unlock (capability + opt-in + OS auth).
+        final status = await ffi_api.unlockWithBiometrics(accountId: accountId);
+        return _fromFfiSessionStatus(status);
+      });
 
   @override
-  Future<void> lock() async => _notWired('lock');
+  Future<void> lock() => _guard(() async {
+        await ffi_api.lockVault();
+      });
 
   @override
-  Future<SessionStatus> sync() async => _notWired('sync');
+  Future<SessionStatus> sync() => _guard(() async {
+        await ffi_api.syncVault();
+        final status = await ffi_api.getStatus();
+        return _fromFfiSessionStatus(status, lastSyncUtc: DateTime.now().toUtc());
+      });
 
   @override
-  Future<List<VaultItemSummary>> listItems() async => _notWired('listItems');
+  Future<List<VaultItemSummary>> listItems() => _guard(() async {
+        final items = await ffi_api.listItems();
+        return items.map(_fromFfiSummary).toList(growable: false);
+      });
 
   @override
-  Future<VaultItem> getItem(String id) async => _notWired('getItem');
+  Future<VaultItem> getItem(String id) => _guard(() async {
+        final item = await ffi_api.getItem(id: id);
+        return _fromFfiItem(item);
+      });
 
   @override
-  Future<VaultItem> createItem(NewVaultItem item) async => _notWired('createItem');
+  Future<VaultItem> createItem(NewVaultItem item) => _guard(() async {
+        final created = await ffi_api.createItem(item: _toFfiNewItem(item));
+        return _fromFfiItem(created);
+      });
 
   @override
-  Future<VaultItem> updateItem(String id, NewVaultItem item) async =>
-      _notWired('updateItem');
+  Future<VaultItem> updateItem(String id, NewVaultItem item) => _guard(() async {
+        final existing = await ffi_api.getItem(id: id);
+        final updatedDto = ffi_types.VaultItemFfi(
+          id: existing.id,
+          name: item.name,
+          notes: item.notes,
+          folderId: item.folderId,
+          organizationId: item.organizationId,
+          collectionIds: item.collectionIds,
+          favorite: item.favorite,
+          reprompt: item.reprompt,
+          revisionDate: existing.revisionDate,
+          deletedDate: existing.deletedDate,
+          fields: item.fields.map(_toFfiCustomField).toList(growable: false),
+          attachments: existing.attachments,
+          data: _toFfiItemData(item.data),
+          profile: existing.profile,
+          signature: existing.signature,
+        );
+        final saved = await ffi_api.updateItem(id: id, item: updatedDto);
+        return _fromFfiItem(saved);
+      });
 
   @override
   Future<VaultItem> moveItemToOrg({
@@ -85,99 +265,670 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
     required String orgId,
     required List<String> collectionIds,
     bool confirmV1Downgrade = false,
-  }) async =>
-      _notWired('moveItemToOrg');
+  }) =>
+      _guard(() async {
+        final moved = await ffi_api.moveItemToOrg(
+          id: id,
+          orgId: orgId,
+          collectionIds: collectionIds,
+          confirmV1Downgrade: confirmV1Downgrade,
+        );
+        return _fromFfiItem(moved);
+      });
 
   @override
-  Future<void> trashItem(String id) async => _notWired('trashItem');
+  Future<void> trashItem(String id) => _guard(() => ffi_api.trashItem(id: id));
 
   @override
-  Future<VaultItem> restoreItem(String id) async => _notWired('restoreItem');
+  Future<VaultItem> restoreItem(String id) => _guard(() async {
+        final restored = await ffi_api.restoreItem(id: id);
+        return _fromFfiItem(restored);
+      });
 
   @override
-  Future<void> deleteItem(String id) async => _notWired('deleteItem');
+  Future<void> deleteItem(String id) => _guard(() => ffi_api.deleteItem(id: id));
 
   @override
-  Future<List<FolderDto>> listFolders() async => _notWired('listFolders');
+  Future<List<FolderDto>> listFolders() => _guard(() async {
+        final folders = await ffi_api.listFolders();
+        return folders
+            .map(
+              (f) => FolderDto(
+                id: f.id,
+                name: f.name,
+                revisionDate: f.revisionDate,
+              ),
+            )
+            .toList(growable: false);
+      });
 
   @override
-  Future<FolderDto> createFolder(String name) async => _notWired('createFolder');
+  Future<FolderDto> createFolder(String name) => _guard(() async {
+        final f = await ffi_api.createFolder(name: name);
+        return FolderDto(id: f.id, name: f.name, revisionDate: f.revisionDate);
+      });
 
   @override
-  Future<FolderDto> updateFolder(String id, String name) async =>
-      _notWired('updateFolder');
+  Future<FolderDto> updateFolder(String id, String name) => _guard(() async {
+        final f = await ffi_api.updateFolder(id: id, name: name);
+        return FolderDto(id: f.id, name: f.name, revisionDate: f.revisionDate);
+      });
 
   @override
-  Future<void> deleteFolder(String id) async => _notWired('deleteFolder');
+  Future<void> deleteFolder(String id) =>
+      _guard(() => ffi_api.deleteFolder(id: id));
 
   @override
-  Future<List<CollectionDto>> listCollections() async =>
-      _notWired('listCollections');
+  Future<List<CollectionDto>> listCollections() => _guard(() async {
+        final cols = await ffi_api.listCollections();
+        _readOnlyCollectionIds = {
+          for (final c in cols)
+            if (c.readOnly) c.id,
+        };
+        return cols
+            .map(
+              (c) => CollectionDto(
+                id: c.id,
+                organizationId: c.organizationId,
+                name: c.name,
+                readOnly: c.readOnly,
+              ),
+            )
+            .toList(growable: false);
+      });
 
   @override
-  Future<List<OrganizationDto>> listOrganizations() async =>
-      _notWired('listOrganizations');
+  Future<List<OrganizationDto>> listOrganizations() => _guard(() async {
+        final orgs = await ffi_api.listOrganizations();
+        return orgs
+            .map(
+              (o) => OrganizationDto(
+                id: o.id,
+                name: o.name,
+                profile: _fromFfiProfile(o.profile),
+                enabled: o.enabled,
+              ),
+            )
+            .toList(growable: false);
+      });
 
   @override
   Future<AttachmentMeta> uploadAttachment({
     required String cipherId,
     required String fileName,
     required List<int> bytes,
-  }) async =>
-      _notWired('uploadAttachment');
+  }) =>
+      _guard(() async {
+        final updated = await ffi_api.uploadAttachment(
+          cipherId: cipherId,
+          fileName: fileName,
+          bytes: Uint8List.fromList(bytes),
+        );
+        final match = updated.attachments
+                .where((a) => a.fileName == fileName)
+                .lastOrNull ??
+            updated.attachments.last;
+        return _fromFfiAttachment(match);
+      });
 
   @override
   Future<List<int>> downloadAttachment({
     required String cipherId,
     required String attachmentId,
-  }) async =>
-      _notWired('downloadAttachment');
+  }) =>
+      _guard(() async {
+        final bytes = await ffi_api.downloadAttachment(
+          cipherId: cipherId,
+          attachmentId: attachmentId,
+        );
+        return bytes;
+      });
 
   @override
-  Future<TotpCodeDto> computeTotp(String secretOrUri) async =>
-      _notWired('computeTotp');
+  Future<TotpCodeDto> computeTotp(String secretOrUri) => _guard(() async {
+        final res = await ffi_api.computeTotp(secretOrUri: secretOrUri);
+        return TotpCodeDto(
+          code: res.code,
+          period: res.period.toInt(),
+          remainingSecs: res.remainingSecs.toInt(),
+        );
+      });
 
   @override
-  Future<String> generatePassword(PasswordGenOptions options) async =>
-      _notWired('generatePassword');
+  Future<String> generatePassword(PasswordGenOptions options) => _guard(() {
+        return ffi_api.generatePassword(
+          opts: ffi_dto.PasswordGenOptionsDto(
+            length: BigInt.from(options.length),
+            uppercase: options.uppercase,
+            lowercase: options.lowercase,
+            numbers: options.numbers,
+            special: options.special,
+            minNumbers: BigInt.from(options.minNumbers),
+            minSpecial: BigInt.from(options.minSpecial),
+            avoidAmbiguous: options.avoidAmbiguous,
+          ),
+        );
+      });
 
   @override
-  Future<String> generatePassphrase(PassphraseGenOptions options) async =>
-      _notWired('generatePassphrase');
+  Future<String> generatePassphrase(PassphraseGenOptions options) =>
+      _guard(() async {
+        return ffi_api.generatePassphrase(
+          opts: ffi_dto.PassphraseGenOptionsDto(
+            numWords: BigInt.from(options.numWords),
+            separator: options.separator,
+            capitalize: options.capitalize,
+            includeNumber: options.includeNumber,
+          ),
+        );
+      });
 
   @override
-  Future<String> generateUsername(UsernameGenOptions options) async =>
-      _notWired('generateUsername');
+  Future<String> generateUsername(UsernameGenOptions options) =>
+      _guard(() async {
+        final ffiOpts = switch (options) {
+          PlusAddressedEmailOptions(:final baseEmail) =>
+            ffi_dto.UsernameGenOptionsDto.plusAddressedEmail(
+              baseEmail: baseEmail,
+            ),
+          CatchAllEmailOptions(:final domain) =>
+            ffi_dto.UsernameGenOptionsDto.catchAllEmail(domain: domain),
+          RandomWordOptions(:final includeNumber) =>
+            ffi_dto.UsernameGenOptionsDto.randomWord(
+              includeNumber: includeNumber,
+            ),
+        };
+        return ffi_api.generateUsername(opts: ffiOpts);
+      });
 
   @override
-  Future<OtpAuthSpecDto> scanQrFromScreen() async =>
-      _notWired('scanQrFromScreen');
+  Future<OtpAuthSpecDto> scanQrFromScreen() => _guard(() async {
+        final spec = await ffi_api.scanQrFromScreenshot();
+        return OtpAuthSpecDto(
+          rawUri: spec.rawUri,
+          issuer: spec.issuer,
+          accountName: spec.accountName,
+          algorithm: switch (spec.algorithm) {
+            ffi_dto.OtpAlgorithmDto.sha1 => OtpAlgorithm.sha1,
+            ffi_dto.OtpAlgorithmDto.sha256 => OtpAlgorithm.sha256,
+            ffi_dto.OtpAlgorithmDto.sha512 => OtpAlgorithm.sha512,
+          },
+          digits: spec.digits,
+          period: spec.period.toInt(),
+          isHotp: spec.isHotp,
+          counter: spec.counter?.toInt(),
+        );
+      });
 
   @override
   Future<void> copySensitive(
     String text, {
     Duration autoClearAfter = const Duration(seconds: 30),
-  }) async =>
-      _notWired('copySensitive');
+  }) =>
+      _guard(() => ffi_api.copySensitiveToClipboard(
+            text: text,
+            clearAfterSecs: BigInt.from(autoClearAfter.inSeconds.clamp(0, 86400)),
+          ));
 
   @override
   Future<void> autoType({
     required String username,
     required String password,
     bool submit = false,
-  }) async =>
-      _notWired('autoType');
+  }) =>
+      _guard(() => ffi_api.performAutotype(
+            username: username,
+            password: password,
+            submit: submit,
+          ));
 
   @override
-  Future<BiometricCapabilityDto> getBiometricCapability() async =>
-      _notWired('getBiometricCapability');
+  Future<BiometricCapabilityDto> getBiometricCapability() => _guard(() async {
+        final cap = await ffi_api.getCombinedBiometricCapability();
+        return _fromFfiBiometricCapability(cap);
+      });
 
   @override
-  Future<BiometricCapabilityDto> setBiometricEnabled(bool enabled) async =>
-      _notWired('setBiometricEnabled');
+  Future<BiometricCapabilityDto> setBiometricEnabled(bool enabled) =>
+      _guard(() async {
+        await ffi_api.setBiometricUnlock(enabled: enabled);
+        final cap = await ffi_api.getCombinedBiometricCapability();
+        return _fromFfiBiometricCapability(cap);
+      });
 
   @override
   void dispose() {
+    _disposed = true;
+    _eventSub?.cancel();
+    _eventSub = null;
     _eventsController.close();
+  }
+
+  bool _isReadOnly(List<String> collectionIds) {
+    if (collectionIds.isEmpty || _readOnlyCollectionIds.isEmpty) return false;
+    return collectionIds.every(_readOnlyCollectionIds.contains);
+  }
+
+  SessionStatus _fromFfiSessionStatus(
+    ffi_dto.SessionStatusDto status, {
+    String? email,
+    String? serverUrl,
+    DateTime? lastSyncUtc,
+  }) {
+    final authState = status.unlocked
+        ? SessionAuthState.unlocked
+        : (status.accountId != null
+            ? SessionAuthState.locked
+            : SessionAuthState.loggedOut);
+    return SessionStatus(
+      authState: authState,
+      accountId: status.accountId,
+      email: email,
+      serverUrl: serverUrl,
+      online: true,
+      lastSyncUtc: lastSyncUtc,
+    );
+  }
+
+  VaultItemSummary _fromFfiSummary(ffi_dto.VaultItemSummaryDto s) {
+    return VaultItemSummary(
+      id: s.id,
+      cipherType: switch (s.cipherType) {
+        ffi_dto.CipherTypeDto.login => CipherType.login,
+        ffi_dto.CipherTypeDto.secureNote => CipherType.secureNote,
+        ffi_dto.CipherTypeDto.card => CipherType.card,
+        ffi_dto.CipherTypeDto.identity => CipherType.identity,
+        ffi_dto.CipherTypeDto.sshKey => CipherType.sshKey,
+      },
+      name: s.name,
+      subtitle: s.subtitle,
+      uris: s.uris,
+      folderId: s.folderId,
+      organizationId: s.organizationId,
+      collectionIds: s.collectionIds,
+      favorite: s.favorite,
+      deletedDate: s.deletedDate,
+      hasTotp: s.hasTotp,
+      hasPasskey: s.hasPasskey,
+      profile: _fromFfiProfile(s.profile),
+      signature: _fromFfiSignature(s.signature),
+      readOnly: _isReadOnly(s.collectionIds),
+    );
+  }
+
+  VaultItem _fromFfiItem(ffi_types.VaultItemFfi item) {
+    return VaultItem(
+      id: item.id,
+      name: item.name,
+      notes: item.notes,
+      folderId: item.folderId,
+      organizationId: item.organizationId,
+      collectionIds: item.collectionIds,
+      favorite: item.favorite,
+      reprompt: item.reprompt,
+      revisionDate: item.revisionDate,
+      deletedDate: item.deletedDate,
+      fields: item.fields
+          .map(
+            (f) => CustomField(
+              fieldType: f.fieldType,
+              name: f.name,
+              value: f.value,
+              linkedId: f.linkedId,
+            ),
+          )
+          .toList(growable: false),
+      attachments:
+          item.attachments.map(_fromFfiAttachment).toList(growable: false),
+      data: _fromFfiItemData(item.data),
+      profile: _fromFfiProfile(item.profile),
+      signature: _fromFfiSignature(item.signature),
+      readOnly: _isReadOnly(item.collectionIds),
+    );
+  }
+
+  AttachmentMeta _fromFfiAttachment(ffi_types.AttachmentMetaFfi a) {
+    return AttachmentMeta(
+      id: a.id,
+      fileName: a.fileName,
+      size: a.size?.toInt(),
+      key: a.key,
+      profile: _fromFfiProfile(a.profile),
+    );
+  }
+
+  VaultItemData _fromFfiItemData(ffi_types.VaultItemDataFfi data) =>
+      switch (data) {
+        ffi_types.VaultItemDataFfi_Login(:final field0) => LoginData(
+            username: field0.username,
+            password: field0.password,
+            totp: field0.totp,
+            uris: field0.uris
+                .map(
+                  (u) => LoginUri(
+                    uri: u.uri,
+                    matchType: u.matchType == null
+                        ? null
+                        : _fromFfiUriMatch(u.matchType!),
+                  ),
+                )
+                .toList(growable: false),
+            fido2Credentials: field0.fido2Credentials
+                .map(
+                  (c) => Fido2Credential(
+                    credentialId: c.credentialId,
+                    keyType: c.keyType,
+                    keyAlgorithm: c.keyAlgorithm,
+                    keyCurve: c.keyCurve,
+                    keyValue: c.keyValue,
+                    rpId: c.rpId,
+                    rpName: c.rpName,
+                    userHandle: c.userHandle,
+                    userName: c.userName,
+                    userDisplayName: c.userDisplayName,
+                    counter: c.counter,
+                    discoverable: c.discoverable,
+                    creationDate: c.creationDate,
+                  ),
+                )
+                .toList(growable: false),
+          ),
+        ffi_types.VaultItemDataFfi_SecureNote(:final field0) =>
+          SecureNoteData(noteType: field0.noteType),
+        ffi_types.VaultItemDataFfi_Card(:final field0) => CardData(
+            cardholderName: field0.cardholderName,
+            brand: field0.brand,
+            number: field0.number,
+            expMonth: field0.expMonth,
+            expYear: field0.expYear,
+            code: field0.code,
+          ),
+        ffi_types.VaultItemDataFfi_Identity(:final field0) => IdentityData(
+            title: field0.title,
+            firstName: field0.firstName,
+            middleName: field0.middleName,
+            lastName: field0.lastName,
+            address1: field0.address1,
+            address2: field0.address2,
+            address3: field0.address3,
+            city: field0.city,
+            state: field0.state,
+            postalCode: field0.postalCode,
+            country: field0.country,
+            company: field0.company,
+            email: field0.email,
+            phone: field0.phone,
+            ssn: field0.ssn,
+            username: field0.username,
+            passportNumber: field0.passportNumber,
+            licenseNumber: field0.licenseNumber,
+          ),
+        ffi_types.VaultItemDataFfi_SshKey(:final field0) => SshKeyData(
+            privateKey: field0.privateKey,
+            publicKey: field0.publicKey,
+            keyFingerprint: field0.keyFingerprint,
+          ),
+      };
+
+  ffi_types.NewVaultItemFfi _toFfiNewItem(NewVaultItem item) {
+    return ffi_types.NewVaultItemFfi(
+      name: item.name,
+      notes: item.notes,
+      folderId: item.folderId,
+      organizationId: item.organizationId,
+      collectionIds: item.collectionIds,
+      favorite: item.favorite,
+      reprompt: item.reprompt,
+      fields: item.fields.map(_toFfiCustomField).toList(growable: false),
+      data: _toFfiItemData(item.data),
+    );
+  }
+
+  ffi_types.CustomFieldFfi _toFfiCustomField(CustomField f) {
+    return ffi_types.CustomFieldFfi(
+      fieldType: f.fieldType,
+      name: f.name,
+      value: f.value,
+      linkedId: f.linkedId,
+    );
+  }
+
+  ffi_types.VaultItemDataFfi _toFfiItemData(VaultItemData data) =>
+      switch (data) {
+        LoginData() => ffi_types.VaultItemDataFfi.login(
+            ffi_types.LoginDataFfi(
+              username: data.username,
+              password: data.password,
+              totp: data.totp,
+              uris: data.uris
+                  .map(
+                    (u) => ffi_dto.LoginUriDto(
+                      uri: u.uri,
+                      matchType: u.matchType == null
+                          ? null
+                          : _toFfiUriMatch(u.matchType!),
+                    ),
+                  )
+                  .toList(growable: false),
+              fido2Credentials: data.fido2Credentials
+                  .map(
+                    (c) => ffi_types.Fido2CredentialFfi(
+                      credentialId: c.credentialId,
+                      keyType: c.keyType,
+                      keyAlgorithm: c.keyAlgorithm,
+                      keyCurve: c.keyCurve,
+                      keyValue: c.keyValue,
+                      rpId: c.rpId,
+                      rpName: c.rpName,
+                      userHandle: c.userHandle,
+                      userName: c.userName,
+                      userDisplayName: c.userDisplayName,
+                      counter: c.counter,
+                      discoverable: c.discoverable,
+                      creationDate: c.creationDate,
+                    ),
+                  )
+                  .toList(growable: false),
+            ),
+          ),
+        SecureNoteData() => ffi_types.VaultItemDataFfi.secureNote(
+            ffi_dto.SecureNoteDataDto(noteType: data.noteType),
+          ),
+        CardData() => ffi_types.VaultItemDataFfi.card(
+            ffi_types.CardDataFfi(
+              cardholderName: data.cardholderName,
+              brand: data.brand,
+              number: data.number,
+              expMonth: data.expMonth,
+              expYear: data.expYear,
+              code: data.code,
+            ),
+          ),
+        IdentityData() => ffi_types.VaultItemDataFfi.identity(
+            ffi_types.IdentityDataFfi(
+              title: data.title,
+              firstName: data.firstName,
+              middleName: data.middleName,
+              lastName: data.lastName,
+              address1: data.address1,
+              address2: data.address2,
+              address3: data.address3,
+              city: data.city,
+              state: data.state,
+              postalCode: data.postalCode,
+              country: data.country,
+              company: data.company,
+              email: data.email,
+              phone: data.phone,
+              ssn: data.ssn,
+              username: data.username,
+              passportNumber: data.passportNumber,
+              licenseNumber: data.licenseNumber,
+            ),
+          ),
+        SshKeyData() => ffi_types.VaultItemDataFfi.sshKey(
+            ffi_types.SshKeyDataFfi(
+              privateKey: data.privateKey,
+              publicKey: data.publicKey,
+              keyFingerprint: data.keyFingerprint,
+            ),
+          ),
+      };
+
+  static EncryptionProfile _fromFfiProfile(ffi_dto.EncryptionProfileDto p) =>
+      switch (p) {
+        ffi_dto.EncryptionProfileDto_V1() => EncryptionProfile.v1,
+        ffi_dto.EncryptionProfileDto_V2() => EncryptionProfile.v2,
+        ffi_dto.EncryptionProfileDto_Unknown() => EncryptionProfile.unknown,
+      };
+
+  static SignatureStatus _fromFfiSignature(ffi_dto.SignatureStatusDto s) =>
+      switch (s) {
+        ffi_dto.SignatureStatusDto_Verified() => SignatureStatus.verified,
+        ffi_dto.SignatureStatusDto_Missing() => SignatureStatus.missing,
+        ffi_dto.SignatureStatusDto_Invalid() => SignatureStatus.invalid,
+      };
+
+  static UriMatchType _fromFfiUriMatch(ffi_dto.UriMatchTypeDto m) =>
+      switch (m) {
+        ffi_dto.UriMatchTypeDto.baseDomain => UriMatchType.baseDomain,
+        ffi_dto.UriMatchTypeDto.host => UriMatchType.host,
+        ffi_dto.UriMatchTypeDto.startsWith => UriMatchType.startsWith,
+        ffi_dto.UriMatchTypeDto.exact => UriMatchType.exact,
+        ffi_dto.UriMatchTypeDto.regex => UriMatchType.regex,
+        ffi_dto.UriMatchTypeDto.never => UriMatchType.never,
+      };
+
+  static ffi_dto.UriMatchTypeDto _toFfiUriMatch(UriMatchType m) => switch (m) {
+        UriMatchType.baseDomain => ffi_dto.UriMatchTypeDto.baseDomain,
+        UriMatchType.host => ffi_dto.UriMatchTypeDto.host,
+        UriMatchType.startsWith => ffi_dto.UriMatchTypeDto.startsWith,
+        UriMatchType.exact => ffi_dto.UriMatchTypeDto.exact,
+        UriMatchType.regex => ffi_dto.UriMatchTypeDto.regex,
+        UriMatchType.never => ffi_dto.UriMatchTypeDto.never,
+      };
+
+  static BiometricCapabilityDto _fromFfiBiometricCapability(
+    ffi_bio.BiometricCapability cap,
+  ) =>
+      BiometricCapabilityDto(
+        available: cap.available,
+        enabledByUser: cap.enabledByUser,
+        assurance: switch (cap.assurance) {
+          ffi_bio.BiometricAssurance.hardwareBound =>
+            BiometricAssurance.hardwareBound,
+          ffi_bio.BiometricAssurance.softwareGated =>
+            BiometricAssurance.softwareGated,
+          ffi_bio.BiometricAssurance.unavailable =>
+            BiometricAssurance.unavailable,
+        },
+        notice: cap.notice,
+      );
+
+  static AutoTypeStatusInfo _fromFfiAutoTypeStatus(
+    ffi_autotype.AutoTypeStatus status,
+  ) =>
+      AutoTypeStatusInfo(
+        available: status.available,
+        session: status.session,
+        notice: status.notice,
+      );
+
+  static VaultUiEvent _fromFfiEvent(ffi_events.VaultUiEvent event) =>
+      switch (event) {
+        ffi_events.VaultUiEvent_Locked() => const VaultUiEvent.locked(),
+        ffi_events.VaultUiEvent_Unlocked() => const VaultUiEvent.unlocked(),
+        ffi_events.VaultUiEvent_SyncCompleted() =>
+          const VaultUiEvent.syncCompleted(),
+        ffi_events.VaultUiEvent_DesktopEditRequested(:final draftJson) =>
+          VaultUiEvent.desktopEditRequested(draftJson),
+        ffi_events.VaultUiEvent_SshApprovalRequested(
+          :final requestId,
+          :final keyName,
+          :final host,
+        ) =>
+          VaultUiEvent.sshApprovalRequested(
+            requestId: requestId,
+            keyName: keyName,
+            host: host,
+          ),
+        ffi_events.VaultUiEvent_Disconnected() =>
+          const VaultUiEvent.disconnected(),
+      };
+
+  static FreshWardenException _mapError(Object err) {
+    if (err is FreshWardenException) return err;
+    if (err is ffi_dto.FrbError) {
+      return switch (err) {
+        ffi_dto.FrbError_Locked(:final message) => FreshWardenException(
+            code: FreshWardenErrorCode.locked,
+            message: message,
+          ),
+        ffi_dto.FrbError_NetworkRequired(:final message) =>
+          FreshWardenException(
+            code: FreshWardenErrorCode.networkRequired,
+            message: message,
+          ),
+        ffi_dto.FrbError_DowngradeConfirmationRequired(:final message) =>
+          FreshWardenException(
+            code: FreshWardenErrorCode.downgradeConfirmationRequired,
+            message: message,
+          ),
+        ffi_dto.FrbError_ReadOnlyCollection(:final message) =>
+          FreshWardenException(
+            code: FreshWardenErrorCode.readOnlyCollection,
+            message: message,
+          ),
+        ffi_dto.FrbError_SignatureInvalid(:final message) =>
+          FreshWardenException(
+            code: FreshWardenErrorCode.signatureInvalid,
+            message: message,
+          ),
+        ffi_dto.FrbError_TwoFactorRequired(:final message) =>
+          FreshWardenException(
+            code: FreshWardenErrorCode.twoFactorRequired,
+            message: message,
+          ),
+        ffi_dto.FrbError_NewDeviceVerificationRequired(:final message) =>
+          FreshWardenException(
+            code: FreshWardenErrorCode.newDeviceVerificationRequired,
+            message: message,
+          ),
+        ffi_dto.FrbError_VersionMismatch(:final message) =>
+          FreshWardenException(
+            code: FreshWardenErrorCode.versionMismatch,
+            message: message,
+          ),
+        ffi_dto.FrbError_PlatformUnavailable(:final message) =>
+          FreshWardenException(
+            code: FreshWardenErrorCode.platformUnavailable,
+            message: message,
+          ),
+        ffi_dto.FrbError_InvalidInput(:final message) => FreshWardenException(
+            code: FreshWardenErrorCode.invalidInput,
+            message: message,
+          ),
+        ffi_dto.FrbError_Internal(:final message) => FreshWardenException(
+            code: FreshWardenErrorCode.internal,
+            message: message,
+          ),
+      };
+    }
+    if (err is AnyhowException) {
+      return FreshWardenException(
+        code: FreshWardenErrorCode.internal,
+        message: err.message,
+      );
+    }
+    if (err is FrbException) {
+      return FreshWardenException(
+        code: FreshWardenErrorCode.internal,
+        message: err.toString(),
+      );
+    }
+    return FreshWardenException(
+      code: FreshWardenErrorCode.platformUnavailable,
+      message: err.toString(),
+    );
   }
 }

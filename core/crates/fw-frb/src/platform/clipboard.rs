@@ -173,6 +173,7 @@ fn sha256_digest(bytes: &[u8]) -> [u8; 32] {
 }
 
 /// Default OS-specific [`ClipboardProvider`].
+#[flutter_rust_bridge::frb(opaque)]
 #[derive(Debug, Default)]
 pub struct SystemClipboardProvider;
 

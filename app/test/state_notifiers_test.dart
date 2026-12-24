@@ -338,7 +338,7 @@ void main() {
       );
     });
 
-    test('FrbFreshWardenBridge placeholder reports NOT_WIRED cleanly', () async {
+    test('FrbFreshWardenBridge reports PlatformUnavailable when native lib is absent', () async {
       final frb = FrbFreshWardenBridge();
       addTearDown(frb.dispose);
 
@@ -348,7 +348,7 @@ void main() {
           isA<FreshWardenException>().having(
             (e) => e.code,
             'code',
-            FreshWardenErrorCode.notWired,
+            FreshWardenErrorCode.platformUnavailable,
           ),
         ),
       );

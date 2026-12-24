@@ -137,6 +137,7 @@ pub fn combine_biometric_capability(
 }
 
 /// Default OS-specific [`BiometricProvider`].
+#[flutter_rust_bridge::frb(opaque)]
 #[derive(Debug, Default)]
 pub struct SystemBiometricProvider;
 

@@ -10,12 +10,21 @@ dependencies:
   flutter:
     sdk: flutter
   flutter_riverpod: ^3.5.0
+  flutter_rust_bridge: 2.13.0
+  freezed_annotation: ^3.1.0
+  hotkey_manager: ^0.2.3
   material_ui: ^1.14.0
+  tray_manager: ^0.5.3
+  window_manager: ^0.5.2
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^6.0.0
+  freezed: ^4.0.3
+  build_runner: ^2.17.2
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/icons/

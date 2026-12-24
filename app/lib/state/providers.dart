@@ -30,3 +30,20 @@ final vaultProvider = NotifierProvider<VaultNotifier, VaultState>(
 final settingsProvider = NotifierProvider<SettingsNotifier, AppSettings>(
   SettingsNotifier.new,
 );
+
+/// Persistence backend for non-secret desktop preferences.
+final settingsStorageProvider = Provider<SettingsStorage>(
+  (ref) => JsonFileSettingsStorage(),
+);
+
+/// Provides current OS Auto-Type availability and Wayland restriction status.
+final autoTypeStatusProvider = Provider<AutoTypeStatusInfo>((ref) {
+  final bridge = ref.watch(bridgeProvider);
+  if (bridge is FrbFreshWardenBridge) {
+    return bridge.probeAutoTypeStatus();
+  }
+  return const AutoTypeStatusInfo(
+    available: true,
+    session: 'desktop',
+  );
+});

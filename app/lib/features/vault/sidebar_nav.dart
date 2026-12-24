@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
 import '../../state/providers.dart';
+import '../desktop/settings_screen.dart';
 import '../editor/folder_dialog.dart';
 import 'generator_dialog.dart';
 
@@ -72,7 +73,12 @@ class EncryptionProfileBadge extends StatelessWidget {
 /// Left-hand navigation pane filtering by All Items, Favorites, Types,
 /// Folders, Organizations/Collections, and Trash, with Generator & Lock actions.
 class SidebarNav extends ConsumerWidget {
-  const SidebarNav({super.key});
+  const SidebarNav({
+    super.key,
+    this.onOpenSettings,
+  });
+
+  final VoidCallback? onOpenSettings;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -309,6 +315,20 @@ class SidebarNav extends ConsumerWidget {
                   },
                   icon: const Icon(Icons.auto_fix_high_outlined, size: 16),
                   label: const Text('Generator'),
+                ),
+                const SizedBox(height: 6),
+                OutlinedButton.icon(
+                  key: const Key('sidebar_settings_button'),
+                  onPressed: onOpenSettings ??
+                      () {
+                        Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => const SettingsScreen(),
+                          ),
+                        );
+                      },
+                  icon: const Icon(Icons.settings_outlined, size: 16),
+                  label: const Text('Settings'),
                 ),
                 const SizedBox(height: 6),
                 OutlinedButton.icon(

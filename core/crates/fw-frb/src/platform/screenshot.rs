@@ -22,6 +22,7 @@ pub fn scan_qr_from_screenshot(
 }
 
 /// Default OS-specific [`ScreenshotProvider`].
+#[flutter_rust_bridge::frb(opaque)]
 #[derive(Debug, Default)]
 pub struct SystemScreenshotProvider;
 

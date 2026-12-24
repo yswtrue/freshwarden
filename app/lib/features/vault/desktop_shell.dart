@@ -6,6 +6,8 @@ import '../../bridge/models.dart';
 import '../../state/providers.dart';
 import '../../state/session_notifier.dart';
 import '../../widgets/offline_banner.dart';
+import '../desktop/quick_access_overlay.dart';
+import '../desktop/settings_screen.dart';
 import '../editor/attachments_section.dart';
 import '../editor/item_editor_pane.dart';
 import 'generator_dialog.dart';
@@ -20,12 +22,16 @@ class DesktopShell extends ConsumerStatefulWidget {
     super.key,
     this.onNewItem,
     this.onEditItem,
+    this.onOpenQuickAccess,
+    this.onOpenSettings,
     this.pickAttachmentFile,
     this.saveAttachmentFile,
   });
 
   final VoidCallback? onNewItem;
   final void Function(VaultItem item)? onEditItem;
+  final VoidCallback? onOpenQuickAccess;
+  final VoidCallback? onOpenSettings;
   final PickAttachmentFile? pickAttachmentFile;
   final SaveAttachmentFile? saveAttachmentFile;
 
@@ -310,6 +316,13 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
             title: const Text('FreshWarden — Vault Unlocked'),
             actions: [
               IconButton(
+                key: const Key('appbar_quick_access_button'),
+                tooltip: 'Quick Access',
+                onPressed: widget.onOpenQuickAccess ??
+                    () => showQuickAccessDialog(context),
+                icon: const Icon(Icons.bolt_outlined),
+              ),
+              IconButton(
                 key: const Key('appbar_generator_button'),
                 tooltip: 'Open Generator',
                 onPressed: () {
@@ -325,6 +338,19 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                 tooltip: 'Sync Vault',
                 onPressed: session.isBusy ? null : _syncVault,
                 icon: const Icon(Icons.sync),
+              ),
+              IconButton(
+                key: const Key('appbar_settings_button'),
+                tooltip: 'Settings',
+                onPressed: widget.onOpenSettings ??
+                    () {
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const SettingsScreen(),
+                        ),
+                      );
+                    },
+                icon: const Icon(Icons.settings_outlined),
               ),
               IconButton(
                 key: const Key('lock_vault_button'),
@@ -368,7 +394,9 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                       children: [
                         SizedBox(
                           width: clampedSidebar,
-                          child: const SidebarNav(),
+                          child: SidebarNav(
+                            onOpenSettings: widget.onOpenSettings,
+                          ),
                         ),
                         _PaneResizeHandle(
                           key: const Key('sidebar_resize_handle'),

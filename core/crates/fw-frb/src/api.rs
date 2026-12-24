@@ -25,6 +25,7 @@ use crate::dto::{
     UsernameGenOptionsDto, VaultItemDto, VaultItemSummaryDto,
 };
 use crate::events::VaultEventStream;
+use crate::ffi_types::{NewVaultItemFfi, VaultItemFfi};
 use crate::platform::{
     AutoTypeProvider, AutoTypeStatus, BiometricCapability, BiometricProvider, ClipboardGuard,
     SystemAutoTypeProvider, SystemBiometricProvider, SystemClipboardProvider,
@@ -79,12 +80,6 @@ impl Zeroize for OtpAuthSpecFfi {
     }
 }
 
-impl Drop for OtpAuthSpecFfi {
-    fn drop(&mut self) {
-        self.zeroize();
-    }
-}
-
 impl fmt::Debug for OtpAuthSpecFfi {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OtpAuthSpecFfi")
@@ -131,12 +126,6 @@ impl Zeroize for TotpCodeFfi {
     }
 }
 
-impl Drop for TotpCodeFfi {
-    fn drop(&mut self) {
-        self.zeroize();
-    }
-}
-
 impl fmt::Debug for TotpCodeFfi {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TotpCodeFfi")
@@ -168,12 +157,6 @@ pub struct TwoFactorFfi {
 impl Zeroize for TwoFactorFfi {
     fn zeroize(&mut self) {
         self.token.zeroize();
-    }
-}
-
-impl Drop for TwoFactorFfi {
-    fn drop(&mut self) {
-        self.zeroize();
     }
 }
 
@@ -211,9 +194,9 @@ pub async fn login_password(
     new_device_otp: Option<String>,
 ) -> Result<SessionStatusDto, FrbError> {
     let password = Zeroizing::new(password);
-    let two_factor = two_factor.map(|tf| TwoFactorSubmissionDto {
+    let two_factor = two_factor.map(|mut tf| TwoFactorSubmissionDto {
         provider: tf.provider,
-        token: Zeroizing::new(tf.token.clone()),
+        token: Zeroizing::new(std::mem::take(&mut tf.token)),
         remember: tf.remember,
     });
     let new_device_otp = new_device_otp.map(Zeroizing::new);
@@ -340,16 +323,28 @@ pub async fn match_uris(url: String) -> Result<Vec<VaultItemSummaryDto>, FrbErro
     get_client().await?.match_uris(&url).await
 }
 
-pub async fn get_item(id: String) -> Result<VaultItemDto, FrbError> {
-    get_client().await?.get_item(&id).await
+pub async fn get_item(id: String) -> Result<VaultItemFfi, FrbError> {
+    get_client()
+        .await?
+        .get_item(&id)
+        .await
+        .map(VaultItemFfi::from)
 }
 
-pub async fn create_item(item: NewVaultItemDto) -> Result<VaultItemDto, FrbError> {
-    get_client().await?.create_item(item).await
+pub async fn create_item(item: NewVaultItemFfi) -> Result<VaultItemFfi, FrbError> {
+    get_client()
+        .await?
+        .create_item(NewVaultItemDto::from(item))
+        .await
+        .map(VaultItemFfi::from)
 }
 
-pub async fn update_item(id: String, item: VaultItemDto) -> Result<VaultItemDto, FrbError> {
-    get_client().await?.update_item(&id, item).await
+pub async fn update_item(id: String, item: VaultItemFfi) -> Result<VaultItemFfi, FrbError> {
+    get_client()
+        .await?
+        .update_item(&id, VaultItemDto::from(item))
+        .await
+        .map(VaultItemFfi::from)
 }
 
 pub async fn move_item_to_org(
@@ -357,19 +352,24 @@ pub async fn move_item_to_org(
     org_id: String,
     collection_ids: Vec<String>,
     confirm_v1_downgrade: bool,
-) -> Result<VaultItemDto, FrbError> {
+) -> Result<VaultItemFfi, FrbError> {
     get_client()
         .await?
         .move_item_to_org(&id, &org_id, collection_ids, confirm_v1_downgrade)
         .await
+        .map(VaultItemFfi::from)
 }
 
 pub async fn trash_item(id: String) -> Result<(), FrbError> {
     get_client().await?.trash_item(&id).await
 }
 
-pub async fn restore_item(id: String) -> Result<VaultItemDto, FrbError> {
-    get_client().await?.restore_item(&id).await
+pub async fn restore_item(id: String) -> Result<VaultItemFfi, FrbError> {
+    get_client()
+        .await?
+        .restore_item(&id)
+        .await
+        .map(VaultItemFfi::from)
 }
 
 pub async fn delete_item(id: String) -> Result<(), FrbError> {
@@ -404,7 +404,7 @@ pub async fn upload_attachment(
     cipher_id: String,
     file_name: String,
     bytes: Vec<u8>,
-) -> Result<VaultItemDto, FrbError> {
+) -> Result<VaultItemFfi, FrbError> {
     let bytes = Zeroizing::new(bytes);
     get_client()
         .await?
@@ -414,6 +414,7 @@ pub async fn upload_attachment(
             bytes,
         })
         .await
+        .map(VaultItemFfi::from)
 }
 
 pub async fn download_attachment(
@@ -584,10 +585,20 @@ pub async fn perform_autotype(
 }
 
 /// Subscribes to asynchronous agent events.
-///
-/// Marked `#[frb(ignore)]` until Task 8 runs `flutter_rust_bridge_codegen` and wires this
-/// stream into a generated `StreamSink<VaultUiEvent>`.
 #[frb(ignore)]
 pub async fn subscribe_events() -> Result<VaultEventStream, FrbError> {
     get_client().await?.subscribe_events().await
+}
+
+/// Streams asynchronous `fw-agent` UI events to Dart via an FRB v2 `StreamSink`.
+pub async fn subscribe_events_stream(
+    sink: crate::frb_generated::StreamSink<crate::events::VaultUiEvent>,
+) -> Result<(), FrbError> {
+    let mut stream = get_client().await?.subscribe_events().await?;
+    while let Some(event) = stream.next().await {
+        if sink.add(event).is_err() {
+            break;
+        }
+    }
+    Ok(())
 }
