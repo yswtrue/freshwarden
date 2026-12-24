@@ -22,6 +22,11 @@
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
+	<!--
+		Xcode does NOT automatically expand $(TeamIdentifierPrefix) or $(AppIdentifierPrefix)
+		in custom Info.plist keys unless INFOPLIST_PREPROCESS = YES (or concrete build settings
+		such as FW_TEAM_ID are configured). KeychainGroupStore fails closed if "$(...)" remains.
+	-->
 	<key>FWAppGroupIdentifier</key>
 	<string>$(TeamIdentifierPrefix)group.com.freshwarden.shared</string>
 	<key>FWKeychainAccessGroup</key>
@@ -37,8 +42,9 @@
 			<dict>
 				<key>ProvidesPasswords</key>
 				<true/>
+				<!-- Kept false until fw_ffi_passkey_assert_client_data_hash lands in core/crates/fw-ffi. -->
 				<key>ProvidesPasskeys</key>
-				<true/>
+				<false/>
 				<key>ShowsConfigurationUI</key>
 				<true/>
 			</dict>

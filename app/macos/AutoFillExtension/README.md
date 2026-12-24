@@ -5,7 +5,7 @@ This directory contains the native Swift `ASCredentialProviderViewController` ex
 ## Security Design
 
 - **Strictly read-only SQLite WAL mirror**: `FwFfiBridge` opens `vault.db` in the App Group container via `fw_ffi_open_readonly` (`PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;`). The desktop app / `fw-agent` owns all writes and synchronization.
-- **Zero Argon2id / PBKDF2 in `.appex`**: `KeychainGroupStore` reads a pre-unwrapped `UserKey` from the shared Data Protection Keychain (`kSecUseDataProtectionKeychain = true`, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, `kSecAccessControlBiometryCurrentSet` / `.userPresence`).
+- **Zero Argon2id / PBKDF2 in `.appex`**: `KeychainGroupStore` reads a pre-unwrapped `UserKey` from the shared Data Protection Keychain (`kSecUseDataProtectionKeychain = true`, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, defaulting to `.userPresence` paired 1:1 with `LAContext.evaluatePolicy(.deviceOwnerAuthentication)` so Macs without Touch ID remain supported; opt into strict `.biometryCurrentSet` only when both writer and reader enforce `.deviceOwnerAuthenticationWithBiometrics`).
 - **Memory hygiene**: Every C string returned by Rust is released via `fw_ffi_string_free` (which zeroizes before freeing). Transient Swift `Data` buffers copied for FFI unlock or JSON decoding are cleared with `resetBytes(in:)`. `FwFfiBridge.lockAndFree()` runs on completion, cancellation, error, and `deinit`.
 - **Honest User Verification**: `CredentialProviderViewController` never sets `uvVerified = true` unless `LAContext.evaluatePolicy` actually succeeded. Silent requests with `userVerificationPreference == .required` always cancel with `ASExtensionError.userInteractionRequired`.
 
@@ -18,13 +18,20 @@ This directory contains the native Swift `ASCredentialProviderViewController` ex
 - `com.apple.security.application-groups = ["$(TeamIdentifierPrefix)group.com.freshwarden.shared"]`
 - `keychain-access-groups = ["$(AppIdentifierPrefix)com.freshwarden.shared"]`
 
-On macOS, App Group identifiers must carry the Team ID prefix (`<TEAMID>.group.com.freshwarden.shared`). `Info.plist` mirrors `FWAppGroupIdentifier` and `FWKeychainAccessGroup` so Xcode substitutes `$(TeamIdentifierPrefix)` and `$(AppIdentifierPrefix)` at build time. The main direct-distribution desktop app (`app/macos/Runner/*.entitlements`) remains non-sandboxed to talk to `fw-agent` over Unix-domain sockets; sharing the Data Protection Keychain Access Group and App Group container between `Runner` and `AutoFillExtension` requires both targets to be signed with the same Apple Developer Team ID and provisioning profiles (and matching Runner entitlements added during release packaging).
+On macOS, App Group identifiers must carry the Team ID prefix (`<TEAMID>.group.com.freshwarden.shared`).
+
+> **Important (`Info.plist` & `codesign` prefix expansion):**
+> Xcode does **not** automatically expand `$(TeamIdentifierPrefix)` or `$(AppIdentifierPrefix)` in custom `Info.plist` keys (`FWAppGroupIdentifier`, `FWKeychainAccessGroup`) unless `INFOPLIST_PREPROCESS = YES` is enabled or you supply a concrete build setting (e.g. `FW_TEAM_ID = ABCDE12345` referenced as `$(FW_TEAM_ID).group.com.freshwarden.shared` and `$(FW_TEAM_ID).com.freshwarden.shared`). `KeychainGroupStore` fails closed with `KeychainGroupStoreError.invalidConfiguration` if any `$(...)` placeholder remains unexpanded. Similarly, `codesign --entitlements` does not substitute `$(TeamIdentifierPrefix)` / `$(AppIdentifierPrefix)` — pass `--team-id <ID>` (or `TEAM_ID`) to `packaging/macos/build-appex.sh` so it preprocesses `AutoFillExtension.entitlements` into a temporary expanded plist before signing.
+
+The main direct-distribution desktop app (`app/macos/Runner/*.entitlements`) remains non-sandboxed to talk to `fw-agent` over Unix-domain sockets; when embedding `AutoFillExtension.appex` inside `freshwarden_app.app`, **both** `Runner` and `AutoFillExtension` must be signed with the same Apple Developer Team ID and provisioning profiles, and `Runner`'s release entitlements must also declare `com.apple.developer.authentication-services.autofill-credential-provider = true` alongside the matching App Group and Keychain Access Group entries (tracked for Task 7 / release signing; `Runner/*.entitlements` is intentionally untouched in Task 6).
 
 ## Passkey `clientDataHash` Follow-Up Note
 
+`Info.plist` keeps `ProvidesPasskeys = false` until `fw_ffi_passkey_assert_client_data_hash` lands in `core/crates/fw-ffi`, so macOS/Safari will not route WebAuthn passkey requests into a fail-closed stub.
+
 `FwFfiBridge.passkeyAssert(request:)` matches the current `fw_ffi_passkey_assert` C ABI verbatim (`rp_id`, `challenge`, `origin`, `credential_id`, `user_verification`, `uv_verified`, all binary fields base64url without padding).
 
-Apple's `ASPasskeyCredentialRequest` supplies only `clientDataHash` (SHA-256 of `clientDataJSON`), not the raw `challenge` or `origin`. Rather than fabricating dummy inputs or exposing PKCS#8 private keys to Swift, `CredentialProviderViewController` currently fails closed on `ASPasskeyCredentialRequest` until a follow-up `fw_ffi_passkey_assert_client_data_hash` entrypoint is added to `core/crates/fw-ffi`.
+Apple's `ASPasskeyCredentialRequest` supplies only `clientDataHash` (SHA-256 of `clientDataJSON`), not the raw `challenge` or `origin`. Rather than fabricating dummy inputs or exposing PKCS#8 private keys to Swift, `CredentialProviderViewController` fails closed on `ASPasskeyCredentialRequest` until a follow-up `fw_ffi_passkey_assert_client_data_hash` entrypoint is added to `core/crates/fw-ffi`, at which point `ProvidesPasskeys` can be flipped to `true`.
 
 ## `com.freshwarden/biometrics` Flutter Method Channel
 

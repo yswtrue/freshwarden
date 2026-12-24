@@ -9,7 +9,9 @@ set -euo pipefail
 #   packaging/macos/build-appex.sh [--profile release|debug] [--out-dir DIR]
 #                                  [--app-bundle PATH --appex-bundle PATH]
 #                                  [--codesign-identity ID|--ad-hoc]
+#                                  [--team-id TEAM_ID]
 #                                  [--xcode-workspace PATH --scheme NAME]
+#                                  [--expand-entitlements OUT_PLIST --team-id TEAM_ID]
 #                                  [--help]
 #
 # Xcode target settings for `AutoFillExtension`:
@@ -18,6 +20,7 @@ set -euo pipefail
 #   LIBRARY_SEARCH_PATHS       = $(SRCROOT)/../../target/macos-appex
 #   OTHER_LDFLAGS              = -lfw_ffi
 #   CODE_SIGN_ENTITLEMENTS     = AutoFillExtension/AutoFillExtension.entitlements
+#   INFOPLIST_PREPROCESS       = YES
 #   SKIP_INSTALL               = YES
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,17 +30,51 @@ HEADER_SRC="${REPO_ROOT}/core/crates/fw-ffi/include/freshwarden_ffi.h"
 APPEX_ENTITLEMENTS="${REPO_ROOT}/app/macos/AutoFillExtension/AutoFillExtension.entitlements"
 RUNNER_ENTITLEMENTS="${REPO_ROOT}/app/macos/Runner/Release.entitlements"
 
+CARGO_TARGET_ROOT="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 PROFILE="${CARGO_PROFILE:-release}"
-OUT_DIR="${REPO_ROOT}/target/macos-appex"
+OUT_DIR="${CARGO_TARGET_ROOT}/macos-appex"
 TARGETS_RAW="${FW_FFI_MACOS_TARGETS:-aarch64-apple-darwin x86_64-apple-darwin}"
 APP_BUNDLE=""
 APPEX_BUNDLE=""
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
+TEAM_ID="${TEAM_ID:-}"
 XCODE_WORKSPACE=""
 XCODE_SCHEME=""
+EXPAND_OUT_PLIST=""
+TMP_ENTITLEMENTS=""
+
+cleanup() {
+  if [[ -n "${TMP_ENTITLEMENTS}" && -f "${TMP_ENTITLEMENTS}" ]]; then
+    rm -f "${TMP_ENTITLEMENTS}"
+  fi
+}
+trap cleanup EXIT
 
 usage() {
-  sed -n '4,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '4,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+validate_team_id() {
+  local tid="$1"
+  if [[ ! "${tid}" =~ ^[A-Z0-9]{10}$ ]]; then
+    echo "Invalid --team-id '${tid}': expected 10 uppercase alphanumeric characters (Apple Team ID)." >&2
+    exit 1
+  fi
+}
+
+expand_entitlements() {
+  local src="$1"
+  local dst="$2"
+  local tid="$3"
+  validate_team_id "${tid}"
+  if [[ ! -f "${src}" ]]; then
+    echo "Entitlements file not found: ${src}" >&2
+    exit 1
+  fi
+  sed \
+    -e "s|\$(TeamIdentifierPrefix)|${tid}.|g" \
+    -e "s|\$(AppIdentifierPrefix)|${tid}.|g" \
+    "${src}" > "${dst}"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -66,12 +103,20 @@ while [[ $# -gt 0 ]]; do
       CODESIGN_IDENTITY="-"
       shift
       ;;
+    --team-id)
+      TEAM_ID="${2:?--team-id requires an Apple Team ID}"
+      shift 2
+      ;;
     --xcode-workspace)
       XCODE_WORKSPACE="${2:?--xcode-workspace requires a .xcworkspace path}"
       shift 2
       ;;
     --scheme)
       XCODE_SCHEME="${2:?--scheme requires an Xcode scheme name}"
+      shift 2
+      ;;
+    --expand-entitlements)
+      EXPAND_OUT_PLIST="${2:?--expand-entitlements requires an output plist path}"
       shift 2
       ;;
     -h|--help)
@@ -86,9 +131,23 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ -n "${EXPAND_OUT_PLIST}" ]]; then
+  if [[ -z "${TEAM_ID}" ]]; then
+    echo "--expand-entitlements requires --team-id <ID> (or TEAM_ID env var)." >&2
+    exit 1
+  fi
+  expand_entitlements "${APPEX_ENTITLEMENTS}" "${EXPAND_OUT_PLIST}" "${TEAM_ID}"
+  echo "==> Expanded entitlements written to ${EXPAND_OUT_PLIST}"
+  exit 0
+fi
+
 if [[ "${PROFILE}" != "release" && "${PROFILE}" != "debug" ]]; then
   echo "Invalid --profile '${PROFILE}': expected 'release' or 'debug'." >&2
   exit 1
+fi
+
+if [[ -n "${TEAM_ID}" ]]; then
+  validate_team_id "${TEAM_ID}"
 fi
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
@@ -123,7 +182,7 @@ BUILT_LIBS=()
 for target in "${TARGETS[@]}"; do
   echo "==> Building fw-ffi (${PROFILE}) for ${target}"
   cargo build "${CARGO_FLAGS[@]}" --target "${target}"
-  lib_path="${REPO_ROOT}/target/${target}/${PROFILE_DIR}/libfw_ffi.a"
+  lib_path="${CARGO_TARGET_ROOT}/${target}/${PROFILE_DIR}/libfw_ffi.a"
   if [[ ! -f "${lib_path}" ]]; then
     echo "Expected static library missing: ${lib_path}" >&2
     exit 1
@@ -159,8 +218,8 @@ if [[ -n "${XCODE_WORKSPACE}" || -n "${XCODE_SCHEME}" ]]; then
     -scheme "${XCODE_SCHEME}" \
     -configuration "${XCODE_CONFIG}" \
     -derivedDataPath "${OUT_DIR}/DerivedData" \
-    LIBRARY_SEARCH_PATHS="${OUT_DIR} \$(inherited)" \
-    HEADER_SEARCH_PATHS="${OUT_DIR}/include \$(inherited)" \
+    "LIBRARY_SEARCH_PATHS=\"${OUT_DIR}\" \$(inherited)" \
+    "HEADER_SEARCH_PATHS=\"${OUT_DIR}/include\" \$(inherited)" \
     CODE_SIGNING_ALLOWED=NO \
     build
 fi
@@ -187,13 +246,33 @@ if [[ -n "${APP_BUNDLE}" || -n "${APPEX_BUNDLE}" ]]; then
   echo "==> Embedded ${DEST_APPEX}"
 
   if [[ -n "${CODESIGN_IDENTITY}" ]]; then
-    SIGN_ARGS=(--force --sign "${CODESIGN_IDENTITY}" --options runtime)
-    if [[ "${CODESIGN_IDENTITY}" != "-" ]]; then
-      SIGN_ARGS+=(--timestamp)
+    SIGN_ARGS=(--force --sign "${CODESIGN_IDENTITY}")
+    ENTITLEMENTS_TO_SIGN="${APPEX_ENTITLEMENTS}"
+
+    if [[ "${CODESIGN_IDENTITY}" == "-" ]]; then
+      echo "WARNING: Ad-hoc signing cannot satisfy restricted entitlements (autofill-credential-provider, Team-ID App Groups, Data Protection Keychain Access Groups) without a provisioning profile." >&2
+      echo "WARNING: Skipping --options runtime for ad-hoc signing." >&2
+      if [[ -n "${TEAM_ID}" ]]; then
+        TMP_ENTITLEMENTS="$(mktemp "${TMPDIR:-/tmp}/fw-appex-entitlements.XXXXXX")"
+        expand_entitlements "${APPEX_ENTITLEMENTS}" "${TMP_ENTITLEMENTS}" "${TEAM_ID}"
+        ENTITLEMENTS_TO_SIGN="${TMP_ENTITLEMENTS}"
+      else
+        echo "WARNING: --team-id not set; \$(TeamIdentifierPrefix) and \$(AppIdentifierPrefix) remain unexpanded in ${APPEX_ENTITLEMENTS}." >&2
+      fi
+    else
+      if [[ -z "${TEAM_ID}" ]]; then
+        echo "Non-ad-hoc codesign requires --team-id <ID> (or TEAM_ID env var) because codesign does not expand \$(TeamIdentifierPrefix)/\$(AppIdentifierPrefix)." >&2
+        exit 1
+      fi
+      TMP_ENTITLEMENTS="$(mktemp "${TMPDIR:-/tmp}/fw-appex-entitlements.XXXXXX")"
+      expand_entitlements "${APPEX_ENTITLEMENTS}" "${TMP_ENTITLEMENTS}" "${TEAM_ID}"
+      ENTITLEMENTS_TO_SIGN="${TMP_ENTITLEMENTS}"
+      SIGN_ARGS+=(--options runtime --timestamp)
     fi
+
     echo "==> Signing extension bundle with identity '${CODESIGN_IDENTITY}'"
     codesign "${SIGN_ARGS[@]}" \
-      --entitlements "${APPEX_ENTITLEMENTS}" \
+      --entitlements "${ENTITLEMENTS_TO_SIGN}" \
       "${DEST_APPEX}"
 
     echo "==> Re-signing containing app bundle with identity '${CODESIGN_IDENTITY}'"

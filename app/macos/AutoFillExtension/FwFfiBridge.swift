@@ -519,7 +519,6 @@ final class FwFfiBridge {
     private let lockQueue = NSLock()
     private var handle: OpaquePointer?
     private let decoder = JSONDecoder()
-    private let encoder = JSONEncoder()
 
     /// Opens an existing WAL-mode SQLite mirror strictly in read-only mode.
     init(databasePath: String) throws {
@@ -623,6 +622,7 @@ final class FwFfiBridge {
             throw FwFfiError.invalidArg("User verification required but LAContext did not verify user.")
         }
 
+        let encoder = JSONEncoder()
         var encodedBytes = try encoder.encode(request)
         defer {
             if !encodedBytes.isEmpty {

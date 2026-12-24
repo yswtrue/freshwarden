@@ -5,6 +5,7 @@ import Security
 /// Errors raised while locating the shared WAL mirror or reading the wrapped `UserKey`.
 enum KeychainGroupStoreError: Error, LocalizedError, Equatable {
     case appGroupContainerUnavailable(String)
+    case invalidConfiguration(String)
     case vaultDatabaseMissing(String)
     case keyNotFound
     case interactionRequired
@@ -18,6 +19,8 @@ enum KeychainGroupStoreError: Error, LocalizedError, Equatable {
         switch self {
         case .appGroupContainerUnavailable(let group):
             return "Shared App Group container unavailable for \(group)."
+        case .invalidConfiguration(let detail):
+            return "Invalid extension configuration: \(detail)"
         case .vaultDatabaseMissing(let path):
             return "Shared read-only vault mirror not found at \(path)."
         case .keyNotFound:
@@ -48,24 +51,28 @@ final class KeychainGroupStore {
     static let defaultKeychainAccessGroup = "com.freshwarden.shared"
     static let keychainService = "com.freshwarden.wrapped-user-key"
     static let vaultDatabaseFileName = "vault.db"
+    /// Default policy pairing: `false` uses `.userPresence` paired with
+    /// `LAContext.evaluatePolicy(.deviceOwnerAuthentication)` so Macs without Touch ID
+    /// remain usable; set to `true` only when both writer and reader enforce strict
+    /// `.biometryCurrentSet` + `.deviceOwnerAuthenticationWithBiometrics`.
+    static let defaultRequiresCurrentBiometry = false
 
-    let appGroupIdentifier: String
-    let keychainAccessGroup: String?
+    let rawAppGroupIdentifier: String?
+    let rawKeychainAccessGroup: String?
 
     init(
-        appGroupIdentifier: String = KeychainGroupStore.resolvedInfoPlistValue(
-            key: "FWAppGroupIdentifier",
-            fallback: KeychainGroupStore.defaultAppGroupIdentifier
-        ),
-        keychainAccessGroup: String? = KeychainGroupStore.resolvedOptionalAccessGroup()
+        appGroupIdentifier: String? = Bundle.main.object(forInfoDictionaryKey: "FWAppGroupIdentifier") as? String,
+        keychainAccessGroup: String? = Bundle.main.object(forInfoDictionaryKey: "FWKeychainAccessGroup") as? String
     ) {
-        self.appGroupIdentifier = appGroupIdentifier
-        self.keychainAccessGroup = keychainAccessGroup
+        self.rawAppGroupIdentifier = appGroupIdentifier
+        self.rawKeychainAccessGroup = keychainAccessGroup
     }
 
     /// Creates the access-control policy expected when the main app writes the wrapped `UserKey`.
     /// Requires the device to be unlocked on this device only and enforces biometric/presence.
-    static func biometricAccessControl(requireCurrentBiometry: Bool = true) throws -> SecAccessControl {
+    static func biometricAccessControl(
+        requireCurrentBiometry: Bool = KeychainGroupStore.defaultRequiresCurrentBiometry
+    ) throws -> SecAccessControl {
         let flags: SecAccessControlCreateFlags = requireCurrentBiometry
             ? .biometryCurrentSet
             : .userPresence
@@ -82,8 +89,39 @@ final class KeychainGroupStore {
         return control
     }
 
+    /// Validates and returns the expanded App Group identifier (fails closed on `$(...)`).
+    func resolvedAppGroupIdentifier() throws -> String {
+        guard let value = rawAppGroupIdentifier, !value.isEmpty else {
+            throw KeychainGroupStoreError.invalidConfiguration(
+                "Missing FWAppGroupIdentifier in Info.plist."
+            )
+        }
+        guard !value.contains("$(") else {
+            throw KeychainGroupStoreError.invalidConfiguration(
+                "Unexpanded Xcode variable in FWAppGroupIdentifier: \(value). Enable INFOPLIST_PREPROCESS or set a concrete Team ID prefix."
+            )
+        }
+        return value
+    }
+
+    /// Validates and returns the expanded Keychain Access Group (fails closed on `$(...)`).
+    func resolvedKeychainAccessGroup() throws -> String {
+        guard let value = rawKeychainAccessGroup, !value.isEmpty else {
+            throw KeychainGroupStoreError.invalidConfiguration(
+                "Missing FWKeychainAccessGroup in Info.plist."
+            )
+        }
+        guard !value.contains("$(") else {
+            throw KeychainGroupStoreError.invalidConfiguration(
+                "Unexpanded Xcode variable in FWKeychainAccessGroup: \(value). Enable INFOPLIST_PREPROCESS or set a concrete Team ID prefix."
+            )
+        }
+        return value
+    }
+
     /// Resolves the shared `vault.db` URL without creating files or mutating permissions.
     func sharedVaultDatabaseURL() throws -> URL {
+        let appGroupIdentifier = try resolvedAppGroupIdentifier()
         guard let containerURL = FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: appGroupIdentifier
         ) else {
@@ -101,7 +139,7 @@ final class KeychainGroupStore {
         let silentContext = LAContext()
         silentContext.interactionNotAllowed = true
 
-        var query = baseQuery(accountID: nil)
+        var query = try baseQuery(accountID: nil)
         query[kSecReturnAttributes as String] = true
         query[kSecReturnData as String] = false
         query[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -126,7 +164,7 @@ final class KeychainGroupStore {
     /// Reads the biometric-protected wrapped `UserKey` using the caller-provided `LAContext`.
     /// Callers must wipe the returned `Data` buffer via `resetBytes(in:)` after unlocking `FwFfiBridge`.
     func loadWrappedUserKey(accountID: String, context: LAContext) throws -> Data {
-        var query = baseQuery(accountID: accountID)
+        var query = try baseQuery(accountID: accountID)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         query[kSecUseAuthenticationContext as String] = context
@@ -142,19 +180,18 @@ final class KeychainGroupStore {
         return data
     }
 
-    private func baseQuery(accountID: String?) -> [String: Any] {
+    private func baseQuery(accountID: String?) throws -> [String: Any] {
+        let accessGroup = try resolvedKeychainAccessGroup()
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.keychainService,
+            kSecAttrAccessGroup as String: accessGroup,
             // Required on macOS so `kSecAttrAccessGroup` and `SecAccessControl` use the
             // iOS-unified Data Protection Keychain instead of the legacy ACL keychain.
             kSecUseDataProtectionKeychain as String: true,
         ]
         if let accountID, !accountID.isEmpty {
             query[kSecAttrAccount as String] = accountID
-        }
-        if let keychainAccessGroup, !keychainAccessGroup.isEmpty {
-            query[kSecAttrAccessGroup as String] = keychainAccessGroup
         }
         return query
     }
@@ -174,23 +211,5 @@ final class KeychainGroupStore {
         default:
             return .keychainFailure(status)
         }
-    }
-
-    private static func resolvedInfoPlistValue(key: String, fallback: String) -> String {
-        guard let value = Bundle.main.object(forInfoDictionaryKey: key) as? String,
-              !value.isEmpty,
-              !value.contains("$(") else {
-            return fallback
-        }
-        return value
-    }
-
-    private static func resolvedOptionalAccessGroup() -> String? {
-        guard let value = Bundle.main.object(forInfoDictionaryKey: "FWKeychainAccessGroup") as? String,
-              !value.isEmpty,
-              !value.contains("$(") else {
-            return defaultKeychainAccessGroup
-        }
-        return value
     }
 }

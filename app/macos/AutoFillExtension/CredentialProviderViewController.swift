@@ -22,6 +22,8 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
     private let listStack = NSStackView()
     private var primaryAction: (() -> Void)?
+    private var pendingAutoTrigger: (() -> Void)?
+    private var didAutoTriggerForCurrentPresentation = false
 
     override func loadView() {
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 280))
@@ -79,6 +81,21 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         self.view = root
     }
 
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        guard !didAutoTriggerForCurrentPresentation, let action = pendingAutoTrigger else {
+            return
+        }
+        didAutoTriggerForCurrentPresentation = true
+        pendingAutoTrigger = nil
+        action()
+    }
+
+    override func viewWillDisappear() {
+        super.viewWillDisappear()
+        pendingAutoTrigger = nil
+    }
+
     deinit {
         cleanupSession()
     }
@@ -88,6 +105,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     override func prepareCredentialList(for serviceIdentifiers: [ASCredentialServiceIdentifier]) {
         super.prepareCredentialList(for: serviceIdentifiers)
         activeServiceIdentifiers = serviceIdentifiers
+        clearAutoTrigger()
         clearMatchButtons()
         primaryButton.isHidden = false
         primaryButton.title = "Unlock with Touch ID"
@@ -115,8 +133,12 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 KeychainGroupStoreError.authFailed,
                 KeychainGroupStoreError.userCanceled {
             extensionContext.cancelRequest(withError: Self.extensionError(.userInteractionRequired))
-        } catch {
+        } catch KeychainGroupStoreError.keyNotFound, FwFfiError.notFound {
             extensionContext.cancelRequest(withError: Self.extensionError(.credentialIdentityNotFound))
+        } catch {
+            extensionContext.cancelRequest(
+                withError: Self.extensionError(.failed, description: error.localizedDescription)
+            )
         }
     }
 
@@ -128,15 +150,17 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         primaryButton.isHidden = false
         primaryButton.title = "Authenticate & Fill"
         statusLabel.stringValue = "Authenticate to provide credentials for \(credentialIdentity.user)."
-        primaryAction = { [weak self] in
+        let action: () -> Void = { [weak self] in
             self?.authenticateAndProvidePassword(identity: credentialIdentity)
         }
-        // Automatically initiate authentication once the extension UI is shown.
-        authenticateAndProvidePassword(identity: credentialIdentity)
+        primaryAction = action
+        // Defer auto-prompting until viewDidAppear (once per presentation).
+        scheduleAutoTrigger(action)
     }
 
     override func prepareInterfaceForExtensionConfiguration() {
         super.prepareInterfaceForExtensionConfiguration()
+        clearAutoTrigger()
         clearMatchButtons()
         primaryButton.isHidden = false
         primaryButton.title = "Done"
@@ -179,7 +203,16 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         for credentialRequest: any ASCredentialRequest
     ) {
         if let passwordRequest = credentialRequest as? ASPasswordCredentialRequest {
-            provideCredentialWithoutUserInteraction(for: passwordRequest.credentialIdentity)
+            guard let passwordIdentity = passwordRequest.credentialIdentity as? ASPasswordCredentialIdentity else {
+                extensionContext.cancelRequest(
+                    withError: Self.extensionError(
+                        .failed,
+                        description: "Unexpected credential identity type for password request."
+                    )
+                )
+                return
+            }
+            provideCredentialWithoutUserInteraction(for: passwordIdentity)
             return
         }
 
@@ -210,20 +243,40 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     ) {
         super.prepareInterfaceToProvideCredential(for: credentialRequest)
         if let passwordRequest = credentialRequest as? ASPasswordCredentialRequest {
-            prepareInterfaceToProvideCredential(for: passwordRequest.credentialIdentity)
+            guard let passwordIdentity = passwordRequest.credentialIdentity as? ASPasswordCredentialIdentity else {
+                extensionContext.cancelRequest(
+                    withError: Self.extensionError(
+                        .failed,
+                        description: "Unexpected credential identity type for password request."
+                    )
+                )
+                return
+            }
+            prepareInterfaceToProvideCredential(for: passwordIdentity)
             return
         }
 
         if let passkeyRequest = credentialRequest as? ASPasskeyCredentialRequest {
+            guard let passkeyIdentity = passkeyRequest.credentialIdentity as? ASPasskeyCredentialIdentity else {
+                extensionContext.cancelRequest(
+                    withError: Self.extensionError(
+                        .failed,
+                        description: "Unexpected credential identity type for passkey request."
+                    )
+                )
+                return
+            }
             clearMatchButtons()
             primaryButton.isHidden = false
             primaryButton.title = "Verify & Sign Passkey"
             statusLabel.stringValue =
-                "Verify your identity for passkey on \(passkeyRequest.credentialIdentity.relyingPartyIdentifier)."
-            primaryAction = { [weak self] in
-                self?.authenticateAndHandlePasskeyRequest(passkeyRequest)
+                "Verify your identity for passkey on \(passkeyIdentity.relyingPartyIdentifier)."
+            let action: () -> Void = { [weak self] in
+                self?.authenticateAndHandlePasskeyRequest(passkeyRequest, identity: passkeyIdentity)
             }
-            authenticateAndHandlePasskeyRequest(passkeyRequest)
+            primaryAction = action
+            // Defer auto-prompting until viewDidAppear (once per presentation).
+            scheduleAutoTrigger(action)
             return
         }
 
@@ -233,6 +286,8 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     // MARK: - Actions & Helpers
 
     @objc private func handlePrimaryButton() {
+        didAutoTriggerForCurrentPresentation = true
+        pendingAutoTrigger = nil
         primaryAction?()
     }
 
@@ -338,9 +393,12 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     }
 
     @available(macOS 14.0, *)
-    private func authenticateAndHandlePasskeyRequest(_ request: ASPasskeyCredentialRequest) {
+    private func authenticateAndHandlePasskeyRequest(
+        _ request: ASPasskeyCredentialRequest,
+        identity: ASPasskeyCredentialIdentity
+    ) {
         let uvRequired = request.userVerificationPreference == .required
-        let rpID = request.credentialIdentity.relyingPartyIdentifier
+        let rpID = identity.relyingPartyIdentifier
 
         evaluateUserVerification(
             reason: "Verify your identity to sign in to \(rpID)",
@@ -356,12 +414,22 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 return
             }
 
+            // Do not pass an already-failed LAContext into Keychain prompting when `!uvRequired`.
+            let keychainContext: LAContext
+            if uvVerified {
+                keychainContext = context
+            } else {
+                let silentContext = LAContext()
+                silentContext.interactionNotAllowed = true
+                keychainContext = silentContext
+            }
+
             do {
-                let opened = try self.openAndUnlockBridge(context: context)
+                let opened = try self.openAndUnlockBridge(context: keychainContext)
                 defer { opened.bridge.lockAndFree() }
 
                 // Verify the record exists and passes signature verification if mapped.
-                if let recordID = request.credentialIdentity.recordIdentifier, !recordID.isEmpty {
+                if let recordID = identity.recordIdentifier, !recordID.isEmpty {
                     let item = try opened.bridge.getCredential(cipherId: recordID)
                     guard !item.signature.isInvalid else {
                         throw FwFfiError.signatureInvalid
@@ -445,22 +513,24 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         throw FwFfiError.notFound
     }
 
-    /// Evaluates `LAContext` policy. The completion handler passes `uvVerified = true`
-    /// strictly when `evaluatePolicy` returned `true`.
+    /// Evaluates `LAContext` policy aligned 1:1 with `KeychainGroupStore`'s `SecAccessControl`:
+    /// - `.userPresence` pairs with `.deviceOwnerAuthentication` (default; Touch ID / Watch / password).
+    /// - `.biometryCurrentSet` pairs with `.deviceOwnerAuthenticationWithBiometrics` (no passcode fallback).
+    ///
+    /// The completion handler passes `uvVerified = true` strictly when `evaluatePolicy` returned `true`.
     private func evaluateUserVerification(
         reason: String,
         required: Bool,
+        requireCurrentBiometry: Bool = KeychainGroupStore.defaultRequiresCurrentBiometry,
         completion: @escaping (Bool, LAContext) -> Void
     ) {
         let context = LAContext()
         var authError: NSError?
 
-        let policy: LAPolicy
-        if context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &authError) {
-            policy = .deviceOwnerAuthenticationWithBiometrics
-        } else if context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) {
-            policy = .deviceOwnerAuthentication
-        } else {
+        let policy: LAPolicy = requireCurrentBiometry
+            ? .deviceOwnerAuthenticationWithBiometrics
+            : .deviceOwnerAuthentication
+        guard context.canEvaluatePolicy(policy, error: &authError) else {
             DispatchQueue.main.async {
                 completion(false, context)
             }
@@ -496,7 +566,18 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         currentMatches.removeAll()
     }
 
+    private func scheduleAutoTrigger(_ action: @escaping () -> Void) {
+        didAutoTriggerForCurrentPresentation = false
+        pendingAutoTrigger = action
+    }
+
+    private func clearAutoTrigger() {
+        didAutoTriggerForCurrentPresentation = false
+        pendingAutoTrigger = nil
+    }
+
     private func cleanupSession() {
+        clearAutoTrigger()
         activeBridge?.lockAndFree()
         activeBridge = nil
         currentMatches.removeAll()
