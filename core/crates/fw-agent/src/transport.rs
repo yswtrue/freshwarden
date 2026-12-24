@@ -1,0 +1,488 @@
+#[cfg(windows)]
+use std::path::Path;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+#[cfg(windows)]
+use crate::protocol::AgentError;
+
+/// Verified peer identity information for an accepted local IPC connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerCredentials {
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub pid: Option<i32>,
+}
+
+/// Cross-platform authenticated local IPC stream.
+pub struct LocalStream {
+    #[cfg(unix)]
+    inner: tokio::net::UnixStream,
+    #[cfg(windows)]
+    inner: WindowsPipeStream,
+}
+
+impl AsyncRead for LocalStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        #[cfg(unix)]
+        {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+        #[cfg(windows)]
+        {
+            match &mut self.inner {
+                WindowsPipeStream::Server(s) => Pin::new(s).poll_read(cx, buf),
+                WindowsPipeStream::Client(c) => Pin::new(c).poll_read(cx, buf),
+            }
+        }
+    }
+}
+
+impl AsyncWrite for LocalStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        #[cfg(unix)]
+        {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+        #[cfg(windows)]
+        {
+            match &mut self.inner {
+                WindowsPipeStream::Server(s) => Pin::new(s).poll_write(cx, buf),
+                WindowsPipeStream::Client(c) => Pin::new(c).poll_write(cx, buf),
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        #[cfg(unix)]
+        {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        #[cfg(windows)]
+        {
+            match &mut self.inner {
+                WindowsPipeStream::Server(s) => Pin::new(s).poll_flush(cx),
+                WindowsPipeStream::Client(c) => Pin::new(c).poll_flush(cx),
+            }
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        #[cfg(unix)]
+        {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+        #[cfg(windows)]
+        {
+            match &mut self.inner {
+                WindowsPipeStream::Server(s) => Pin::new(s).poll_shutdown(cx),
+                WindowsPipeStream::Client(c) => Pin::new(c).poll_shutdown(cx),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+pub use self::unix_impl::{LocalListener, bind, connect, current_uid};
+
+#[cfg(windows)]
+pub use self::windows_impl::{LocalListener, bind, connect};
+
+#[cfg(windows)]
+enum WindowsPipeStream {
+    Server(tokio::net::windows::named_pipe::NamedPipeServer),
+    Client(tokio::net::windows::named_pipe::NamedPipeClient),
+}
+
+#[cfg(unix)]
+mod unix_impl {
+    use std::fs::{self, DirBuilder};
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::net::UnixStream as StdUnixStream;
+    use std::path::{Path, PathBuf};
+
+    use tokio::net::{UnixListener, UnixStream};
+
+    use super::{LocalStream, PeerCredentials};
+    use crate::protocol::AgentError;
+
+    /// Returns the effective UID of the current process.
+    pub fn current_uid() -> u32 {
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        unsafe { libc::geteuid() }
+    }
+
+    /// Unix domain socket listener enforcing `0700` parent directory, `0600` socket file,
+    /// and same-UID peer checks via `SO_PEERCRED` (Linux) / `getpeereid` (macOS/BSD).
+    pub struct LocalListener {
+        inner: UnixListener,
+        path: PathBuf,
+        dev: u64,
+        ino: u64,
+    }
+
+    impl LocalListener {
+        pub async fn accept(&self) -> Result<(LocalStream, PeerCredentials), AgentError> {
+            let (stream, _) = self.inner.accept().await?;
+            let creds = verify_peer_uid(&stream)?;
+            Ok((LocalStream { inner: stream }, creds))
+        }
+    }
+
+    impl Drop for LocalListener {
+        fn drop(&mut self) {
+            // Unlink only if the path still refers to the exact socket inode we bound.
+            if let Ok(meta) = fs::symlink_metadata(&self.path) {
+                if meta.file_type().is_socket()
+                    && meta.dev() == self.dev
+                    && meta.ino() == self.ino
+                {
+                    let _ = fs::remove_file(&self.path);
+                }
+            }
+        }
+    }
+
+    pub fn bind(path: &Path) -> Result<LocalListener, AgentError> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                AgentError::InsecureEndpoint("socket path must have a parent directory".into())
+            })?;
+        let my_uid = current_uid();
+        ensure_private_parent_dir(parent, my_uid)?;
+        remove_stale_socket_if_present(path, my_uid)?;
+
+        let listener = UnixListener::bind(path)?;
+        // Parent directory is already user-owned 0700, so no other user can traverse to `path`
+        // before chmod completes. Avoid mutating process-global umask.
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.file_type().is_socket() {
+            return Err(AgentError::InsecureEndpoint(format!(
+                "bound endpoint {} is not a Unix socket",
+                path.display()
+            )));
+        }
+        if meta.uid() != my_uid {
+            return Err(AgentError::InsecureEndpoint(format!(
+                "socket {} is not owned by current uid {my_uid}",
+                path.display()
+            )));
+        }
+        let mode = meta.mode() & 0o777;
+        if mode != 0o600 {
+            return Err(AgentError::InsecureEndpoint(format!(
+                "socket {} has mode {mode:o}, expected 600",
+                path.display()
+            )));
+        }
+
+        Ok(LocalListener {
+            inner: listener,
+            path: path.to_path_buf(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+
+    pub async fn connect(path: &Path) -> Result<LocalStream, AgentError> {
+        let stream = UnixStream::connect(path).await?;
+        let _ = verify_peer_uid(&stream)?;
+        Ok(LocalStream { inner: stream })
+    }
+
+    fn ensure_private_parent_dir(parent: &Path, my_uid: u32) -> Result<(), AgentError> {
+        match fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(AgentError::InsecureEndpoint(format!(
+                        "socket parent {} must be a real directory",
+                        parent.display()
+                    )));
+                }
+                if meta.uid() != my_uid {
+                    return Err(AgentError::InsecureEndpoint(format!(
+                        "socket parent {} is owned by uid {}, expected {my_uid}",
+                        parent.display(),
+                        meta.uid()
+                    )));
+                }
+                if (meta.mode() & 0o777) != 0o700 {
+                    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+            }
+            Err(e) => return Err(AgentError::Io(e)),
+        }
+
+        let meta = fs::symlink_metadata(parent)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(AgentError::InsecureEndpoint(format!(
+                "socket parent {} must be a real directory",
+                parent.display()
+            )));
+        }
+        if meta.uid() != my_uid {
+            return Err(AgentError::InsecureEndpoint(format!(
+                "socket parent {} is owned by uid {}, expected {my_uid}",
+                parent.display(),
+                meta.uid()
+            )));
+        }
+        let mode = meta.mode() & 0o777;
+        if mode != 0o700 {
+            return Err(AgentError::InsecureEndpoint(format!(
+                "socket parent {} has mode {mode:o}, expected 700",
+                parent.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn remove_stale_socket_if_present(path: &Path, my_uid: u32) -> Result<(), AgentError> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(AgentError::Io(e)),
+        };
+
+        if !meta.file_type().is_socket() {
+            return Err(AgentError::InsecureEndpoint(format!(
+                "refusing to replace non-socket path {}",
+                path.display()
+            )));
+        }
+        if meta.uid() != my_uid {
+            return Err(AgentError::InsecureEndpoint(format!(
+                "refusing to replace socket {} owned by uid {}",
+                path.display(),
+                meta.uid()
+            )));
+        }
+
+        match StdUnixStream::connect(path) {
+            Ok(_) => Err(AgentError::InsecureEndpoint(format!(
+                "socket {} is already active",
+                path.display()
+            ))),
+            Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
+                fs::remove_file(path)?;
+                Ok(())
+            }
+            Err(e) => Err(AgentError::Io(e)),
+        }
+    }
+
+    fn verify_peer_uid(stream: &UnixStream) -> Result<PeerCredentials, AgentError> {
+        // `UnixStream::peer_cred` uses `SO_PEERCRED` on Linux and `getpeereid` on macOS/BSD.
+        let cred = stream.peer_cred()?;
+        let expected_uid = current_uid();
+        if cred.uid() != expected_uid {
+            return Err(AgentError::PeerVerificationFailed(format!(
+                "peer uid {} does not match current uid {expected_uid}",
+                cred.uid()
+            )));
+        }
+        Ok(PeerCredentials {
+            uid: Some(cred.uid()),
+            gid: Some(cred.gid()),
+            pid: cred.pid(),
+        })
+    }
+}
+
+#[cfg(windows)]
+mod windows_impl {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr;
+
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+    use tokio::sync::Mutex;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+        TokenUser,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    use super::{LocalStream, PeerCredentials, WindowsPipeStream};
+    use crate::protocol::AgentError;
+
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    struct OwnedLocalAlloc(*mut core::ffi::c_void);
+    impl Drop for OwnedLocalAlloc {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    /// Windows Named Pipe listener restricted by a protected DACL to the current user SID.
+    pub struct LocalListener {
+        pipe_name: String,
+        next_server: Mutex<NamedPipeServer>,
+    }
+
+    impl LocalListener {
+        pub async fn accept(&self) -> Result<(LocalStream, PeerCredentials), AgentError> {
+            let mut guard = self.next_server.lock().await;
+            guard.connect().await?;
+            let replacement = create_secured_pipe(&self.pipe_name, false)?;
+            let connected = std::mem::replace(&mut *guard, replacement);
+            Ok((
+                LocalStream {
+                    inner: WindowsPipeStream::Server(connected),
+                },
+                PeerCredentials {
+                    uid: None,
+                    gid: None,
+                    pid: None,
+                },
+            ))
+        }
+    }
+
+    pub fn bind(path: &Path) -> Result<LocalListener, AgentError> {
+        let pipe_name = validate_pipe_name(path)?;
+        let server = create_secured_pipe(&pipe_name, true)?;
+        Ok(LocalListener {
+            pipe_name,
+            next_server: Mutex::new(server),
+        })
+    }
+
+    pub async fn connect(path: &Path) -> Result<LocalStream, AgentError> {
+        let pipe_name = validate_pipe_name(path)?;
+        let client = ClientOptions::new().open(&pipe_name)?;
+        Ok(LocalStream {
+            inner: WindowsPipeStream::Client(client),
+        })
+    }
+
+    fn validate_pipe_name(path: &Path) -> Result<String, AgentError> {
+        let s = path
+            .to_str()
+            .ok_or_else(|| AgentError::InsecureEndpoint("pipe path must be valid UTF-8".into()))?;
+        if !s.starts_with(r"\\.\pipe\") {
+            return Err(AgentError::InsecureEndpoint(
+                r"Windows endpoint must start with \\.\pipe\".into(),
+            ));
+        }
+        Ok(s.to_string())
+    }
+
+    fn current_user_sid_sddl() -> Result<String, AgentError> {
+        unsafe {
+            let mut raw_token: HANDLE = ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) == 0 {
+                return Err(AgentError::Io(std::io::Error::last_os_error()));
+            }
+            let token = OwnedHandle(raw_token);
+
+            let mut needed: u32 = 0;
+            GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut needed);
+            if needed == 0 {
+                return Err(AgentError::Io(std::io::Error::last_os_error()));
+            }
+
+            let mut buf = vec![0u8; needed as usize];
+            if GetTokenInformation(
+                token.0,
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            ) == 0
+            {
+                return Err(AgentError::Io(std::io::Error::last_os_error()));
+            }
+
+            let token_user = &*(buf.as_ptr().cast::<TOKEN_USER>());
+            let mut sid_str_ptr: *mut u16 = ptr::null_mut();
+            if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_str_ptr) == 0 {
+                return Err(AgentError::Io(std::io::Error::last_os_error()));
+            }
+            let _sid_guard = OwnedLocalAlloc(sid_str_ptr.cast());
+
+            let mut len = 0usize;
+            while *sid_str_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(sid_str_ptr, len);
+            let sid = String::from_utf16(slice)
+                .map_err(|_| AgentError::PeerVerificationFailed("invalid UTF-16 user SID".into()))?;
+            Ok(format!("D:P(A;;GA;;;{sid})"))
+        }
+    }
+
+    fn create_secured_pipe(pipe_name: &str, first: bool) -> Result<NamedPipeServer, AgentError> {
+        let sddl = current_user_sid_sddl()?;
+        let sddl_wide: Vec<u16> = OsStr::new(&sddl)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        unsafe {
+            let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                ptr::null_mut(),
+            ) == 0
+            {
+                return Err(AgentError::Io(std::io::Error::last_os_error()));
+            }
+            let _sd_guard = OwnedLocalAlloc(sd);
+
+            let mut sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd,
+                bInheritHandle: 0,
+            };
+
+            ServerOptions::new()
+                .first_pipe_instance(first)
+                .reject_remote_clients(true)
+                .create_with_security_attributes_raw(pipe_name, (&mut sa as *mut SECURITY_ATTRIBUTES).cast())
+                .map_err(AgentError::Io)
+        }
+    }
+}

@@ -1,1 +1,232 @@
-fn main() {}
+use std::env;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use fw_agent::{AgentConfig, AgentServer};
+use fw_api::{BitwardenApiClient, ServerEndpoints};
+use fw_core::{SystemClock, VaultCore};
+use fw_crypto::DefaultCryptoEngine;
+use fw_storage::{OsSecretStore, VaultStore};
+use tokio::sync::Mutex;
+
+const DEFAULT_LOCK_CHECK_INTERVAL_MS: u64 = 1_000;
+const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 900;
+
+struct CliArgs {
+    primary_endpoint: PathBuf,
+    nm_endpoint: PathBuf,
+    db_path: PathBuf,
+    server_url: Option<String>,
+    lock_check_interval_ms: u64,
+    idle_timeout_secs: u64,
+}
+
+fn default_endpoints_and_db() -> (PathBuf, PathBuf, PathBuf) {
+    #[cfg(unix)]
+    {
+        let runtime_dir = env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+            .unwrap_or_else(|| PathBuf::from(".freshwarden"))
+            .join("freshwarden");
+        let data_dir = env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+            .unwrap_or_else(|| PathBuf::from(".freshwarden"))
+            .join("freshwarden");
+        (
+            runtime_dir.join("agent.sock"),
+            runtime_dir.join("nm.sock"),
+            data_dir.join("vault.db"),
+        )
+    }
+    #[cfg(windows)]
+    {
+        let data_dir = env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("freshwarden");
+        (
+            PathBuf::from(r"\\.\pipe\freshwarden-agent"),
+            PathBuf::from(r"\\.\pipe\freshwarden-nm"),
+            data_dir.join("vault.db"),
+        )
+    }
+}
+
+fn parse_args() -> Result<CliArgs, String> {
+    let (mut primary_endpoint, mut nm_endpoint, mut db_path) = default_endpoints_and_db();
+    let mut server_url = None;
+    let mut lock_check_interval_ms = DEFAULT_LOCK_CHECK_INTERVAL_MS;
+    let mut idle_timeout_secs = DEFAULT_IDLE_TIMEOUT_SECS;
+
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--primary" => {
+                primary_endpoint = PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| "--primary requires a path".to_string())?,
+                );
+            }
+            "--nm" => {
+                nm_endpoint = PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| "--nm requires a path".to_string())?,
+                );
+            }
+            "--db" => {
+                db_path = PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| "--db requires a path".to_string())?,
+                );
+            }
+            "--server-url" => {
+                server_url = Some(
+                    args.next()
+                        .ok_or_else(|| "--server-url requires a URL".to_string())?,
+                );
+            }
+            "--lock-check-interval-ms" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--lock-check-interval-ms requires a number".to_string())?;
+                lock_check_interval_ms = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --lock-check-interval-ms value: {raw}"))?;
+            }
+            "--idle-timeout-secs" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--idle-timeout-secs requires a number".to_string())?;
+                idle_timeout_secs = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --idle-timeout-secs value: {raw}"))?;
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+
+    Ok(CliArgs {
+        primary_endpoint,
+        nm_endpoint,
+        db_path,
+        server_url,
+        lock_check_interval_ms,
+        idle_timeout_secs,
+    })
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(msg) => {
+            eprintln!("fw-agent error: {msg}");
+            std::process::exit(2);
+        }
+    };
+
+    if let Some(parent) = args.db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if !parent.exists() {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            if let Err(err) = builder.create(parent) {
+                eprintln!("fw-agent error: failed to create database directory: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let store = match VaultStore::open(&args.db_path) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("fw-agent error: failed to open vault store: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let endpoints = match args.server_url.as_deref() {
+        Some(url) => match ServerEndpoints::self_hosted(url, None) {
+            Ok(ep) => ep,
+            Err(err) => {
+                eprintln!("fw-agent error: invalid server URL: {err}");
+                std::process::exit(2);
+            }
+        },
+        None => ServerEndpoints::official_us(),
+    };
+
+    let api = match BitwardenApiClient::new(
+        endpoints,
+        "freshwarden-agent".to_string(),
+        "FreshWarden".to_string(),
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("fw-agent error: failed to initialize API client: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let core = Arc::new(Mutex::new(VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        store,
+        Arc::new(OsSecretStore::new("freshwarden")),
+        api,
+        Arc::new(SystemClock),
+        args.idle_timeout_secs,
+    )));
+
+    let server = match AgentServer::bind(
+        AgentConfig {
+            primary_endpoint: args.primary_endpoint,
+            nm_endpoint: args.nm_endpoint,
+            lock_check_interval_ms: args.lock_check_interval_ms,
+        },
+        core,
+    ) {
+        Ok(s) => Arc::new(s),
+        Err(err) => {
+            eprintln!("fw-agent error: failed to bind IPC endpoints: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let shutdown_task = tokio::spawn({
+        let server = server.clone();
+        async move {
+            wait_for_shutdown_signal().await;
+            server.shutdown();
+        }
+    });
+
+    if let Err(err) = server.run().await {
+        eprintln!("fw-agent error: server exited with error: {err}");
+        shutdown_task.abort();
+        std::process::exit(1);
+    }
+    shutdown_task.abort();
+}

@@ -3,3 +3,26 @@ name = "fw-agent"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+base64 = "0.23"
+fw-api = { path = "../fw-api" }
+fw-core = { path = "../fw-core" }
+fw-crypto = { path = "../fw-crypto" }
+fw-storage = { path = "../fw-storage" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+] }

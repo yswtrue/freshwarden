@@ -1,0 +1,1037 @@
+use std::fmt;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use fw_core::{
+    AttachmentMeta, CardData, CipherType, CoreError, CustomField, Fido2Credential, IdentityData,
+    LoginData, LoginUri, NewVaultItem, PasskeyAssertionRequest, PasskeyAssertionResponse,
+    PasskeyCreateRequest, PasskeyCreateResponse, PasswordGenOptions, SecureNoteData, SshKeyData,
+    TotpCode, UriMatchType, VaultItem, VaultItemData, VaultItemSummary,
+};
+use fw_crypto::{EncryptionProfile, SignatureStatus};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use zeroize::{Zeroize, Zeroizing};
+
+/// Current wire protocol version for `fw-agent` local IPC frames.
+pub const AGENT_PROTOCOL_VERSION: u32 = 1;
+
+/// Maximum permitted length of a single JSON IPC frame payload (16 MiB).
+pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+
+/// Security boundary classification for the two `fw-agent` IPC endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EndpointKind {
+    /// Full local user endpoint used by the desktop app and `fw-cli`.
+    PrimaryUser,
+    /// Restricted endpoint exposed to the browser Native Messaging host.
+    RestrictedNativeMessaging,
+}
+
+/// Versioned envelope carried in every length-prefixed IPC frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentFrame<T> {
+    pub protocol_version: u32,
+    pub request_id: u64,
+    pub payload: T,
+}
+
+/// Request variants supported by the `fw-agent` IPC protocol.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentRequest {
+    Status,
+    Unlock { account_id: String, password: String },
+    Lock,
+    Sync,
+    List,
+    Search { query: String },
+    MatchUris { url: String },
+    Get { id: String },
+    Create { item: Value },
+    Update { id: String, item: Value },
+    MoveToOrg {
+        id: String,
+        org_id: String,
+        collection_ids: Vec<String>,
+        confirm_v1_downgrade: bool,
+    },
+    Trash { id: String },
+    Restore { id: String },
+    Delete { id: String },
+    Totp { secret_or_uri: String },
+    GeneratePassword { opts: Value },
+    PasskeyCreate { req: Value },
+    PasskeyAssert { req: Value },
+    RequestDesktopEdit { draft: Value },
+    ExportVault,
+    ChangeMasterPassword,
+    DeleteAccount,
+    SubscribeEvents,
+}
+
+impl AgentRequest {
+    /// Returns a non-sensitive variant name safe for diagnostics and error messages.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Status => "Status",
+            Self::Unlock { .. } => "Unlock",
+            Self::Lock => "Lock",
+            Self::Sync => "Sync",
+            Self::List => "List",
+            Self::Search { .. } => "Search",
+            Self::MatchUris { .. } => "MatchUris",
+            Self::Get { .. } => "Get",
+            Self::Create { .. } => "Create",
+            Self::Update { .. } => "Update",
+            Self::MoveToOrg { .. } => "MoveToOrg",
+            Self::Trash { .. } => "Trash",
+            Self::Restore { .. } => "Restore",
+            Self::Delete { .. } => "Delete",
+            Self::Totp { .. } => "Totp",
+            Self::GeneratePassword { .. } => "GeneratePassword",
+            Self::PasskeyCreate { .. } => "PasskeyCreate",
+            Self::PasskeyAssert { .. } => "PasskeyAssert",
+            Self::RequestDesktopEdit { .. } => "RequestDesktopEdit",
+            Self::ExportVault => "ExportVault",
+            Self::ChangeMasterPassword => "ChangeMasterPassword",
+            Self::DeleteAccount => "DeleteAccount",
+            Self::SubscribeEvents => "SubscribeEvents",
+        }
+    }
+}
+
+impl Drop for AgentRequest {
+    fn drop(&mut self) {
+        match self {
+            Self::Unlock { password, .. } => password.zeroize(),
+            Self::Totp { secret_or_uri } => secret_or_uri.zeroize(),
+            _ => {}
+        }
+    }
+}
+
+impl fmt::Debug for AgentRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Status => f.write_str("Status"),
+            Self::Unlock { account_id, .. } => f
+                .debug_struct("Unlock")
+                .field("account_id", account_id)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::Lock => f.write_str("Lock"),
+            Self::Sync => f.write_str("Sync"),
+            Self::List => f.write_str("List"),
+            Self::Search { query } => f.debug_struct("Search").field("query", query).finish(),
+            Self::MatchUris { url } => f.debug_struct("MatchUris").field("url", url).finish(),
+            Self::Get { id } => f.debug_struct("Get").field("id", id).finish(),
+            Self::Create { .. } => f
+                .debug_struct("Create")
+                .field("item", &"[REDACTED]")
+                .finish(),
+            Self::Update { id, .. } => f
+                .debug_struct("Update")
+                .field("id", id)
+                .field("item", &"[REDACTED]")
+                .finish(),
+            Self::MoveToOrg {
+                id,
+                org_id,
+                collection_ids,
+                confirm_v1_downgrade,
+            } => f
+                .debug_struct("MoveToOrg")
+                .field("id", id)
+                .field("org_id", org_id)
+                .field("collection_ids", collection_ids)
+                .field("confirm_v1_downgrade", confirm_v1_downgrade)
+                .finish(),
+            Self::Trash { id } => f.debug_struct("Trash").field("id", id).finish(),
+            Self::Restore { id } => f.debug_struct("Restore").field("id", id).finish(),
+            Self::Delete { id } => f.debug_struct("Delete").field("id", id).finish(),
+            Self::Totp { .. } => f
+                .debug_struct("Totp")
+                .field("secret_or_uri", &"[REDACTED]")
+                .finish(),
+            Self::GeneratePassword { opts } => f
+                .debug_struct("GeneratePassword")
+                .field("opts", opts)
+                .finish(),
+            Self::PasskeyCreate { .. } => f
+                .debug_struct("PasskeyCreate")
+                .field("req", &"[REDACTED]")
+                .finish(),
+            Self::PasskeyAssert { .. } => f
+                .debug_struct("PasskeyAssert")
+                .field("req", &"[REDACTED]")
+                .finish(),
+            Self::RequestDesktopEdit { .. } => f
+                .debug_struct("RequestDesktopEdit")
+                .field("draft", &"[REDACTED]")
+                .finish(),
+            Self::ExportVault => f.write_str("ExportVault"),
+            Self::ChangeMasterPassword => f.write_str("ChangeMasterPassword"),
+            Self::DeleteAccount => f.write_str("DeleteAccount"),
+            Self::SubscribeEvents => f.write_str("SubscribeEvents"),
+        }
+    }
+}
+
+/// Asynchronous events broadcast by `fw-agent`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentEvent {
+    Locked,
+    Unlocked,
+    SyncCompleted,
+    SshApprovalRequested {
+        request_id: String,
+        key_name: String,
+        host: String,
+    },
+    DesktopEditRequested {
+        draft: Value,
+    },
+}
+
+impl fmt::Debug for AgentEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Locked => f.write_str("Locked"),
+            Self::Unlocked => f.write_str("Unlocked"),
+            Self::SyncCompleted => f.write_str("SyncCompleted"),
+            Self::SshApprovalRequested {
+                request_id,
+                key_name,
+                host,
+            } => f
+                .debug_struct("SshApprovalRequested")
+                .field("request_id", request_id)
+                .field("key_name", key_name)
+                .field("host", host)
+                .finish(),
+            Self::DesktopEditRequested { .. } => f
+                .debug_struct("DesktopEditRequested")
+                .field("draft", &"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
+/// Response variants returned by `fw-agent`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentResponse {
+    Ok(Value),
+    Err { code: String, message: String },
+    VersionMismatch { expected: u32, got: u32 },
+    Event(AgentEvent),
+}
+
+impl fmt::Debug for AgentResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ok(_) => f.write_str("Ok([REDACTED])"),
+            Self::Err { code, message } => f
+                .debug_struct("Err")
+                .field("code", code)
+                .field("message", message)
+                .finish(),
+            Self::VersionMismatch { expected, got } => f
+                .debug_struct("VersionMismatch")
+                .field("expected", expected)
+                .field("got", got)
+                .finish(),
+            Self::Event(event) => f.debug_tuple("Event").field(event).finish(),
+        }
+    }
+}
+
+/// Transport, framing, and client errors returned by `fw-agent`.
+#[derive(Debug, Error)]
+pub enum AgentError {
+    #[error("ipc I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("ipc JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("frame length {len} exceeds maximum {max} bytes")]
+    FrameTooLarge { len: usize, max: usize },
+    #[error("invalid ipc frame: {0}")]
+    InvalidFrame(String),
+    #[error("protocol version mismatch: expected {expected}, got {got}")]
+    ProtocolVersionMismatch { expected: u32, got: u32 },
+    #[error("insecure IPC endpoint: {0}")]
+    InsecureEndpoint(String),
+    #[error("peer identity verification failed: {0}")]
+    PeerVerificationFailed(String),
+    #[error("ipc connection closed")]
+    ConnectionClosed,
+    #[error("remote error {code}: {message}")]
+    Remote { code: String, message: String },
+}
+
+/// Serializes and writes a single 4-byte big-endian length-prefixed JSON frame.
+pub async fn write_frame<W, T>(writer: &mut W, frame: &AgentFrame<T>) -> Result<(), AgentError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let bytes = Zeroizing::new(serde_json::to_vec(frame)?);
+    if bytes.len() > MAX_FRAME_LEN {
+        return Err(AgentError::FrameTooLarge {
+            len: bytes.len(),
+            max: MAX_FRAME_LEN,
+        });
+    }
+    let header = (bytes.len() as u32).to_be_bytes();
+    writer.write_all(&header).await?;
+    writer.write_all(bytes.as_slice()).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Reads a single 4-byte big-endian length-prefixed JSON frame.
+///
+/// Validates the declared frame length against [`MAX_FRAME_LEN`] before allocating any buffer.
+/// Returns `Ok(None)` on clean EOF before the first header byte.
+pub async fn read_frame<R, T>(reader: &mut R) -> Result<Option<AgentFrame<T>>, AgentError>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    let mut header = [0u8; 4];
+    match reader.read(&mut header[..1]).await? {
+        0 => return Ok(None),
+        1 => {}
+        _ => unreachable!("single-byte slice read cannot exceed 1"),
+    }
+    reader.read_exact(&mut header[1..]).await?;
+
+    let len = u32::from_be_bytes(header) as usize;
+    if len == 0 {
+        return Err(AgentError::InvalidFrame("frame length must be > 0".into()));
+    }
+    if len > MAX_FRAME_LEN {
+        return Err(AgentError::FrameTooLarge {
+            len,
+            max: MAX_FRAME_LEN,
+        });
+    }
+
+    let mut body = Zeroizing::new(vec![0u8; len]);
+    reader.read_exact(body.as_mut_slice()).await?;
+    let frame: AgentFrame<T> = serde_json::from_slice(body.as_slice())?;
+    Ok(Some(frame))
+}
+
+/// Maps a [`CoreError`] to a structured [`AgentResponse::Err`].
+pub fn core_error_to_response(err: CoreError) -> AgentResponse {
+    let (code, message) = match err {
+        CoreError::Locked => ("LOCKED", "vault is locked".to_string()),
+        CoreError::NetworkRequired => ("NETWORK_REQUIRED", "network connection required".to_string()),
+        CoreError::DowngradeConfirmationRequired { from, to } => (
+            "DOWNGRADE_CONFIRMATION_REQUIRED",
+            format!("explicit confirmation required to downgrade encryption from {from:?} to {to:?}"),
+        ),
+        CoreError::ReadOnlyCollection => ("READ_ONLY_COLLECTION", "collection is read-only".to_string()),
+        CoreError::SignatureInvalid => ("SIGNATURE_INVALID", "item signature is invalid".to_string()),
+        CoreError::Conflict => ("CONFLICT", "revision conflict".to_string()),
+        CoreError::NotFound => ("NOT_FOUND", "item not found".to_string()),
+        CoreError::InvalidInput(msg) => ("INVALID_INPUT", msg),
+        CoreError::Crypto(e) => ("CRYPTO_ERROR", e.to_string()),
+        CoreError::Api(e) => ("API_ERROR", e.to_string()),
+        CoreError::Storage(e) => ("STORAGE_ERROR", e.to_string()),
+    };
+    AgentResponse::Err {
+        code: code.to_string(),
+        message,
+    }
+}
+
+// ---------- Wire DTO conversions for fw-core types ----------
+
+fn encode_b64(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn decode_b64(input: &str, field: &str) -> Result<Vec<u8>, CoreError> {
+    URL_SAFE_NO_PAD
+        .decode(input.as_bytes())
+        .map_err(|_| CoreError::InvalidInput(format!("invalid base64url in `{field}`")))
+}
+
+fn profile_to_json(profile: &EncryptionProfile) -> Value {
+    match profile {
+        EncryptionProfile::V1 => json!("v1"),
+        EncryptionProfile::V2 => json!("v2"),
+        EncryptionProfile::Unknown(tag) => json!({ "unknown": tag }),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnknownProfileDto {
+    unknown: String,
+}
+
+fn parse_profile_value(v: Value) -> Result<EncryptionProfile, CoreError> {
+    match v {
+        Value::String(s) if s == "v1" || s == "V1" => Ok(EncryptionProfile::V1),
+        Value::String(s) if s == "v2" || s == "V2" => Ok(EncryptionProfile::V2),
+        Value::Object(_) => {
+            let dto: UnknownProfileDto = serde_json::from_value(v)
+                .map_err(|e| CoreError::InvalidInput(format!("invalid profile: {e}")))?;
+            Ok(EncryptionProfile::Unknown(dto.unknown))
+        }
+        _ => Err(CoreError::InvalidInput("invalid encryption profile".into())),
+    }
+}
+
+fn signature_to_json(sig: &SignatureStatus) -> Value {
+    match sig {
+        SignatureStatus::Verified => json!({ "status": "verified" }),
+        SignatureStatus::Missing => json!({ "status": "missing" }),
+        SignatureStatus::Invalid(reason) => json!({ "status": "invalid", "reason": reason }),
+    }
+}
+
+fn signature_from_dto(dto: SignatureDto) -> SignatureStatus {
+    match dto {
+        SignatureDto::Verified => SignatureStatus::Verified,
+        SignatureDto::Missing => SignatureStatus::Missing,
+        SignatureDto::Invalid { reason } => SignatureStatus::Invalid(reason),
+    }
+}
+
+pub(crate) fn summary_to_json(summary: &VaultItemSummary) -> Value {
+    json!({
+        "id": summary.id,
+        "cipher_type": summary.cipher_type.as_u8(),
+        "name": summary.name,
+        "subtitle": summary.subtitle,
+        "uris": summary.uris,
+        "folder_id": summary.folder_id,
+        "organization_id": summary.organization_id,
+        "collection_ids": summary.collection_ids,
+        "favorite": summary.favorite,
+        "deleted_date": summary.deleted_date,
+        "has_totp": summary.has_totp,
+        "has_passkey": summary.has_passkey,
+        "profile": profile_to_json(&summary.profile),
+        "signature": signature_to_json(&summary.signature),
+    })
+}
+
+pub(crate) fn totp_to_json(code: &TotpCode) -> Value {
+    json!({
+        "code": code.code,
+        "period": code.period,
+        "remaining_secs": code.remaining_secs,
+    })
+}
+
+pub(crate) fn vault_item_to_json(item: &VaultItem) -> Value {
+    let data = match &item.data {
+        VaultItemData::Login(login) => json!({
+            "type": "login",
+            "username": login.username,
+            "password": login.password,
+            "totp": login.totp,
+            "uris": login.uris.iter().map(|u| json!({
+                "uri": u.uri,
+                "match_type": u.match_type.map(UriMatchType::to_code),
+            })).collect::<Vec<_>>(),
+            "fido2_credentials": login.fido2_credentials.iter().map(|c| json!({
+                "credential_id": c.credential_id,
+                "key_type": c.key_type,
+                "key_algorithm": c.key_algorithm,
+                "key_curve": c.key_curve,
+                "key_value": c.key_value,
+                "rp_id": c.rp_id,
+                "rp_name": c.rp_name,
+                "user_handle": c.user_handle,
+                "user_name": c.user_name,
+                "user_display_name": c.user_display_name,
+                "counter": c.counter,
+                "discoverable": c.discoverable,
+                "creation_date": c.creation_date,
+            })).collect::<Vec<_>>(),
+        }),
+        VaultItemData::SecureNote(note) => json!({
+            "type": "secure_note",
+            "note_type": note.note_type,
+        }),
+        VaultItemData::Card(card) => json!({
+            "type": "card",
+            "cardholder_name": card.cardholder_name,
+            "brand": card.brand,
+            "number": card.number,
+            "exp_month": card.exp_month,
+            "exp_year": card.exp_year,
+            "code": card.code,
+        }),
+        VaultItemData::Identity(id) => json!({
+            "type": "identity",
+            "title": id.title,
+            "first_name": id.first_name,
+            "middle_name": id.middle_name,
+            "last_name": id.last_name,
+            "address1": id.address1,
+            "address2": id.address2,
+            "address3": id.address3,
+            "city": id.city,
+            "state": id.state,
+            "postal_code": id.postal_code,
+            "country": id.country,
+            "company": id.company,
+            "email": id.email,
+            "phone": id.phone,
+            "ssn": id.ssn,
+            "username": id.username,
+            "passport_number": id.passport_number,
+            "license_number": id.license_number,
+        }),
+        VaultItemData::SshKey(ssh) => json!({
+            "type": "ssh_key",
+            "private_key": ssh.private_key,
+            "public_key": ssh.public_key,
+            "key_fingerprint": ssh.key_fingerprint,
+        }),
+    };
+
+    json!({
+        "id": item.id,
+        "cipher_type": item.data.cipher_type().as_u8(),
+        "name": item.name,
+        "notes": item.notes,
+        "folder_id": item.folder_id,
+        "organization_id": item.organization_id,
+        "collection_ids": item.collection_ids,
+        "favorite": item.favorite,
+        "reprompt": item.reprompt,
+        "revision_date": item.revision_date,
+        "deleted_date": item.deleted_date,
+        "fields": item.fields.iter().map(|f| json!({
+            "field_type": f.field_type,
+            "name": f.name,
+            "value": f.value,
+            "linked_id": f.linked_id,
+        })).collect::<Vec<_>>(),
+        "attachments": item.attachments.iter().map(|a| json!({
+            "id": a.id,
+            "file_name": a.file_name,
+            "size": a.size,
+            "key": a.key,
+            "profile": profile_to_json(&a.profile),
+        })).collect::<Vec<_>>(),
+        "data": data,
+        "profile": profile_to_json(&item.profile),
+        "signature": signature_to_json(&item.signature),
+    })
+}
+
+pub(crate) fn passkey_create_response_to_json(resp: &PasskeyCreateResponse) -> Value {
+    // Intentionally omit `credential.key_value` (PKCS#8 private key) from IPC responses.
+    json!({
+        "credential_id": resp.credential_id,
+        "rp_id": resp.credential.rp_id,
+        "rp_name": resp.credential.rp_name,
+        "user_handle": resp.credential.user_handle,
+        "user_name": resp.credential.user_name,
+        "user_display_name": resp.credential.user_display_name,
+        "counter": resp.credential.counter,
+        "discoverable": resp.credential.discoverable,
+        "creation_date": resp.credential.creation_date,
+        "public_key_sec1": encode_b64(&resp.public_key_sec1),
+        "public_key_cose": encode_b64(&resp.public_key_cose),
+        "authenticator_data": encode_b64(&resp.authenticator_data),
+        "attestation_object": encode_b64(&resp.attestation_object),
+        "client_data_json": encode_b64(&resp.client_data_json),
+    })
+}
+
+pub(crate) fn passkey_assertion_response_to_json(resp: &PasskeyAssertionResponse) -> Value {
+    json!({
+        "credential_id": resp.credential_id,
+        "user_handle": encode_b64(&resp.user_handle),
+        "authenticator_data": encode_b64(&resp.authenticator_data),
+        "client_data_json": encode_b64(&resp.client_data_json),
+        "signature": encode_b64(&resp.signature),
+        "public_key_sec1": encode_b64(&resp.public_key_sec1),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum SignatureDto {
+    Verified,
+    Missing,
+    Invalid { reason: String },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoginUriDto {
+    uri: String,
+    #[serde(default)]
+    match_type: Option<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fido2CredentialDto {
+    credential_id: String,
+    key_type: String,
+    key_algorithm: String,
+    key_curve: String,
+    key_value: String,
+    rp_id: String,
+    #[serde(default)]
+    rp_name: Option<String>,
+    user_handle: String,
+    #[serde(default)]
+    user_name: Option<String>,
+    #[serde(default)]
+    user_display_name: Option<String>,
+    counter: u32,
+    discoverable: bool,
+    creation_date: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CustomFieldDto {
+    field_type: u8,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    value: Option<String>,
+    #[serde(default)]
+    linked_id: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachmentMetaDto {
+    id: String,
+    file_name: String,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    key: Option<String>,
+    profile: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityDataDto {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    first_name: Option<String>,
+    #[serde(default)]
+    middle_name: Option<String>,
+    #[serde(default)]
+    last_name: Option<String>,
+    #[serde(default)]
+    address1: Option<String>,
+    #[serde(default)]
+    address2: Option<String>,
+    #[serde(default)]
+    address3: Option<String>,
+    #[serde(default)]
+    city: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    postal_code: Option<String>,
+    #[serde(default)]
+    country: Option<String>,
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    phone: Option<String>,
+    #[serde(default)]
+    ssn: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    passport_number: Option<String>,
+    #[serde(default)]
+    license_number: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum VaultItemDataDto {
+    Login {
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
+        #[serde(default)]
+        totp: Option<String>,
+        #[serde(default)]
+        uris: Vec<LoginUriDto>,
+        #[serde(default)]
+        fido2_credentials: Vec<Fido2CredentialDto>,
+    },
+    SecureNote {
+        #[serde(default)]
+        note_type: u8,
+    },
+    Card {
+        #[serde(default)]
+        cardholder_name: Option<String>,
+        #[serde(default)]
+        brand: Option<String>,
+        #[serde(default)]
+        number: Option<String>,
+        #[serde(default)]
+        exp_month: Option<String>,
+        #[serde(default)]
+        exp_year: Option<String>,
+        #[serde(default)]
+        code: Option<String>,
+    },
+    Identity(Box<IdentityDataDto>),
+    SshKey {
+        #[serde(default)]
+        private_key: Option<String>,
+        #[serde(default)]
+        public_key: Option<String>,
+        #[serde(default)]
+        key_fingerprint: Option<String>,
+    },
+}
+
+impl From<VaultItemDataDto> for VaultItemData {
+    fn from(dto: VaultItemDataDto) -> Self {
+        match dto {
+            VaultItemDataDto::Login {
+                username,
+                password,
+                totp,
+                uris,
+                fido2_credentials,
+            } => VaultItemData::Login(LoginData {
+                username,
+                password,
+                totp,
+                uris: uris
+                    .into_iter()
+                    .map(|u| LoginUri {
+                        uri: u.uri,
+                        match_type: u.match_type.map(|code| UriMatchType::from_code(Some(code))),
+                    })
+                    .collect(),
+                fido2_credentials: fido2_credentials
+                    .into_iter()
+                    .map(|c| Fido2Credential {
+                        credential_id: c.credential_id,
+                        key_type: c.key_type,
+                        key_algorithm: c.key_algorithm,
+                        key_curve: c.key_curve,
+                        key_value: c.key_value,
+                        rp_id: c.rp_id,
+                        rp_name: c.rp_name,
+                        user_handle: c.user_handle,
+                        user_name: c.user_name,
+                        user_display_name: c.user_display_name,
+                        counter: c.counter,
+                        discoverable: c.discoverable,
+                        creation_date: c.creation_date,
+                    })
+                    .collect(),
+            }),
+            VaultItemDataDto::SecureNote { note_type } => {
+                VaultItemData::SecureNote(SecureNoteData { note_type })
+            }
+            VaultItemDataDto::Card {
+                cardholder_name,
+                brand,
+                number,
+                exp_month,
+                exp_year,
+                code,
+            } => VaultItemData::Card(CardData {
+                cardholder_name,
+                brand,
+                number,
+                exp_month,
+                exp_year,
+                code,
+            }),
+            VaultItemDataDto::Identity(id) => VaultItemData::Identity(Box::new(IdentityData {
+                title: id.title,
+                first_name: id.first_name,
+                middle_name: id.middle_name,
+                last_name: id.last_name,
+                address1: id.address1,
+                address2: id.address2,
+                address3: id.address3,
+                city: id.city,
+                state: id.state,
+                postal_code: id.postal_code,
+                country: id.country,
+                company: id.company,
+                email: id.email,
+                phone: id.phone,
+                ssn: id.ssn,
+                username: id.username,
+                passport_number: id.passport_number,
+                license_number: id.license_number,
+            })),
+            VaultItemDataDto::SshKey {
+                private_key,
+                public_key,
+                key_fingerprint,
+            } => VaultItemData::SshKey(SshKeyData {
+                private_key,
+                public_key,
+                key_fingerprint,
+            }),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewVaultItemDto {
+    name: String,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    folder_id: Option<String>,
+    #[serde(default)]
+    organization_id: Option<String>,
+    #[serde(default)]
+    collection_ids: Vec<String>,
+    #[serde(default)]
+    favorite: bool,
+    #[serde(default)]
+    reprompt: u8,
+    #[serde(default)]
+    fields: Vec<CustomFieldDto>,
+    data: VaultItemDataDto,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VaultItemDto {
+    id: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    cipher_type: Option<u8>,
+    name: String,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    folder_id: Option<String>,
+    #[serde(default)]
+    organization_id: Option<String>,
+    #[serde(default)]
+    collection_ids: Vec<String>,
+    #[serde(default)]
+    favorite: bool,
+    #[serde(default)]
+    reprompt: u8,
+    #[serde(default)]
+    revision_date: Option<String>,
+    #[serde(default)]
+    deleted_date: Option<String>,
+    #[serde(default)]
+    fields: Vec<CustomFieldDto>,
+    #[serde(default)]
+    attachments: Vec<AttachmentMetaDto>,
+    data: VaultItemDataDto,
+    profile: Value,
+    #[serde(default)]
+    signature: Option<SignatureDto>,
+}
+
+pub(crate) fn parse_new_vault_item(value: Value) -> Result<NewVaultItem, CoreError> {
+    let dto: NewVaultItemDto = serde_json::from_value(value)
+        .map_err(|e| CoreError::InvalidInput(format!("invalid new vault item: {e}")))?;
+    Ok(NewVaultItem {
+        name: dto.name,
+        notes: dto.notes,
+        folder_id: dto.folder_id,
+        organization_id: dto.organization_id,
+        collection_ids: dto.collection_ids,
+        favorite: dto.favorite,
+        reprompt: dto.reprompt,
+        fields: dto
+            .fields
+            .into_iter()
+            .map(|f| CustomField {
+                field_type: f.field_type,
+                name: f.name,
+                value: f.value,
+                linked_id: f.linked_id,
+            })
+            .collect(),
+        data: dto.data.into(),
+    })
+}
+
+pub(crate) fn parse_vault_item(value: Value) -> Result<VaultItem, CoreError> {
+    let dto: VaultItemDto = serde_json::from_value(value)
+        .map_err(|e| CoreError::InvalidInput(format!("invalid vault item: {e}")))?;
+    let mut attachments = Vec::with_capacity(dto.attachments.len());
+    for a in dto.attachments {
+        attachments.push(AttachmentMeta {
+            id: a.id,
+            file_name: a.file_name,
+            size: a.size,
+            key: a.key,
+            profile: parse_profile_value(a.profile)?,
+        });
+    }
+    let profile = parse_profile_value(dto.profile)?;
+    let signature = dto
+        .signature
+        .map(signature_from_dto)
+        .unwrap_or(SignatureStatus::Missing);
+    let data: VaultItemData = dto.data.into();
+    if let Some(code) = dto.cipher_type {
+        if CipherType::from_u8(code) != Some(data.cipher_type()) {
+            return Err(CoreError::InvalidInput(
+                "cipher_type does not match item data variant".into(),
+            ));
+        }
+    }
+    Ok(VaultItem {
+        id: dto.id,
+        name: dto.name,
+        notes: dto.notes,
+        folder_id: dto.folder_id,
+        organization_id: dto.organization_id,
+        collection_ids: dto.collection_ids,
+        favorite: dto.favorite,
+        reprompt: dto.reprompt,
+        revision_date: dto.revision_date,
+        deleted_date: dto.deleted_date,
+        fields: dto
+            .fields
+            .into_iter()
+            .map(|f| CustomField {
+                field_type: f.field_type,
+                name: f.name,
+                value: f.value,
+                linked_id: f.linked_id,
+            })
+            .collect(),
+        attachments,
+        data,
+        profile,
+        signature,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordGenOptionsDto {
+    #[serde(default)]
+    length: Option<usize>,
+    #[serde(default)]
+    uppercase: Option<bool>,
+    #[serde(default)]
+    lowercase: Option<bool>,
+    #[serde(default)]
+    numbers: Option<bool>,
+    #[serde(default)]
+    special: Option<bool>,
+    #[serde(default)]
+    min_numbers: Option<usize>,
+    #[serde(default)]
+    min_special: Option<usize>,
+    #[serde(default)]
+    avoid_ambiguous: Option<bool>,
+}
+
+pub(crate) fn parse_password_gen_options(value: Value) -> Result<PasswordGenOptions, CoreError> {
+    let dto: PasswordGenOptionsDto = serde_json::from_value(value)
+        .map_err(|e| CoreError::InvalidInput(format!("invalid password generator options: {e}")))?;
+    let mut opts = PasswordGenOptions::default();
+    if let Some(v) = dto.length {
+        opts.length = v;
+    }
+    if let Some(v) = dto.uppercase {
+        opts.uppercase = v;
+    }
+    if let Some(v) = dto.lowercase {
+        opts.lowercase = v;
+    }
+    if let Some(v) = dto.numbers {
+        opts.numbers = v;
+    }
+    if let Some(v) = dto.special {
+        opts.special = v;
+    }
+    if let Some(v) = dto.min_numbers {
+        opts.min_numbers = v;
+    }
+    if let Some(v) = dto.min_special {
+        opts.min_special = v;
+    }
+    if let Some(v) = dto.avoid_ambiguous {
+        opts.avoid_ambiguous = v;
+    }
+    Ok(opts)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasskeyCreateRequestDto {
+    rp_id: String,
+    rp_name: String,
+    user_id: String,
+    user_name: String,
+    user_display_name: String,
+    challenge: String,
+    origin: String,
+    #[serde(default)]
+    cipher_id: Option<String>,
+}
+
+pub(crate) fn parse_passkey_create_request(value: Value) -> Result<PasskeyCreateRequest, CoreError> {
+    let dto: PasskeyCreateRequestDto = serde_json::from_value(value)
+        .map_err(|e| CoreError::InvalidInput(format!("invalid passkey create request: {e}")))?;
+    Ok(PasskeyCreateRequest {
+        rp_id: dto.rp_id,
+        rp_name: dto.rp_name,
+        user_id: decode_b64(&dto.user_id, "user_id")?,
+        user_name: dto.user_name,
+        user_display_name: dto.user_display_name,
+        challenge: decode_b64(&dto.challenge, "challenge")?,
+        origin: dto.origin,
+        cipher_id: dto.cipher_id,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasskeyAssertionRequestDto {
+    rp_id: String,
+    challenge: String,
+    origin: String,
+    #[serde(default)]
+    credential_id: Option<String>,
+}
+
+pub(crate) fn parse_passkey_assertion_request(
+    value: Value,
+) -> Result<PasskeyAssertionRequest, CoreError> {
+    let dto: PasskeyAssertionRequestDto = serde_json::from_value(value)
+        .map_err(|e| CoreError::InvalidInput(format!("invalid passkey assertion request: {e}")))?;
+    Ok(PasskeyAssertionRequest {
+        rp_id: dto.rp_id,
+        challenge: decode_b64(&dto.challenge, "challenge")?,
+        origin: dto.origin,
+        credential_id: dto.credential_id,
+    })
+}
