@@ -1,0 +1,461 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../bridge/models.dart';
+import '../../state/providers.dart';
+import '../../theme/desktop_theme.dart';
+
+enum _GeneratorMode {
+  password,
+  passphrase,
+  username,
+}
+
+enum _UsernameStrategy {
+  randomWord,
+  plusAddressed,
+  catchAll,
+}
+
+/// Modal dialog for generating passwords, passphrases, and usernames via `fw-agent`.
+class GeneratorDialog extends ConsumerStatefulWidget {
+  const GeneratorDialog({super.key});
+
+  @override
+  ConsumerState<GeneratorDialog> createState() => _GeneratorDialogState();
+}
+
+class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
+  _GeneratorMode _mode = _GeneratorMode.password;
+
+  // Password options
+  int _pwLength = 20;
+  bool _pwUpper = true;
+  bool _pwLower = true;
+  bool _pwNumbers = true;
+  bool _pwSpecial = true;
+  bool _pwAvoidAmbiguous = false;
+
+  // Passphrase options
+  int _ppWords = 4;
+  String _ppSeparator = '-';
+  bool _ppCapitalize = false;
+  bool _ppIncludeNumber = false;
+
+  // Username options
+  _UsernameStrategy _usernameStrategy = _UsernameStrategy.randomWord;
+  bool _usernameIncludeNumber = true;
+  final _baseEmailController = TextEditingController();
+  final _catchAllDomainController = TextEditingController(text: 'example.com');
+
+  String _output = '';
+  bool _isGenerating = false;
+  String? _statusMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    final email = ref.read(sessionProvider).email;
+    _baseEmailController.text =
+        (email != null && email.contains('@')) ? email : 'alice@example.com';
+    _regenerate();
+  }
+
+  @override
+  void dispose() {
+    _baseEmailController.dispose();
+    _catchAllDomainController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _regenerate() async {
+    setState(() {
+      _isGenerating = true;
+      _statusMessage = null;
+    });
+
+    final bridge = ref.read(bridgeProvider);
+    try {
+      final result = switch (_mode) {
+        _GeneratorMode.password => await bridge.generatePassword(
+            PasswordGenOptions(
+              length: _pwLength,
+              uppercase: _pwUpper,
+              lowercase: _pwLower,
+              numbers: _pwNumbers,
+              special: _pwSpecial,
+              avoidAmbiguous: _pwAvoidAmbiguous,
+            ),
+          ),
+        _GeneratorMode.passphrase => await bridge.generatePassphrase(
+            PassphraseGenOptions(
+              numWords: _ppWords,
+              separator: _ppSeparator,
+              capitalize: _ppCapitalize,
+              includeNumber: _ppIncludeNumber,
+            ),
+          ),
+        _GeneratorMode.username => await bridge.generateUsername(
+            switch (_usernameStrategy) {
+              _UsernameStrategy.randomWord => UsernameGenOptions.randomWord(
+                  includeNumber: _usernameIncludeNumber,
+                ),
+              _UsernameStrategy.plusAddressed =>
+                UsernameGenOptions.plusAddressedEmail(
+                  baseEmail: _baseEmailController.text.trim().isEmpty
+                      ? 'alice@example.com'
+                      : _baseEmailController.text.trim(),
+                ),
+              _UsernameStrategy.catchAll => UsernameGenOptions.catchAllEmail(
+                  domain: _catchAllDomainController.text.trim().isEmpty
+                      ? 'example.com'
+                      : _catchAllDomainController.text.trim(),
+                ),
+            },
+          ),
+      };
+      if (!mounted) return;
+      setState(() {
+        _output = result;
+        _isGenerating = false;
+      });
+    } on FreshWardenException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _statusMessage = e.message;
+        _isGenerating = false;
+      });
+    }
+  }
+
+  Future<void> _copyOutput() async {
+    if (_output.isEmpty) return;
+    final clearAfter = ref.read(settingsProvider).clipboardClearDuration;
+    await ref.read(bridgeProvider).copySensitive(
+          _output,
+          autoClearAfter: clearAfter,
+        );
+    if (!mounted) return;
+    setState(() {
+      _statusMessage =
+          'Copied to clipboard — auto-clears in ${clearAfter.inSeconds}s';
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+
+    return AlertDialog(
+      title: const Text('Generator'),
+      content: SizedBox(
+        width: 480,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SegmentedButton<_GeneratorMode>(
+                segments: const [
+                  ButtonSegment<_GeneratorMode>(
+                    value: _GeneratorMode.password,
+                    label: Text('Password', key: Key('gen_tab_password')),
+                    icon: Icon(Icons.password_outlined, size: 16),
+                  ),
+                  ButtonSegment<_GeneratorMode>(
+                    value: _GeneratorMode.passphrase,
+                    label: Text('Passphrase', key: Key('gen_tab_passphrase')),
+                    icon: Icon(Icons.short_text_outlined, size: 16),
+                  ),
+                  ButtonSegment<_GeneratorMode>(
+                    value: _GeneratorMode.username,
+                    label: Text('Username', key: Key('gen_tab_username')),
+                    icon: Icon(Icons.alternate_email, size: 16),
+                  ),
+                ],
+                selected: {_mode},
+                onSelectionChanged: (selection) {
+                  setState(() {
+                    _mode = selection.first;
+                  });
+                  _regenerate();
+                },
+              ),
+              const SizedBox(height: 16),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: scheme.surfaceContainerHighest.withValues(alpha: 0.55),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: scheme.outlineVariant.withValues(alpha: 0.7),
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: SelectableText(
+                            _output.isEmpty ? '...' : _output,
+                            key: const Key('generator_output_text'),
+                            style: FreshWardenTheme.monospace(
+                              context,
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          key: const Key('generator_regenerate_button'),
+                          tooltip: 'Regenerate',
+                          onPressed: _isGenerating ? null : _regenerate,
+                          icon: const Icon(Icons.refresh),
+                        ),
+                        IconButton(
+                          key: const Key('generator_copy_button'),
+                          tooltip: 'Copy generated value',
+                          onPressed: _output.isEmpty ? null : _copyOutput,
+                          icon: const Icon(Icons.copy_outlined),
+                        ),
+                      ],
+                    ),
+                    if (_statusMessage != null) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        _statusMessage!,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              color: scheme.primary,
+                            ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(height: 16),
+              switch (_mode) {
+                _GeneratorMode.password => _buildPasswordOptions(),
+                _GeneratorMode.passphrase => _buildPassphraseOptions(),
+                _GeneratorMode.username => _buildUsernameOptions(),
+              },
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const Key('generator_close_button'),
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Close'),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildPasswordOptions() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            const Text('Length'),
+            Text(
+              '$_pwLength',
+              style: FreshWardenTheme.monospace(
+                context,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+        Slider(
+          key: const Key('gen_pw_length_slider'),
+          min: 8,
+          max: 64,
+          divisions: 56,
+          value: _pwLength.toDouble(),
+          onChanged: (value) {
+            setState(() => _pwLength = value.round());
+          },
+          onChangeEnd: (_) => _regenerate(),
+        ),
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          children: [
+            FilterChip(
+              label: const Text('A-Z'),
+              selected: _pwUpper,
+              onSelected: (v) {
+                setState(() => _pwUpper = v);
+                _regenerate();
+              },
+            ),
+            FilterChip(
+              label: const Text('a-z'),
+              selected: _pwLower,
+              onSelected: (v) {
+                setState(() => _pwLower = v);
+                _regenerate();
+              },
+            ),
+            FilterChip(
+              label: const Text('0-9'),
+              selected: _pwNumbers,
+              onSelected: (v) {
+                setState(() => _pwNumbers = v);
+                _regenerate();
+              },
+            ),
+            FilterChip(
+              label: const Text('!@#\$%'),
+              selected: _pwSpecial,
+              onSelected: (v) {
+                setState(() => _pwSpecial = v);
+                _regenerate();
+              },
+            ),
+            FilterChip(
+              label: const Text('Avoid Ambiguous'),
+              selected: _pwAvoidAmbiguous,
+              onSelected: (v) {
+                setState(() => _pwAvoidAmbiguous = v);
+                _regenerate();
+              },
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildPassphraseOptions() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            const Text('Number of Words'),
+            Text(
+              '$_ppWords',
+              style: FreshWardenTheme.monospace(
+                context,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+        Slider(
+          key: const Key('gen_pp_words_slider'),
+          min: 3,
+          max: 12,
+          divisions: 9,
+          value: _ppWords.toDouble(),
+          onChanged: (value) {
+            setState(() => _ppWords = value.round());
+          },
+          onChangeEnd: (_) => _regenerate(),
+        ),
+        Row(
+          children: [
+            const Text('Separator'),
+            const SizedBox(width: 12),
+            DropdownButton<String>(
+              value: _ppSeparator,
+              items: const [
+                DropdownMenuItem(value: '-', child: Text('Hyphen (-)')),
+                DropdownMenuItem(value: '.', child: Text('Dot (.)')),
+                DropdownMenuItem(value: '_', child: Text('Underscore (_)')),
+                DropdownMenuItem(value: ' ', child: Text('Space')),
+              ],
+              onChanged: (value) {
+                if (value == null) return;
+                setState(() => _ppSeparator = value);
+                _regenerate();
+              },
+            ),
+          ],
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Capitalize words'),
+          value: _ppCapitalize,
+          onChanged: (v) {
+            setState(() => _ppCapitalize = v);
+            _regenerate();
+          },
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Include number'),
+          value: _ppIncludeNumber,
+          onChanged: (v) {
+            setState(() => _ppIncludeNumber = v);
+            _regenerate();
+          },
+        ),
+      ],
+    );
+  }
+
+  Widget _buildUsernameOptions() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SegmentedButton<_UsernameStrategy>(
+          segments: const [
+            ButtonSegment(
+              value: _UsernameStrategy.randomWord,
+              label: Text('Word'),
+            ),
+            ButtonSegment(
+              value: _UsernameStrategy.plusAddressed,
+              label: Text('Plus Email'),
+            ),
+            ButtonSegment(
+              value: _UsernameStrategy.catchAll,
+              label: Text('Catch-All'),
+            ),
+          ],
+          selected: {_usernameStrategy},
+          onSelectionChanged: (selection) {
+            setState(() => _usernameStrategy = selection.first);
+            _regenerate();
+          },
+        ),
+        const SizedBox(height: 12),
+        if (_usernameStrategy == _UsernameStrategy.randomWord)
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Include trailing number'),
+            value: _usernameIncludeNumber,
+            onChanged: (v) {
+              setState(() => _usernameIncludeNumber = v);
+              _regenerate();
+            },
+          )
+        else if (_usernameStrategy == _UsernameStrategy.plusAddressed)
+          TextField(
+            controller: _baseEmailController,
+            decoration: const InputDecoration(
+              labelText: 'Base Email',
+            ),
+            onChanged: (_) => _regenerate(),
+            onSubmitted: (_) => _regenerate(),
+          )
+        else
+          TextField(
+            controller: _catchAllDomainController,
+            decoration: const InputDecoration(
+              labelText: 'Catch-All Domain',
+            ),
+            onChanged: (_) => _regenerate(),
+            onSubmitted: (_) => _regenerate(),
+          ),
+      ],
+    );
+  }
+}
