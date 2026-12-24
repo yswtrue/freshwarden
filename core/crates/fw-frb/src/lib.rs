@@ -1,14 +1,16 @@
 //! Flutter/Rust bridge crate for FreshWarden desktop clients.
 //!
 //! Exposes a clean [`CoreClient`] abstraction, [`DesktopAgentClient`] IPC implementation,
-//! [`VaultUiEvent`] push stream, pure-Rust PNG QR decoder [`decode_otpauth_qr_png`], and
-//! `flutter_rust_bridge` v2 top-level entry points in [`api`].
+//! [`VaultUiEvent`] push stream, pure-Rust PNG QR decoder [`decode_otpauth_qr_png`], desktop
+//! platform adapters in [`platform`], and `flutter_rust_bridge` v2 top-level entry points in
+//! [`api`].
 
 pub mod api;
 pub mod client;
 pub mod desktop_agent;
 pub mod dto;
 pub mod events;
+pub mod platform;
 pub mod qr;
 
 pub use client::CoreClient;
@@ -27,4 +29,11 @@ pub use dto::{
     VaultItemDto, VaultItemSummaryDto,
 };
 pub use events::{VaultEventStream, VaultUiEvent};
+pub use platform::{
+    scan_qr_from_screenshot, AutoTypeError, AutoTypeProvider, AutoTypeStatus, BiometricAssurance,
+    BiometricCapability, BiometricProvider, ClipboardGuard, ClipboardProvider,
+    LinuxAutoTypeBackend, LinuxAutoTypeProvider, LinuxSessionType, ScreenshotProvider,
+    SystemAutoTypeProvider, SystemBiometricProvider, SystemClipboardProvider,
+    SystemScreenshotProvider, DEFAULT_CLIPBOARD_CLEAR_SECS, LINUX_SOFTWARE_GATED_NOTICE,
+};
 pub use qr::{decode_otpauth_qr_png, MAX_QR_DIMENSION, MAX_QR_PIXELS, MAX_QR_PNG_BYTES};

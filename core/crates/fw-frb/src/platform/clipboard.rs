@@ -1,0 +1,431 @@
+//! SHA-256-guarded clipboard adapter that never retains plaintext secrets in Rust RAM.
+
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ring::digest::{digest, SHA256};
+use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
+
+use crate::dto::FrbError;
+
+/// Default auto-clear timeout for sensitive clipboard entries (30 seconds).
+pub const DEFAULT_CLIPBOARD_CLEAR_SECS: u64 = 30;
+
+/// OS clipboard backend abstraction.
+///
+/// Implementations must never pass sensitive values through process argv.
+pub trait ClipboardProvider: Send + Sync {
+    /// Copies sensitive plaintext to the OS clipboard.
+    fn copy_sensitive(&self, text: &str) -> Result<(), FrbError>;
+
+    /// Reads the current clipboard text wrapped in [`Zeroizing`], or `None` if empty.
+    fn get_text(&self) -> Result<Option<Zeroizing<String>>, FrbError>;
+
+    /// Clears the OS clipboard.
+    fn clear(&self) -> Result<(), FrbError>;
+}
+
+struct GuardState {
+    digest: Option<Zeroizing<[u8; 32]>>,
+    generation: u64,
+}
+
+/// Tracks only the SHA-256 digest and monotonic generation of the last copied secret.
+///
+/// When clearing on expiry, the clipboard is cleared **only** if both the generation token
+/// (when checked by a timer) and the SHA-256 digest of current clipboard content still match,
+/// ensuring unrelated content copied afterward by the user is never wiped.
+pub struct ClipboardGuard {
+    provider: Arc<dyn ClipboardProvider>,
+    state: Mutex<GuardState>,
+}
+
+impl fmt::Debug for ClipboardGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (has_tracked_secret, generation) = self
+            .state
+            .lock()
+            .map(|s| (s.digest.is_some(), s.generation))
+            .unwrap_or((false, 0));
+        f.debug_struct("ClipboardGuard")
+            .field("has_tracked_secret", &has_tracked_secret)
+            .field("generation", &generation)
+            .finish()
+    }
+}
+
+impl ClipboardGuard {
+    /// Creates a new guard backed by `provider`.
+    pub fn new(provider: Arc<dyn ClipboardProvider>) -> Self {
+        Self {
+            provider,
+            state: Mutex::new(GuardState {
+                digest: None,
+                generation: 0,
+            }),
+        }
+    }
+
+    /// Returns `true` if a copied secret digest is currently tracked for auto-clear.
+    pub fn has_tracked_secret(&self) -> bool {
+        self.state
+            .lock()
+            .map(|s| s.digest.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Copies `text` to the clipboard and records only its SHA-256 digest.
+    pub fn copy_sensitive(&self, text: &str) -> Result<(), FrbError> {
+        let _ = self.copy_sensitive_tracked(text)?;
+        Ok(())
+    }
+
+    /// Copies `text`, records its SHA-256 digest, and spawns a timer task that clears the
+    /// clipboard after `ttl` only if the generation and SHA-256 digest still match.
+    ///
+    /// The spawned task never captures plaintext `text`.
+    pub fn copy_sensitive_with_ttl(
+        self: &Arc<Self>,
+        text: &str,
+        ttl: Duration,
+    ) -> Result<JoinHandle<Result<bool, FrbError>>, FrbError> {
+        let generation = self.copy_sensitive_tracked(text)?;
+        let guard = Arc::clone(self);
+        Ok(tokio::spawn(async move {
+            tokio::time::sleep(ttl).await;
+            tokio::task::spawn_blocking(move || guard.clear_if_generation_matches(generation))
+                .await
+                .map_err(|err| FrbError::Internal {
+                    message: format!("clipboard auto-clear task failed: {err}"),
+                })?
+        }))
+    }
+
+    /// Clears the clipboard only if its current SHA-256 digest still matches the last copy.
+    pub fn clear_if_unchanged(&self) -> Result<bool, FrbError> {
+        self.clear_if_matching(None)
+    }
+
+    /// Clears the clipboard only if `generation` is still current and the SHA-256 digest matches.
+    pub fn clear_if_generation_matches(&self, generation: u64) -> Result<bool, FrbError> {
+        self.clear_if_matching(Some(generation))
+    }
+
+    pub(crate) fn copy_sensitive_tracked(&self, text: &str) -> Result<u64, FrbError> {
+        let mut state = self.state.lock().map_err(|_| FrbError::Internal {
+            message: "clipboard guard lock poisoned".to_string(),
+        })?;
+        self.provider.copy_sensitive(text)?;
+        let next_gen = state.generation.wrapping_add(1);
+        state.generation = next_gen;
+        state.digest = Some(Zeroizing::new(sha256_digest(text.as_bytes())));
+        Ok(next_gen)
+    }
+
+    fn clear_if_matching(&self, expected_gen: Option<u64>) -> Result<bool, FrbError> {
+        let mut state = self.state.lock().map_err(|_| FrbError::Internal {
+            message: "clipboard guard lock poisoned".to_string(),
+        })?;
+        if let Some(gen) = expected_gen {
+            if state.generation != gen {
+                return Ok(false);
+            }
+        }
+        let Some(expected_digest) = state.digest.as_ref() else {
+            return Ok(false);
+        };
+
+        let current = self.provider.get_text()?;
+        let Some(current_text) = current else {
+            state.digest = None;
+            return Ok(false);
+        };
+
+        let current_digest = Zeroizing::new(sha256_digest(current_text.as_bytes()));
+        drop(current_text);
+
+        if ct_eq_32(expected_digest, &current_digest) {
+            self.provider.clear()?;
+            state.digest = None;
+            Ok(true)
+        } else {
+            state.digest = None;
+            Ok(false)
+        }
+    }
+}
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn sha256_digest(bytes: &[u8]) -> [u8; 32] {
+    let d = digest(&SHA256, bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
+/// Default OS-specific [`ClipboardProvider`].
+#[derive(Debug, Default)]
+pub struct SystemClipboardProvider;
+
+impl ClipboardProvider for SystemClipboardProvider {
+    fn copy_sensitive(&self, text: &str) -> Result<(), FrbError> {
+        #[cfg(target_os = "linux")]
+        {
+            if is_env_nonempty("WAYLAND_DISPLAY") && super::command_exists("wl-copy") {
+                return pipe_to_command_detached("wl-copy", &[], text.as_bytes());
+            }
+            if is_env_nonempty("DISPLAY") && super::command_exists("xclip") {
+                return pipe_to_command_detached(
+                    "xclip",
+                    &["-selection", "clipboard", "-in"],
+                    text.as_bytes(),
+                );
+            }
+            Err(FrbError::PlatformUnavailable {
+                message:
+                    "no clipboard utility found (install wl-clipboard for Wayland or xclip for X11)"
+                        .to_string(),
+            })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            pipe_to_command_detached("/usr/bin/pbcopy", &[], text.as_bytes())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let script = "$sr = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8); \
+                          $t = $sr.ReadToEnd(); \
+                          Set-Clipboard -Value $t";
+            pipe_to_command_detached(
+                "powershell.exe",
+                &["-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+                text.as_bytes(),
+            )
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            let _ = text;
+            Err(FrbError::PlatformUnavailable {
+                message: "clipboard access is not supported on this platform".to_string(),
+            })
+        }
+    }
+
+    fn get_text(&self) -> Result<Option<Zeroizing<String>>, FrbError> {
+        #[cfg(target_os = "linux")]
+        {
+            if is_env_nonempty("WAYLAND_DISPLAY") && super::command_exists("wl-paste") {
+                let output = std::process::Command::new("wl-paste")
+                    .arg("--no-newline")
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .map_err(|err| FrbError::PlatformUnavailable {
+                        message: format!("failed to run wl-paste: {err}"),
+                    })?;
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+                    if stderr.contains("nothing is copied") || stderr.contains("clipboard is empty")
+                    {
+                        return Ok(None);
+                    }
+                    return Err(FrbError::PlatformUnavailable {
+                        message: "wl-paste failed to read clipboard".to_string(),
+                    });
+                }
+                return bytes_to_optional_zeroizing_string(output.stdout);
+            }
+            if is_env_nonempty("DISPLAY") && super::command_exists("xclip") {
+                let output = std::process::Command::new("xclip")
+                    .args(["-selection", "clipboard", "-out"])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .map_err(|err| FrbError::PlatformUnavailable {
+                        message: format!("failed to run xclip: {err}"),
+                    })?;
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+                    if stderr.contains("target string not available")
+                        || stderr.contains("clipboard is empty")
+                    {
+                        return Ok(None);
+                    }
+                    return Err(FrbError::PlatformUnavailable {
+                        message: "xclip failed to read clipboard".to_string(),
+                    });
+                }
+                return bytes_to_optional_zeroizing_string(output.stdout);
+            }
+            Err(FrbError::PlatformUnavailable {
+                message:
+                    "no clipboard utility found (install wl-clipboard for Wayland or xclip for X11)"
+                        .to_string(),
+            })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let output = std::process::Command::new("/usr/bin/pbpaste")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|err| FrbError::PlatformUnavailable {
+                    message: format!("failed to run pbpaste: {err}"),
+                })?;
+            if !output.status.success() {
+                return Err(FrbError::PlatformUnavailable {
+                    message: "pbpaste failed to read clipboard".to_string(),
+                });
+            }
+            bytes_to_optional_zeroizing_string(output.stdout)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let script = "$v = Get-Clipboard -Raw; if ($null -ne $v) { $b = [System.Text.Encoding]::UTF8.GetBytes($v); [Console]::OpenStandardOutput().Write($b, 0, $b.Length) }";
+            let output = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|err| FrbError::PlatformUnavailable {
+                    message: format!("failed to read Windows clipboard: {err}"),
+                })?;
+            if !output.status.success() {
+                return Err(FrbError::PlatformUnavailable {
+                    message: "Get-Clipboard failed to read clipboard".to_string(),
+                });
+            }
+            bytes_to_optional_zeroizing_string(output.stdout)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            Err(FrbError::PlatformUnavailable {
+                message: "clipboard access is not supported on this platform".to_string(),
+            })
+        }
+    }
+
+    fn clear(&self) -> Result<(), FrbError> {
+        #[cfg(target_os = "linux")]
+        {
+            if is_env_nonempty("WAYLAND_DISPLAY") && super::command_exists("wl-copy") {
+                return run_status_command("wl-copy", &["--clear"]);
+            }
+            if is_env_nonempty("DISPLAY") && super::command_exists("xclip") {
+                return pipe_to_command_detached("xclip", &["-selection", "clipboard", "-in"], &[]);
+            }
+            Err(FrbError::PlatformUnavailable {
+                message:
+                    "no clipboard utility found (install wl-clipboard for Wayland or xclip for X11)"
+                        .to_string(),
+            })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            pipe_to_command_detached("/usr/bin/pbcopy", &[], &[])
+        }
+        #[cfg(target_os = "windows")]
+        {
+            run_status_command(
+                "powershell.exe",
+                &[
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-STA",
+                    "-Command",
+                    "Set-Clipboard -Value $null",
+                ],
+            )
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            Err(FrbError::PlatformUnavailable {
+                message: "clipboard access is not supported on this platform".to_string(),
+            })
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_env_nonempty(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn bytes_to_optional_zeroizing_string(raw: Vec<u8>) -> Result<Option<Zeroizing<String>>, FrbError> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    match String::from_utf8(raw) {
+        Ok(text) => Ok(Some(Zeroizing::new(text))),
+        Err(err) => {
+            use zeroize::Zeroize;
+            err.into_bytes().zeroize();
+            Err(FrbError::InvalidInput {
+                message: "clipboard content is not valid UTF-8".to_string(),
+            })
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn pipe_to_command_detached(program: &str, args: &[&str], input: &[u8]) -> Result<(), FrbError> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    // Keep stdout/stderr attached to /dev/null so daemonizing clipboard tools like wl-copy
+    // cannot hang wait() on inherited pipes.
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| FrbError::PlatformUnavailable {
+            message: format!("failed to launch {program}: {err}"),
+        })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input).map_err(|err| {
+            let _ = child.wait();
+            FrbError::PlatformUnavailable {
+                message: format!("failed to write to {program} stdin: {err}"),
+            }
+        })?;
+        drop(stdin);
+    }
+
+    let status = child.wait().map_err(|err| FrbError::PlatformUnavailable {
+        message: format!("failed waiting for {program}: {err}"),
+    })?;
+    if !status.success() {
+        return Err(FrbError::PlatformUnavailable {
+            message: format!("{program} failed to update clipboard"),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn run_status_command(program: &str, args: &[&str]) -> Result<(), FrbError> {
+    let status = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|err| FrbError::PlatformUnavailable {
+            message: format!("failed to run {program}: {err}"),
+        })?;
+    if !status.success() {
+        return Err(FrbError::PlatformUnavailable {
+            message: format!("{program} failed to clear clipboard"),
+        });
+    }
+    Ok(())
+}

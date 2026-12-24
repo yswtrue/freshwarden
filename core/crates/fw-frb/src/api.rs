@@ -6,6 +6,7 @@
 
 use std::fmt;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use flutter_rust_bridge::frb;
 use tokio::sync::RwLock;
@@ -24,11 +25,21 @@ use crate::dto::{
     UsernameGenOptionsDto, VaultItemDto, VaultItemSummaryDto,
 };
 use crate::events::VaultEventStream;
+use crate::platform::{
+    AutoTypeProvider, AutoTypeStatus, BiometricCapability, BiometricProvider, ClipboardGuard,
+    SystemAutoTypeProvider, SystemBiometricProvider, SystemClipboardProvider,
+    SystemScreenshotProvider,
+};
 
 static AGENT_CLIENT: OnceLock<RwLock<Option<Arc<DesktopAgentClient>>>> = OnceLock::new();
+static CLIPBOARD_GUARD: OnceLock<Arc<ClipboardGuard>> = OnceLock::new();
 
 fn client_slot() -> &'static RwLock<Option<Arc<DesktopAgentClient>>> {
     AGENT_CLIENT.get_or_init(|| RwLock::new(None))
+}
+
+fn clipboard_guard() -> &'static Arc<ClipboardGuard> {
+    CLIPBOARD_GUARD.get_or_init(|| Arc::new(ClipboardGuard::new(Arc::new(SystemClipboardProvider))))
 }
 
 async fn get_client() -> Result<Arc<DesktopAgentClient>, FrbError> {
@@ -417,6 +428,113 @@ pub async fn passkey_assert(
 pub fn decode_otpauth_qr_png(png_bytes: Vec<u8>) -> Result<OtpAuthSpecFfi, FrbError> {
     let spec = crate::qr::decode_otpauth_qr_png(&png_bytes)?;
     Ok(OtpAuthSpecFfi::from(spec))
+}
+
+/// Probes OS biometric availability, assurance level, and platform notice without agent state.
+#[frb(sync)]
+pub fn get_platform_biometric_capability() -> BiometricCapability {
+    SystemBiometricProvider.probe_capability()
+}
+
+/// Combines OS biometric capability with `fw-agent`'s persisted opt-in state.
+pub async fn get_combined_biometric_capability() -> Result<BiometricCapability, FrbError> {
+    let status = get_client().await?.biometric_status().await?;
+    Ok(SystemBiometricProvider.capability_with_status(&status))
+}
+
+/// Prompts interactive OS biometric verification on a blocking worker thread.
+pub async fn authenticate_platform_biometrics(reason: String) -> Result<bool, FrbError> {
+    tokio::task::spawn_blocking(move || SystemBiometricProvider.authenticate(&reason))
+        .await
+        .map_err(|err| FrbError::Internal {
+            message: format!("biometric verification task failed: {err}"),
+        })?
+}
+
+/// Maximum supported auto-clear delay in seconds (24 hours).
+const MAX_CLIPBOARD_CLEAR_SECS: u64 = 86_400;
+
+/// Copies a sensitive secret to the OS clipboard and schedules SHA-256-guarded auto-clear.
+///
+/// When `clear_after_secs > 0`, the timer task captures only the monotonic generation token and
+/// `ClipboardGuard` (never the plaintext secret).
+pub async fn copy_sensitive_to_clipboard(
+    text: String,
+    clear_after_secs: u64,
+) -> Result<(), FrbError> {
+    if clear_after_secs > MAX_CLIPBOARD_CLEAR_SECS {
+        return Err(FrbError::InvalidInput {
+            message: format!("clear_after_secs must not exceed {MAX_CLIPBOARD_CLEAR_SECS}"),
+        });
+    }
+    let text = Zeroizing::new(text);
+    let guard = Arc::clone(clipboard_guard());
+    let copy_guard = Arc::clone(&guard);
+    let generation =
+        tokio::task::spawn_blocking(move || copy_guard.copy_sensitive_tracked(text.as_str()))
+            .await
+            .map_err(|err| FrbError::Internal {
+                message: format!("clipboard copy task failed: {err}"),
+            })??;
+    if clear_after_secs > 0 {
+        let timer_guard = Arc::clone(&guard);
+        let ttl = Duration::from_secs(clear_after_secs);
+        tokio::spawn(async move {
+            tokio::time::sleep(ttl).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                timer_guard.clear_if_generation_matches(generation)
+            })
+            .await;
+        });
+    }
+    Ok(())
+}
+
+/// Clears the clipboard immediately if its current SHA-256 digest still matches the last copy.
+pub async fn clear_guarded_clipboard_if_unchanged() -> Result<bool, FrbError> {
+    let guard = Arc::clone(clipboard_guard());
+    tokio::task::spawn_blocking(move || guard.clear_if_unchanged())
+        .await
+        .map_err(|err| FrbError::Internal {
+            message: format!("clipboard clear task failed: {err}"),
+        })?
+}
+
+/// Captures an interactive screen region and decodes an `otpauth://` QR code in memory.
+pub async fn scan_qr_from_screenshot() -> Result<OtpAuthSpecFfi, FrbError> {
+    let spec = tokio::task::spawn_blocking(|| {
+        crate::platform::scan_qr_from_screenshot(&SystemScreenshotProvider)
+    })
+    .await
+    .map_err(|err| FrbError::Internal {
+        message: format!("screenshot QR scan task failed: {err}"),
+    })??;
+    Ok(OtpAuthSpecFfi::from(spec))
+}
+
+/// Probes Auto-Type availability (including Wayland restriction status) for UI hints.
+#[frb(sync)]
+pub fn get_autotype_status() -> AutoTypeStatus {
+    SystemAutoTypeProvider.probe_status()
+}
+
+/// Types `username` and `password` into the focused window without passing secrets via argv.
+pub async fn perform_autotype(
+    username: String,
+    password: String,
+    submit: bool,
+) -> Result<(), FrbError> {
+    let username = Zeroizing::new(username);
+    let password = Zeroizing::new(password);
+    tokio::task::spawn_blocking(move || {
+        SystemAutoTypeProvider
+            .type_sequence(username.as_str(), password.as_str(), submit)
+            .map_err(FrbError::from)
+    })
+    .await
+    .map_err(|err| FrbError::Internal {
+        message: format!("Auto-Type task failed: {err}"),
+    })?
 }
 
 /// Subscribes to asynchronous agent events.

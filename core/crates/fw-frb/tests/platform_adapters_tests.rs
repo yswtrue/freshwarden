@@ -1,0 +1,312 @@
+use std::io::Cursor;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use fw_frb::platform::{
+    combine_biometric_capability, detect_linux_session_type, linux_biometric_capability,
+    resolve_linux_autotype_backend, scan_qr_from_screenshot, AutoTypeError, AutoTypeProvider,
+    BiometricAssurance, ClipboardGuard, ClipboardProvider, LinuxAutoTypeBackend,
+    LinuxAutoTypeProvider, LinuxSessionType, ScreenshotProvider, LINUX_SOFTWARE_GATED_NOTICE,
+};
+use fw_frb::{BiometricStatusDto, FrbError, OtpAlgorithmDto};
+use image::codecs::png::PngEncoder;
+use image::{ColorType, GrayImage, ImageEncoder, Luma};
+use qrcode::{Color as QrColor, QrCode};
+use zeroize::Zeroizing;
+
+#[derive(Default)]
+struct MockClipboard {
+    content: Mutex<Option<String>>,
+    clear_calls: Mutex<usize>,
+}
+
+impl MockClipboard {
+    fn set_external(&self, value: &str) {
+        *self.content.lock().expect("lock") = Some(value.to_string());
+    }
+
+    fn current(&self) -> Option<String> {
+        self.content.lock().expect("lock").clone()
+    }
+
+    fn clears(&self) -> usize {
+        *self.clear_calls.lock().expect("lock")
+    }
+}
+
+impl ClipboardProvider for MockClipboard {
+    fn copy_sensitive(&self, text: &str) -> Result<(), FrbError> {
+        *self.content.lock().expect("lock") = Some(text.to_string());
+        Ok(())
+    }
+
+    fn get_text(&self) -> Result<Option<Zeroizing<String>>, FrbError> {
+        Ok(self
+            .content
+            .lock()
+            .expect("lock")
+            .clone()
+            .map(Zeroizing::new))
+    }
+
+    fn clear(&self) -> Result<(), FrbError> {
+        *self.clear_calls.lock().expect("lock") += 1;
+        *self.content.lock().expect("lock") = None;
+        Ok(())
+    }
+}
+
+struct MockScreenshotProvider {
+    result: Result<Vec<u8>, FrbError>,
+}
+
+impl ScreenshotProvider for MockScreenshotProvider {
+    fn capture_region_png(&self) -> Result<Vec<u8>, FrbError> {
+        self.result.clone()
+    }
+}
+
+fn encode_qr_png(payload: &str) -> Vec<u8> {
+    let qr = QrCode::new(payload.as_bytes()).expect("encode qr matrix");
+    let width = qr.width();
+    let quiet = 4usize;
+    let scale = 6usize;
+    let total_modules = width + quiet * 2;
+    let img_size = (total_modules * scale) as u32;
+    let colors = qr.into_colors();
+
+    let mut img = GrayImage::from_pixel(img_size, img_size, Luma([255u8]));
+    for my in 0..width {
+        for mx in 0..width {
+            if colors[my * width + mx] == QrColor::Dark {
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let px = ((mx + quiet) * scale + dx) as u32;
+                        let py = ((my + quiet) * scale + dy) as u32;
+                        img.put_pixel(px, py, Luma([0u8]));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let encoder = PngEncoder::new(Cursor::new(&mut out));
+    encoder
+        .write_image(img.as_raw(), img_size, img_size, ColorType::L8.into())
+        .expect("write luma png");
+    out
+}
+
+#[test]
+fn test_clipboard_autoclear_skips_changed_content() {
+    let provider = Arc::new(MockClipboard::default());
+    let guard = ClipboardGuard::new(Arc::clone(&provider) as Arc<dyn ClipboardProvider>);
+
+    let secret_a = "super-secret-password-A";
+    let user_value_b = "unrelated-note-B";
+
+    // Case 1: Clipboard changed to B before expiry -> B MUST remain intact.
+    guard.copy_sensitive(secret_a).expect("copy secret A");
+    assert_eq!(provider.current().as_deref(), Some(secret_a));
+    // Guard Debug output must never leak plaintext (or even digest bytes).
+    let debug_text = format!("{guard:?}");
+    assert!(!debug_text.contains(secret_a));
+
+    provider.set_external(user_value_b);
+    let cleared = guard
+        .clear_if_unchanged()
+        .expect("clear_if_unchanged should succeed");
+    assert!(!cleared, "must not clear clipboard when content changed");
+    assert_eq!(provider.current().as_deref(), Some(user_value_b));
+    assert_eq!(provider.clears(), 0);
+
+    // Case 2: Clipboard unchanged (still secret A) -> MUST be cleared.
+    guard.copy_sensitive(secret_a).expect("copy secret A again");
+    assert_eq!(provider.current().as_deref(), Some(secret_a));
+
+    let cleared = guard
+        .clear_if_unchanged()
+        .expect("clear_if_unchanged should succeed");
+    assert!(cleared, "must clear clipboard when digest still matches");
+    assert_eq!(provider.current(), None);
+    assert_eq!(provider.clears(), 1);
+
+    // Second clear call is a no-op because tracking state was reset.
+    let cleared_again = guard.clear_if_unchanged().expect("second clear no-op");
+    assert!(!cleared_again);
+    assert_eq!(provider.clears(), 1);
+}
+
+#[tokio::test]
+async fn test_clipboard_autoclear_timer_respects_newer_copy_generation() {
+    let provider = Arc::new(MockClipboard::default());
+    let guard = Arc::new(ClipboardGuard::new(
+        Arc::clone(&provider) as Arc<dyn ClipboardProvider>
+    ));
+
+    let handle_first = guard
+        .copy_sensitive_with_ttl("secret-one", Duration::from_millis(40))
+        .expect("schedule first copy");
+    guard
+        .copy_sensitive("secret-one")
+        .expect("second copy supersedes first timer");
+
+    let first_cleared = handle_first
+        .await
+        .expect("join timer task")
+        .expect("timer clear result");
+    assert!(
+        !first_cleared,
+        "stale timer must not clear a newer copy even if text matches"
+    );
+    assert_eq!(provider.current().as_deref(), Some("secret-one"));
+
+    assert!(guard.clear_if_unchanged().expect("manual clear"));
+    assert_eq!(provider.current(), None);
+}
+
+#[test]
+fn test_linux_biometric_defaults_off_and_marks_software_gated() {
+    let cap = linux_biometric_capability(true, true);
+    assert!(cap.available);
+    assert!(
+        !cap.enabled_by_user,
+        "Linux biometrics must default to enabled_by_user == false"
+    );
+    assert_eq!(cap.assurance, BiometricAssurance::SoftwareGated);
+    let notice = cap.notice.as_deref().expect("notice must be present");
+    assert_eq!(notice, LINUX_SOFTWARE_GATED_NOTICE);
+    assert!(notice.to_ascii_lowercase().contains("software-gated"));
+    assert!(notice.to_ascii_lowercase().contains("lower security"));
+
+    // Combining with fw-agent default status keeps opt-in disabled.
+    let combined_default = combine_biometric_capability(
+        cap.clone(),
+        &BiometricStatusDto {
+            available: true,
+            enabled_by_user: false,
+            account_id: Some("acct-1".to_string()),
+        },
+    );
+    assert!(combined_default.available);
+    assert!(!combined_default.enabled_by_user);
+    assert_eq!(
+        combined_default.assurance,
+        BiometricAssurance::SoftwareGated
+    );
+    assert!(combined_default.notice.is_some());
+
+    // Explicit user opt-in in fw-agent flips enabled_by_user while preserving SoftwareGated notice.
+    let combined_enabled = combine_biometric_capability(
+        cap,
+        &BiometricStatusDto {
+            available: true,
+            enabled_by_user: true,
+            account_id: Some("acct-1".to_string()),
+        },
+    );
+    assert!(combined_enabled.available);
+    assert!(combined_enabled.enabled_by_user);
+    assert_eq!(
+        combined_enabled.assurance,
+        BiometricAssurance::SoftwareGated
+    );
+    assert!(combined_enabled.notice.is_some());
+
+    // Missing fprintd or Polkit reports Unavailable and disables opt-in.
+    let missing_fprintd = linux_biometric_capability(false, true);
+    assert!(!missing_fprintd.available);
+    assert!(!missing_fprintd.enabled_by_user);
+    assert_eq!(missing_fprintd.assurance, BiometricAssurance::Unavailable);
+    assert!(missing_fprintd.notice.is_some());
+
+    let missing_polkit = combine_biometric_capability(
+        linux_biometric_capability(true, false),
+        &BiometricStatusDto {
+            available: true,
+            enabled_by_user: true,
+            account_id: Some("acct-1".to_string()),
+        },
+    );
+    assert!(!missing_polkit.available);
+    assert!(!missing_polkit.enabled_by_user);
+    assert_eq!(missing_polkit.assurance, BiometricAssurance::Unavailable);
+}
+
+#[test]
+fn test_wayland_autotype_returns_structured_degradation_error() {
+    // Even when XWayland sets DISPLAY alongside WAYLAND_DISPLAY, Wayland MUST take precedence.
+    let session = detect_linux_session_type(Some("wayland-0"), Some(":0"), Some("wayland"));
+    assert_eq!(session, LinuxSessionType::Wayland);
+
+    // Without ydotool/socket, Wayland returns structured WaylandRestricted error.
+    let err = resolve_linux_autotype_backend(session, true, false, false)
+        .expect_err("restricted Wayland must return WaylandRestricted");
+    assert!(
+        matches!(err, AutoTypeError::WaylandRestricted(_)),
+        "expected WaylandRestricted, got {err:?}"
+    );
+
+    // Provider constructed for restricted Wayland fails cleanly without panicking.
+    let provider = LinuxAutoTypeProvider::with_env(
+        Some("wayland-0".to_string()),
+        Some(":0".to_string()),
+        Some("wayland".to_string()),
+        true,
+        true,
+        false,
+    );
+    let err = provider
+        .type_sequence("alice@example.com", "secret", true)
+        .expect_err("restricted Wayland Auto-Type must fail cleanly");
+    assert!(
+        matches!(err, AutoTypeError::WaylandRestricted(_)),
+        "expected WaylandRestricted, got {err:?}"
+    );
+
+    // Wayland with ydotool binary and active socket selects Ydotool.
+    assert_eq!(
+        resolve_linux_autotype_backend(LinuxSessionType::Wayland, false, true, true),
+        Ok(LinuxAutoTypeBackend::Ydotool)
+    );
+
+    // Pure X11 selects xdotool when installed, or Unavailable otherwise.
+    assert_eq!(
+        detect_linux_session_type(None, Some(":0"), Some("x11")),
+        LinuxSessionType::X11
+    );
+    assert_eq!(
+        resolve_linux_autotype_backend(LinuxSessionType::X11, true, false, false),
+        Ok(LinuxAutoTypeBackend::Xdotool)
+    );
+    assert!(matches!(
+        resolve_linux_autotype_backend(LinuxSessionType::X11, false, false, false),
+        Err(AutoTypeError::Unavailable(_))
+    ));
+}
+
+#[test]
+fn test_scan_qr_from_mock_screenshot_provider() {
+    let uri = "otpauth://totp/AcmeCorp:alice%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=AcmeCorp&algorithm=SHA256&digits=6&period=30";
+    let png = encode_qr_png(uri);
+
+    let mock = MockScreenshotProvider { result: Ok(png) };
+    let spec = scan_qr_from_screenshot(&mock).expect("decode QR from mock screenshot");
+    assert_eq!(spec.issuer.as_deref(), Some("AcmeCorp"));
+    assert_eq!(spec.account_name.as_deref(), Some("alice@example.com"));
+    assert_eq!(spec.secret.as_str(), "JBSWY3DPEHPK3PXP");
+    assert_eq!(spec.algorithm, OtpAlgorithmDto::Sha256);
+    assert_eq!(spec.digits, 6);
+    assert_eq!(spec.period, 30);
+    assert!(!spec.is_hotp);
+
+    // Provider error propagates unchanged.
+    let failing = MockScreenshotProvider {
+        result: Err(FrbError::PlatformUnavailable {
+            message: "screen capture cancelled".to_string(),
+        }),
+    };
+    let err = scan_qr_from_screenshot(&failing).expect_err("propagate capture failure");
+    assert!(matches!(err, FrbError::PlatformUnavailable { .. }));
+}
