@@ -115,7 +115,6 @@ fn is_pipe_occupied_error(err: &AgentError) -> bool {
                     | std::io::ErrorKind::PermissionDenied
             ) || matches!(io_err.raw_os_error(), Some(5 | 183 | 231))
         }
-        AgentError::InsecureEndpoint(_) => true,
         _ => false,
     }
 }

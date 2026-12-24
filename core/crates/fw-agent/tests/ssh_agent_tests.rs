@@ -27,7 +27,7 @@ use fw_crypto::{
 };
 use fw_storage::{AccountId, InMemorySecretStore, StoredAccountProfile, SyncSnapshot, VaultStore};
 use rsa::signature::Verifier as _;
-use serde_json::{json, Value};
+use serde_json::json;
 use ssh_key::private::{Ed25519Keypair, KeypairData};
 use ssh_key::{LineEnding, PrivateKey, PublicKey, Signature};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -966,31 +966,37 @@ async fn test_ssh_agent_ecdsa_p256_p384_and_rsa_sha2_signing() {
             write_ssh_msg(&mut ssh, &build_sign_request(&blob, data, flags)).await;
             read_ssh_msg(&mut ssh).await
         });
-        let ev = timeout(Duration::from_secs(5), events.next())
-            .await
-            .expect("ev timeout")
-            .expect("ev io")
-            .expect("ev some");
-        let AgentEvent::SshApprovalRequested { request_id, .. } = ev else {
-            panic!("expected SshApprovalRequested, got {ev:?}");
-        };
-        let resp = ctrl
-            .call(AgentRequest::RespondSshApproval {
-                request_id,
-                approved: true,
-                grace_seconds: 0,
-            })
-            .await
-            .expect("approve");
-        assert!(matches!(resp, AgentResponse::Ok(_)));
-        let msg = sign_task.await.unwrap();
         if expect_ok {
+            let ev = timeout(Duration::from_secs(5), events.next())
+                .await
+                .expect("ev timeout")
+                .expect("ev io")
+                .expect("ev some");
+            let AgentEvent::SshApprovalRequested { request_id, .. } = ev else {
+                panic!("expected SshApprovalRequested, got {ev:?}");
+            };
+            let resp = ctrl
+                .call(AgentRequest::RespondSshApproval {
+                    request_id,
+                    approved: true,
+                    grace_seconds: 0,
+                })
+                .await
+                .expect("approve");
+            assert!(matches!(resp, AgentResponse::Ok(_)));
+            let msg = sign_task.await.unwrap();
             assert_eq!(msg[0], SSH_AGENT_SIGN_RESPONSE, "flags={flags}");
             let mut cur = &msg[1..];
             let sig = Signature::try_from(read_ssh_string(&mut cur)).expect("decode sig");
             pub_key.key_data().verify(data, &sig).expect("verify sig");
         } else {
+            let msg = sign_task.await.unwrap();
             assert_eq!(msg, vec![SSH_AGENT_FAILURE]);
+            let maybe_ev = timeout(Duration::from_millis(150), events.next()).await;
+            assert!(
+                maybe_ev.is_err(),
+                "rejected legacy SHA-1 RSA request must not emit SshApprovalRequested, got {maybe_ev:?}"
+            );
         }
     }
 
@@ -998,7 +1004,7 @@ async fn test_ssh_agent_ecdsa_p256_p384_and_rsa_sha2_signing() {
     let AgentResponse::Ok(status) = ctrl.call(AgentRequest::SshAgentStatus).await.unwrap() else {
         panic!("expected Ok status");
     };
-    assert_eq!(status, Value::Object(status.as_object().unwrap().clone()));
+    assert!(status.is_object());
     assert_eq!(status["keys_count"], json!(3));
 
     server.shutdown();

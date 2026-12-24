@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use fw_core::{CipherType, VaultCore, VaultItemData};
 use rsa::pkcs1v15;
-use rsa::signature::{SignatureEncoding as _, Signer as _};
+use rsa::rand_core::OsRng;
+use rsa::signature::{RandomizedSigner as _, SignatureEncoding as _, Signer as _};
 use rsa::traits::PublicKeyParts as _;
 use rsa::{BigUint, RsaPrivateKey};
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,8 @@ pub const SSH_AGENT_RSA_SHA2_512: u32 = 0x04;
 const SUPPORTED_SIGN_FLAGS: u32 = SSH_AGENT_RSA_SHA2_256 | SSH_AGENT_RSA_SHA2_512;
 const MAX_SSH_AGENT_MSG_LEN: usize = 256 * 1024;
 const MAX_IDENTITIES_COUNT: usize = 1024;
+const MIN_RSA_KEY_BITS: usize = 2048;
+const MAX_RSA_KEY_BITS: usize = 8192;
 const MAX_PENDING_SSH_APPROVALS: usize = 16;
 const MAX_SSH_GRACE_SECS: u64 = 3600;
 const MAX_HINT_LEN: usize = 128;
@@ -213,7 +216,94 @@ struct MatchedKeyMeta {
     grace_key: String,
 }
 
-fn find_matching_key_meta(core: &VaultCore, target_blob: &[u8]) -> Option<MatchedKeyMeta> {
+fn serialize_identities_response(identities: Vec<(Vec<u8>, String)>) -> Vec<u8> {
+    let mut resp = Vec::new();
+    resp.push(SSH_AGENT_IDENTITIES_ANSWER);
+    resp.extend_from_slice(&0u32.to_be_bytes());
+    let mut count: u32 = 0;
+    for (blob, comment) in identities {
+        if (count as usize) >= MAX_IDENTITIES_COUNT {
+            break;
+        }
+        let comment_bytes = comment.as_bytes();
+        let entry_len = match 8usize
+            .checked_add(blob.len())
+            .and_then(|n| n.checked_add(comment_bytes.len()))
+        {
+            Some(n) => n,
+            None => continue,
+        };
+        if resp
+            .len()
+            .checked_add(entry_len)
+            .is_none_or(|total| total > MAX_SSH_AGENT_MSG_LEN)
+        {
+            break;
+        }
+        push_ssh_bytes(&mut resp, &blob);
+        push_ssh_bytes(&mut resp, comment_bytes);
+        count += 1;
+    }
+    resp[1..5].copy_from_slice(&count.to_be_bytes());
+    resp
+}
+
+fn validate_rsa_keypair(
+    keypair: &ssh_key::private::RsaKeypair,
+    flags: u32,
+) -> Option<(RsaPrivateKey, HashAlg)> {
+    let hash_alg = if flags & SSH_AGENT_RSA_SHA2_512 != 0 {
+        HashAlg::Sha512
+    } else if flags & SSH_AGENT_RSA_SHA2_256 != 0 {
+        HashAlg::Sha256
+    } else {
+        // Reject legacy SHA-1 `ssh-rsa` signing requests.
+        return None;
+    };
+
+    // Construct `rsa::RsaPrivateKey` directly with `[p, q]` instead of calling
+    // `ssh_key::private::RsaKeypair`'s `Signer` impl because `ssh-key 0.6.7`
+    // passes `[p, p]` in its `TryFrom<&RsaKeypair>` conversion.
+    let n = positive_biguint(&keypair.public.n)?;
+    let e = positive_biguint(&keypair.public.e)?;
+    let d = positive_biguint(&keypair.private.d)?;
+    let p = positive_biguint(&keypair.private.p)?;
+    let q = positive_biguint(&keypair.private.q)?;
+    let rsa_key = RsaPrivateKey::from_components(n, e, d, vec![p, q]).ok()?;
+    let bits = rsa_key.size().saturating_mul(8);
+    if !(MIN_RSA_KEY_BITS..=MAX_RSA_KEY_BITS).contains(&bits) {
+        return None;
+    }
+    Some((rsa_key, hash_alg))
+}
+
+fn can_sign_item_with_flags(private_key_str: Option<&str>, target_blob: &[u8], flags: u32) -> bool {
+    let Some(raw_priv) = private_key_str.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let pem = Zeroizing::new(raw_priv.to_string());
+    let Ok(private_key) = PrivateKey::from_openssh(pem.as_bytes()) else {
+        return false;
+    };
+    if private_key.is_encrypted() {
+        return false;
+    }
+    if private_key.public_key().to_bytes().ok().as_deref() != Some(target_blob) {
+        return false;
+    }
+    match private_key.key_data() {
+        KeypairData::Ed25519(_) => true,
+        KeypairData::Ecdsa(EcdsaKeypair::NistP256 { .. } | EcdsaKeypair::NistP384 { .. }) => true,
+        KeypairData::Rsa(kp) => validate_rsa_keypair(kp, flags).is_some(),
+        _ => false,
+    }
+}
+
+fn find_matching_key_meta(
+    core: &VaultCore,
+    target_blob: &[u8],
+    flags: u32,
+) -> Option<MatchedKeyMeta> {
     let summaries = core.list_items().ok()?;
     for summary in summaries {
         if summary.deleted_date.is_some() || summary.cipher_type != CipherType::SshKey {
@@ -234,6 +324,11 @@ fn find_matching_key_meta(core: &VaultCore, target_blob: &[u8]) -> Option<Matche
             continue;
         };
         if blob == target_blob {
+            // Validate private key presence, encryption state, algorithm, modulus bounds,
+            // and sign flags before emitting an approval prompt.
+            if !can_sign_item_with_flags(ssh.private_key.as_deref(), target_blob, flags) {
+                return None;
+            }
             let fingerprint = pk.fingerprint(HashAlg::Sha256).to_string();
             let key_name = if !item.name.is_empty() {
                 item.name.clone()
@@ -292,7 +387,7 @@ fn extract_host_hint(data: &[u8]) -> String {
             && has_sig == Some(1)
         {
             if let Some(clean) = user.and_then(sanitize_hint) {
-                return clean;
+                return format!("user:{clean}");
             }
         }
     }
@@ -310,46 +405,25 @@ fn sign_rsa_with_flags(
     data: &[u8],
     flags: u32,
 ) -> Option<Signature> {
-    // Construct `rsa::RsaPrivateKey` directly with `[p, q]` instead of calling
-    // `ssh_key::private::RsaKeypair`'s `Signer` impl because `ssh-key 0.6.7`
-    // passes `[p, p]` in its `TryFrom<&RsaKeypair>` conversion.
-    let n = positive_biguint(&keypair.public.n)?;
-    let e = positive_biguint(&keypair.public.e)?;
-    let d = positive_biguint(&keypair.private.d)?;
-    let p = positive_biguint(&keypair.private.p)?;
-    let q = positive_biguint(&keypair.private.q)?;
-    let rsa_key = RsaPrivateKey::from_components(n, e, d, vec![p, q]).ok()?;
-    if rsa_key.size().saturating_mul(8) < 2048 {
-        return None;
-    }
-    rsa_key.validate().ok()?;
-
-    if flags & SSH_AGENT_RSA_SHA2_512 != 0 {
-        let sig = pkcs1v15::SigningKey::<Sha512>::new(rsa_key)
-            .try_sign(data)
-            .ok()?;
-        Signature::new(
-            Algorithm::Rsa {
-                hash: Some(HashAlg::Sha512),
-            },
-            sig.to_vec(),
-        )
-        .ok()
-    } else if flags & SSH_AGENT_RSA_SHA2_256 != 0 {
-        let sig = pkcs1v15::SigningKey::<Sha256>::new(rsa_key)
-            .try_sign(data)
-            .ok()?;
-        Signature::new(
-            Algorithm::Rsa {
-                hash: Some(HashAlg::Sha256),
-            },
-            sig.to_vec(),
-        )
-        .ok()
-    } else {
-        // Reject legacy SHA-1 `ssh-rsa` signing requests.
-        None
-    }
+    let (rsa_key, hash_alg) = validate_rsa_keypair(keypair, flags)?;
+    let sig_bytes = match hash_alg {
+        HashAlg::Sha512 => pkcs1v15::SigningKey::<Sha512>::new(rsa_key)
+            .try_sign_with_rng(&mut OsRng, data)
+            .ok()?
+            .to_vec(),
+        HashAlg::Sha256 => pkcs1v15::SigningKey::<Sha256>::new(rsa_key)
+            .try_sign_with_rng(&mut OsRng, data)
+            .ok()?
+            .to_vec(),
+        _ => return None,
+    };
+    Signature::new(
+        Algorithm::Rsa {
+            hash: Some(hash_alg),
+        },
+        sig_bytes,
+    )
+    .ok()
 }
 
 fn sign_with_private_key(pem: &Zeroizing<String>, data: &[u8], flags: u32) -> Option<Vec<u8>> {
@@ -459,13 +533,7 @@ pub(crate) async fn handle_ssh_connection(
                     let _ = events_tx.send(AgentEvent::Locked);
                 }
 
-                let mut resp = Vec::new();
-                resp.push(SSH_AGENT_IDENTITIES_ANSWER);
-                resp.extend_from_slice(&(identities.len() as u32).to_be_bytes());
-                for (blob, comment) in identities {
-                    push_ssh_bytes(&mut resp, &blob);
-                    push_ssh_bytes(&mut resp, comment.as_bytes());
-                }
+                let resp = serialize_identities_response(identities);
                 write_message(&mut stream, &resp).await?;
             }
             SSH_AGENTC_SIGN_REQUEST => {
@@ -479,49 +547,43 @@ pub(crate) async fn handle_ssh_connection(
                     write_failure(&mut stream).await?;
                     continue;
                 };
+                if flags & !SUPPORTED_SIGN_FLAGS != 0 {
+                    write_failure(&mut stream).await?;
+                    continue;
+                }
 
-                let (meta_and_grace, newly_locked) = {
+                // Preserve global lock ordering (`core` -> `session_state`) and capture
+                // `session_epoch` alongside grace-cache lookup and pre-approval key validation.
+                let (meta_grace_epoch, newly_locked) = {
                     let mut guard = core.lock().await;
                     let newly_locked = guard.check_idle_timeout();
+                    let mut state = session_state.lock().await;
                     if newly_locked {
-                        session_state.lock().await.reset_on_lock();
+                        state.reset_on_lock();
                         (None, true)
                     } else if !guard.is_unlocked() {
                         (None, false)
                     } else {
-                        let meta = find_matching_key_meta(&guard, key_blob);
+                        let meta = find_matching_key_meta(&guard, key_blob, flags);
+                        let now = Instant::now();
+                        state.ssh_grace_until.retain(|_, until| *until > now);
+                        let epoch = state.session_epoch;
                         let grace_ok = meta.as_ref().is_some_and(|m| {
-                            let mut state = match session_state.try_lock() {
-                                Ok(s) => s,
-                                Err(_) => return false,
-                            };
-                            let now = Instant::now();
-                            state.ssh_grace_until.retain(|_, until| *until > now);
                             state
                                 .ssh_grace_until
                                 .get(&m.grace_key)
                                 .is_some_and(|until| *until > now)
                         });
-                        (meta.map(|m| (m, grace_ok)), false)
+                        (meta.map(|m| (m, grace_ok, epoch)), false)
                     }
                 };
                 if newly_locked {
                     let _ = events_tx.send(AgentEvent::Locked);
                 }
-                let Some((meta, mut approved_via_grace)) = meta_and_grace else {
+                let Some((meta, approved_via_grace, captured_epoch)) = meta_grace_epoch else {
                     write_failure(&mut stream).await?;
                     continue;
                 };
-
-                if !approved_via_grace {
-                    let now = Instant::now();
-                    let mut state = session_state.lock().await;
-                    state.ssh_grace_until.retain(|_, until| *until > now);
-                    approved_via_grace = state
-                        .ssh_grace_until
-                        .get(&meta.grace_key)
-                        .is_some_and(|until| *until > now);
-                }
 
                 let grant_grace_secs = if approved_via_grace {
                     0
@@ -533,6 +595,7 @@ pub(crate) async fn handle_ssh_connection(
                         &events_tx,
                         shutdown_rx,
                         approval_timeout,
+                        captured_epoch,
                         &meta.key_name,
                         &host,
                     )
@@ -549,16 +612,16 @@ pub(crate) async fn handle_ssh_connection(
                     }
                 };
 
-                // Re-acquire `core` before `session_state` to preserve global lock ordering,
-                // re-verify unlocked state & key match, record grace expiry if requested,
-                // and copy private key material strictly inside `Zeroizing`.
+                // Re-acquire `core` before `session_state`, verify `session_epoch` is unchanged,
+                // re-verify unlocked state & key match, and copy private key strictly inside `Zeroizing`.
                 let (pem_opt, newly_locked) = {
                     let mut guard = core.lock().await;
                     let newly_locked = guard.check_idle_timeout();
+                    let mut state = session_state.lock().await;
                     if newly_locked {
-                        session_state.lock().await.reset_on_lock();
+                        state.reset_on_lock();
                         (None, true)
-                    } else if !guard.is_unlocked() {
+                    } else if !guard.is_unlocked() || state.session_epoch != captured_epoch {
                         (None, false)
                     } else {
                         let pem = guard.get_item(&meta.item_id).ok().and_then(|item| {
@@ -583,17 +646,6 @@ pub(crate) async fn handle_ssh_connection(
                                 .as_deref()
                                 .map(|raw| Zeroizing::new(raw.to_string()))
                         });
-                        if pem.is_some() && grant_grace_secs > 0 {
-                            let bounded =
-                                Duration::from_secs(grant_grace_secs.min(MAX_SSH_GRACE_SECS));
-                            if let Some(expires_at) = Instant::now().checked_add(bounded) {
-                                session_state
-                                    .lock()
-                                    .await
-                                    .ssh_grace_until
-                                    .insert(meta.grace_key.clone(), expires_at);
-                            }
-                        }
                         (pem, false)
                     }
                 };
@@ -611,6 +663,38 @@ pub(crate) async fn handle_ssh_connection(
                 };
                 drop(pem);
 
+                // Record grace expiry only after signing succeeds and only if the vault stayed
+                // unlocked in the exact same `session_epoch`.
+                let (session_valid, newly_locked) = {
+                    let mut guard = core.lock().await;
+                    let newly_locked = guard.check_idle_timeout();
+                    let mut state = session_state.lock().await;
+                    if newly_locked {
+                        state.reset_on_lock();
+                        (false, true)
+                    } else if !guard.is_unlocked() || state.session_epoch != captured_epoch {
+                        (false, false)
+                    } else {
+                        if grant_grace_secs > 0 {
+                            let bounded =
+                                Duration::from_secs(grant_grace_secs.min(MAX_SSH_GRACE_SECS));
+                            if let Some(expires_at) = Instant::now().checked_add(bounded) {
+                                state
+                                    .ssh_grace_until
+                                    .insert(meta.grace_key.clone(), expires_at);
+                            }
+                        }
+                        (true, false)
+                    }
+                };
+                if newly_locked {
+                    let _ = events_tx.send(AgentEvent::Locked);
+                }
+                if !session_valid {
+                    write_failure(&mut stream).await?;
+                    continue;
+                }
+
                 let mut resp = Vec::with_capacity(5 + sig_blob.len());
                 resp.push(SSH_AGENT_SIGN_RESPONSE);
                 push_ssh_bytes(&mut resp, &sig_blob);
@@ -626,18 +710,23 @@ pub(crate) async fn handle_ssh_connection(
 
 /// Waits for a `PrimaryUser` approval decision.
 /// Returns `Ok(grace_seconds)` on approval, or `Err(close_connection)` on failure.
+#[allow(clippy::too_many_arguments)]
 async fn await_ssh_approval(
     stream: &mut LocalStream,
     session_state: &Arc<Mutex<SessionGuardState>>,
     events_tx: &broadcast::Sender<AgentEvent>,
     shutdown_rx: &mut watch::Receiver<bool>,
     approval_timeout: Duration,
+    captured_epoch: u64,
     key_name: &str,
     host: &str,
 ) -> Result<u64, bool> {
     let (tx, mut rx) = oneshot::channel();
     let request_id = {
         let mut state = session_state.lock().await;
+        if state.session_epoch != captured_epoch {
+            return Err(false);
+        }
         if state.primary_subscribers == 0 {
             return Err(false);
         }
@@ -755,4 +844,62 @@ pub async fn list_identities(path: &Path) -> Result<Vec<SshIdentitySummary>, Age
     cur.finish()
         .ok_or_else(|| AgentError::InvalidFrame("trailing bytes in identities response".into()))?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_host_hint_prefixes_user_and_sshsig() {
+        let mut userauth = Vec::new();
+        push_ssh_bytes(&mut userauth, b"session-id");
+        userauth.push(SSH_MSG_USERAUTH_REQUEST);
+        push_ssh_bytes(&mut userauth, b"alice");
+        push_ssh_bytes(&mut userauth, b"ssh-connection");
+        push_ssh_bytes(&mut userauth, b"publickey");
+        userauth.push(1);
+        assert_eq!(extract_host_hint(&userauth), "user:alice");
+
+        let mut sshsig = SSHSIG_MAGIC.to_vec();
+        push_ssh_bytes(&mut sshsig, b"git");
+        assert_eq!(extract_host_hint(&sshsig), "sshsig:git");
+
+        assert_eq!(extract_host_hint(b"arbitrary-bytes"), "unknown");
+    }
+
+    #[test]
+    fn test_serialize_identities_response_enforces_count_and_size_caps() {
+        let many: Vec<(Vec<u8>, String)> = (0..1100)
+            .map(|i| (vec![1u8; 8], format!("k-{i}")))
+            .collect();
+        let resp = serialize_identities_response(many);
+        assert_eq!(resp[0], SSH_AGENT_IDENTITIES_ANSWER);
+        let count = u32::from_be_bytes(resp[1..5].try_into().unwrap()) as usize;
+        assert_eq!(count, MAX_IDENTITIES_COUNT);
+        assert!(resp.len() <= MAX_SSH_AGENT_MSG_LEN);
+
+        let oversized: Vec<(Vec<u8>, String)> = (0..10)
+            .map(|_| (vec![2u8; 64 * 1024], "big".to_string()))
+            .collect();
+        let resp = serialize_identities_response(oversized);
+        let count = u32::from_be_bytes(resp[1..5].try_into().unwrap()) as usize;
+        assert!(count < 4);
+        assert!(resp.len() <= MAX_SSH_AGENT_MSG_LEN);
+    }
+
+    #[test]
+    fn test_session_epoch_increments_on_lock() {
+        let mut state = SessionGuardState::default();
+        assert_eq!(state.session_epoch, 0);
+        let (tx, _rx) = oneshot::channel();
+        state.pending_ssh_approvals.insert("ssh-sign-1".into(), tx);
+        state
+            .ssh_grace_until
+            .insert("k".into(), Instant::now() + Duration::from_secs(30));
+        state.reset_on_lock();
+        assert_eq!(state.session_epoch, 1);
+        assert!(state.pending_ssh_approvals.is_empty());
+        assert!(state.ssh_grace_until.is_empty());
+    }
 }

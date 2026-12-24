@@ -49,6 +49,7 @@ pub(crate) struct SessionGuardState {
     ephemeral_passkeys_created: usize,
     next_uv_request_id: u64,
     pending_uv_approvals: HashMap<String, oneshot::Sender<PasskeyUvDecision>>,
+    pub(crate) session_epoch: u64,
     pub(crate) next_ssh_request_id: u64,
     pub(crate) pending_ssh_approvals: HashMap<String, oneshot::Sender<SshApprovalDecision>>,
     pub(crate) ssh_grace_until: HashMap<String, Instant>,
@@ -60,6 +61,7 @@ impl SessionGuardState {
     pub(crate) fn reset_on_lock(&mut self) {
         self.ephemeral_passkeys_created = 0;
         self.pending_uv_approvals.clear();
+        self.session_epoch = self.session_epoch.wrapping_add(1);
         self.pending_ssh_approvals.clear();
         self.ssh_grace_until.clear();
     }
