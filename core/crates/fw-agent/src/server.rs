@@ -4,7 +4,7 @@ use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fw_core::{CoreError, VaultCore};
+use fw_core::{CoreError, ExportFormat, VaultCore};
 use fw_storage::AccountId;
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
@@ -1438,18 +1438,76 @@ async fn dispatch_request(
                 "primary_connected": primary_connected,
             }))
         }
-        AgentRequest::ExportVault => AgentResponse::Err {
-            code: "NOT_IMPLEMENTED".to_string(),
-            message: "ExportVault is not implemented in this milestone".to_string(),
-        },
-        AgentRequest::ChangeMasterPassword => AgentResponse::Err {
-            code: "NOT_IMPLEMENTED".to_string(),
-            message: "ChangeMasterPassword is not implemented in this milestone".to_string(),
-        },
-        AgentRequest::DeleteAccount => AgentResponse::Err {
-            code: "NOT_IMPLEMENTED".to_string(),
-            message: "DeleteAccount is not implemented in this milestone".to_string(),
-        },
+        AgentRequest::ExportVault {
+            master_password,
+            format,
+            export_password,
+        } => {
+            let parsed_format = match ExportFormat::parse(format) {
+                Ok(fmt) => fmt,
+                Err(err) => return core_error_to_response(err),
+            };
+            let result = {
+                let mut guard = core.lock().await;
+                guard.export_vault(master_password, parsed_format, export_password.as_deref())
+            };
+            match result {
+                Ok(data) => AgentResponse::Ok(json!({
+                    "format": parsed_format.as_str(),
+                    "data": data.as_str(),
+                })),
+                Err(err) => core_error_to_response(err),
+            }
+        }
+        AgentRequest::ChangeMasterPassword {
+            current_password,
+            new_password,
+            new_hint,
+        } => {
+            let result = {
+                let mut guard = core.lock().await;
+                let res = guard
+                    .change_master_password(current_password, new_password, new_hint.as_deref())
+                    .await;
+                if res.is_ok() {
+                    let mut state = session_state.lock().await;
+                    state.reset_on_lock();
+                    state.clear_desktop_edits();
+                }
+                res
+            };
+            match result {
+                Ok(()) => {
+                    let _ = events_tx.send(AgentEvent::Locked);
+                    AgentResponse::Ok(json!({
+                        "changed": true,
+                        "locked": true,
+                    }))
+                }
+                Err(err) => core_error_to_response(err),
+            }
+        }
+        AgentRequest::DeleteAccount { master_password } => {
+            let result = {
+                let mut guard = core.lock().await;
+                let res = guard.delete_account(master_password).await;
+                if res.is_ok() {
+                    let mut state = session_state.lock().await;
+                    state.reset_on_lock();
+                    state.clear_desktop_edits();
+                }
+                res
+            };
+            match result {
+                Ok(()) => {
+                    let _ = events_tx.send(AgentEvent::Locked);
+                    AgentResponse::Ok(json!({
+                        "deleted": true,
+                    }))
+                }
+                Err(err) => core_error_to_response(err),
+            }
+        }
         AgentRequest::SubscribeEvents => AgentResponse::Err {
             code: "INVALID_REQUEST".to_string(),
             message: "SubscribeEvents must be handled on the connection loop".to_string(),

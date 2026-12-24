@@ -12,7 +12,7 @@ import 'platform/autotype.dart';
 import 'platform/biometrics.dart';
 
 // These functions are ignored because they are not marked as `pub`: `client_slot`, `clipboard_guard`, `get_client`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `from`, `from`, `zeroize`, `zeroize`, `zeroize`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `zeroize`, `zeroize`, `zeroize`, `zeroize`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `subscribe_events`, `unlock_with_biometrics_gated`
 
 /// Initializes or reconfigures the global `DesktopAgentClient` used by desktop FRB calls.
@@ -259,9 +259,54 @@ Future<void> performAutotype({
   submit: submit,
 );
 
+/// Exports the unlocked vault after re-verifying the master password locally.
+Future<ExportVaultResultFfi> exportVault({
+  required String masterPassword,
+  required ExportFormatDto format,
+  String? exportPassword,
+}) => RustLib.instance.api.crateApiExportVault(
+  masterPassword: masterPassword,
+  format: format,
+  exportPassword: exportPassword,
+);
+
+/// Changes the authenticated account's master password on the server and locks the session.
+Future<void> changeMasterPassword({
+  required String currentPassword,
+  required String newPassword,
+  String? newHint,
+}) => RustLib.instance.api.crateApiChangeMasterPassword(
+  currentPassword: currentPassword,
+  newPassword: newPassword,
+  newHint: newHint,
+);
+
+/// Permanently deletes the authenticated account and purges local vault storage.
+Future<void> deleteAccount({required String masterPassword}) =>
+    RustLib.instance.api.crateApiDeleteAccount(masterPassword: masterPassword);
+
 /// Streams asynchronous `fw-agent` UI events to Dart via an FRB v2 `StreamSink`.
 Stream<VaultUiEvent> subscribeEventsStream() =>
     RustLib.instance.api.crateApiSubscribeEventsStream();
+
+/// Non-`Drop` FRB v2 wire view for exported vault payloads with `Zeroize` and redacted `Debug`.
+class ExportVaultResultFfi {
+  final String format;
+  final String data;
+
+  const ExportVaultResultFfi({required this.format, required this.data});
+
+  @override
+  int get hashCode => format.hashCode ^ data.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ExportVaultResultFfi &&
+          runtimeType == other.runtimeType &&
+          format == other.format &&
+          data == other.data;
+}
 
 /// Non-`Drop` FRB v2 wire view for OTP specs with `Zeroize` impl and redacted `Debug`.
 ///

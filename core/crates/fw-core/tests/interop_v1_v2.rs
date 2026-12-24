@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use fw_api::{BitwardenApiClient, RawCipherJson, ServerEndpoints};
 use fw_core::{
-    CoreError, CustomField, LoginData, LoginUri, NewVaultItem, SystemClock, UriMatchType,
-    VaultCore, VaultItem, VaultItemData,
+    CoreError, CustomField, ExportFormat, LoginData, LoginUri, NewVaultItem, SystemClock,
+    UriMatchType, VaultCore, VaultItem, VaultItemData,
 };
 use fw_crypto::{
-    generate_signing_keypair, DefaultCryptoEngine, EncryptionProfile, SignatureStatus,
+    decrypt_password_protected_export, generate_signing_keypair, DefaultCryptoEngine,
+    EncryptionProfile, SignatureStatus,
 };
 use fw_storage::{AccountId, InMemorySecretStore, SecretStore, VaultStore};
 use serde_json::Value;
@@ -185,8 +186,7 @@ struct OfflineReadonlyCheck<'a> {
     password: &'a str,
     cipher_id: &'a str,
     expected_name: &'a str,
-    attachment_id: &'a str,
-    expected_attachment: &'a [u8],
+    attachment: Option<(&'a str, &'a [u8])>,
 }
 
 async fn assert_offline_readonly(check: OfflineReadonlyCheck<'_>) -> Result<(), String> {
@@ -209,12 +209,14 @@ async fn assert_offline_readonly(check: OfflineReadonlyCheck<'_>) -> Result<(), 
         ));
     }
 
-    let offline_att = offline_core
-        .download_attachment(check.cipher_id, check.attachment_id)
-        .await
-        .map_err(|err| format!("offline cached download_attachment failed: {err}"))?;
-    if offline_att.as_slice() != check.expected_attachment {
-        return Err("offline decrypted attachment bytes did not match original payload".into());
+    if let Some((attachment_id, expected_attachment)) = check.attachment {
+        let offline_att = offline_core
+            .download_attachment(check.cipher_id, attachment_id)
+            .await
+            .map_err(|err| format!("offline cached download_attachment failed: {err}"))?;
+        if offline_att.as_slice() != expected_attachment {
+            return Err("offline decrypted attachment bytes did not match original payload".into());
+        }
     }
 
     let create_err = offline_core
@@ -339,34 +341,50 @@ async fn run_vaultwarden_v1_interop(
     }
 
     let att_payload = b"FreshWarden Vaultwarden v1 attachment payload\nline-2".to_vec();
-    let with_att = core
+    let uploaded_att_id = match core
         .upload_attachment(&created.id, "vw-interop.txt", &att_payload)
         .await
-        .map_err(|err| format!("upload_attachment failed: {err}"))?;
-    let att_meta = with_att
-        .attachments
-        .first()
-        .ok_or("upload_attachment response missing attachment metadata")?;
-    if att_meta.profile != account_profile {
-        return Err(format!(
-            "attachment profile mismatch: expected {account_profile:?}, got {:?}",
-            att_meta.profile
-        ));
-    }
-    if att_meta.file_name != "vw-interop.txt" {
-        return Err(format!(
-            "attachment filename mismatch: expected 'vw-interop.txt', got '{}'",
-            att_meta.file_name
-        ));
-    }
+    {
+        Ok(with_att) => {
+            let att_meta = with_att
+                .attachments
+                .first()
+                .ok_or("upload_attachment response missing attachment metadata")?;
+            if att_meta.profile != account_profile {
+                return Err(format!(
+                    "attachment profile mismatch: expected {account_profile:?}, got {:?}",
+                    att_meta.profile
+                ));
+            }
+            if att_meta.file_name != "vw-interop.txt" {
+                return Err(format!(
+                    "attachment filename mismatch: expected 'vw-interop.txt', got '{}'",
+                    att_meta.file_name
+                ));
+            }
 
-    let downloaded = core
-        .download_attachment(&created.id, &att_meta.id)
-        .await
-        .map_err(|err| format!("download_attachment failed: {err}"))?;
-    if downloaded.as_slice() != att_payload.as_slice() {
-        return Err("downloaded attachment bytes mismatched uploaded plaintext".into());
-    }
+            let downloaded = core
+                .download_attachment(&created.id, &att_meta.id)
+                .await
+                .map_err(|err| format!("download_attachment failed: {err}"))?;
+            if downloaded.as_slice() != att_payload.as_slice() {
+                return Err("downloaded attachment bytes mismatched uploaded plaintext".into());
+            }
+            Some(att_meta.id.clone())
+        }
+        Err(err)
+            if err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("premium status to use attachments") =>
+        {
+            eprintln!(
+                "[interop] server requires premium for attachments; skipping attachment check"
+            );
+            None
+        }
+        Err(err) => return Err(format!("upload_attachment failed: {err}")),
+    };
 
     core.trash_item(&created.id)
         .await
@@ -387,16 +405,39 @@ async fn run_vaultwarden_v1_interop(
     }
 
     assert_offline_readonly(OfflineReadonlyCheck {
-        endpoints,
+        endpoints: endpoints.clone(),
         db_path,
         account_id: &account_id,
         password,
         cipher_id: &created.id,
         expected_name: &updated_name,
-        attachment_id: &att_meta.id,
-        expected_attachment: &att_payload,
+        attachment: uploaded_att_id
+            .as_deref()
+            .map(|id| (id, att_payload.as_slice())),
     })
     .await?;
+
+    // Verify ExportVault (JSON, CSV, password-protected Encrypted JSON) while the item exists.
+    assert_export_vault_roundtrip(core, password, &updated_name)?;
+
+    // Optionally verify destructive account lifecycle (ChangeMasterPassword + DeleteAccount)
+    // only when explicitly opted in against an ephemeral test account.
+    if allow_destructive_account_ops() {
+        let surviving_id = created.id.clone();
+        created_ids.retain(|id| id != &surviving_id);
+        assert_destructive_account_lifecycle(
+            core,
+            endpoints,
+            db_path,
+            &account_id,
+            email,
+            password,
+            &surviving_id,
+            &updated_name,
+        )
+        .await?;
+        return Ok(());
+    }
 
     core.delete_item(&created.id)
         .await
@@ -412,6 +453,185 @@ async fn run_vaultwarden_v1_interop(
         .map_err(|err| format!("post-delete sync failed: {err}"))?;
     if !matches!(core.get_item(&created.id), Err(CoreError::NotFound)) {
         return Err("deleted item reappeared after sync".into());
+    }
+
+    Ok(())
+}
+
+fn allow_destructive_account_ops() -> bool {
+    std::env::var("FW_TEST_ALLOW_DESTRUCTIVE_ACCOUNT_OPS")
+        .ok()
+        .as_deref()
+        == Some("1")
+}
+
+fn assert_export_vault_roundtrip(
+    core: &mut VaultCore,
+    master_password: &str,
+    expected_item_name: &str,
+) -> Result<(), String> {
+    if core
+        .export_vault("definitely-wrong-master-pw", ExportFormat::Json, None)
+        .is_ok()
+    {
+        return Err("export_vault must reject wrong master password".into());
+    }
+
+    let json_export = core
+        .export_vault(master_password, ExportFormat::Json, None)
+        .map_err(|err| format!("export_vault(Json) failed: {err}"))?;
+    let json_val: Value = serde_json::from_str(json_export.as_str())
+        .map_err(|err| format!("parse exported JSON: {err}"))?;
+    if json_val["encrypted"] != Value::Bool(false) {
+        return Err("exported JSON must set encrypted=false".into());
+    }
+    let has_item = json_val["items"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|i| i["name"] == expected_item_name));
+    if !has_item {
+        return Err(format!(
+            "exported JSON missing expected item '{expected_item_name}'"
+        ));
+    }
+
+    let csv_export = core
+        .export_vault(master_password, ExportFormat::Csv, None)
+        .map_err(|err| format!("export_vault(Csv) failed: {err}"))?;
+    if !csv_export.as_str().contains(expected_item_name) {
+        return Err(format!(
+            "exported CSV missing expected item '{expected_item_name}'"
+        ));
+    }
+
+    let export_pw = format!("fw-export-pw-{}", Uuid::new_v4());
+    let enc_export = core
+        .export_vault(
+            master_password,
+            ExportFormat::EncryptedJson,
+            Some(&export_pw),
+        )
+        .map_err(|err| format!("export_vault(EncryptedJson) failed: {err}"))?;
+    if decrypt_password_protected_export(enc_export.as_str(), "wrong-export-pw").is_ok() {
+        return Err("encrypted export must reject wrong export password".into());
+    }
+    let decrypted = decrypt_password_protected_export(enc_export.as_str(), &export_pw)
+        .map_err(|err| format!("decrypt encrypted export failed: {err}"))?;
+    let dec_val: Value = serde_json::from_slice(decrypted.as_slice())
+        .map_err(|err| format!("parse decrypted export JSON: {err}"))?;
+    let has_enc_item = dec_val["items"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|i| i["name"] == expected_item_name));
+    if !has_enc_item {
+        return Err(format!(
+            "decrypted export JSON missing expected item '{expected_item_name}'"
+        ));
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn assert_destructive_account_lifecycle(
+    core: &mut VaultCore,
+    endpoints: ServerEndpoints,
+    db_path: &Path,
+    account_id: &AccountId,
+    email: &str,
+    old_password: &str,
+    expected_item_id: &str,
+    expected_item_name: &str,
+) -> Result<(), String> {
+    let new_password = format!("FwRotated-{}!9", Uuid::new_v4());
+
+    if core
+        .change_master_password("wrong-current-pw", &new_password, None)
+        .await
+        .is_ok()
+    {
+        return Err("change_master_password must reject wrong current password".into());
+    }
+
+    core.change_master_password(old_password, &new_password, Some("interop-hint"))
+        .await
+        .map_err(|err| format!("change_master_password failed: {err}"))?;
+    if core.is_unlocked() {
+        return Err("core must be locked immediately after change_master_password".into());
+    }
+
+    // Old password must fail both offline unlock and fresh online login.
+    if core.unlock_with_password(account_id, old_password).is_ok() {
+        return Err("old password must not unlock offline after password rotation".into());
+    }
+    if core
+        .login_password(email, old_password, None, None)
+        .await
+        .is_ok()
+    {
+        return Err("old password must be rejected by server after password rotation".into());
+    }
+
+    // New password must unlock offline and decrypt the existing item.
+    core.unlock_with_password(account_id, &new_password)
+        .map_err(|err| format!("offline unlock with rotated password failed: {err}"))?;
+    let offline_item = core
+        .get_item(expected_item_id)
+        .map_err(|err| format!("offline get_item after rotation failed: {err}"))?;
+    if offline_item.name != expected_item_name {
+        return Err("decrypted item mismatch after offline unlock with rotated password".into());
+    }
+
+    // Fresh online login with rotated password must succeed and still decrypt the item.
+    core.lock();
+    let relogin_id = core
+        .login_password(email, &new_password, None, None)
+        .await
+        .map_err(|err| format!("re-login with rotated password failed: {err}"))?;
+    if &relogin_id != account_id {
+        return Err("account_id changed after master password rotation".into());
+    }
+    let online_item = core
+        .get_item(expected_item_id)
+        .map_err(|err| format!("online get_item after rotation failed: {err}"))?;
+    if online_item.name != expected_item_name {
+        return Err("decrypted item mismatch after online re-login with rotated password".into());
+    }
+
+    // DeleteAccount: reject wrong password, then permanently delete & verify purge.
+    if core.delete_account(old_password).await.is_ok() {
+        return Err("delete_account must reject wrong/old password".into());
+    }
+    core.delete_account(&new_password)
+        .await
+        .map_err(|err| format!("delete_account failed: {err}"))?;
+    if core.is_unlocked() {
+        return Err("core must be locked after delete_account".into());
+    }
+
+    let inspect_store = VaultStore::open(db_path)
+        .map_err(|err| format!("open inspect_store after delete: {err}"))?;
+    if inspect_store
+        .get_account_profile(account_id)
+        .map_err(|err| format!("get_account_profile after delete: {err}"))?
+        .is_some()
+    {
+        return Err("local account profile must be purged after delete_account".into());
+    }
+    if !inspect_store
+        .list_raw_ciphers(account_id)
+        .map_err(|err| format!("list_raw_ciphers after delete: {err}"))?
+        .is_empty()
+    {
+        return Err("local ciphers must be purged after delete_account".into());
+    }
+
+    // Server must reject login for the deleted account.
+    let mut verify_core = build_core(endpoints, db_path, Arc::new(InMemorySecretStore::new()))?;
+    if verify_core
+        .login_password(email, &new_password, None, None)
+        .await
+        .is_ok()
+    {
+        return Err("deleted account must not be able to log in again".into());
     }
 
     Ok(())
@@ -725,8 +945,7 @@ async fn run_official_bitwarden_v2_interop(
         password,
         cipher_id: &created_personal.id,
         expected_name: &updated_personal_name,
-        attachment_id: &personal_att_meta.id,
-        expected_attachment: &personal_att_bytes,
+        attachment: Some((&personal_att_meta.id, &personal_att_bytes)),
     })
     .await?;
 
@@ -773,6 +992,41 @@ async fn test_vaultwarden_v1_full_crud_and_offline_readonly() {
 
     if let Err(err) = result {
         panic!("Vaultwarden v1 live interop failed: {err}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires live official Bitwarden / Bitwarden Lite server via FW_TEST_BW_URL/EMAIL/PASSWORD"]
+async fn test_official_bitwarden_personal_full_lifecycle() {
+    let bw_url = required_env("FW_TEST_BW_URL");
+    let email = required_env("FW_TEST_BW_EMAIL");
+    let password = required_env("FW_TEST_BW_PASSWORD");
+
+    let endpoints = resolve_endpoints(&bw_url).expect("valid FW_TEST_BW_URL");
+    let temp_db = TempSqliteDb::new("bw_personal");
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let mut core =
+        build_core(endpoints.clone(), temp_db.path(), secrets).expect("construct VaultCore");
+
+    let mut created_ids = Vec::new();
+    let result = run_vaultwarden_v1_interop(
+        &mut core,
+        endpoints,
+        temp_db.path(),
+        &email,
+        &password,
+        &mut created_ids,
+    )
+    .await;
+
+    for id in created_ids.into_iter().rev() {
+        if let Err(err) = core.delete_item(&id).await {
+            eprintln!("cleanup warning: failed to delete Bitwarden cipher {id}: {err}");
+        }
+    }
+
+    if let Err(err) = result {
+        panic!("Official Bitwarden personal lifecycle interop failed: {err}");
     }
 }
 

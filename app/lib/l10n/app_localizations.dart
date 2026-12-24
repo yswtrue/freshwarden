@@ -752,6 +752,92 @@ class AppLocalizations {
   String get showValue => _t('Show value', '显示值');
   String get moveUp => _t('Move up', '上移');
   String get moveDown => _t('Move down', '下移');
+
+  // Account & vault data actions (export, change master password, delete account)
+  String get accountActionsTitle => _t('Account & Vault Data', '账户与密码库数据');
+  String get accountActionsOfflineNotice => _t(
+        'Changing master password and deleting your account require an online connection.',
+        '修改主密码和删除账户需要联网登录状态。',
+      );
+  String get exportVaultButton => _t('Export Vault', '导出密码库');
+  String get exportVaultSubtitle => _t(
+        'Export decrypted JSON, CSV, or password-protected encrypted JSON.',
+        '导出为明文 JSON、CSV 或密码保护的加密 JSON。',
+      );
+  String get exportVaultDialogTitle => _t('Export Vault', '导出密码库');
+  String get exportFormatLabel => _t('Export format', '导出格式');
+  String get exportFormatJson => _t('JSON (unencrypted)', 'JSON（明文）');
+  String get exportFormatCsv => _t('CSV (unencrypted)', 'CSV（明文）');
+  String get exportFormatEncryptedJson =>
+      _t('Encrypted JSON (password-protected)', '加密 JSON（密码保护）');
+  String get masterPasswordLabel => _t('Master password', '主密码');
+  String get exportPasswordLabel => _t('Export password', '导出密码');
+  String get confirmExportPasswordLabel =>
+      _t('Confirm export password', '确认导出密码');
+  String get exportOutputPathLabel =>
+      _t('Output file path (optional)', '输出文件路径（可选）');
+  String get exportOutputPathHelper => _t(
+        'Leave blank to copy the exported payload to clipboard.',
+        '留空则将导出内容复制到剪贴板。',
+      );
+  String get exportConfirmAction => _t('Export', '导出');
+  String get exportPasswordMismatch =>
+      _t('Export passwords do not match.', '两次输入的导出密码不一致。');
+  String get exportPasswordRequired =>
+      _t('Enter an export password.', '请输入导出密码。');
+  String get masterPasswordRequired =>
+      _t('Enter your master password.', '请输入主密码。');
+  String exportSavedStatus(String format, String path) => _t(
+        'Exported vault ($format) to $path.',
+        '已将密码库（$format）导出到 $path。',
+      );
+  String exportCopiedStatus(String format) => _t(
+        'Exported vault ($format) copied to clipboard.',
+        '已将密码库（$format）导出内容复制到剪贴板。',
+      );
+
+  String get changePasswordButton => _t('Change Master Password', '修改主密码');
+  String get changePasswordSubtitle => _t(
+        'Rotate your master password and lock the current session.',
+        '更换主密码并锁定当前会话，需使用新密码重新登录。',
+      );
+  String get changePasswordDialogTitle =>
+      _t('Change Master Password', '修改主密码');
+  String get currentPasswordLabel => _t('Current master password', '当前主密码');
+  String get newPasswordLabel => _t('New master password', '新主密码');
+  String get confirmNewPasswordLabel =>
+      _t('Confirm new master password', '确认新主密码');
+  String get newPasswordHintLabel =>
+      _t('Master password hint (optional)', '主密码提示（可选）');
+  String get newPasswordMismatch =>
+      _t('New master passwords do not match.', '两次输入的新主密码不一致。');
+  String get passwordsRequired =>
+      _t('Current and new master passwords are required.', '请输入当前主密码和新主密码。');
+  String get changePasswordSuccess => _t(
+        'Master password changed. Please sign in with your new password.',
+        '主密码已修改，请使用新主密码重新登录。',
+      );
+
+  String get deleteAccountButton => _t('Delete Account', '删除账户');
+  String get deleteAccountSubtitle => _t(
+        'Permanently delete your account from the server and wipe local data.',
+        '永久删除服务器账户并清除本地所有密码库数据。',
+      );
+  String get deleteAccountDialogTitle => _t('Delete Account', '删除账户');
+  String get deleteAccountWarning => _t(
+        'This action is permanent and cannot be undone. All vault data on the server and in local cache will be destroyed.',
+        '此操作不可撤销！服务器与本地缓存中的所有密码库数据将被永久删除。',
+      );
+  String get deleteAccountTypeConfirmLabel =>
+      _t('Type DELETE to confirm', '输入 DELETE 以确认');
+  String get deleteAccountConfirmError =>
+      _t('Type DELETE exactly to confirm account deletion.', '请准确输入 DELETE 以确认删除。');
+  String get deleteAccountSuccess => _t(
+        'Account deleted and local vault data purged.',
+        '账户已删除，本地数据已清除。',
+      );
+  String get cancelAction => _t('Cancel', '取消');
+  String get saveAction => _t('Save', '保存');
 }
 
 class _AppLocalizationsDelegate

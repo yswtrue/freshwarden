@@ -3,12 +3,12 @@ use fw_core::WORDLIST;
 use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::dto::{
-    BiometricStatusDto, CollectionDto, DownloadedAttachmentDto, FolderDto, FrbError,
-    LoginApiKeyRequest, LoginPasswordRequest, NewVaultItemDto, OrganizationDto,
-    PasskeyAssertionRequestDto, PasskeyAssertionResponseDto, PasskeyCreateRequestDto,
-    PasskeyCreateResponseDto, PassphraseGenOptionsDto, PasswordGenOptionsDto, SessionStatusDto,
-    SshAgentStatusDto, TotpCodeDto, UnlockRequest, UploadAttachmentRequest, UsernameGenOptionsDto,
-    VaultItemDto, VaultItemSummaryDto,
+    BiometricStatusDto, CollectionDto, DownloadedAttachmentDto, ExportFormatDto,
+    ExportVaultResultDto, FolderDto, FrbError, LoginApiKeyRequest, LoginPasswordRequest,
+    NewVaultItemDto, OrganizationDto, PasskeyAssertionRequestDto, PasskeyAssertionResponseDto,
+    PasskeyCreateRequestDto, PasskeyCreateResponseDto, PassphraseGenOptionsDto,
+    PasswordGenOptionsDto, SessionStatusDto, SshAgentStatusDto, TotpCodeDto, UnlockRequest,
+    UploadAttachmentRequest, UsernameGenOptionsDto, VaultItemDto, VaultItemSummaryDto,
 };
 use crate::events::VaultEventStream;
 
@@ -86,6 +86,22 @@ pub trait CoreClient: Send + Sync {
         request_id: &str,
         approved: bool,
         uv_verified: bool,
+    ) -> Result<(), FrbError>;
+    async fn export_vault(
+        &self,
+        master_password: zeroize::Zeroizing<String>,
+        format: ExportFormatDto,
+        export_password: Option<zeroize::Zeroizing<String>>,
+    ) -> Result<ExportVaultResultDto, FrbError>;
+    async fn change_master_password(
+        &self,
+        current_password: zeroize::Zeroizing<String>,
+        new_password: zeroize::Zeroizing<String>,
+        new_hint: Option<String>,
+    ) -> Result<(), FrbError>;
+    async fn delete_account(
+        &self,
+        master_password: zeroize::Zeroizing<String>,
     ) -> Result<(), FrbError>;
     async fn subscribe_events(&self) -> Result<VaultEventStream, FrbError>;
 }

@@ -202,6 +202,10 @@ impl VaultCore {
             );
 
             let mut out = original_raw.clone();
+            // Official Bitwarden servers return a serialized `data`/`Data` snapshot string and
+            // prefer it over top-level fields on PUT; strip the stale snapshot so updates apply.
+            out.extra.remove("data");
+            out.extra.remove("Data");
             out.id = Some(id.to_string());
             out.organization_id = existing.organization_id.clone();
             out.folder_id = patch.folder_id.clone();
@@ -363,6 +367,8 @@ impl VaultCore {
 
             let new_cipher_key = crypto.generate_cipher_key(&org_profile)?;
             let mut out = original_raw.clone();
+            out.extra.remove("data");
+            out.extra.remove("Data");
             out.id = Some(id.to_string());
             out.organization_id = Some(org_id.to_string());
             out.collection_ids = collection_ids.clone();

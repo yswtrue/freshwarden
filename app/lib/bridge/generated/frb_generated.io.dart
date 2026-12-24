@@ -125,6 +125,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   EncryptionProfileDto dco_decode_encryption_profile_dto(dynamic raw);
 
   @protected
+  ExportFormatDto dco_decode_export_format_dto(dynamic raw);
+
+  @protected
+  ExportVaultResultFfi dco_decode_export_vault_result_ffi(dynamic raw);
+
+  @protected
   Fido2CredentialFfi dco_decode_fido_2_credential_ffi(dynamic raw);
 
   @protected
@@ -409,6 +415,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   EncryptionProfileDto sse_decode_encryption_profile_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ExportFormatDto sse_decode_export_format_dto(SseDeserializer deserializer);
+
+  @protected
+  ExportVaultResultFfi sse_decode_export_vault_result_ffi(
     SseDeserializer deserializer,
   );
 
@@ -761,6 +775,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_encryption_profile_dto(
     EncryptionProfileDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_export_format_dto(
+    ExportFormatDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_export_vault_result_ffi(
+    ExportVaultResultFfi self,
     SseSerializer serializer,
   );
 

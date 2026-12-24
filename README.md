@@ -7,6 +7,7 @@
 ## 核心特性
 
 - **双版本加密核心（Rust）**：支持 Vaultwarden v1 与官方 Bitwarden v2（`7.` COSE_Encrypt0、per-cipher key、组织只读集合拦截、未知 JSON 字段无损保留、签名校验 fail-closed）。
+- **账户与密码库数据管理**：支持 `ExportVault`（明文 JSON / RFC 4180 CSV / 密码保护加密 JSON）、`ChangeMasterPassword`（保持外层 `2.`/`7.` 封装与内层 V1/V2 `UserKey` 不降级，轮换后自动锁定）与 `DeleteAccount`（主密码二次校验、云端删除并原子清空本地 SQLite + `SecretStore`），均严格拒绝 Native Messaging 浏览器端调用。
 - **离线只读模式**：已同步账户断网可解锁查看条目、TOTP 与缓存附件，写操作 fail-closed 返回 `CoreError::NetworkRequired`。
 - **桌面端（Linux / macOS / Windows）**：系统托盘驻留、全局快捷键 Quick Access、Secret Service/系统钥匙串、自动锁定、内置 SSH Agent、Auto-Type；桌面端启动时自动拉起同级 `fw-agent`，完全退出（托盘退出、关闭「最小化到托盘」后点 `[X]`、或 `SIGINT`/`SIGTERM`）时会先锁定并优雅关闭 `fw-agent`。
 - **CLI 与浏览器扩展**：`fw` CLI + `fw-agent` 守护进程，支持 4 字节小端序 Native Messaging 协议连接 [`browser/`](./browser/) 扩展。
@@ -82,7 +83,17 @@ export AR_aarch64_linux_android="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linu
 cargo clippy --target aarch64-linux-android -p fw-frb -p fw-ffi -- -D warnings
 ```
 
-### 2. 本地 Docker Vaultwarden 端到端集成测试
+### 2. 双 Docker 端到端集成测试（Vaultwarden 最新版 + 官方 Bitwarden Lite 最新版）
+
+仓库内置了 `tests/docker-interop/` 一键脚本，会同时拉起 `vaultwarden/server:latest` 和官方 `ghcr.io/bitwarden/lite:latest`（SQLite 模式），自动注册临时测试账户并跑通 CRUD、附件、离线只读、`ExportVault`、`ChangeMasterPassword`、`DeleteAccount` 以及隔离 `fw-agent`/`fw` CLI 冒烟测试，结束后自动销毁容器与临时卷：
+
+```bash
+bash tests/docker-interop/run-interop.sh --pull
+```
+
+若本机已缓存镜像，可直接运行 `bash tests/docker-interop/run-interop.sh`。
+
+手动启动单台 Vaultwarden 实例的说明如下：
 
 > **注意**：Vaultwarden `2026.6.0` 已移除旧版 `/api/accounts/register`，注册测试账户需走 `/identity/accounts/register/send-verification-email` → `/identity/accounts/register/finish`。
 

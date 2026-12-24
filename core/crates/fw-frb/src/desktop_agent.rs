@@ -18,11 +18,12 @@ use crate::dto::{
     biometric_status_from_wire, collection_from_wire, folder_from_wire, item_from_wire,
     item_to_wire, new_item_to_wire, organization_from_wire, ssh_agent_status_from_wire,
     summary_from_wire, totp_from_wire, BiometricStatusDto, CollectionDto, DownloadedAttachmentDto,
-    FolderDto, FrbError, LoginApiKeyRequest, LoginPasswordRequest, NewVaultItemDto,
-    OrganizationDto, PasskeyAssertionRequestDto, PasskeyAssertionResponseDto,
-    PasskeyCreateRequestDto, PasskeyCreateResponseDto, PassphraseGenOptionsDto,
-    PasswordGenOptionsDto, SessionStatusDto, SshAgentStatusDto, TotpCodeDto, UnlockRequest,
-    UploadAttachmentRequest, UsernameGenOptionsDto, VaultItemDto, VaultItemSummaryDto,
+    ExportFormatDto, ExportVaultResultDto, FolderDto, FrbError, LoginApiKeyRequest,
+    LoginPasswordRequest, NewVaultItemDto, OrganizationDto, PasskeyAssertionRequestDto,
+    PasskeyAssertionResponseDto, PasskeyCreateRequestDto, PasskeyCreateResponseDto,
+    PassphraseGenOptionsDto, PasswordGenOptionsDto, SessionStatusDto, SshAgentStatusDto,
+    TotpCodeDto, UnlockRequest, UploadAttachmentRequest, UsernameGenOptionsDto, VaultItemDto,
+    VaultItemSummaryDto,
 };
 use crate::events::{VaultEventStream, VaultUiEvent};
 
@@ -824,6 +825,59 @@ impl CoreClient for DesktopAgentClient {
             request_id: request_id.to_string(),
             approved,
             uv_verified: approved && uv_verified,
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn export_vault(
+        &self,
+        master_password: Zeroizing<String>,
+        format: ExportFormatDto,
+        export_password: Option<Zeroizing<String>>,
+    ) -> Result<ExportVaultResultDto, FrbError> {
+        let val = self
+            .request(AgentRequest::ExportVault {
+                master_password: master_password.as_str().to_string(),
+                format: format.as_str().to_string(),
+                export_password: export_password.as_ref().map(|p| p.as_str().to_string()),
+            })
+            .await?;
+        let data = val
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| FrbError::Internal {
+                message: "export response missing data field".to_string(),
+            })?;
+        let out_format = val
+            .get("format")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| format.as_str())
+            .to_string();
+        Ok(ExportVaultResultDto {
+            format: out_format,
+            data: Zeroizing::new(data.to_string()),
+        })
+    }
+
+    async fn change_master_password(
+        &self,
+        current_password: Zeroizing<String>,
+        new_password: Zeroizing<String>,
+        new_hint: Option<String>,
+    ) -> Result<(), FrbError> {
+        self.request(AgentRequest::ChangeMasterPassword {
+            current_password: current_password.as_str().to_string(),
+            new_password: new_password.as_str().to_string(),
+            new_hint,
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn delete_account(&self, master_password: Zeroizing<String>) -> Result<(), FrbError> {
+        self.request(AgentRequest::DeleteAccount {
+            master_password: master_password.as_str().to_string(),
         })
         .await?;
         Ok(())

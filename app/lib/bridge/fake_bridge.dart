@@ -1093,6 +1093,110 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
     ));
   }
 
+  /// Optional test hook allowing widget tests to simulate account-action failures.
+  FreshWardenException? nextAccountActionError;
+  int exportCalls = 0;
+  int changePasswordCalls = 0;
+  int deleteAccountCalls = 0;
+
+  @override
+  Future<ExportVaultResult> exportVault({
+    required String masterPassword,
+    required ExportFormat format,
+    String? exportPassword,
+  }) async {
+    exportCalls += 1;
+    if (nextAccountActionError != null) {
+      final err = nextAccountActionError!;
+      nextAccountActionError = null;
+      throw err;
+    }
+    if (_authState != SessionAuthState.unlocked) {
+      throw const FreshWardenException(
+        code: FreshWardenErrorCode.locked,
+        message: 'Vault is locked',
+      );
+    }
+    if (masterPassword.isEmpty) {
+      throw const FreshWardenException(
+        code: FreshWardenErrorCode.invalidInput,
+        message: 'Master password is required',
+      );
+    }
+    if (format == ExportFormat.encryptedJson &&
+        (exportPassword == null || exportPassword.isEmpty)) {
+      throw const FreshWardenException(
+        code: FreshWardenErrorCode.invalidInput,
+        message: 'Export password is required for encrypted JSON',
+      );
+    }
+    final data = switch (format) {
+      ExportFormat.json => '{"encrypted":false,"folders":[],"items":[]}',
+      ExportFormat.csv =>
+        'folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n',
+      ExportFormat.encryptedJson =>
+        '{"encrypted":true,"passwordProtected":true,"kdfType":0,"kdfIterations":600000,"salt":"00","encKeyValidation_DO_NOT_EDIT":"2.test","data":"2.test"}',
+    };
+    return ExportVaultResult(format: format.wireValue, data: data);
+  }
+
+  @override
+  Future<void> changeMasterPassword({
+    required String currentPassword,
+    required String newPassword,
+    String? newHint,
+  }) async {
+    changePasswordCalls += 1;
+    if (nextAccountActionError != null) {
+      final err = nextAccountActionError!;
+      nextAccountActionError = null;
+      throw err;
+    }
+    if (!_online) {
+      throw const FreshWardenException(
+        code: FreshWardenErrorCode.networkRequired,
+        message: 'Network connection required',
+      );
+    }
+    if (currentPassword.isEmpty || newPassword.isEmpty) {
+      throw const FreshWardenException(
+        code: FreshWardenErrorCode.invalidInput,
+        message: 'Passwords must not be empty',
+      );
+    }
+    _authState = SessionAuthState.locked;
+    _eventsController.add(const VaultLockedEvent());
+  }
+
+  @override
+  Future<void> deleteAccount({
+    required String masterPassword,
+  }) async {
+    deleteAccountCalls += 1;
+    if (nextAccountActionError != null) {
+      final err = nextAccountActionError!;
+      nextAccountActionError = null;
+      throw err;
+    }
+    if (!_online) {
+      throw const FreshWardenException(
+        code: FreshWardenErrorCode.networkRequired,
+        message: 'Network connection required',
+      );
+    }
+    if (masterPassword.isEmpty) {
+      throw const FreshWardenException(
+        code: FreshWardenErrorCode.invalidInput,
+        message: 'Master password is required',
+      );
+    }
+    _authState = SessionAuthState.loggedOut;
+    _accountId = null;
+    _email = null;
+    _serverUrl = null;
+    _eventsController.add(const VaultLockedEvent());
+  }
+
   @override
   void dispose() {
     _eventsController.close();

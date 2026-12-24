@@ -83,6 +83,12 @@ pub enum Command {
     },
     /// Generate a random password
     Gen(GenArgs),
+    /// Export the unlocked vault (requires master password re-verification)
+    Export(ExportArgs),
+    /// Change the authenticated account's master password
+    ChangePassword(ChangePasswordArgs),
+    /// Permanently delete the authenticated account and purge local vault data
+    DeleteAccount(DeleteAccountArgs),
     /// Manage the background `fw-agent` daemon
     Agent {
         #[command(subcommand)]
@@ -171,6 +177,39 @@ pub struct UnlockArgs {
         conflicts_with = "account"
     )]
     pub account_flag: Option<String>,
+    /// Read master password from stdin
+    #[arg(long)]
+    pub password_stdin: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ExportArgs {
+    /// Export format: json, csv, or encrypted-json
+    #[arg(long, default_value = "json")]
+    pub format: String,
+    /// Write export payload to a file (mode 0600 on Unix) instead of stdout
+    #[arg(long, value_name = "PATH")]
+    pub output: Option<PathBuf>,
+    /// Read master password (line 1) and optional export password (line 2 for encrypted-json) from stdin
+    #[arg(long)]
+    pub password_stdin: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ChangePasswordArgs {
+    /// Optional new master password hint
+    #[arg(long)]
+    pub hint: Option<String>,
+    /// Read current password (line 1) and new password (line 2) from stdin
+    #[arg(long)]
+    pub password_stdin: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DeleteAccountArgs {
+    /// Confirm permanent, irreversible account deletion
+    #[arg(long)]
+    pub confirm: bool,
     /// Read master password from stdin
     #[arg(long)]
     pub password_stdin: bool,
@@ -648,6 +687,88 @@ async fn run_vault_command(
             let val = call_agent(client, AgentRequest::GeneratePassword { opts }).await?;
             print_output(json_mode, OutputKind::GeneratePassword, &val)
         }
+        Command::Export(args) => {
+            let normalized = args.format.trim().to_ascii_lowercase();
+            let needs_export_pw =
+                matches!(normalized.as_str(), "encrypted_json" | "encrypted-json");
+            let (master_password, export_password) = if needs_export_pw {
+                let (mp, ep) = read_two_passwords_secure(
+                    "Master password: ",
+                    "Export password: ",
+                    args.password_stdin,
+                )?;
+                (mp, Some(ep))
+            } else {
+                let mp = read_password_secure("Master password: ", args.password_stdin)?;
+                (mp, None)
+            };
+            let val = call_agent(
+                client,
+                AgentRequest::ExportVault {
+                    master_password: master_password.as_str().to_string(),
+                    format: args.format,
+                    export_password: export_password.as_ref().map(|p| p.as_str().to_string()),
+                },
+            )
+            .await?;
+            if let Some(output_path) = args.output {
+                let data = val["data"].as_str().unwrap_or("");
+                write_sensitive_file(&output_path, data.as_bytes())?;
+                let summary = json!({
+                    "format": val["format"],
+                    "output": output_path.to_string_lossy(),
+                    "bytes": data.len(),
+                });
+                print_output(json_mode, OutputKind::ExportVault, &summary)
+            } else {
+                print_output(json_mode, OutputKind::ExportVault, &val)
+            }
+        }
+        Command::ChangePassword(args) => {
+            let (current_password, new_password) = if args.password_stdin {
+                read_two_passwords_secure(
+                    "Current master password: ",
+                    "New master password: ",
+                    true,
+                )?
+            } else {
+                let cur = read_password_secure("Current master password: ", false)?;
+                let new_pw = read_password_secure("New master password: ", false)?;
+                let confirm = read_password_secure("Confirm new master password: ", false)?;
+                if new_pw.as_str() != confirm.as_str() {
+                    return Err(CliError::InvalidInput(
+                        "new master passwords do not match".into(),
+                    ));
+                }
+                (cur, new_pw)
+            };
+            let val = call_agent(
+                client,
+                AgentRequest::ChangeMasterPassword {
+                    current_password: current_password.as_str().to_string(),
+                    new_password: new_password.as_str().to_string(),
+                    new_hint: args.hint,
+                },
+            )
+            .await?;
+            print_output(json_mode, OutputKind::ChangePassword, &val)
+        }
+        Command::DeleteAccount(args) => {
+            if !args.confirm {
+                return Err(CliError::InvalidInput(
+                    "pass --confirm to permanently delete your account".into(),
+                ));
+            }
+            let master_password = read_password_secure("Master password: ", args.password_stdin)?;
+            let val = call_agent(
+                client,
+                AgentRequest::DeleteAccount {
+                    master_password: master_password.as_str().to_string(),
+                },
+            )
+            .await?;
+            print_output(json_mode, OutputKind::DeleteAccount, &val)
+        }
         Command::SshAgent { action } => run_ssh_agent_subcommand(json_mode, client, action).await,
         Command::Agent { .. } | Command::NativeMessaging { .. } => {
             unreachable!("handled before run_vault_command")
@@ -920,6 +1041,67 @@ fn read_password_secure(prompt: &str, force_stdin: bool) -> Result<Zeroizing<Str
     }
 
     read_password_no_echo_tty(prompt)
+}
+
+fn read_two_passwords_secure(
+    prompt1: &str,
+    prompt2: &str,
+    force_stdin: bool,
+) -> Result<(Zeroizing<String>, Zeroizing<String>), CliError> {
+    let stdin = std::io::stdin();
+    let is_tty = !force_stdin && stdin.is_terminal();
+
+    if !is_tty {
+        let mut locked = stdin.lock();
+        let mut p1 = Zeroizing::new(String::new());
+        let b1 = locked.read_line(&mut p1)?;
+        if b1 == 0 && p1.is_empty() {
+            return Err(CliError::InvalidInput(
+                "no password provided on stdin".into(),
+            ));
+        }
+        trim_trailing_newline(&mut p1);
+
+        let mut p2 = Zeroizing::new(String::new());
+        let b2 = locked.read_line(&mut p2)?;
+        if b2 == 0 && p2.is_empty() {
+            return Err(CliError::InvalidInput(
+                "expected second password line on stdin".into(),
+            ));
+        }
+        trim_trailing_newline(&mut p2);
+        return Ok((p1, p2));
+    }
+
+    let p1 = read_password_no_echo_tty(prompt1)?;
+    let p2 = read_password_no_echo_tty(prompt2)?;
+    Ok((p1, p2))
+}
+
+fn write_sensitive_file(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::PermissionsExt;
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(bytes)?;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, bytes)?;
+    }
+    Ok(())
 }
 
 fn trim_trailing_newline(buf: &mut Zeroizing<String>) {

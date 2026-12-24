@@ -17,4 +17,6 @@ pub enum CryptoError {
     DowngradeBlocked,
     #[error("KDF error: {0}")]
     KdfError(String),
+    #[error("invalid encoding: {0}")]
+    InvalidEncoding(String),
 }

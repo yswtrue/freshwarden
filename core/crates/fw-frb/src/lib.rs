@@ -27,9 +27,10 @@ pub use desktop_agent::{
 };
 pub use dto::{
     AttachmentMetaDto, BiometricStatusDto, CardDataDto, CipherTypeDto, CollectionDto,
-    CustomFieldDto, DownloadedAttachmentDto, EncryptionProfileDto, Fido2CredentialDto, FolderDto,
-    FrbError, IdentityDataDto, LoginApiKeyRequest, LoginDataDto, LoginPasswordRequest, LoginUriDto,
-    NewVaultItemDto, OrganizationDto, OtpAlgorithmDto, OtpAuthSpecDto, PasskeyAssertionRequestDto,
+    CustomFieldDto, DownloadedAttachmentDto, EncryptionProfileDto, ExportFormatDto,
+    ExportVaultResultDto, Fido2CredentialDto, FolderDto, FrbError, IdentityDataDto,
+    LoginApiKeyRequest, LoginDataDto, LoginPasswordRequest, LoginUriDto, NewVaultItemDto,
+    OrganizationDto, OtpAlgorithmDto, OtpAuthSpecDto, PasskeyAssertionRequestDto,
     PasskeyAssertionResponseDto, PasskeyCreateRequestDto, PasskeyCreateResponseDto,
     PassphraseGenOptionsDto, PasswordGenOptionsDto, SecureNoteDataDto, SessionStatusDto,
     SignatureStatusDto, SshAgentStatusDto, SshKeyDataDto, TotpCodeDto, TwoFactorSubmissionDto,

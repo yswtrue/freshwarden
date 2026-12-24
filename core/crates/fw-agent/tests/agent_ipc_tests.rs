@@ -400,9 +400,19 @@ async fn test_restricted_nm_endpoint_rejects_privileged_requests() {
     let mut nm = AgentClient::connect(&dir.nm()).await.expect("connect nm");
 
     let forbidden = vec![
-        AgentRequest::ExportVault,
-        AgentRequest::ChangeMasterPassword,
-        AgentRequest::DeleteAccount,
+        AgentRequest::ExportVault {
+            master_password: TEST_PASSWORD.to_string(),
+            format: "json".to_string(),
+            export_password: None,
+        },
+        AgentRequest::ChangeMasterPassword {
+            current_password: TEST_PASSWORD.to_string(),
+            new_password: "new-password".to_string(),
+            new_hint: None,
+        },
+        AgentRequest::DeleteAccount {
+            master_password: TEST_PASSWORD.to_string(),
+        },
         AgentRequest::Delete {
             id: TEST_CIPHER_ID.to_string(),
         },
@@ -1807,4 +1817,79 @@ async fn test_shutdown_ipc_denied_on_nm_and_stops_server_on_primary() {
         .expect("server should exit promptly after Shutdown")
         .expect("server task join");
     let _ = server;
+}
+
+#[tokio::test]
+async fn test_primary_ipc_export_and_offline_account_lifecycle_guards() {
+    let dir = TempEndpointDir::new("fw-agent-lifecycle");
+    let (server, _handle, _clock) = spawn_server(&dir, 300, 100).await;
+    let mut primary = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect primary");
+
+    let unlock = primary
+        .call(AgentRequest::Unlock {
+            account_id: TEST_ACCOUNT_ID.to_string(),
+            password: TEST_PASSWORD.to_string(),
+        })
+        .await
+        .expect("unlock offline");
+    assert!(matches!(unlock, AgentResponse::Ok(_)));
+
+    let bad_pw = primary
+        .call(AgentRequest::ExportVault {
+            master_password: "wrong-password".to_string(),
+            format: "json".to_string(),
+            export_password: None,
+        })
+        .await
+        .expect("export bad pw");
+    assert!(
+        matches!(bad_pw, AgentResponse::Err { .. }),
+        "expected error for wrong export master password, got {bad_pw:?}"
+    );
+
+    let ok_export = primary
+        .call(AgentRequest::ExportVault {
+            master_password: TEST_PASSWORD.to_string(),
+            format: "json".to_string(),
+            export_password: None,
+        })
+        .await
+        .expect("export ok");
+    match ok_export {
+        AgentResponse::Ok(val) => {
+            assert_eq!(val["format"], json!("json"));
+            let inner: serde_json::Value =
+                serde_json::from_str(val["data"].as_str().expect("data str")).expect("valid json");
+            assert_eq!(inner["encrypted"], json!(false));
+        }
+        other => panic!("expected Ok export, got {other:?}"),
+    }
+
+    let change_offline = primary
+        .call(AgentRequest::ChangeMasterPassword {
+            current_password: TEST_PASSWORD.to_string(),
+            new_password: "rotated-password".to_string(),
+            new_hint: None,
+        })
+        .await
+        .expect("change password offline");
+    assert!(
+        matches!(change_offline, AgentResponse::Err { ref code, .. } if code == "NETWORK_REQUIRED"),
+        "expected NETWORK_REQUIRED offline, got {change_offline:?}"
+    );
+
+    let delete_offline = primary
+        .call(AgentRequest::DeleteAccount {
+            master_password: TEST_PASSWORD.to_string(),
+        })
+        .await
+        .expect("delete account offline");
+    assert!(
+        matches!(delete_offline, AgentResponse::Err { ref code, .. } if code == "NETWORK_REQUIRED"),
+        "expected NETWORK_REQUIRED offline, got {delete_offline:?}"
+    );
+
+    server.shutdown();
 }

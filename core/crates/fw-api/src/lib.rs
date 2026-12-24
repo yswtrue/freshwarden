@@ -9,7 +9,7 @@ mod folders;
 mod realtime;
 mod sync;
 
-pub use auth::{AuthTokens, PreloginResponse, TwoFactorSubmission};
+pub use auth::{AuthTokens, ChangeMasterPasswordRequest, PreloginResponse, TwoFactorSubmission};
 pub use ciphers::RawCipherJson;
 pub use config::{effective_client_version, BitwardenApiClient, ServerEndpoints};
 pub use error::{ApiError, TwoFactorProvider};

@@ -3,6 +3,7 @@
 mod clock;
 mod crud;
 mod error;
+mod export;
 mod generator;
 mod lock_policy;
 mod models;
@@ -14,6 +15,7 @@ mod uri_match;
 
 pub use clock::{Clock, MockClock, SystemClock};
 pub use error::CoreError;
+pub use export::ExportFormat;
 pub use generator::{PassphraseGenOptions, PasswordGenOptions, UsernameGenOptions, WORDLIST};
 pub use lock_policy::LockPolicy;
 pub use models::{

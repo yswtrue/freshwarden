@@ -244,6 +244,26 @@ impl VaultStore {
         Ok(())
     }
 
+    /// Atomically deletes an account and all of its partitioned local rows across every table.
+    pub fn delete_account(&mut self, account_id: &AccountId) -> Result<(), StorageError> {
+        let tx = self.conn.transaction()?;
+        let id = &account_id.0;
+        tx.execute(
+            "DELETE FROM encrypted_attachments WHERE account_id = ?1",
+            params![id],
+        )?;
+        tx.execute("DELETE FROM ciphers WHERE account_id = ?1", params![id])?;
+        tx.execute("DELETE FROM folders WHERE account_id = ?1", params![id])?;
+        tx.execute("DELETE FROM collections WHERE account_id = ?1", params![id])?;
+        tx.execute(
+            "DELETE FROM organizations WHERE account_id = ?1",
+            params![id],
+        )?;
+        tx.execute("DELETE FROM accounts WHERE account_id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Lists all stored account IDs in deterministic ascending order.
     pub fn list_account_ids(&self) -> Result<Vec<AccountId>, StorageError> {
         let mut stmt = self

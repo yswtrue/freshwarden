@@ -87,6 +87,9 @@ sealed class EncryptionProfileDto with _$EncryptionProfileDto {
       EncryptionProfileDto_Unknown;
 }
 
+/// Supported vault export serialization formats.
+enum ExportFormatDto { json, csv, encryptedJson }
+
 /// Vault folder metadata.
 class FolderDto {
   final String id;

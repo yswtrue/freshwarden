@@ -3,6 +3,7 @@ use crate::error::{map_reqwest_error, sanitize_error_body, ApiError, TwoFactorPr
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fmt;
+use zeroize::Zeroize;
 
 const DEFAULT_CLIENT_ID: &str = "desktop";
 /// Bitwarden `DeviceType::LinuxDesktop`.
@@ -66,7 +67,94 @@ impl fmt::Debug for AuthTokens {
     }
 }
 
+/// Request payload for `POST /api/accounts/password`.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeMasterPasswordRequest {
+    pub master_password_hash: String,
+    pub new_master_password_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub master_password_hint: Option<String>,
+    pub key: String,
+}
+
+impl fmt::Debug for ChangeMasterPasswordRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChangeMasterPasswordRequest")
+            .field("master_password_hash", &"[REDACTED]")
+            .field("new_master_password_hash", &"[REDACTED]")
+            .field(
+                "master_password_hint",
+                &self.master_password_hint.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for ChangeMasterPasswordRequest {
+    fn drop(&mut self) {
+        self.master_password_hash.zeroize();
+        self.new_master_password_hash.zeroize();
+        if let Some(ref mut hint) = self.master_password_hint {
+            hint.zeroize();
+        }
+        self.key.zeroize();
+    }
+}
+
 impl BitwardenApiClient {
+    /// Changes the authenticated user's master password via `POST /api/accounts/password`.
+    pub async fn change_master_password(
+        &self,
+        access_token: &str,
+        body: &ChangeMasterPasswordRequest,
+    ) -> Result<(), ApiError> {
+        let url = self.api_url_for(&["accounts", "password"])?;
+        let req = self.http.post(url).bearer_auth(access_token).json(body);
+        self.send_empty(req).await
+    }
+
+    /// Permanently deletes the authenticated user's account.
+    ///
+    /// Calls `POST /api/accounts/delete` first and falls back once to `DELETE /api/accounts`
+    /// if the server returns HTTP 404 or 405.
+    pub async fn delete_account(
+        &self,
+        access_token: &str,
+        master_password_hash: &str,
+        otp: Option<&str>,
+    ) -> Result<(), ApiError> {
+        let mut payload = serde_json::json!({
+            "masterPasswordHash": master_password_hash,
+        });
+        if let Some(otp_val) = otp {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("otp".to_string(), Value::String(otp_val.to_string()));
+            }
+        }
+
+        let post_url = self.api_url_for(&["accounts", "delete"])?;
+        let post_req = self
+            .http
+            .post(post_url)
+            .bearer_auth(access_token)
+            .json(&payload);
+        match self.send_empty(post_req).await {
+            Ok(()) => Ok(()),
+            Err(ApiError::HttpStatus(404 | 405, _)) => {
+                let del_url = self.api_url_for(&["accounts"])?;
+                let del_req = self
+                    .http
+                    .delete(del_url)
+                    .bearer_auth(access_token)
+                    .json(&payload);
+                self.send_empty(del_req).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Fetches account KDF settings before password hashing.
     pub async fn prelogin(&self, email: &str) -> Result<PreloginResponse, ApiError> {
         let url = self.identity_url_for(&["accounts", "prelogin"])?;

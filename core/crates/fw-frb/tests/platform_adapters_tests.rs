@@ -525,6 +525,28 @@ impl CoreClient for MockBiometricClient {
     async fn set_biometric_unlock(&self, _enabled: bool) -> Result<BiometricStatusDto, FrbError> {
         unimplemented!()
     }
+    async fn export_vault(
+        &self,
+        _master_password: zeroize::Zeroizing<String>,
+        _format: fw_frb::ExportFormatDto,
+        _export_password: Option<zeroize::Zeroizing<String>>,
+    ) -> Result<fw_frb::ExportVaultResultDto, FrbError> {
+        unimplemented!()
+    }
+    async fn change_master_password(
+        &self,
+        _current_password: zeroize::Zeroizing<String>,
+        _new_password: zeroize::Zeroizing<String>,
+        _new_hint: Option<String>,
+    ) -> Result<(), FrbError> {
+        unimplemented!()
+    }
+    async fn delete_account(
+        &self,
+        _master_password: zeroize::Zeroizing<String>,
+    ) -> Result<(), FrbError> {
+        unimplemented!()
+    }
     async fn compute_totp(&self, _secret_or_uri: &str) -> Result<TotpCodeDto, FrbError> {
         unimplemented!()
     }

@@ -1874,6 +1874,7 @@ dependencies = [
  "url",
  "webpki-root-certs",
  "wiremock",
+ "zeroize",
 ]
 
 [[package]]
@@ -1929,6 +1930,7 @@ dependencies = [
  "bitwarden-crypto-primitives",
  "ciborium",
  "coset",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",

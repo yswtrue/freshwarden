@@ -128,6 +128,20 @@ async fn process_nm_message(client: &mut AgentClient, raw_bytes: &[u8]) -> Resul
         ));
     };
 
+    // Keep legacy string-form browser probes for restricted account actions returning
+    // FORBIDDEN_SCOPE even after those variants gained structured payload fields.
+    if let Some(name @ ("ExportVault" | "ChangeMasterPassword" | "DeleteAccount")) =
+        req_value.as_str()
+    {
+        return Ok(error_envelope(
+            request_id,
+            "FORBIDDEN_SCOPE",
+            &format!(
+                "request `{name}` is not permitted on the restricted native messaging endpoint"
+            ),
+        ));
+    }
+
     let req: AgentRequest = match serde_json::from_value(req_value) {
         Ok(r) => r,
         Err(err) => {

@@ -200,9 +200,21 @@ pub enum AgentRequest {
         grace_seconds: u64,
     },
     SshAgentStatus,
-    ExportVault,
-    ChangeMasterPassword,
-    DeleteAccount,
+    ExportVault {
+        master_password: String,
+        format: String,
+        #[serde(default)]
+        export_password: Option<String>,
+    },
+    ChangeMasterPassword {
+        current_password: String,
+        new_password: String,
+        #[serde(default)]
+        new_hint: Option<String>,
+    },
+    DeleteAccount {
+        master_password: String,
+    },
     SubscribeEvents,
     Shutdown,
 }
@@ -248,9 +260,9 @@ impl AgentRequest {
             Self::RespondPasskeyUv { .. } => "RespondPasskeyUv",
             Self::RespondSshApproval { .. } => "RespondSshApproval",
             Self::SshAgentStatus => "SshAgentStatus",
-            Self::ExportVault => "ExportVault",
-            Self::ChangeMasterPassword => "ChangeMasterPassword",
-            Self::DeleteAccount => "DeleteAccount",
+            Self::ExportVault { .. } => "ExportVault",
+            Self::ChangeMasterPassword { .. } => "ChangeMasterPassword",
+            Self::DeleteAccount { .. } => "DeleteAccount",
             Self::SubscribeEvents => "SubscribeEvents",
             Self::Shutdown => "Shutdown",
         }
@@ -274,6 +286,24 @@ impl Drop for AgentRequest {
             Self::Unlock { password, .. } => password.zeroize(),
             Self::UploadAttachment { bytes_base64, .. } => bytes_base64.zeroize(),
             Self::Totp { secret_or_uri } => secret_or_uri.zeroize(),
+            Self::ExportVault {
+                master_password,
+                export_password,
+                ..
+            } => {
+                master_password.zeroize();
+                export_password.zeroize();
+            }
+            Self::ChangeMasterPassword {
+                current_password,
+                new_password,
+                new_hint,
+            } => {
+                current_password.zeroize();
+                new_password.zeroize();
+                new_hint.zeroize();
+            }
+            Self::DeleteAccount { master_password } => master_password.zeroize(),
             _ => {}
         }
     }
@@ -440,9 +470,22 @@ impl fmt::Debug for AgentRequest {
                 .field("grace_seconds", grace_seconds)
                 .finish(),
             Self::SshAgentStatus => f.write_str("SshAgentStatus"),
-            Self::ExportVault => f.write_str("ExportVault"),
-            Self::ChangeMasterPassword => f.write_str("ChangeMasterPassword"),
-            Self::DeleteAccount => f.write_str("DeleteAccount"),
+            Self::ExportVault { format, .. } => f
+                .debug_struct("ExportVault")
+                .field("master_password", &"[REDACTED]")
+                .field("format", format)
+                .field("export_password", &"[REDACTED]")
+                .finish(),
+            Self::ChangeMasterPassword { .. } => f
+                .debug_struct("ChangeMasterPassword")
+                .field("current_password", &"[REDACTED]")
+                .field("new_password", &"[REDACTED]")
+                .field("new_hint", &"[REDACTED]")
+                .finish(),
+            Self::DeleteAccount { .. } => f
+                .debug_struct("DeleteAccount")
+                .field("master_password", &"[REDACTED]")
+                .finish(),
             Self::SubscribeEvents => f.write_str("SubscribeEvents"),
             Self::Shutdown => f.write_str("Shutdown"),
         }

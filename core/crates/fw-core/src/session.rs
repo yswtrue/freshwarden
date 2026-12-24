@@ -3,13 +3,13 @@ use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use fw_api::{
-    BitwardenApiClient, PreloginResponse, RawCipherJson, ServerEndpoints, SyncResponse,
-    TwoFactorSubmission,
+    ApiError, BitwardenApiClient, ChangeMasterPasswordRequest, PreloginResponse, RawCipherJson,
+    ServerEndpoints, SyncResponse, TwoFactorSubmission,
 };
 use fw_crypto::{
-    classify_symmetric_key, detect_profile, generate_xaes256_gcm_key, ContainerKey, CryptoEngine,
-    CryptoError, DecryptContext, EncryptContext, EncryptedBlob, EncryptionProfile, KdfConfig,
-    MasterKey, OrgKey, SigningKeyHandle, UserKey, VerifyingKeyHandle,
+    classify_symmetric_key, detect_profile, generate_xaes256_gcm_key, wrap_user_key_v2,
+    ContainerKey, CryptoEngine, CryptoError, DecryptContext, EncryptContext, EncryptedBlob,
+    EncryptionProfile, KdfConfig, MasterKey, OrgKey, SigningKeyHandle, UserKey, VerifyingKeyHandle,
 };
 use fw_storage::{AccountId, SecretStore, StoredAccountProfile, SyncSnapshot, VaultStore};
 use serde_json::Value;
@@ -18,6 +18,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::clock::Clock;
 use crate::crud;
 use crate::error::{map_write_api_error, CoreError};
+use crate::export::{self, ExportFormat};
 use crate::generator::{self, PassphraseGenOptions, PasswordGenOptions, UsernameGenOptions};
 use crate::lock_policy::LockPolicy;
 use crate::models::{
@@ -907,6 +908,252 @@ impl VaultCore {
         let session = self.require_unlocked()?;
         let (cred, _item) = find_matching_passkey(session, &req)?;
         passkey::sign_assertion(cred, &req)
+    }
+
+    /// Exports the unlocked vault after re-verifying the user's master password locally.
+    ///
+    /// Works both online and offline. When `format` is [`ExportFormat::EncryptedJson`],
+    /// `export_password` must be non-empty.
+    pub fn export_vault(
+        &mut self,
+        master_password: &str,
+        format: ExportFormat,
+        export_password: Option<&str>,
+    ) -> Result<Zeroizing<String>, CoreError> {
+        if self.check_idle_timeout() {
+            return Err(CoreError::Locked);
+        }
+        let _verified = self.verify_master_password_for_active_session(master_password)?;
+        let session = self.require_unlocked()?;
+
+        let mut folders: Vec<FolderItem> = session.folders.values().cloned().collect();
+        folders.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+
+        let mut items: Vec<VaultItem> = session
+            .items
+            .values()
+            .filter(|i| i.deleted_date.is_none())
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+
+        let exported = export::render_export(&folders, &items, format, export_password)?;
+        self.lock_policy.touch(self.clock.as_ref());
+        Ok(exported)
+    }
+
+    /// Changes the authenticated account's master password on the server and re-wraps the
+    /// existing `UserKey` locally while preserving its exact outer envelope and inner key profile.
+    ///
+    /// Requires an unlocked online session; fails closed with [`CoreError::NetworkRequired`] when
+    /// offline. On success, clears stored auth/biometric secrets and locks the session so the user
+    /// re-authenticates with the rotated credentials.
+    pub async fn change_master_password(
+        &mut self,
+        current_password: &str,
+        new_password: &str,
+        new_hint: Option<&str>,
+    ) -> Result<(), CoreError> {
+        if new_password.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "new master password must not be empty".into(),
+            ));
+        }
+        let (account_id, access_token, refresh_token, user_key_bytes, signing_key_bytes) = {
+            let session = self.require_online_session()?;
+            (
+                session.account_id.clone(),
+                session
+                    .access_token
+                    .as_ref()
+                    .ok_or(CoreError::NetworkRequired)?
+                    .clone(),
+                session.refresh_token.clone(),
+                Zeroizing::new(session.user_key.as_bytes().to_vec()),
+                session
+                    .signing_key
+                    .as_ref()
+                    .map(|sk| Zeroizing::new(sk.as_bytes().to_vec())),
+            )
+        };
+
+        let (mut profile, kdf, old_mk) =
+            self.verify_master_password_for_active_session(current_password)?;
+        let old_hash = Zeroizing::new(
+            self.crypto
+                .hash_master_password(current_password, &old_mk)?,
+        );
+        let new_mk = self
+            .crypto
+            .derive_master_key(&profile.email, new_password, &kdf)?;
+        let new_hash = Zeroizing::new(self.crypto.hash_master_password(new_password, &new_mk)?);
+
+        let user_key = UserKey::new(user_key_bytes.to_vec());
+        let new_wrapped_key = if profile.encrypted_profile_key.starts_with("7.") {
+            let sk = signing_key_bytes
+                .as_deref()
+                .map(|b| SigningKeyHandle::new(b.to_vec()));
+            wrap_user_key_v2(&new_mk, &user_key, sk.as_ref())?
+        } else {
+            self.crypto.wrap_user_key(&new_mk, &user_key)?
+        };
+
+        let req = ChangeMasterPasswordRequest {
+            master_password_hash: old_hash.as_str().to_string(),
+            new_master_password_hash: new_hash.as_str().to_string(),
+            master_password_hint: new_hint.map(ToOwned::to_owned),
+            key: new_wrapped_key.0.clone(),
+        };
+
+        let mut token_to_use = access_token;
+        let res = self
+            .api
+            .change_master_password(token_to_use.as_str(), &req)
+            .await;
+        match res {
+            Ok(()) => {}
+            Err(ApiError::Unauthorized) => {
+                if let Some(ref rt) = refresh_token {
+                    let refreshed = self
+                        .api
+                        .refresh_token(rt.as_str())
+                        .await
+                        .map_err(map_write_api_error)?;
+                    token_to_use = Zeroizing::new(refreshed.access_token);
+                    self.api
+                        .change_master_password(token_to_use.as_str(), &req)
+                        .await
+                        .map_err(map_write_api_error)?;
+                } else {
+                    return Err(map_write_api_error(ApiError::Unauthorized));
+                }
+            }
+            Err(err) => return Err(map_write_api_error(err)),
+        }
+
+        profile.encrypted_profile_key = new_wrapped_key.0;
+        self.store.upsert_account_profile(&profile)?;
+        for key in [
+            SECRET_ACCESS_TOKEN,
+            SECRET_REFRESH_TOKEN,
+            SECRET_BIOMETRIC_ENABLED,
+            SECRET_BIOMETRIC_USER_KEY,
+            SECRET_BIOMETRIC_WRAP_KEY,
+        ] {
+            let _ = self.secrets.delete_secret(&account_id, key);
+        }
+        self.last_account_id = Some(account_id);
+        self.lock();
+        Ok(())
+    }
+
+    /// Permanently deletes the authenticated account on the server after re-verifying the master
+    /// password locally, then purges all local `SecretStore` and SQLite rows for that account.
+    ///
+    /// Requires an unlocked online session; fails closed with [`CoreError::NetworkRequired`] when
+    /// offline.
+    pub async fn delete_account(&mut self, master_password: &str) -> Result<(), CoreError> {
+        let (account_id, access_token, refresh_token) = {
+            let session = self.require_online_session()?;
+            (
+                session.account_id.clone(),
+                session
+                    .access_token
+                    .as_ref()
+                    .ok_or(CoreError::NetworkRequired)?
+                    .clone(),
+                session.refresh_token.clone(),
+            )
+        };
+
+        let (_profile, _kdf, mk) =
+            self.verify_master_password_for_active_session(master_password)?;
+        let hash = Zeroizing::new(self.crypto.hash_master_password(master_password, &mk)?);
+
+        let mut token_to_use = access_token;
+        let res = self
+            .api
+            .delete_account(token_to_use.as_str(), hash.as_str(), None)
+            .await;
+        match res {
+            Ok(()) => {}
+            Err(ApiError::Unauthorized) => {
+                if let Some(ref rt) = refresh_token {
+                    let refreshed = self
+                        .api
+                        .refresh_token(rt.as_str())
+                        .await
+                        .map_err(map_write_api_error)?;
+                    token_to_use = Zeroizing::new(refreshed.access_token);
+                    self.api
+                        .delete_account(token_to_use.as_str(), hash.as_str(), None)
+                        .await
+                        .map_err(map_write_api_error)?;
+                } else {
+                    return Err(map_write_api_error(ApiError::Unauthorized));
+                }
+            }
+            Err(err) => return Err(map_write_api_error(err)),
+        }
+
+        for key in [
+            SECRET_ACCESS_TOKEN,
+            SECRET_REFRESH_TOKEN,
+            SECRET_SIGNING_KEY,
+            SECRET_VERIFYING_KEY,
+            SECRET_BIOMETRIC_ENABLED,
+            SECRET_BIOMETRIC_USER_KEY,
+            SECRET_BIOMETRIC_WRAP_KEY,
+        ] {
+            let _ = self.secrets.delete_secret(&account_id, key);
+        }
+        self.store.delete_account(&account_id)?;
+        self.last_account_id = None;
+        self.lock();
+        Ok(())
+    }
+
+    fn verify_master_password_for_active_session(
+        &self,
+        master_password: &str,
+    ) -> Result<(StoredAccountProfile, KdfConfig, MasterKey), CoreError> {
+        let session = self.require_unlocked()?;
+        let profile = self
+            .store
+            .get_account_profile(&session.account_id)?
+            .ok_or(CoreError::NotFound)?;
+        let kdf = parse_kdf_json(&profile.kdf_json)?;
+        let master_key = self
+            .crypto
+            .derive_master_key(&profile.email, master_password, &kdf)?;
+
+        let unwrapped = if profile.encrypted_profile_key.starts_with("7.") {
+            let verifying_key = load_verifying_key(
+                self.secrets.as_ref(),
+                &profile.account_id,
+                profile.user_decryption_options_json.as_deref(),
+            )?;
+            let (uk, sig_status) = self.crypto.unwrap_user_key_v2(
+                &master_key,
+                &EncryptedBlob(profile.encrypted_profile_key.clone()),
+                verifying_key.as_ref(),
+            )?;
+            if matches!(sig_status, fw_crypto::SignatureStatus::Invalid(_)) {
+                return Err(CoreError::SignatureInvalid);
+            }
+            uk
+        } else {
+            self.crypto.unwrap_user_key(
+                &master_key,
+                &EncryptedBlob(profile.encrypted_profile_key.clone()),
+            )?
+        };
+
+        if unwrapped.as_bytes() != session.user_key.as_bytes() {
+            return Err(CoreError::Crypto(CryptoError::DecryptionFailed));
+        }
+
+        Ok((profile, kdf, master_key))
     }
 
     pub(crate) fn require_unlocked(&self) -> Result<&UnlockedSession, CoreError> {

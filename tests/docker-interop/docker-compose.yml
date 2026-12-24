@@ -1,0 +1,40 @@
+services:
+  vaultwarden:
+    image: vaultwarden/server:latest
+    ports:
+      - "${VW_PORT:-18080}:80"
+    environment:
+      DOMAIN: "http://127.0.0.1:${VW_PORT:-18080}"
+      SIGNUPS_ALLOWED: "true"
+      SIGNUPS_VERIFY: "false"
+      WEBSOCKET_ENABLED: "true"
+      ROCKET_LOG: "warn"
+    tmpfs:
+      - /data
+
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "${MAILPIT_PORT:-18025}:8025"
+
+  bitwarden-lite:
+    image: ghcr.io/bitwarden/lite:latest
+    depends_on:
+      - mailpit
+    ports:
+      - "${BW_PORT:-18081}:8080"
+    environment:
+      BW_DB_PROVIDER: "sqlite"
+      BW_DOMAIN: "127.0.0.1:${BW_PORT:-18081}"
+      BW_INSTALLATION_ID: "${BW_INSTALLATION_ID}"
+      BW_INSTALLATION_KEY: "${BW_INSTALLATION_KEY}"
+      BW_ENABLE_SSL: "false"
+      BW_ENABLE_SSL_DH: "false"
+      BACKUP_DB: "0"
+      globalSettings__mail__smtp__host: "mailpit"
+      globalSettings__mail__smtp__port: "1025"
+      globalSettings__mail__smtp__ssl: "false"
+      globalSettings__mail__smtp__useDefaultCredentials: "false"
+      globalSettings__mail__replyToEmail: "noreply@interop.local"
+    tmpfs:
+      - /etc/bitwarden

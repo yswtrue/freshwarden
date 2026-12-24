@@ -17,12 +17,13 @@ use crate::client::{generate_passphrase_local, generate_username_local, CoreClie
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::desktop_agent::DesktopAgentClient;
 use crate::dto::{
-    BiometricStatusDto, CollectionDto, FolderDto, FrbError, LoginApiKeyRequest,
-    LoginPasswordRequest, NewVaultItemDto, OrganizationDto, OtpAlgorithmDto, OtpAuthSpecDto,
-    PasskeyAssertionRequestDto, PasskeyAssertionResponseDto, PasskeyCreateRequestDto,
-    PasskeyCreateResponseDto, PassphraseGenOptionsDto, PasswordGenOptionsDto, SessionStatusDto,
-    SshAgentStatusDto, TotpCodeDto, TwoFactorSubmissionDto, UnlockRequest, UploadAttachmentRequest,
-    UsernameGenOptionsDto, VaultItemDto, VaultItemSummaryDto,
+    BiometricStatusDto, CollectionDto, ExportFormatDto, ExportVaultResultDto, FolderDto, FrbError,
+    LoginApiKeyRequest, LoginPasswordRequest, NewVaultItemDto, OrganizationDto, OtpAlgorithmDto,
+    OtpAuthSpecDto, PasskeyAssertionRequestDto, PasskeyAssertionResponseDto,
+    PasskeyCreateRequestDto, PasskeyCreateResponseDto, PassphraseGenOptionsDto,
+    PasswordGenOptionsDto, SessionStatusDto, SshAgentStatusDto, TotpCodeDto,
+    TwoFactorSubmissionDto, UnlockRequest, UploadAttachmentRequest, UsernameGenOptionsDto,
+    VaultItemDto, VaultItemSummaryDto,
 };
 use crate::embedded_core::EmbeddedCoreClient;
 use crate::events::VaultEventStream;
@@ -684,6 +685,72 @@ pub async fn perform_autotype(
     .map_err(|err| FrbError::Internal {
         message: format!("Auto-Type task failed: {err}"),
     })?
+}
+
+/// Non-`Drop` FRB v2 wire view for exported vault payloads with `Zeroize` and redacted `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExportVaultResultFfi {
+    pub format: String,
+    pub data: String,
+}
+
+impl Zeroize for ExportVaultResultFfi {
+    fn zeroize(&mut self) {
+        self.data.zeroize();
+    }
+}
+
+impl fmt::Debug for ExportVaultResultFfi {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExportVaultResultFfi")
+            .field("format", &self.format)
+            .field("data", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl From<ExportVaultResultDto> for ExportVaultResultFfi {
+    fn from(dto: ExportVaultResultDto) -> Self {
+        Self {
+            format: dto.format,
+            data: dto.data.as_str().to_string(),
+        }
+    }
+}
+
+/// Exports the unlocked vault after re-verifying the master password locally.
+pub async fn export_vault(
+    master_password: String,
+    format: ExportFormatDto,
+    export_password: Option<String>,
+) -> Result<ExportVaultResultFfi, FrbError> {
+    let master_password = Zeroizing::new(master_password);
+    let export_password = export_password.map(Zeroizing::new);
+    let res = get_client()
+        .await?
+        .export_vault(master_password, format, export_password)
+        .await?;
+    Ok(ExportVaultResultFfi::from(res))
+}
+
+/// Changes the authenticated account's master password on the server and locks the session.
+pub async fn change_master_password(
+    current_password: String,
+    new_password: String,
+    new_hint: Option<String>,
+) -> Result<(), FrbError> {
+    let current_password = Zeroizing::new(current_password);
+    let new_password = Zeroizing::new(new_password);
+    get_client()
+        .await?
+        .change_master_password(current_password, new_password, new_hint)
+        .await
+}
+
+/// Permanently deletes the authenticated account and purges local vault storage.
+pub async fn delete_account(master_password: String) -> Result<(), FrbError> {
+    let master_password = Zeroizing::new(master_password);
+    get_client().await?.delete_account(master_password).await
 }
 
 /// Subscribes to asynchronous agent events.

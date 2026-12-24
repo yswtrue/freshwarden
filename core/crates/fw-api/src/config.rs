@@ -133,6 +133,7 @@ impl ServerEndpoints {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
             .timeout(DEFAULT_REQUEST_TIMEOUT)
+            .pool_idle_timeout(Duration::from_secs(5))
             .user_agent(DEFAULT_USER_AGENT)
             .default_headers(headers);
 

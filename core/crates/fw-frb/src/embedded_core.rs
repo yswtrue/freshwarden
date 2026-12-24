@@ -15,7 +15,7 @@ use base64::Engine as _;
 use fw_api::{BitwardenApiClient, ServerEndpoints, TwoFactorProvider, TwoFactorSubmission};
 use fw_core::{
     AttachmentMeta, CardData, CipherType, Clock, CollectionSummary, CoreError, CustomField,
-    Fido2Credential, FolderItem, IdentityData, LoginData, LoginUri, NewVaultItem,
+    ExportFormat, Fido2Credential, FolderItem, IdentityData, LoginData, LoginUri, NewVaultItem,
     OrganizationSummary, PasskeyAssertionRequest, PasskeyAssertionResponse, PasskeyCreateRequest,
     PasskeyCreateResponse, PasswordGenOptions, SecureNoteData, SshKeyData, SystemClock, TotpCode,
     UriMatchType, VaultCore, VaultItem, VaultItemData, VaultItemSummary,
@@ -32,9 +32,10 @@ use zeroize::Zeroizing;
 use crate::client::{generate_passphrase_local, generate_username_local, CoreClient};
 use crate::dto::{
     AttachmentMetaDto, BiometricStatusDto, CardDataDto, CipherTypeDto, CollectionDto,
-    CustomFieldDto, DownloadedAttachmentDto, EncryptionProfileDto, Fido2CredentialDto, FolderDto,
-    FrbError, IdentityDataDto, LoginApiKeyRequest, LoginDataDto, LoginPasswordRequest, LoginUriDto,
-    NewVaultItemDto, OrganizationDto, PasskeyAssertionRequestDto, PasskeyAssertionResponseDto,
+    CustomFieldDto, DownloadedAttachmentDto, EncryptionProfileDto, ExportFormatDto,
+    ExportVaultResultDto, Fido2CredentialDto, FolderDto, FrbError, IdentityDataDto,
+    LoginApiKeyRequest, LoginDataDto, LoginPasswordRequest, LoginUriDto, NewVaultItemDto,
+    OrganizationDto, PasskeyAssertionRequestDto, PasskeyAssertionResponseDto,
     PasskeyCreateRequestDto, PasskeyCreateResponseDto, PassphraseGenOptionsDto,
     PasswordGenOptionsDto, SecureNoteDataDto, SessionStatusDto, SignatureStatusDto,
     SshAgentStatusDto, SshKeyDataDto, TotpCodeDto, TwoFactorSubmissionDto, UnlockRequest,
@@ -786,6 +787,63 @@ impl CoreClient for EmbeddedCoreClient {
         Err(FrbError::PlatformUnavailable {
             message: "No pending IPC passkey UV request in embedded mode.".to_string(),
         })
+    }
+
+    async fn export_vault(
+        &self,
+        master_password: Zeroizing<String>,
+        format: ExportFormatDto,
+        export_password: Option<Zeroizing<String>>,
+    ) -> Result<ExportVaultResultDto, FrbError> {
+        let core_fmt = match format {
+            ExportFormatDto::Json => ExportFormat::Json,
+            ExportFormatDto::Csv => ExportFormat::Csv,
+            ExportFormatDto::EncryptedJson => ExportFormat::EncryptedJson,
+        };
+        let data = {
+            let mut guard = self.core.lock().await;
+            guard.export_vault(
+                master_password.as_str(),
+                core_fmt,
+                export_password.as_deref().map(String::as_str),
+            )
+        }
+        .map_err(FrbError::from)?;
+        Ok(ExportVaultResultDto {
+            format: core_fmt.as_str().to_string(),
+            data,
+        })
+    }
+
+    async fn change_master_password(
+        &self,
+        current_password: Zeroizing<String>,
+        new_password: Zeroizing<String>,
+        new_hint: Option<String>,
+    ) -> Result<(), FrbError> {
+        let res = {
+            let mut guard = self.core.lock().await;
+            guard
+                .change_master_password(
+                    current_password.as_str(),
+                    new_password.as_str(),
+                    new_hint.as_deref(),
+                )
+                .await
+        };
+        res.map_err(FrbError::from)?;
+        let _ = self.events_tx.send(VaultUiEvent::Locked);
+        Ok(())
+    }
+
+    async fn delete_account(&self, master_password: Zeroizing<String>) -> Result<(), FrbError> {
+        let res = {
+            let mut guard = self.core.lock().await;
+            guard.delete_account(master_password.as_str()).await
+        };
+        res.map_err(FrbError::from)?;
+        let _ = self.events_tx.send(VaultUiEvent::Locked);
+        Ok(())
     }
 
     async fn subscribe_events(&self) -> Result<VaultEventStream, FrbError> {

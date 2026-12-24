@@ -298,6 +298,36 @@ class _SpyBridge implements FreshWardenBridge {
       );
 
   @override
+  Future<ExportVaultResult> exportVault({
+    required String masterPassword,
+    required ExportFormat format,
+    String? exportPassword,
+  }) =>
+      inner.exportVault(
+        masterPassword: masterPassword,
+        format: format,
+        exportPassword: exportPassword,
+      );
+
+  @override
+  Future<void> changeMasterPassword({
+    required String currentPassword,
+    required String newPassword,
+    String? newHint,
+  }) =>
+      inner.changeMasterPassword(
+        currentPassword: currentPassword,
+        newPassword: newPassword,
+        newHint: newHint,
+      );
+
+  @override
+  Future<void> deleteAccount({
+    required String masterPassword,
+  }) =>
+      inner.deleteAccount(masterPassword: masterPassword);
+
+  @override
   void dispose() => inner.dispose();
 }
 

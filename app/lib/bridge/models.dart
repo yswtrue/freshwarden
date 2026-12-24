@@ -1013,3 +1013,31 @@ class SessionStatus {
 
   bool get isUnlocked => authState == SessionAuthState.unlocked;
 }
+
+/// Supported vault export serialization formats.
+enum ExportFormat {
+  json,
+  csv,
+  encryptedJson;
+
+  String get wireValue => switch (this) {
+        ExportFormat.json => 'json',
+        ExportFormat.csv => 'csv',
+        ExportFormat.encryptedJson => 'encrypted_json',
+      };
+}
+
+/// Exported vault payload returned by [FreshWardenBridge.exportVault].
+@immutable
+class ExportVaultResult {
+  const ExportVaultResult({
+    required this.format,
+    required this.data,
+  });
+
+  final String format;
+  final String data;
+
+  @override
+  String toString() => 'ExportVaultResult(format: $format, data: [REDACTED])';
+}

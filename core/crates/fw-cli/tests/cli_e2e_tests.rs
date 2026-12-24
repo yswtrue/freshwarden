@@ -619,6 +619,28 @@ async fn test_cli_native_messaging_cannot_export_vault() {
     assert_eq!(resp["request_id"], json!(42));
     assert_eq!(resp["error"]["code"], json!("FORBIDDEN_SCOPE"));
 
+    // Structured object-form ExportVault must also be forbidden on NM.
+    write_nm_frame(
+        &mut client_write,
+        &json!({
+            "version": BROWSER_PROTOCOL_VERSION,
+            "request_id": 43,
+            "request": {
+                "ExportVault": {
+                    "master_password": "secret",
+                    "format": "json"
+                }
+            }
+        }),
+    )
+    .await;
+    let resp_obj = timeout(Duration::from_secs(3), read_nm_frame(&mut client_read))
+        .await
+        .expect("NM structured ExportVault response timeout");
+    assert_eq!(resp_obj["ok"], json!(false));
+    assert_eq!(resp_obj["request_id"], json!(43));
+    assert_eq!(resp_obj["error"]["code"], json!("FORBIDDEN_SCOPE"));
+
     drop(client_write);
     let bridge_res = timeout(Duration::from_secs(3), bridge_task)
         .await
@@ -1491,6 +1513,79 @@ async fn test_fw_ssh_agent_cli_subcommands() {
     .await;
     let list = parse_json_stdout(&out);
     assert_eq!(list, json!([]));
+
+    server.shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_cli_export_and_delete_account_confirm_guard() {
+    let dir = TempEndpointDir::new("fw-cli-account-ops");
+    let (server, task) = spawn_test_server(&dir).await;
+    let sock = dir.primary().to_string_lossy().to_string();
+
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock.clone(),
+            "unlock".into(),
+            "--account".into(),
+            TEST_ACCOUNT_ID.into(),
+            "--password-stdin".into(),
+        ],
+        Some(format!("{TEST_PASSWORD}\n")),
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "unlock failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let export_out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock.clone(),
+            "export".into(),
+            "--format".into(),
+            "json".into(),
+            "--password-stdin".into(),
+        ],
+        Some(format!("{TEST_PASSWORD}\n")),
+    )
+    .await;
+    assert!(
+        export_out.status.success(),
+        "export failed: {}",
+        String::from_utf8_lossy(&export_out.stderr)
+    );
+    let parsed = parse_json_stdout(&export_out);
+    assert_eq!(parsed["format"], json!("json"));
+    assert!(parsed["data"]
+        .as_str()
+        .unwrap()
+        .contains("\"encrypted\": false"));
+
+    let del_guard = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock,
+            "delete-account".into(),
+            "--password-stdin".into(),
+        ],
+        Some(format!("{TEST_PASSWORD}\n")),
+    )
+    .await;
+    assert!(
+        !del_guard.status.success(),
+        "delete-account without --confirm must fail"
+    );
+    let stderr_str = String::from_utf8_lossy(&del_guard.stderr);
+    let err_json: Value = serde_json::from_str(stderr_str.trim()).expect("stderr json");
+    assert_eq!(err_json["error"]["code"], json!("INVALID_INPUT"));
 
     server.shutdown();
     task.await.unwrap();

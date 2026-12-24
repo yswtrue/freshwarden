@@ -78,6 +78,12 @@ pub trait CryptoEngine: Send + Sync {
         encrypted_key: &EncryptedBlob,
     ) -> Result<UserKey, CryptoError>;
 
+    fn wrap_user_key(
+        &self,
+        master_key: &MasterKey,
+        user_key: &UserKey,
+    ) -> Result<EncryptedBlob, CryptoError>;
+
     fn unwrap_org_key_rsa(
         &self,
         private_key_der: &[u8],
@@ -246,6 +252,25 @@ impl CryptoEngine for DefaultCryptoEngine {
             .decrypt_user_key(enc)
             .map_err(|_| CryptoError::DecryptionFailed)?;
         Ok(UserKey::new(sym_key.to_encoded().as_ref().to_vec()))
+    }
+
+    fn wrap_user_key(
+        &self,
+        master_key: &MasterKey,
+        user_key: &UserKey,
+    ) -> Result<EncryptedBlob, CryptoError> {
+        let bw_mk = BwMasterKey::try_from(master_key.as_bytes().to_vec())
+            .map_err(|_| CryptoError::InvalidKey)?;
+        let sym_key =
+            SymmetricCryptoKey::try_from(&BitwardenLegacyKeyBytes::from(user_key.as_bytes()))
+                .map_err(|_| CryptoError::InvalidKey)?;
+        if matches!(sym_key, SymmetricCryptoKey::Aes256CbcKey(_)) {
+            return Err(CryptoError::InvalidKey);
+        }
+        let enc = bw_mk
+            .encrypt_user_key(&sym_key)
+            .map_err(|_| CryptoError::InvalidKey)?;
+        Ok(EncryptedBlob(enc.to_string()))
     }
 
     fn unwrap_org_key_rsa(
@@ -486,5 +511,60 @@ impl CryptoEngine for DefaultCryptoEngine {
         ctx: &DecryptContext<'_>,
     ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
         router::decrypt_attachment_auto(self, data, profile, ctx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_user_key_roundtrips_v1_and_v2_cose_keys() {
+        let engine = DefaultCryptoEngine;
+        let mk_old = engine
+            .derive_master_key(
+                "alice@example.com",
+                "old-pass",
+                &KdfConfig::Pbkdf2Sha256 { iterations: 5_000 },
+            )
+            .expect("derive old mk");
+        let mk_new = engine
+            .derive_master_key(
+                "alice@example.com",
+                "new-pass",
+                &KdfConfig::Pbkdf2Sha256 { iterations: 5_000 },
+            )
+            .expect("derive new mk");
+
+        let v1_user_key = UserKey::new(
+            SymmetricCryptoKey::make(SymmetricKeyAlgorithm::Aes256CbcHmac)
+                .to_encoded()
+                .as_ref()
+                .to_vec(),
+        );
+        let wrapped_v1 = engine
+            .wrap_user_key(&mk_new, &v1_user_key)
+            .expect("wrap v1");
+        assert!(wrapped_v1.0.starts_with("2."));
+        let unwrapped_v1 = engine
+            .unwrap_user_key(&mk_new, &wrapped_v1)
+            .expect("unwrap v1");
+        assert_eq!(unwrapped_v1.as_bytes(), v1_user_key.as_bytes());
+        assert!(engine.unwrap_user_key(&mk_old, &wrapped_v1).is_err());
+
+        let v2_user_key = UserKey::new(v2::generate_xaes256_gcm_key().as_bytes().to_vec());
+        let wrapped_v2 = engine
+            .wrap_user_key(&mk_new, &v2_user_key)
+            .expect("wrap v2");
+        assert!(wrapped_v2.0.starts_with("2."));
+        let unwrapped_v2 = engine
+            .unwrap_user_key(&mk_new, &wrapped_v2)
+            .expect("unwrap v2");
+        assert_eq!(unwrapped_v2.as_bytes(), v2_user_key.as_bytes());
+        assert_eq!(
+            v2::classify_symmetric_key(unwrapped_v2.as_bytes()),
+            EncryptionProfile::V2
+        );
+        assert!(engine.unwrap_user_key(&mk_old, &wrapped_v2).is_err());
     }
 }

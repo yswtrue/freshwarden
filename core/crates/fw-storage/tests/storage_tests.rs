@@ -545,3 +545,66 @@ fn test_os_secret_store_handles_missing_backend_gracefully() {
         }
     }
 }
+
+#[test]
+fn test_delete_account_purges_only_target_account_rows() {
+    let dir = TempDir::new("delete-account");
+    let db_path = dir.path().join("vault.db");
+    let mut store = VaultStore::open(&db_path).expect("open store");
+
+    let acct_a = AccountId("acct-a".to_string());
+    let acct_b = AccountId("acct-b".to_string());
+
+    for (acct, email) in [(&acct_a, "a@example.com"), (&acct_b, "b@example.com")] {
+        store
+            .replace_sync_snapshot(&SyncSnapshot {
+                profile: StoredAccountProfile {
+                    account_id: acct.clone(),
+                    server_url: "https://vw.example.com".to_string(),
+                    identity_url: "https://vw.example.com/identity".to_string(),
+                    email: email.to_string(),
+                    kdf_json: r#"{"kdf":0,"kdfIterations":600000}"#.to_string(),
+                    encrypted_profile_key: "2.a|b|c".to_string(),
+                    encrypted_private_key: None,
+                    user_decryption_options_json: None,
+                    account_revision: None,
+                    encryption_profile_hint: "v1".to_string(),
+                    last_sync_utc: Some(1_700_000_000),
+                },
+                ciphers: vec![("c1".to_string(), r#"{"id":"c1"}"#.to_string())],
+                folders: vec![("f1".to_string(), r#"{"id":"f1"}"#.to_string())],
+                collections: vec![("col1".to_string(), r#"{"id":"col1"}"#.to_string())],
+                organizations: vec![("org1".to_string(), r#"{"id":"org1"}"#.to_string())],
+            })
+            .expect("seed snapshot");
+        store
+            .put_encrypted_attachment(acct, "c1", "att1", b"enc-bytes")
+            .expect("seed attachment");
+    }
+
+    store.delete_account(&acct_a).expect("delete account a");
+
+    assert!(store.get_account_profile(&acct_a).unwrap().is_none());
+    assert!(store.list_raw_ciphers(&acct_a).unwrap().is_empty());
+    assert!(store.list_raw_folders(&acct_a).unwrap().is_empty());
+    assert!(store.list_raw_collections(&acct_a).unwrap().is_empty());
+    assert!(store.list_raw_organizations(&acct_a).unwrap().is_empty());
+    assert!(store
+        .get_encrypted_attachment(&acct_a, "c1", "att1")
+        .unwrap()
+        .is_none());
+
+    // Account B remains intact across every table.
+    assert!(store.get_account_profile(&acct_b).unwrap().is_some());
+    assert_eq!(store.list_raw_ciphers(&acct_b).unwrap().len(), 1);
+    assert_eq!(store.list_raw_folders(&acct_b).unwrap().len(), 1);
+    assert_eq!(store.list_raw_collections(&acct_b).unwrap().len(), 1);
+    assert_eq!(store.list_raw_organizations(&acct_b).unwrap().len(), 1);
+    assert_eq!(
+        store
+            .get_encrypted_attachment(&acct_b, "c1", "att1")
+            .unwrap()
+            .as_deref(),
+        Some(b"enc-bytes".as_slice())
+    );
+}

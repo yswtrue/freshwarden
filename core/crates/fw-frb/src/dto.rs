@@ -321,6 +321,41 @@ impl fmt::Debug for TotpCodeDto {
     }
 }
 
+/// Supported vault export serialization formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExportFormatDto {
+    Json,
+    Csv,
+    EncryptedJson,
+}
+
+impl ExportFormatDto {
+    /// Returns the canonical wire format string used by `fw-agent` and `fw-core`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Csv => "csv",
+            Self::EncryptedJson => "encrypted_json",
+        }
+    }
+}
+
+/// Exported vault payload held in zeroizing memory with redacted `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExportVaultResultDto {
+    pub format: String,
+    pub data: Zeroizing<String>,
+}
+
+impl fmt::Debug for ExportVaultResultDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExportVaultResultDto")
+            .field("format", &self.format)
+            .field("data", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// Two-factor verification payload submitted during password login.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TwoFactorSubmissionDto {

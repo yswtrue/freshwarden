@@ -669,6 +669,48 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
       );
 
   @override
+  Future<ExportVaultResult> exportVault({
+    required String masterPassword,
+    required ExportFormat format,
+    String? exportPassword,
+  }) =>
+      _guard(() async {
+        final ffiFormat = switch (format) {
+          ExportFormat.json => ffi_dto.ExportFormatDto.json,
+          ExportFormat.csv => ffi_dto.ExportFormatDto.csv,
+          ExportFormat.encryptedJson => ffi_dto.ExportFormatDto.encryptedJson,
+        };
+        final res = await ffi_api.exportVault(
+          masterPassword: masterPassword,
+          format: ffiFormat,
+          exportPassword: exportPassword,
+        );
+        return ExportVaultResult(format: res.format, data: res.data);
+      });
+
+  @override
+  Future<void> changeMasterPassword({
+    required String currentPassword,
+    required String newPassword,
+    String? newHint,
+  }) =>
+      _guard(
+        () => ffi_api.changeMasterPassword(
+          currentPassword: currentPassword,
+          newPassword: newPassword,
+          newHint: newHint,
+        ),
+      );
+
+  @override
+  Future<void> deleteAccount({
+    required String masterPassword,
+  }) =>
+      _guard(
+        () => ffi_api.deleteAccount(masterPassword: masterPassword),
+      );
+
+  @override
   void dispose() {
     _disposed = true;
     _eventSub?.cancel();

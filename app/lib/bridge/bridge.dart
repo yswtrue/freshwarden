@@ -163,6 +163,25 @@ abstract class FreshWardenBridge {
     required bool uvVerified,
   });
 
+  /// Exports the unlocked vault after re-verifying the user's master password.
+  Future<ExportVaultResult> exportVault({
+    required String masterPassword,
+    required ExportFormat format,
+    String? exportPassword,
+  });
+
+  /// Changes the authenticated account's master password and locks the session.
+  Future<void> changeMasterPassword({
+    required String currentPassword,
+    required String newPassword,
+    String? newHint,
+  });
+
+  /// Permanently deletes the authenticated account and purges local storage.
+  Future<void> deleteAccount({
+    required String masterPassword,
+  });
+
   /// Releases any resources owned by this bridge instance.
   void dispose() {}
 }

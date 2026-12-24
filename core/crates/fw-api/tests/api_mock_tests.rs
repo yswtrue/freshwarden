@@ -1,9 +1,11 @@
 use fw_api::{
-    ApiError, BitwardenApiClient, NotificationStream, RawCipherJson, ServerEndpoints,
-    TwoFactorProvider, TwoFactorSubmission,
+    ApiError, BitwardenApiClient, ChangeMasterPasswordRequest, NotificationStream, RawCipherJson,
+    ServerEndpoints, TwoFactorProvider, TwoFactorSubmission,
 };
 use serde_json::json;
-use wiremock::matchers::{body_string_contains, header, header_exists, method, path, query_param};
+use wiremock::matchers::{
+    body_json, body_string_contains, header, header_exists, method, path, query_param,
+};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn make_client(base_url: &str) -> BitwardenApiClient {
@@ -806,4 +808,83 @@ async fn test_attachment_upload_v2_resolves_root_slash_relative_to_api_url() {
         .await
         .expect("relative /ciphers/... upload URL should resolve under /api");
     assert_eq!(updated.id.as_deref(), Some("c-vw"));
+}
+
+#[tokio::test]
+async fn test_change_master_password_and_delete_account_endpoints() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/accounts/password"))
+        .and(header("authorization", "Bearer tok-pw"))
+        .and(body_json(json!({
+            "masterPasswordHash": "old-hash",
+            "newMasterPasswordHash": "new-hash",
+            "masterPasswordHint": "my hint",
+            "key": "2.wrapped|key"
+        })))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = make_client(&server.uri());
+    let req = ChangeMasterPasswordRequest {
+        master_password_hash: "old-hash".to_string(),
+        new_master_password_hash: "new-hash".to_string(),
+        master_password_hint: Some("my hint".to_string()),
+        key: "2.wrapped|key".to_string(),
+    };
+    let dbg = format!("{req:?}");
+    assert!(!dbg.contains("old-hash"));
+    assert!(!dbg.contains("new-hash"));
+    assert!(!dbg.contains("my hint"));
+    assert!(!dbg.contains("2.wrapped|key"));
+    client
+        .change_master_password("tok-pw", &req)
+        .await
+        .expect("change_master_password succeeds");
+
+    // Primary POST /api/accounts/delete succeeds.
+    Mock::given(method("POST"))
+        .and(path("/api/accounts/delete"))
+        .and(header("authorization", "Bearer tok-del"))
+        .and(body_json(json!({
+            "masterPasswordHash": "del-hash"
+        })))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    client
+        .delete_account("tok-del", "del-hash", None)
+        .await
+        .expect("delete_account via POST succeeds");
+
+    // Fallback to DELETE /api/accounts when POST returns 404.
+    let fallback_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/accounts/delete"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&fallback_server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/accounts"))
+        .and(header("authorization", "Bearer tok-fb"))
+        .and(body_json(json!({
+            "masterPasswordHash": "fb-hash",
+            "otp": "123456"
+        })))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&fallback_server)
+        .await;
+
+    let fb_client = make_client(&fallback_server.uri());
+    fb_client
+        .delete_account("tok-fb", "fb-hash", Some("123456"))
+        .await
+        .expect("delete_account fallback to DELETE succeeds");
 }

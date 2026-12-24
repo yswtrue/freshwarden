@@ -6,7 +6,19 @@ This document defines the Milestone 1 exit gate for verifying bidirectional comp
 
 ## 1. Automated Live Interop Suite
 
-Both live integration tests in `core/crates/fw-core/tests/interop_v1_v2.rs` are marked `#[ignore]` so offline CI runs stay deterministic. Run them locally against real test accounts (never production vaults) with:
+### Dual-Docker Automated Suite (Recommended — Vaultwarden latest + Bitwarden Lite latest)
+
+To spin up **both** `vaultwarden/server:latest` and official `ghcr.io/bitwarden/lite:latest` (`BW_DB_PROVIDER=sqlite`) simultaneously in ephemeral containers, auto-register fresh test accounts, run full CRUD + attachment + offline read-only + `ExportVault` + `ChangeMasterPassword` + `DeleteAccount` tests (plus isolated `fw-agent`/`fw` CLI smoke tests), and automatically tear down all containers and volumes:
+
+```bash
+bash tests/docker-interop/run-interop.sh --pull
+```
+
+Pass no flags to reuse locally cached images (`bash tests/docker-interop/run-interop.sh`).
+
+### Manual Single-Server Targets
+
+Both live integration tests in `core/crates/fw-core/tests/interop_v1_v2.rs` are marked `#[ignore]` so offline CI runs stay deterministic. Run them locally against real test accounts (never production vaults — leave `FW_TEST_ALLOW_DESTRUCTIVE_ACCOUNT_OPS` unset unless testing ephemeral accounts!) with:
 
 ### Vaultwarden v1
 

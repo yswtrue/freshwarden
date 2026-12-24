@@ -7,15 +7,16 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use data_encoding::BASE32_NOPAD;
 use fw_api::{BitwardenApiClient, ServerEndpoints};
 use fw_core::{
-    uris_match, CardData, CipherType, CoreError, CustomField, Fido2Credential, IdentityData,
-    LoginData, LoginUri, MockClock, NewVaultItem, PasskeyAssertionRequest, PasskeyCreateRequest,
-    PassphraseGenOptions, PasswordGenOptions, SecureNoteData, SshKeyData, TotpCode, UriMatchType,
-    UsernameGenOptions, VaultCore, VaultItem, VaultItemData, WORDLIST,
+    uris_match, CardData, CipherType, CoreError, CustomField, ExportFormat, Fido2Credential,
+    IdentityData, LoginData, LoginUri, MockClock, NewVaultItem, PasskeyAssertionRequest,
+    PasskeyCreateRequest, PassphraseGenOptions, PasswordGenOptions, SecureNoteData, SshKeyData,
+    TotpCode, UriMatchType, UsernameGenOptions, VaultCore, VaultItem, VaultItemData, WORDLIST,
 };
 use fw_crypto::{
-    generate_signing_keypair, generate_xaes256_gcm_key, wrap_org_key_v2, wrap_user_key_v2,
-    ContainerKey, CryptoEngine, CryptoError, DefaultCryptoEngine, EncryptContext, EncryptedBlob,
-    EncryptionProfile, KdfConfig, OrgKey, SignatureStatus, UserKey,
+    decrypt_password_protected_export, generate_signing_keypair, generate_xaes256_gcm_key,
+    wrap_org_key_v2, wrap_user_key_v2, ContainerKey, CryptoEngine, CryptoError,
+    DefaultCryptoEngine, EncryptContext, EncryptedBlob, EncryptionProfile, KdfConfig, OrgKey,
+    SignatureStatus, UserKey,
 };
 use fw_storage::{
     AccountId, InMemorySecretStore, SecretStore, StoredAccountProfile, SyncSnapshot, VaultStore,
@@ -1297,6 +1298,13 @@ async fn test_mixed_v2_v1_cipher_update_stays_v2() {
             b: &EncryptedBlob,
         ) -> Result<UserKey, CryptoError> {
             self.0.unwrap_user_key(m, b)
+        }
+        fn wrap_user_key(
+            &self,
+            m: &fw_crypto::MasterKey,
+            u: &UserKey,
+        ) -> Result<EncryptedBlob, CryptoError> {
+            self.0.wrap_user_key(m, u)
         }
         fn unwrap_org_key_rsa(&self, pk: &[u8], b: &EncryptedBlob) -> Result<OrgKey, CryptoError> {
             self.0.unwrap_org_key_rsa(pk, b)
@@ -2755,6 +2763,14 @@ impl CryptoEngine for OuterV1EnvelopeCrypto {
         Ok(UserKey::new(self.unwrapped_user_key.clone()))
     }
 
+    fn wrap_user_key(
+        &self,
+        master_key: &fw_crypto::MasterKey,
+        user_key: &UserKey,
+    ) -> Result<EncryptedBlob, CryptoError> {
+        self.inner.wrap_user_key(master_key, user_key)
+    }
+
     fn unwrap_org_key_rsa(
         &self,
         private_key_der: &[u8],
@@ -2947,4 +2963,435 @@ async fn test_v2_user_key_inside_v1_outer_envelope_and_downgrade_guard() {
         dg_core.unlock_with_password(&dg_acct, TEST_PASSWORD),
         Err(CoreError::Crypto(CryptoError::DowngradeBlocked))
     );
+}
+
+#[tokio::test]
+async fn test_export_change_password_and_delete_account() {
+    let server = MockServer::start().await;
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let mk = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .unwrap();
+    let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let wrapped_outer_v1 = engine.wrap_user_key(&mk, &user_key).unwrap();
+    let account_id = AccountId("acct-lifecycle".to_string());
+
+    let enc_folder_name = engine
+        .encrypt_for_container(
+            b"Work",
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::User(&user_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap();
+    let enc_name = engine
+        .encrypt_for_container(
+            b"GitHub",
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::User(&user_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap();
+    let enc_user = engine
+        .encrypt_for_container(
+            b"alice",
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::User(&user_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap();
+    let enc_pass = engine
+        .encrypt_for_container(
+            b"s3cr3t,with\"quote",
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::User(&user_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-lifecycle",
+            "refresh_token": "ref-lifecycle",
+            "expires_in": 3600,
+            "Key": wrapped_outer_v1.0
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": account_id.0,
+                "email": TEST_EMAIL,
+                "key": wrapped_outer_v1.0
+            },
+            "folders": [
+                { "id": "f-work", "name": enc_folder_name.0 }
+            ],
+            "ciphers": [
+                {
+                    "id": "c-gh",
+                    "folderId": "f-work",
+                    "type": 1,
+                    "name": enc_name.0,
+                    "favorite": true,
+                    "login": {
+                        "username": enc_user.0,
+                        "password": enc_pass.0
+                    }
+                }
+            ],
+            "collections": [],
+            "organizations": []
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/accounts/password"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/accounts/delete"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_db =
+        std::env::temp_dir().join(format!("fw-core-lifecycle-{}.db", uuid::Uuid::new_v4()));
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let api = BitwardenApiClient::new(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        "dev-lc".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .unwrap();
+    let store = VaultStore::open(&temp_db).unwrap();
+    let mut core = VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        store,
+        Arc::clone(&secrets) as Arc<dyn SecretStore>,
+        api,
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .expect("login succeeds");
+
+    // 1. Export Vault (wrong password rejected, JSON/CSV/EncryptedJson roundtrip).
+    assert_eq!(
+        core.export_vault("wrong-pass", ExportFormat::Json, None),
+        Err(CoreError::Crypto(CryptoError::DecryptionFailed))
+    );
+    let json_export = core
+        .export_vault(TEST_PASSWORD, ExportFormat::Json, None)
+        .expect("json export");
+    let json_val: Value = serde_json::from_str(json_export.as_str()).unwrap();
+    assert_eq!(json_val["encrypted"], json!(false));
+    assert_eq!(json_val["folders"][0]["name"], json!("Work"));
+    assert_eq!(json_val["items"][0]["name"], json!("GitHub"));
+    assert_eq!(
+        json_val["items"][0]["login"]["password"],
+        json!("s3cr3t,with\"quote")
+    );
+
+    let csv_export = core
+        .export_vault(TEST_PASSWORD, ExportFormat::Csv, None)
+        .expect("csv export");
+    assert!(csv_export
+        .as_str()
+        .starts_with("folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n"));
+    assert!(csv_export.as_str().contains("\"s3cr3t,with\"\"quote\""));
+
+    assert!(matches!(
+        core.export_vault(TEST_PASSWORD, ExportFormat::EncryptedJson, None),
+        Err(CoreError::InvalidInput(_))
+    ));
+    let enc_export = core
+        .export_vault(
+            TEST_PASSWORD,
+            ExportFormat::EncryptedJson,
+            Some("backup-pw"),
+        )
+        .expect("encrypted export");
+    let decrypted_export =
+        decrypt_password_protected_export(enc_export.as_str(), "backup-pw").expect("decrypt");
+    let dec_val: Value = serde_json::from_slice(decrypted_export.as_slice()).unwrap();
+    assert_eq!(dec_val["items"][0]["name"], json!("GitHub"));
+
+    // 2. Offline mutation guards.
+    let mut offline_core = VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        VaultStore::open(&temp_db).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        BitwardenApiClient::new(
+            ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+            "dev-off".to_string(),
+            "FreshWarden".to_string(),
+        )
+        .unwrap(),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    offline_core
+        .unlock_with_password(&account_id, TEST_PASSWORD)
+        .unwrap();
+    assert_eq!(
+        offline_core
+            .change_master_password(TEST_PASSWORD, "new-pw", None)
+            .await,
+        Err(CoreError::NetworkRequired)
+    );
+    assert_eq!(
+        offline_core.delete_account(TEST_PASSWORD).await,
+        Err(CoreError::NetworkRequired)
+    );
+
+    // 3. ChangeMasterPassword online.
+    let new_password = "rotated-master-password-42";
+    assert_eq!(
+        core.change_master_password("wrong-current", new_password, None)
+            .await,
+        Err(CoreError::Crypto(CryptoError::DecryptionFailed))
+    );
+    core.change_master_password(TEST_PASSWORD, new_password, Some("hint-42"))
+        .await
+        .expect("change_master_password succeeds");
+    assert!(!core.is_unlocked());
+    assert!(secrets
+        .get_secret(&account_id, "access_token")
+        .unwrap()
+        .is_none());
+
+    // Old password fails offline unlock; new password succeeds and decrypts existing item.
+    assert!(core
+        .unlock_with_password(&account_id, TEST_PASSWORD)
+        .is_err());
+    core.unlock_with_password(&account_id, new_password)
+        .expect("unlock with rotated password");
+    assert_eq!(core.get_item("c-gh").unwrap().name, "GitHub");
+
+    // 4. DeleteAccount online (re-login to establish online session with rotated key).
+    let new_mk = engine
+        .derive_master_key(TEST_EMAIL, new_password, &kdf)
+        .unwrap();
+    let new_wrapped = engine.wrap_user_key(&new_mk, &user_key).unwrap();
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-lifecycle-2",
+            "expires_in": 3600,
+            "Key": new_wrapped.0
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": account_id.0,
+                "email": TEST_EMAIL,
+                "key": new_wrapped.0
+            },
+            "folders": [
+                { "id": "f-work", "name": enc_folder_name.0 }
+            ],
+            "ciphers": [
+                {
+                    "id": "c-gh",
+                    "folderId": "f-work",
+                    "type": 1,
+                    "name": enc_name.0,
+                    "favorite": true,
+                    "login": {
+                        "username": enc_user.0,
+                        "password": enc_pass.0
+                    }
+                }
+            ],
+            "collections": [],
+            "organizations": []
+        })))
+        .mount(&server)
+        .await;
+    // Update store profile key back to server's rotated key via fresh login.
+    core.lock();
+    core.login_password(TEST_EMAIL, new_password, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        core.delete_account("wrong-pw").await,
+        Err(CoreError::Crypto(CryptoError::DecryptionFailed))
+    );
+    core.delete_account(new_password)
+        .await
+        .expect("delete_account succeeds");
+    assert!(!core.is_unlocked());
+    assert!(secrets
+        .get_secret(&account_id, "access_token")
+        .unwrap()
+        .is_none());
+    assert!(VaultStore::open(&temp_db)
+        .unwrap()
+        .get_account_profile(&account_id)
+        .unwrap()
+        .is_none());
+    let _ = std::fs::remove_file(&temp_db);
+}
+
+#[tokio::test]
+async fn test_update_item_strips_stale_data_snapshot_fields() {
+    let server = MockServer::start().await;
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let mk = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .unwrap();
+    let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let wrapped = engine.wrap_user_key(&mk, &user_key).unwrap();
+    let account_id = AccountId("acct-strip-data".to_string());
+    let enc_name = engine
+        .encrypt_for_container(
+            b"Original Name",
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::User(&user_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap();
+
+    let captured_put_body: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let captured_clone = Arc::clone(&captured_put_body);
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-strip",
+            "expires_in": 3600,
+            "Key": wrapped.0
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": account_id.0,
+                "email": TEST_EMAIL,
+                "key": wrapped.0
+            },
+            "folders": [],
+            "ciphers": [
+                {
+                    "id": "c-bw",
+                    "type": 1,
+                    "name": enc_name.0,
+                    "data": "{\"Name\":\"stale-lower\"}",
+                    "Data": "{\"Name\":\"stale-upper\"}",
+                    "creationDate": "2026-12-24T00:00:00Z",
+                    "login": { "uris": [] }
+                }
+            ],
+            "collections": [],
+            "organizations": []
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/c-bw"))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            *captured_clone.lock().unwrap() = Some(body.clone());
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_db = std::env::temp_dir().join(format!("fw-core-strip-{}.db", uuid::Uuid::new_v4()));
+    let api = BitwardenApiClient::new(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        "dev-strip".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .unwrap();
+    let mut core = VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        VaultStore::open(&temp_db).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        api,
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+
+    let mut item = core.get_item("c-bw").unwrap();
+    item.name = "Updated Name".to_string();
+    let updated = core.update_item("c-bw", item).await.unwrap();
+    assert_eq!(updated.name, "Updated Name");
+
+    let sent = captured_put_body
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("PUT body captured");
+    assert!(sent.get("data").is_none(), "stale `data` must be stripped");
+    assert!(sent.get("Data").is_none(), "stale `Data` must be stripped");
+    assert_eq!(sent["creationDate"], json!("2026-12-24T00:00:00Z"));
+    let _ = std::fs::remove_file(&temp_db);
 }

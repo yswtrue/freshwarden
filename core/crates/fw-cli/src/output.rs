@@ -19,6 +19,9 @@ pub enum OutputKind {
     Restore,
     Totp,
     GeneratePassword,
+    ExportVault,
+    ChangePassword,
+    DeleteAccount,
     AgentStatus,
     AgentStart,
     AgentStop,
@@ -104,6 +107,31 @@ pub fn print_output(json_mode: bool, kind: OutputKind, value: &Value) -> Result<
         OutputKind::GeneratePassword => {
             let pw = value["password"].as_str().unwrap_or("");
             writeln!(stdout, "{pw}")?;
+        }
+        OutputKind::ExportVault => {
+            if let Some(output) = value["output"].as_str() {
+                let format = value["format"].as_str().unwrap_or("json");
+                let bytes = value["bytes"].as_u64().unwrap_or(0);
+                writeln!(
+                    stdout,
+                    "Exported vault ({format}, {bytes} bytes) to {output}."
+                )?;
+            } else {
+                let data = value["data"].as_str().unwrap_or("");
+                write!(stdout, "{data}")?;
+                if !data.ends_with('\n') {
+                    writeln!(stdout)?;
+                }
+            }
+        }
+        OutputKind::ChangePassword => {
+            writeln!(
+                stdout,
+                "Master password changed. Vault is now locked; please log in with your new password."
+            )?;
+        }
+        OutputKind::DeleteAccount => {
+            writeln!(stdout, "Account permanently deleted and local data purged.")?;
         }
         OutputKind::AgentStatus => {
             let running = value["running"].as_bool().unwrap_or(false);

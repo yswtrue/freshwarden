@@ -1,6 +1,7 @@
 //! Cryptographic primitives and isolated `bitwarden-crypto` adapter.
 
 mod error;
+mod export;
 mod kdf;
 mod router;
 mod signing;
@@ -9,6 +10,10 @@ mod v1;
 mod v2;
 
 pub use error::CryptoError;
+pub use export::{
+    decrypt_password_protected_export, encrypt_password_protected_export,
+    DEFAULT_EXPORT_KDF_ITERATIONS,
+};
 pub use kdf::KdfConfig;
 pub use router::detect_profile;
 pub use signing::generate_signing_keypair;
