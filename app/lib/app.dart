@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
@@ -46,8 +47,12 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp> {
   TrayController? _tray;
   IdleAutoLockTimer? _idleTimer;
   bool _quickAccessOpen = false;
-  final Set<String> _openSshRequestIds = {};
-  final Set<String> _openPasskeyUvRequestIds = {};
+  final ListQueue<_PendingApproval> _approvalQueue = ListQueue();
+  final Set<String> _knownApprovalKeys = {};
+  bool _approvalDialogShowing = false;
+  int _approvalEpoch = 0;
+  bool _desktopUnlockDialogOpen = false;
+  Route<void>? _desktopUnlockDialogRoute;
 
   bool get _hasDesktopHosts =>
       widget.enableDesktopHosts ||
@@ -135,82 +140,146 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp> {
     }());
   }
 
-  Future<void> _handleSshApprovalRequested(
-    SshApprovalRequestedEvent event,
-  ) async {
-    if (!mounted) return;
-    ref.read(sessionProvider.notifier).consumePendingSshApproval();
-    if (!ref.read(sessionProvider).isUnlocked) return;
-    if (!_openSshRequestIds.add(event.requestId)) return;
-    await _showMainWindow();
-    if (!mounted || !ref.read(sessionProvider).isUnlocked) {
-      _openSshRequestIds.remove(event.requestId);
+  void _enqueueApproval(_PendingApproval item, {required int epoch}) {
+    if (!mounted ||
+        epoch != _approvalEpoch ||
+        !ref.read(sessionProvider).isUnlocked) {
       return;
     }
-    final navContext = _navigatorKey.currentContext;
-    if (navContext == null || !navContext.mounted) {
-      _openSshRequestIds.remove(event.requestId);
-      return;
-    }
-    try {
-      await showSshApprovalDialog(navContext, event: event);
-    } finally {
-      _openSshRequestIds.remove(event.requestId);
+    if (!_knownApprovalKeys.add(item.dedupKey)) return;
+    _approvalQueue.addLast(item);
+    if (!_approvalDialogShowing) {
+      unawaited(_drainApprovalQueue());
     }
   }
 
-  Future<void> _handlePasskeyUvRequested(
-    PasskeyUvRequestedEvent event,
-  ) async {
+  Future<void> _drainApprovalQueue() async {
+    if (_approvalDialogShowing) return;
+    _approvalDialogShowing = true;
+    final epoch = _approvalEpoch;
+    try {
+      while (mounted &&
+          epoch == _approvalEpoch &&
+          _approvalQueue.isNotEmpty &&
+          ref.read(sessionProvider).isUnlocked) {
+        final next = _approvalQueue.removeFirst();
+        await _showMainWindow();
+        if (!mounted ||
+            epoch != _approvalEpoch ||
+            !ref.read(sessionProvider).isUnlocked) {
+          if (epoch == _approvalEpoch) {
+            _knownApprovalKeys.remove(next.dedupKey);
+          }
+          break;
+        }
+        final navContext = _navigatorKey.currentContext;
+        if (navContext == null || !navContext.mounted) {
+          if (epoch == _approvalEpoch) {
+            _knownApprovalKeys.remove(next.dedupKey);
+          }
+          break;
+        }
+        try {
+          switch (next) {
+            case _PendingSshApproval(:final event):
+              await showSshApprovalDialog(navContext, event: event);
+            case _PendingPasskeyUvApproval(:final event):
+              await showPasskeyUvDialog(navContext, event: event);
+          }
+        } finally {
+          if (epoch == _approvalEpoch) {
+            _knownApprovalKeys.remove(next.dedupKey);
+          }
+        }
+      }
+    } finally {
+      if (epoch == _approvalEpoch) {
+        _approvalDialogShowing = false;
+      }
+    }
+  }
+
+  void _handleSshApprovalRequested(
+    SshApprovalRequestedEvent event, {
+    required int epoch,
+  }) {
+    if (!mounted) return;
+    ref.read(sessionProvider.notifier).consumePendingSshApproval();
+    _enqueueApproval(_PendingSshApproval(event), epoch: epoch);
+  }
+
+  void _handlePasskeyUvRequested(
+    PasskeyUvRequestedEvent event, {
+    required int epoch,
+  }) {
     if (!mounted) return;
     ref.read(sessionProvider.notifier).consumePendingPasskeyUv();
-    if (!ref.read(sessionProvider).isUnlocked) return;
-    if (!_openPasskeyUvRequestIds.add(event.requestId)) return;
-    await _showMainWindow();
-    if (!mounted || !ref.read(sessionProvider).isUnlocked) {
-      _openPasskeyUvRequestIds.remove(event.requestId);
-      return;
-    }
-    final navContext = _navigatorKey.currentContext;
-    if (navContext == null || !navContext.mounted) {
-      _openPasskeyUvRequestIds.remove(event.requestId);
-      return;
-    }
-    try {
-      await showPasskeyUvDialog(navContext, event: event);
-    } finally {
-      _openPasskeyUvRequestIds.remove(event.requestId);
-    }
+    _enqueueApproval(_PendingPasskeyUvApproval(event), epoch: epoch);
   }
 
   Future<void> _handleDesktopUnlockRequested(String reason) async {
     if (!mounted) return;
-    await _showMainWindow();
-    if (!mounted) return;
-    final authState = ref.read(sessionProvider).authState;
-    if (authState == SessionAuthState.unlocked) {
+    final initialAuthState = ref.read(sessionProvider).authState;
+    if (initialAuthState == SessionAuthState.loggedOut) {
       ref.read(sessionProvider.notifier).consumePendingDesktopUnlockReason();
+      if (_desktopUnlockDialogOpen) return;
+      _desktopUnlockDialogOpen = true;
+      Route<void>? pushedRoute;
+      try {
+        await _showMainWindow();
+        if (!mounted ||
+            ref.read(sessionProvider).authState != SessionAuthState.loggedOut) {
+          return;
+        }
+        final navState = _navigatorKey.currentState;
+        final navContext = _navigatorKey.currentContext;
+        if (navState == null || navContext == null || !navContext.mounted) {
+          return;
+        }
+        final route = DialogRoute<void>(
+          context: navContext,
+          builder: (dialogContext) => AlertDialog(
+            title: const Text('Unlock Requested'),
+            content: Text(
+              'Sign in to FreshWarden to continue.\n\nReason: $reason',
+            ),
+            actions: [
+              FilledButton(
+                onPressed: () {
+                  final selfRoute = ModalRoute.of(dialogContext);
+                  if (selfRoute == null || !selfRoute.isActive) return;
+                  final nav = Navigator.of(dialogContext);
+                  if (selfRoute.isCurrent) {
+                    nav.pop();
+                  } else {
+                    nav.removeRoute(selfRoute);
+                  }
+                },
+                child: const Text('OK'),
+              ),
+            ],
+          ),
+        );
+        pushedRoute = route;
+        _desktopUnlockDialogRoute = route;
+        await navState.push(route);
+      } finally {
+        if (pushedRoute == null) {
+          if (_desktopUnlockDialogRoute == null) {
+            _desktopUnlockDialogOpen = false;
+          }
+        } else if (identical(_desktopUnlockDialogRoute, pushedRoute)) {
+          _desktopUnlockDialogRoute = null;
+          _desktopUnlockDialogOpen = false;
+        }
+      }
       return;
     }
-    if (authState == SessionAuthState.loggedOut) {
+
+    await _showMainWindow();
+    if (!mounted) return;
+    if (ref.read(sessionProvider).isUnlocked) {
       ref.read(sessionProvider.notifier).consumePendingDesktopUnlockReason();
-      final navContext = _navigatorKey.currentContext;
-      if (navContext == null || !navContext.mounted) return;
-      await showDialog<void>(
-        context: navContext,
-        builder: (dialogContext) => AlertDialog(
-          title: const Text('Unlock Requested'),
-          content: Text(
-            'Sign in to FreshWarden to continue.\n\nReason: $reason',
-          ),
-          actions: [
-            FilledButton(
-              onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('OK'),
-            ),
-          ],
-        ),
-      );
     }
   }
 
@@ -258,24 +327,38 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp> {
 
     ref.listen<SessionState>(sessionProvider, (prev, next) {
       if (next.isUnlocked && !(prev?.isUnlocked ?? false)) {
+        final unlockRoute = _desktopUnlockDialogRoute;
+        if (unlockRoute != null && unlockRoute.isActive) {
+          _navigatorKey.currentState?.removeRoute(unlockRoute);
+        }
+        _desktopUnlockDialogRoute = null;
+        _desktopUnlockDialogOpen = false;
         _idleTimer?.recordActivity();
       } else if ((prev?.isUnlocked ?? false) && !next.isUnlocked) {
         _idleTimer?.cancel();
-        _openSshRequestIds.clear();
-        _openPasskeyUvRequestIds.clear();
+        _approvalEpoch++;
+        _approvalQueue.clear();
+        _knownApprovalKeys.clear();
+        _approvalDialogShowing = false;
         _navigatorKey.currentState?.popUntil((route) => route.isFirst);
       }
 
       final sshEvent = next.pendingSshApproval;
       if (sshEvent != null && sshEvent != prev?.pendingSshApproval) {
+        final epoch = _approvalEpoch;
         unawaited(
-          Future.microtask(() => _handleSshApprovalRequested(sshEvent)),
+          Future.microtask(
+            () => _handleSshApprovalRequested(sshEvent, epoch: epoch),
+          ),
         );
       }
       final uvEvent = next.pendingPasskeyUv;
       if (uvEvent != null && uvEvent != prev?.pendingPasskeyUv) {
+        final epoch = _approvalEpoch;
         unawaited(
-          Future.microtask(() => _handlePasskeyUvRequested(uvEvent)),
+          Future.microtask(
+            () => _handlePasskeyUvRequested(uvEvent, epoch: epoch),
+          ),
         );
       }
       final unlockReason = next.pendingDesktopUnlockReason;
@@ -315,4 +398,28 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp> {
       ),
     );
   }
+}
+
+sealed class _PendingApproval {
+  const _PendingApproval();
+
+  String get dedupKey;
+}
+
+final class _PendingSshApproval extends _PendingApproval {
+  const _PendingSshApproval(this.event);
+
+  final SshApprovalRequestedEvent event;
+
+  @override
+  String get dedupKey => 'ssh:${event.requestId}';
+}
+
+final class _PendingPasskeyUvApproval extends _PendingApproval {
+  const _PendingPasskeyUvApproval(this.event);
+
+  final PasskeyUvRequestedEvent event;
+
+  @override
+  String get dedupKey => 'uv:${event.requestId}';
 }

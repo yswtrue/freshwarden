@@ -46,6 +46,18 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
     return 'Unverified host: the SSH client did not provide a recognizable host or context. Only approve if you just initiated this SSH operation.';
   }
 
+  void _dismissSelf() {
+    if (!mounted) return;
+    final route = ModalRoute.of(context);
+    if (route == null || !route.isActive) return;
+    final navigator = Navigator.of(context);
+    if (route.isCurrent) {
+      navigator.pop();
+    } else {
+      navigator.removeRoute(route);
+    }
+  }
+
   Future<void> _respond({
     required bool approved,
     required int graceSeconds,
@@ -61,9 +73,7 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
             approved: approved,
             graceSeconds: approved ? graceSeconds : 0,
           );
-      if (mounted) {
-        Navigator.of(context).pop();
-      }
+      _dismissSelf();
     } on FreshWardenException catch (e) {
       if (!mounted) return;
       setState(() {
@@ -145,7 +155,7 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
         if (_errorMessage != null)
           TextButton(
             key: const Key('ssh_approval_close_button'),
-            onPressed: _busy ? null : () => Navigator.of(context).pop(),
+            onPressed: _busy ? null : _dismissSelf,
             child: const Text('Close'),
           ),
         TextButton(

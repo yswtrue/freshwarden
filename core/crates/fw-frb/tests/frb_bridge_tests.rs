@@ -916,6 +916,78 @@ async fn test_ssh_agent_status_passkey_uv_and_desktop_unlock_forwarding() {
         other => panic!("expected USER_CANCELLED, got {other:?}"),
     }
 
+    // Approve with uv_verified=false must be rejected with UV_REQUIRED.
+    let spawn_passkey_create = || {
+        let pk_endpoint = dir.nm();
+        tokio::spawn(async move {
+            let mut pk_client = AgentClient::connect(&pk_endpoint)
+                .await
+                .expect("connect nm client for passkey");
+            pk_client
+                .call(AgentRequest::PasskeyCreate {
+                    req: json!({
+                        "rp_id": "example.com",
+                        "rp_name": "Example",
+                        "user_id": "dXNlci0x",
+                        "user_name": "alice@example.com",
+                        "user_display_name": "Alice",
+                        "challenge": "Y2hhbGxlbmdl",
+                        "origin": "https://example.com",
+                        "cipher_id": null,
+                        "user_verification": "required",
+                        "uv_verified": false
+                    }),
+                })
+                .await
+                .expect("passkey create call")
+        })
+    };
+
+    let pk_unverified_task = spawn_passkey_create();
+    let uv_ev = timeout(Duration::from_secs(2), events.next())
+        .await
+        .expect("wait passkey uv event for unverified approval")
+        .expect("passkey uv event present");
+    let unverified_req_id = match uv_ev {
+        VaultUiEvent::PasskeyUvRequested { request_id, .. } => request_id,
+        other => panic!("expected PasskeyUvRequested, got {other:?}"),
+    };
+    client
+        .respond_passkey_uv(&unverified_req_id, true, false)
+        .await
+        .expect("respond_passkey_uv unverified approve");
+    let pk_resp = timeout(Duration::from_secs(2), pk_unverified_task)
+        .await
+        .expect("wait unverified passkey task")
+        .expect("join unverified passkey task");
+    match pk_resp {
+        fw_agent::AgentResponse::Err { code, .. } => assert_eq!(code, "UV_REQUIRED"),
+        other => panic!("expected UV_REQUIRED, got {other:?}"),
+    }
+
+    // Approve with uv_verified=true succeeds.
+    let pk_approved_task = spawn_passkey_create();
+    let uv_ev = timeout(Duration::from_secs(2), events.next())
+        .await
+        .expect("wait passkey uv event for verified approval")
+        .expect("passkey uv event present");
+    let approved_req_id = match uv_ev {
+        VaultUiEvent::PasskeyUvRequested { request_id, .. } => request_id,
+        other => panic!("expected PasskeyUvRequested, got {other:?}"),
+    };
+    client
+        .respond_passkey_uv(&approved_req_id, true, true)
+        .await
+        .expect("respond_passkey_uv verified approve");
+    let pk_resp = timeout(Duration::from_secs(2), pk_approved_task)
+        .await
+        .expect("wait approved passkey task")
+        .expect("join approved passkey task");
+    match pk_resp {
+        fw_agent::AgentResponse::Ok(_) => {}
+        other => panic!("expected Ok for verified passkey UV, got {other:?}"),
+    }
+
     // Empty request_id rejected cleanly.
     let empty_ssh = client.respond_ssh_approval("   ", true, 0).await;
     assert!(matches!(empty_ssh, Err(FrbError::InvalidInput { .. })));

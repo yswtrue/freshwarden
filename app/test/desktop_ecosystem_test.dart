@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:freshwarden_app/app.dart';
 import 'package:freshwarden_app/bridge/fake_bridge.dart';
 import 'package:freshwarden_app/bridge/models.dart';
+import 'package:freshwarden_app/features/desktop/passkey_uv_dialog.dart';
 import 'package:freshwarden_app/features/desktop/settings_screen.dart';
 import 'package:freshwarden_app/features/desktop/ssh_approval_dialog.dart';
 import 'package:freshwarden_app/features/desktop/window_lifecycle.dart';
@@ -440,6 +441,225 @@ void main() {
       final tooltip = tester.widget<Tooltip>(find.byType(Tooltip));
       expect(tooltip.message, 'Unknown encryption profile');
       expect(tooltip.message, isNot(contains('Legacy v1')));
+    });
+
+    testWidgets(
+        'overlapping SSH and Passkey UV requests show one dialog at a time in FIFO order',
+        (tester) async {
+      await setDesktopViewport(tester);
+      final bridge = FakeFreshWardenBridge.seeded(
+        initialAuthState: SessionAuthState.unlocked,
+        biometricCapability: const BiometricCapabilityDto(
+          available: true,
+          enabledByUser: false,
+          assurance: BiometricAssurance.hardwareBound,
+        ),
+      );
+      final windowHost = _SpyWindowHost();
+      addTearDown(bridge.dispose);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            bridgeProvider.overrideWithValue(bridge),
+            settingsStorageProvider.overrideWithValue(InMemorySettingsStorage()),
+          ],
+          child: FreshWardenApp(
+            windowHost: windowHost,
+            hotkeyHost: _NoopHotkeyHost(),
+            processExitHost: _NoopExitHost(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Emit SSH request, Passkey UV request, and duplicate SSH request back-to-back.
+      bridge.emitEvent(
+        const VaultUiEvent.sshApprovalRequested(
+          requestId: 'fifo-ssh-1',
+          keyName: 'First Key',
+          host: 'sshsig:git',
+        ),
+      );
+      bridge.emitEvent(
+        const VaultUiEvent.passkeyUvRequested(
+          requestId: 'fifo-uv-1',
+          rpId: 'second.example',
+          origin: 'https://second.example',
+          action: 'assert',
+        ),
+      );
+      bridge.emitEvent(
+        const VaultUiEvent.sshApprovalRequested(
+          requestId: 'fifo-ssh-1',
+          keyName: 'First Key',
+          host: 'sshsig:git',
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Only the first (SSH) dialog is visible.
+      expect(find.byType(SshApprovalDialog), findsOneWidget);
+      expect(find.byType(PasskeyUvDialog), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byType(SshApprovalDialog),
+          matching: find.textContaining('First Key'),
+        ),
+        findsOneWidget,
+      );
+
+      // Resolve SSH -> Passkey UV appears next.
+      await tester.tap(find.byKey(const Key('ssh_approval_allow_once_button')));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(SshApprovalDialog), findsNothing);
+      expect(find.byType(PasskeyUvDialog), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(PasskeyUvDialog),
+          matching: find.textContaining('second.example'),
+        ),
+        findsWidgets,
+      );
+
+      // Resolve Passkey UV -> queue is drained (duplicate SSH was ignored).
+      await tester.tap(find.byKey(const Key('passkey_uv_deny_button')));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(SshApprovalDialog), findsNothing);
+      expect(find.byType(PasskeyUvDialog), findsNothing);
+      expect(bridge.sshApprovalResponses.length, 1);
+      expect(bridge.passkeyUvResponses.length, 1);
+    });
+
+    testWidgets(
+        'repeated DesktopUnlockRequested while logged out does not stack dialogs and clears on unlock',
+        (tester) async {
+      await setDesktopViewport(tester);
+      final bridge = FakeFreshWardenBridge.seeded(
+        initialAuthState: SessionAuthState.loggedOut,
+      );
+      final windowHost = _SpyWindowHost();
+      addTearDown(bridge.dispose);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            bridgeProvider.overrideWithValue(bridge),
+            settingsStorageProvider.overrideWithValue(InMemorySettingsStorage()),
+          ],
+          child: FreshWardenApp(
+            windowHost: windowHost,
+            hotkeyHost: _NoopHotkeyHost(),
+            processExitHost: _NoopExitHost(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      bridge.emitEvent(
+        const VaultUiEvent.desktopUnlockRequested(reason: 'First request'),
+      );
+      bridge.emitEvent(
+        const VaultUiEvent.desktopUnlockRequested(reason: 'Second request'),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Unlock Requested'), findsOneWidget);
+      expect(find.textContaining('First request'), findsOneWidget);
+      expect(find.textContaining('Second request'), findsNothing);
+
+      // Signing in (loggedOut -> unlocked) dismisses the dialog automatically.
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(FreshWardenApp)),
+      );
+      await container.read(sessionProvider.notifier).loginPassword(
+            serverUrl: 'https://vault.example.com',
+            email: 'alice@example.com',
+            password: 'correct-horse-battery-staple',
+          );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Unlock Requested'), findsNothing);
+      expect(find.text('FreshWarden — Locked'), findsNothing);
+    });
+
+    testWidgets(
+        'lock transition clears queued approval requests so none appear after unlocking again',
+        (tester) async {
+      await setDesktopViewport(tester);
+      final bridge = FakeFreshWardenBridge.seeded(
+        initialAuthState: SessionAuthState.unlocked,
+      );
+      final windowHost = _SpyWindowHost();
+      addTearDown(bridge.dispose);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            bridgeProvider.overrideWithValue(bridge),
+            settingsStorageProvider.overrideWithValue(InMemorySettingsStorage()),
+          ],
+          child: FreshWardenApp(
+            windowHost: windowHost,
+            hotkeyHost: _NoopHotkeyHost(),
+            processExitHost: _NoopExitHost(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      bridge.emitEvent(
+        const VaultUiEvent.sshApprovalRequested(
+          requestId: 'stale-ssh-1',
+          keyName: 'Active Key',
+          host: 'sshsig:git',
+        ),
+      );
+      bridge.emitEvent(
+        const VaultUiEvent.passkeyUvRequested(
+          requestId: 'stale-uv-2',
+          rpId: 'queued.example',
+          origin: 'https://queued.example',
+          action: 'assert',
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byType(SshApprovalDialog), findsOneWidget);
+      expect(find.byType(PasskeyUvDialog), findsNothing);
+
+      // Lock dismisses active dialog and clears queued Passkey UV.
+      bridge.emitEvent(const VaultUiEvent.locked());
+      await tester.pumpAndSettle();
+      expect(find.byType(SshApprovalDialog), findsNothing);
+      expect(find.byType(PasskeyUvDialog), findsNothing);
+      expect(find.text('FreshWarden — Locked'), findsOneWidget);
+
+      // Unlocking again must NOT resurrect the stale queued Passkey UV dialog.
+      bridge.emitEvent(const VaultUiEvent.unlocked());
+      await tester.pumpAndSettle();
+      expect(find.byType(SshApprovalDialog), findsNothing);
+      expect(find.byType(PasskeyUvDialog), findsNothing);
+
+      // A new request in the new unlocked session displays cleanly.
+      bridge.emitEvent(
+        const VaultUiEvent.sshApprovalRequested(
+          requestId: 'stale-ssh-1',
+          keyName: 'Reused ID Key',
+          host: 'sshsig:git',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(SshApprovalDialog), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(SshApprovalDialog),
+          matching: find.textContaining('Reused ID Key'),
+        ),
+        findsOneWidget,
+      );
     });
   });
 }

@@ -49,9 +49,10 @@ final autoTypeStatusProvider = Provider<AutoTypeStatusInfo>((ref) {
   );
 });
 
-/// Fetches built-in SSH Agent runtime status from `fw-agent`.
+/// Fetches built-in SSH Agent runtime status from `fw-agent`, refreshing on lock/unlock transitions.
 final sshAgentStatusProvider =
     FutureProvider.autoDispose<SshAgentStatusDto>((ref) async {
   final bridge = ref.watch(bridgeProvider);
+  ref.watch(sessionProvider.select((s) => s.isUnlocked));
   return bridge.sshAgentStatus();
 });

@@ -114,6 +114,18 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
     await _sendResponse(approved: false, uvVerified: false);
   }
 
+  void _dismissSelf() {
+    if (!mounted) return;
+    final route = ModalRoute.of(context);
+    if (route == null || !route.isActive) return;
+    final navigator = Navigator.of(context);
+    if (route.isCurrent) {
+      navigator.pop();
+    } else {
+      navigator.removeRoute(route);
+    }
+  }
+
   Future<void> _sendResponse({
     required bool approved,
     required bool uvVerified,
@@ -128,9 +140,7 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
             approved: approved,
             uvVerified: approved && uvVerified,
           );
-      if (mounted) {
-        Navigator.of(context).pop();
-      }
+      _dismissSelf();
     } on FreshWardenException catch (e) {
       if (!mounted) return;
       setState(() {
@@ -240,7 +250,7 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
         if (_errorMessage != null)
           TextButton(
             key: const Key('passkey_uv_close_button'),
-            onPressed: _busy ? null : () => Navigator.of(context).pop(),
+            onPressed: _busy ? null : _dismissSelf,
             child: const Text('Close'),
           ),
         TextButton(
