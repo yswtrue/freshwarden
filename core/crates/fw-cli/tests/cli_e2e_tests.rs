@@ -1,0 +1,786 @@
+#[cfg(unix)]
+use std::fs;
+use std::io::Write as _;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use fw_agent::{AgentConfig, AgentServer};
+use fw_api::{BitwardenApiClient, ServerEndpoints};
+use fw_cli::native_messaging;
+use fw_cli::BROWSER_PROTOCOL_VERSION;
+use fw_core::{MockClock, VaultCore};
+use fw_crypto::{
+    generate_xaes256_gcm_key, wrap_user_key_v2, ContainerKey, CryptoEngine, DefaultCryptoEngine,
+    EncryptContext, EncryptionProfile, KdfConfig, UserKey,
+};
+use fw_storage::{AccountId, InMemorySecretStore, StoredAccountProfile, SyncSnapshot, VaultStore};
+use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::Mutex;
+use tokio::time::timeout;
+
+const TEST_EMAIL: &str = "cli-test@example.com";
+const TEST_PASSWORD: &str = "Correct-Horse-Battery-Staple-42!";
+const TEST_ACCOUNT_ID: &str = "acct-cli-1";
+const TEST_CIPHER_ID: &str = "cipher-cli-1";
+const TEST_KDF_ITERATIONS: u32 = 10_000;
+
+static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TempEndpointDir {
+    #[cfg(unix)]
+    dir: PathBuf,
+    #[cfg(windows)]
+    pipe_prefix: String,
+}
+
+impl TempEndpointDir {
+    fn new(prefix: &str) -> Self {
+        let id = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp endpoint dir");
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+            Self { dir }
+        }
+        #[cfg(windows)]
+        {
+            Self {
+                pipe_prefix: format!(r"\\.\pipe\{prefix}-{}-{id}", std::process::id()),
+            }
+        }
+    }
+
+    fn primary(&self) -> PathBuf {
+        #[cfg(unix)]
+        {
+            self.dir.join("agent.sock")
+        }
+        #[cfg(windows)]
+        {
+            PathBuf::from(format!("{}-primary", self.pipe_prefix))
+        }
+    }
+
+    fn nm(&self) -> PathBuf {
+        #[cfg(unix)]
+        {
+            self.dir.join("nm.sock")
+        }
+        #[cfg(windows)]
+        {
+            PathBuf::from(format!("{}-nm", self.pipe_prefix))
+        }
+    }
+}
+
+impl Drop for TempEndpointDir {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn seed_core(idle_timeout_secs: u64) -> Arc<Mutex<VaultCore>> {
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let master_key = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .expect("derive master key");
+    let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let enc_user_key = wrap_user_key_v2(&master_key, &user_key, None)
+        .expect("wrap user key v2")
+        .0;
+    let enc = |pt: &str| {
+        engine
+            .encrypt_for_container(
+                pt.as_bytes(),
+                &EncryptContext {
+                    container_profile: EncryptionProfile::V2,
+                    container_key: ContainerKey::User(&user_key),
+                    existing_item_profile: None,
+                    cipher_key: None,
+                    signing_key: None,
+                    allow_explicit_org_v1_downgrade: false,
+                },
+            )
+            .expect("encrypt v2")
+            .0
+    };
+
+    let raw_cipher = json!({
+        "id": TEST_CIPHER_ID,
+        "type": 1,
+        "name": enc("Example CLI Item"),
+        "revisionDate": "2026-12-24T00:00:00.000Z",
+        "favorite": false,
+        "collectionIds": [],
+        "login": {
+            "username": enc("alice"),
+            "password": enc("s3cr3t-password"),
+            "totp": enc("JBSWY3DPEHPK3PXP"),
+            "uris": [
+                { "uri": enc("https://example.com/login"), "match": 0 }
+            ]
+        }
+    });
+
+    let mut store = VaultStore::open(Path::new(":memory:")).expect("open in-memory store");
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: AccountId(TEST_ACCOUNT_ID.to_string()),
+                server_url: "http://127.0.0.1:9".to_string(),
+                identity_url: "http://127.0.0.1:9/identity".to_string(),
+                email: TEST_EMAIL.to_string(),
+                kdf_json: json!({
+                    "kdf": 0,
+                    "kdfIterations": TEST_KDF_ITERATIONS
+                })
+                .to_string(),
+                encrypted_profile_key: enc_user_key,
+                encrypted_private_key: None,
+                user_decryption_options_json: None,
+                account_revision: Some("2026-12-24T00:00:00.000Z".to_string()),
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: Some(1_700_000_000),
+            },
+            ciphers: vec![(TEST_CIPHER_ID.to_string(), raw_cipher.to_string())],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .expect("seed snapshot");
+
+    let endpoints = ServerEndpoints::self_hosted("http://127.0.0.1:9", None).expect("endpoints");
+    let api = BitwardenApiClient::new(
+        endpoints,
+        "dev-cli-1".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .expect("api client");
+    let clock = Arc::new(MockClock::new(1_700_000_000));
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let core = VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        store,
+        secrets,
+        api,
+        clock,
+        idle_timeout_secs,
+    );
+    Arc::new(Mutex::new(core))
+}
+
+async fn spawn_test_server(
+    dir: &TempEndpointDir,
+) -> (Arc<AgentServer>, tokio::task::JoinHandle<()>) {
+    let server = Arc::new(
+        AgentServer::bind(
+            AgentConfig {
+                primary_endpoint: dir.primary(),
+                nm_endpoint: dir.nm(),
+                lock_check_interval_ms: 50,
+            },
+            seed_core(900),
+        )
+        .expect("bind test AgentServer"),
+    );
+    let task = tokio::spawn({
+        let s = server.clone();
+        async move {
+            s.run().await.expect("AgentServer::run");
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    (server, task)
+}
+
+async fn run_fw_blocking(args: Vec<String>, stdin_data: Option<String>) -> Output {
+    tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_fw"));
+        cmd.args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if stdin_data.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        let mut child = cmd.spawn().expect("spawn fw binary");
+        if let Some(input) = stdin_data {
+            let mut stdin = child.stdin.take().expect("piped stdin");
+            stdin.write_all(input.as_bytes()).expect("write stdin");
+        }
+        child.wait_with_output().expect("wait for fw")
+    })
+    .await
+    .expect("spawn_blocking join")
+}
+
+fn parse_json_stdout(output: &Output) -> Value {
+    assert!(
+        output.status.success(),
+        "fw exited with {:?}\nstdout: {}\nstderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid JSON stdout ({e}): {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })
+}
+
+async fn write_nm_frame<W: AsyncWrite + Unpin>(writer: &mut W, msg: &Value) {
+    let bytes = serde_json::to_vec(msg).expect("serialize NM JSON");
+    let len = (bytes.len() as u32).to_le_bytes();
+    writer.write_all(&len).await.expect("write NM length");
+    writer.write_all(&bytes).await.expect("write NM payload");
+    writer.flush().await.expect("flush NM frame");
+}
+
+async fn read_nm_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Value {
+    let mut header = [0u8; 4];
+    reader
+        .read_exact(&mut header)
+        .await
+        .expect("read NM response header");
+    let len = u32::from_le_bytes(header) as usize;
+    assert!(len > 0 && len <= 1024 * 1024, "unexpected NM length: {len}");
+    let mut buf = vec![0u8; len];
+    reader
+        .read_exact(&mut buf)
+        .await
+        .expect("read NM response payload");
+    serde_json::from_slice(&buf).expect("parse NM response JSON")
+}
+
+#[tokio::test]
+async fn test_cli_agent_status_unlock_list_totp_gen_lock_json() {
+    let dir = TempEndpointDir::new("fw-cli-e2e");
+    let (server, task) = spawn_test_server(&dir).await;
+    let sock = dir.primary().to_string_lossy().into_owned();
+
+    // 1. status (locked)
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock.clone(),
+            "status".into(),
+        ],
+        None,
+    )
+    .await;
+    let status_val = parse_json_stdout(&out);
+    assert_eq!(status_val["unlocked"], json!(false));
+    assert_eq!(status_val["protocol_version"], json!(1));
+
+    // 2. unlock via piped stdin
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock.clone(),
+            "unlock".into(),
+            TEST_ACCOUNT_ID.into(),
+        ],
+        Some(format!("{TEST_PASSWORD}\n")),
+    )
+    .await;
+    let unlock_val = parse_json_stdout(&out);
+    assert_eq!(unlock_val["unlocked"], json!(true));
+
+    // 3. list
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock.clone(),
+            "list".into(),
+        ],
+        None,
+    )
+    .await;
+    let list_val = parse_json_stdout(&out);
+    let items = list_val.as_array().expect("list JSON array");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], json!(TEST_CIPHER_ID));
+    assert_eq!(items[0]["name"], json!("Example CLI Item"));
+
+    // 4. get
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock.clone(),
+            "get".into(),
+            TEST_CIPHER_ID.into(),
+        ],
+        None,
+    )
+    .await;
+    let get_val = parse_json_stdout(&out);
+    assert_eq!(get_val["id"], json!(TEST_CIPHER_ID));
+    assert_eq!(get_val["data"]["username"], json!("alice"));
+
+    // 5. totp by item ID
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock.clone(),
+            "totp".into(),
+            TEST_CIPHER_ID.into(),
+        ],
+        None,
+    )
+    .await;
+    let totp_val = parse_json_stdout(&out);
+    let code = totp_val["code"].as_str().expect("totp code string");
+    assert_eq!(code.len(), 6);
+    assert!(code.chars().all(|c| c.is_ascii_digit()));
+    assert_eq!(totp_val["period"], json!(30));
+
+    // 6. gen
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock.clone(),
+            "gen".into(),
+            "--length".into(),
+            "24".into(),
+            "--numbers".into(),
+            "--special".into(),
+        ],
+        None,
+    )
+    .await;
+    let gen_val = parse_json_stdout(&out);
+    let password = gen_val["password"].as_str().expect("generated password");
+    assert_eq!(password.len(), 24);
+
+    // 7. search + totp with raw secret + offline add error JSON
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock.clone(),
+            "search".into(),
+            "Example".into(),
+        ],
+        None,
+    )
+    .await;
+    let search_val = parse_json_stdout(&out);
+    assert_eq!(search_val.as_array().map(Vec::len), Some(1));
+
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock.clone(),
+            "totp".into(),
+            "--secret".into(),
+            "JBSWY3DPEHPK3PXP".into(),
+        ],
+        None,
+    )
+    .await;
+    let raw_totp_val = parse_json_stdout(&out);
+    assert_eq!(raw_totp_val["code"].as_str().map(str::len), Some(6));
+
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock.clone(),
+            "add".into(),
+            "--name".into(),
+            "Offline Item".into(),
+            "--username".into(),
+            "bob".into(),
+        ],
+        None,
+    )
+    .await;
+    assert!(!out.status.success(), "offline add must fail");
+    let err_json: Value =
+        serde_json::from_slice(&out.stderr).expect("parse structured JSON error from stderr");
+    assert_eq!(err_json["ok"], json!(false));
+    assert_eq!(err_json["error"]["code"], json!("NETWORK_REQUIRED"));
+
+    // 8. lock & status
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock.clone(),
+            "lock".into(),
+        ],
+        None,
+    )
+    .await;
+    let lock_val = parse_json_stdout(&out);
+    assert_eq!(lock_val["unlocked"], json!(false));
+
+    let out = run_fw_blocking(
+        vec!["--json".into(), "--socket".into(), sock, "status".into()],
+        None,
+    )
+    .await;
+    let status_after = parse_json_stdout(&out);
+    assert_eq!(status_after["unlocked"], json!(false));
+
+    server.shutdown();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn test_cli_binary_native_messaging_accepts_browser_origin_arg() {
+    let dir = TempEndpointDir::new("fw-cli-bin-nm");
+    let (server, task) = spawn_test_server(&dir).await;
+    let nm_sock = dir.nm().to_string_lossy().into_owned();
+
+    let req = json!({
+        "version": BROWSER_PROTOCOL_VERSION,
+        "request_id": "bin-1",
+        "request": "Status"
+    });
+    let req_bytes = serde_json::to_vec(&req).expect("serialize");
+    let mut stdin_bytes = Vec::with_capacity(4 + req_bytes.len());
+    stdin_bytes.extend_from_slice(&(req_bytes.len() as u32).to_le_bytes());
+    stdin_bytes.extend_from_slice(&req_bytes);
+
+    let output = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fw"))
+            .args([
+                "--socket",
+                &nm_sock,
+                "native-messaging",
+                "chrome-extension://abcdefghijklmnop/",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn fw native-messaging");
+        {
+            let mut stdin = child.stdin.take().expect("stdin");
+            stdin.write_all(&stdin_bytes).expect("write NM request");
+        }
+        child.wait_with_output().expect("wait fw native-messaging")
+    })
+    .await
+    .expect("join");
+
+    assert!(
+        output.status.success(),
+        "fw native-messaging failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.len() > 4, "expected 4-byte LE response frame");
+    let resp_len = u32::from_le_bytes(output.stdout[..4].try_into().unwrap()) as usize;
+    assert_eq!(output.stdout.len(), 4 + resp_len);
+    let resp: Value = serde_json::from_slice(&output.stdout[4..]).expect("parse NM response");
+    assert_eq!(resp["ok"], json!(true));
+    assert_eq!(resp["request_id"], json!("bin-1"));
+    assert_eq!(resp["data"]["unlocked"], json!(false));
+
+    server.shutdown();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn test_cli_native_messaging_stdio_framing_and_version_check() {
+    let dir = TempEndpointDir::new("fw-cli-nm");
+    let (server, task) = spawn_test_server(&dir).await;
+
+    let (bridge_in_read, mut client_write) = tokio::io::duplex(64 * 1024);
+    let (mut client_read, bridge_out_write) = tokio::io::duplex(64 * 1024);
+
+    let nm_endpoint = server.nm_endpoint().to_path_buf();
+    let bridge_task = tokio::spawn(async move {
+        native_messaging::run_stdio_bridge(bridge_in_read, bridge_out_write, &nm_endpoint).await
+    });
+
+    // Valid version = BROWSER_PROTOCOL_VERSION (1)
+    write_nm_frame(
+        &mut client_write,
+        &json!({
+            "version": BROWSER_PROTOCOL_VERSION,
+            "request_id": 1,
+            "request": "Status"
+        }),
+    )
+    .await;
+    let resp1 = timeout(Duration::from_secs(3), read_nm_frame(&mut client_read))
+        .await
+        .expect("NM response 1 timeout");
+    assert_eq!(resp1["version"], json!(BROWSER_PROTOCOL_VERSION));
+    assert_eq!(resp1["request_id"], json!(1));
+    assert_eq!(resp1["ok"], json!(true));
+    assert_eq!(resp1["data"]["unlocked"], json!(false));
+
+    // Mismatched version = 99
+    write_nm_frame(
+        &mut client_write,
+        &json!({
+            "version": 99,
+            "request_id": 2,
+            "request": "Status"
+        }),
+    )
+    .await;
+    let resp2 = timeout(Duration::from_secs(3), read_nm_frame(&mut client_read))
+        .await
+        .expect("NM response 2 timeout");
+    assert_eq!(resp2["version"], json!(BROWSER_PROTOCOL_VERSION));
+    assert_eq!(resp2["request_id"], json!(2));
+    assert_eq!(resp2["ok"], json!(false));
+    assert_eq!(resp2["error"]["code"], json!("BROWSER_VERSION_MISMATCH"));
+    assert_eq!(resp2["error"]["expected"], json!(BROWSER_PROTOCOL_VERSION));
+    assert_eq!(resp2["error"]["got"], json!(99));
+
+    // Bridge remains healthy for subsequent valid request
+    write_nm_frame(
+        &mut client_write,
+        &json!({
+            "version": BROWSER_PROTOCOL_VERSION,
+            "request_id": 3,
+            "request": { "GeneratePassword": { "opts": { "length": 18 } } }
+        }),
+    )
+    .await;
+    let resp3 = timeout(Duration::from_secs(3), read_nm_frame(&mut client_read))
+        .await
+        .expect("NM response 3 timeout");
+    assert_eq!(resp3["ok"], json!(true));
+    assert_eq!(resp3["request_id"], json!(3));
+    assert_eq!(resp3["data"]["password"].as_str().map(str::len), Some(18));
+
+    drop(client_write);
+    let bridge_res = timeout(Duration::from_secs(3), bridge_task)
+        .await
+        .expect("bridge shutdown timeout")
+        .expect("bridge task join");
+    assert!(
+        bridge_res.is_ok(),
+        "bridge exited with error: {bridge_res:?}"
+    );
+
+    server.shutdown();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn test_cli_native_messaging_cannot_export_vault() {
+    let dir = TempEndpointDir::new("fw-cli-nm-scope");
+    let (server, task) = spawn_test_server(&dir).await;
+
+    let (bridge_in_read, mut client_write) = tokio::io::duplex(64 * 1024);
+    let (mut client_read, bridge_out_write) = tokio::io::duplex(64 * 1024);
+
+    let nm_endpoint = server.nm_endpoint().to_path_buf();
+    let bridge_task = tokio::spawn(async move {
+        native_messaging::run_stdio_bridge(bridge_in_read, bridge_out_write, &nm_endpoint).await
+    });
+
+    write_nm_frame(
+        &mut client_write,
+        &json!({
+            "version": BROWSER_PROTOCOL_VERSION,
+            "request_id": 42,
+            "request": "ExportVault"
+        }),
+    )
+    .await;
+    let resp = timeout(Duration::from_secs(3), read_nm_frame(&mut client_read))
+        .await
+        .expect("NM ExportVault response timeout");
+    assert_eq!(resp["ok"], json!(false));
+    assert_eq!(resp["request_id"], json!(42));
+    assert_eq!(resp["error"]["code"], json!("FORBIDDEN_SCOPE"));
+
+    drop(client_write);
+    let bridge_res = timeout(Duration::from_secs(3), bridge_task)
+        .await
+        .expect("bridge shutdown timeout")
+        .expect("bridge task join");
+    assert!(
+        bridge_res.is_ok(),
+        "bridge exited with error: {bridge_res:?}"
+    );
+
+    server.shutdown();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn test_cli_native_messaging_rejects_oversized_and_zero_frames() {
+    let dir = TempEndpointDir::new("fw-cli-nm-bounds");
+    let (server, task) = spawn_test_server(&dir).await;
+
+    // 1. Oversized frame header sent without body — must reject before allocating.
+    {
+        let (bridge_in_read, mut client_write) = tokio::io::duplex(1024);
+        let (_client_read, bridge_out_write) = tokio::io::duplex(1024);
+        let nm_endpoint = server.nm_endpoint().to_path_buf();
+        let bridge_task = tokio::spawn(async move {
+            native_messaging::run_stdio_bridge(bridge_in_read, bridge_out_write, &nm_endpoint).await
+        });
+
+        let huge_len = ((fw_agent::MAX_FRAME_LEN + 1) as u32).to_le_bytes();
+        client_write
+            .write_all(&huge_len)
+            .await
+            .expect("write huge length");
+        client_write.flush().await.expect("flush huge length");
+
+        let res = timeout(Duration::from_secs(3), bridge_task)
+            .await
+            .expect("oversized frame timeout")
+            .expect("bridge task join");
+        assert!(res.is_err(), "oversized NM frame must be rejected");
+    }
+
+    // 2. Zero-length frame must be rejected.
+    {
+        let (bridge_in_read, mut client_write) = tokio::io::duplex(1024);
+        let (_client_read, bridge_out_write) = tokio::io::duplex(1024);
+        let nm_endpoint = server.nm_endpoint().to_path_buf();
+        let bridge_task = tokio::spawn(async move {
+            native_messaging::run_stdio_bridge(bridge_in_read, bridge_out_write, &nm_endpoint).await
+        });
+
+        client_write
+            .write_all(&0u32.to_le_bytes())
+            .await
+            .expect("write zero length");
+        client_write.flush().await.expect("flush zero length");
+
+        let res = timeout(Duration::from_secs(3), bridge_task)
+            .await
+            .expect("zero frame timeout")
+            .expect("bridge task join");
+        assert!(res.is_err(), "zero-length NM frame must be rejected");
+    }
+
+    server.shutdown();
+    let _ = task.await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_cli_auto_spawn_agent_and_agent_stop() {
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let runtime_dir = temp.path().join("runtime");
+    let data_dir = temp.path().join("data");
+    fs::create_dir_all(&runtime_dir).expect("create runtime dir");
+    fs::create_dir_all(&data_dir).expect("create data dir");
+    fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).expect("chmod runtime");
+    fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).expect("chmod data");
+
+    // Ensure sibling fw-agent binary exists in the same target directory as `fw`.
+    let fw_exe = PathBuf::from(env!("CARGO_BIN_EXE_fw"));
+    let agent_exe = fw_exe
+        .parent()
+        .expect("fw parent dir")
+        .join(format!("fw-agent{}", std::env::consts::EXE_SUFFIX));
+    if !agent_exe.exists() {
+        let status = Command::new(env!("CARGO"))
+            .args(["build", "-p", "fw-agent", "--bin", "fw-agent"])
+            .status()
+            .expect("build fw-agent binary");
+        assert!(status.success(), "cargo build -p fw-agent failed");
+    }
+
+    // `agent status` before auto-spawn must report running: false (without spawning).
+    let status_before = tokio::task::spawn_blocking({
+        let r = runtime_dir.clone();
+        let d = data_dir.clone();
+        move || {
+            Command::new(&fw_exe)
+                .env("XDG_RUNTIME_DIR", &r)
+                .env("XDG_DATA_HOME", &d)
+                .args(["--json", "agent", "status"])
+                .output()
+                .expect("run fw agent status")
+        }
+    })
+    .await
+    .expect("join");
+    let before_json = parse_json_stdout(&status_before);
+    assert_eq!(before_json["running"], json!(false));
+
+    // `fw --json status` must auto-spawn `fw-agent` and succeed.
+    let status_auto = tokio::task::spawn_blocking({
+        let r = runtime_dir.clone();
+        let d = data_dir.clone();
+        let fw_exe = PathBuf::from(env!("CARGO_BIN_EXE_fw"));
+        move || {
+            Command::new(&fw_exe)
+                .env("XDG_RUNTIME_DIR", &r)
+                .env("XDG_DATA_HOME", &d)
+                .args(["--json", "status"])
+                .output()
+                .expect("run fw status")
+        }
+    })
+    .await
+    .expect("join");
+    let auto_json = parse_json_stdout(&status_auto);
+    assert_eq!(auto_json["unlocked"], json!(false));
+    assert_eq!(auto_json["protocol_version"], json!(1));
+
+    // `agent status` must now report running: true.
+    let status_running = tokio::task::spawn_blocking({
+        let r = runtime_dir.clone();
+        let d = data_dir.clone();
+        let fw_exe = PathBuf::from(env!("CARGO_BIN_EXE_fw"));
+        move || {
+            Command::new(&fw_exe)
+                .env("XDG_RUNTIME_DIR", &r)
+                .env("XDG_DATA_HOME", &d)
+                .args(["--json", "agent", "status"])
+                .output()
+                .expect("run fw agent status")
+        }
+    })
+    .await
+    .expect("join");
+    let running_json = parse_json_stdout(&status_running);
+    assert_eq!(running_json["running"], json!(true));
+
+    // `agent stop` must cleanly stop the auto-spawned agent.
+    let stop_out = tokio::task::spawn_blocking({
+        let r = runtime_dir.clone();
+        let d = data_dir.clone();
+        let fw_exe = PathBuf::from(env!("CARGO_BIN_EXE_fw"));
+        move || {
+            Command::new(&fw_exe)
+                .env("XDG_RUNTIME_DIR", &r)
+                .env("XDG_DATA_HOME", &d)
+                .args(["--json", "agent", "stop"])
+                .output()
+                .expect("run fw agent stop")
+        }
+    })
+    .await
+    .expect("join");
+    let stop_json = parse_json_stdout(&stop_out);
+    assert_eq!(stop_json["stopped"], json!(true));
+}

@@ -1,0 +1,1055 @@
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command as ProcessCommand, Stdio};
+use std::time::{Duration, Instant};
+
+use clap::{Args, Parser, Subcommand};
+use fw_agent::{AgentClient, AgentError, AgentRequest, AgentResponse, AGENT_PROTOCOL_VERSION};
+use serde_json::{json, Map, Value};
+use zeroize::Zeroizing;
+
+use crate::native_messaging;
+use crate::output::{print_output, OutputKind};
+use crate::CliError;
+
+const AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Top-level `fw` CLI parser.
+#[derive(Debug, Parser)]
+#[command(
+    name = "fw",
+    version,
+    about = "FreshWarden password manager CLI and Native Messaging host"
+)]
+pub struct Cli {
+    /// Emit machine-readable JSON on stdout/stderr
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Override the fw-agent IPC endpoint path
+    #[arg(long, global = true, value_name = "PATH")]
+    pub socket: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Supported `fw` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Authenticate a FreshWarden account (online login)
+    Login(LoginArgs),
+    /// Log out and clear active session state
+    Logout,
+    /// Unlock an already-synced local account with its master password
+    Unlock(UnlockArgs),
+    /// Lock the vault and zeroize in-memory keys
+    Lock,
+    /// Query vault lock status and agent protocol version
+    Status,
+    /// Sync encrypted vault state with the server
+    Sync,
+    /// List decrypted vault item summaries
+    List,
+    /// Search decrypted vault items
+    Search { query: String },
+    /// Fetch full details of a single vault item by ID
+    Get { id: String },
+    /// Add a new vault item
+    Add(AddArgs),
+    /// Edit an existing vault item
+    Edit(EditArgs),
+    /// Trash or permanently delete a vault item
+    Delete {
+        id: String,
+        #[arg(long)]
+        permanent: bool,
+    },
+    /// Restore a trashed vault item
+    Restore { id: String },
+    /// Compute a live TOTP code for an item ID, otpauth URI, or Base32 secret
+    Totp {
+        target: String,
+        /// Treat `target` directly as a raw Base32 secret or otpauth:// URI
+        #[arg(long)]
+        secret: bool,
+    },
+    /// Generate a random password
+    Gen(GenArgs),
+    /// Manage the background `fw-agent` daemon
+    Agent {
+        #[command(subcommand)]
+        action: AgentSubcommand,
+    },
+    /// Run the browser Native Messaging stdio bridge (4-byte LE framing)
+    NativeMessaging {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+        _browser_args: Vec<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct LoginArgs {
+    #[arg(long)]
+    pub email: Option<String>,
+    #[arg(long)]
+    pub api_key: bool,
+    #[arg(long)]
+    pub server_url: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct UnlockArgs {
+    /// Account ID to unlock
+    #[arg(value_name = "ACCOUNT_ID")]
+    pub account: Option<String>,
+    /// Account ID to unlock (alternative flag form)
+    #[arg(
+        long = "account",
+        value_name = "ACCOUNT_ID",
+        conflicts_with = "account"
+    )]
+    pub account_flag: Option<String>,
+    /// Read master password from stdin
+    #[arg(long)]
+    pub password_stdin: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AddArgs {
+    /// JSON payload or `@path` / `-` for stdin
+    #[arg(long, value_name = "JSON_OR_FILE")]
+    pub from_json: Option<String>,
+    #[arg(long)]
+    pub name: Option<String>,
+    #[arg(long, default_value = "login")]
+    pub item_type: String,
+    #[arg(long)]
+    pub username: Option<String>,
+    #[arg(long)]
+    pub password_stdin: bool,
+    #[arg(long)]
+    pub totp: Option<String>,
+    #[arg(long = "uri")]
+    pub uris: Vec<String>,
+    #[arg(long)]
+    pub notes: Option<String>,
+    #[arg(long)]
+    pub folder_id: Option<String>,
+    #[arg(long)]
+    pub favorite: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct EditArgs {
+    pub id: String,
+    /// Full replacement JSON payload or `@path` / `-` for stdin
+    #[arg(long, value_name = "JSON_OR_FILE")]
+    pub from_json: Option<String>,
+    #[arg(long)]
+    pub name: Option<String>,
+    #[arg(long)]
+    pub username: Option<String>,
+    #[arg(long)]
+    pub password_stdin: bool,
+    #[arg(long)]
+    pub notes: Option<String>,
+    #[arg(long)]
+    pub favorite: Option<bool>,
+}
+
+#[derive(Debug, Args)]
+pub struct GenArgs {
+    #[arg(long)]
+    pub length: Option<usize>,
+    #[arg(long)]
+    pub uppercase: bool,
+    #[arg(long, conflicts_with = "uppercase")]
+    pub no_uppercase: bool,
+    #[arg(long)]
+    pub lowercase: bool,
+    #[arg(long, conflicts_with = "lowercase")]
+    pub no_lowercase: bool,
+    #[arg(long)]
+    pub numbers: bool,
+    #[arg(long, conflicts_with = "numbers")]
+    pub no_numbers: bool,
+    #[arg(long)]
+    pub special: bool,
+    #[arg(long, conflicts_with = "special")]
+    pub no_special: bool,
+    #[arg(long)]
+    pub min_numbers: Option<usize>,
+    #[arg(long)]
+    pub min_special: Option<usize>,
+    #[arg(long)]
+    pub avoid_ambiguous: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AgentSubcommand {
+    /// Start the `fw-agent` daemon in the background
+    Start {
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        server_url: Option<String>,
+        #[arg(long)]
+        idle_timeout_secs: Option<u64>,
+    },
+    /// Stop the running `fw-agent` daemon
+    Stop,
+    /// Report whether `fw-agent` is running
+    Status,
+}
+
+/// Parses CLI arguments from an iterator (useful in tests).
+pub fn parse_cli_from<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    Cli::try_parse_from(args)
+}
+
+/// Executes a parsed [`Cli`] command.
+pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
+    let json_mode = cli.json;
+    let defaults = default_endpoints()?;
+    let custom_socket = cli.socket.is_some();
+
+    match cli.command {
+        Command::NativeMessaging { .. } => {
+            let nm_endpoint = cli.socket.unwrap_or_else(|| defaults.nm.clone());
+            if !custom_socket {
+                let _ = ensure_nm_agent_running(&defaults.primary, &defaults.nm).await;
+            }
+            native_messaging::run_stdio_bridge(
+                tokio::io::stdin(),
+                tokio::io::stdout(),
+                &nm_endpoint,
+            )
+            .await
+        }
+        Command::Agent { action } => {
+            let primary = cli.socket.unwrap_or_else(|| defaults.primary.clone());
+            run_agent_subcommand(json_mode, action, &primary, custom_socket, &defaults.nm).await
+        }
+        Command::Login(args) => handle_login(args).await,
+        Command::Logout => {
+            let primary = cli.socket.unwrap_or_else(|| defaults.primary.clone());
+            if let Ok(mut client) = AgentClient::connect(&primary).await {
+                let _ = call_agent(&mut client, AgentRequest::Lock).await;
+            }
+            Err(CliError::NotImplemented(
+                "remote logout over fw-agent IPC is not implemented in this milestone (vault locked if running)"
+                    .into(),
+            ))
+        }
+        other => {
+            let primary = cli.socket.unwrap_or_else(|| defaults.primary.clone());
+            let mut client = connect_client(&primary, !custom_socket, Some(&defaults.nm)).await?;
+            run_vault_command(json_mode, &mut client, other).await
+        }
+    }
+}
+
+async fn handle_login(args: LoginArgs) -> Result<(), CliError> {
+    if !args.api_key {
+        let _pw = read_password_secure("Master password: ", false)?;
+    }
+    Err(CliError::NotImplemented(
+        "online login over fw-agent IPC is not implemented in this milestone; use `fw unlock <account_id>` for synced vaults"
+            .into(),
+    ))
+}
+
+async fn run_agent_subcommand(
+    json_mode: bool,
+    action: AgentSubcommand,
+    primary: &Path,
+    custom_socket: bool,
+    default_nm: &Path,
+) -> Result<(), CliError> {
+    match action {
+        AgentSubcommand::Status => {
+            let payload = match AgentClient::connect(primary).await {
+                Ok(mut client) => match call_agent(&mut client, AgentRequest::Status).await {
+                    Ok(status) => json!({
+                        "running": true,
+                        "endpoint": primary.display().to_string(),
+                        "unlocked": status["unlocked"],
+                        "protocol_version": status["protocol_version"],
+                    }),
+                    Err(_) => json!({
+                        "running": false,
+                        "endpoint": primary.display().to_string(),
+                    }),
+                },
+                Err(_) => json!({
+                    "running": false,
+                    "endpoint": primary.display().to_string(),
+                }),
+            };
+            print_output(json_mode, OutputKind::AgentStatus, &payload)
+        }
+        AgentSubcommand::Start {
+            db,
+            server_url,
+            idle_timeout_secs,
+        } => {
+            if AgentClient::connect(primary).await.is_ok() {
+                let payload = json!({
+                    "started": false,
+                    "already_running": true,
+                    "endpoint": primary.display().to_string(),
+                });
+                return print_output(json_mode, OutputKind::AgentStart, &payload);
+            }
+            let nm = if custom_socket {
+                None
+            } else {
+                Some(default_nm)
+            };
+            let pid = spawn_and_wait_agent(
+                primary,
+                nm,
+                db.as_deref(),
+                server_url.as_deref(),
+                idle_timeout_secs,
+            )
+            .await?;
+            let payload = json!({
+                "started": true,
+                "already_running": false,
+                "endpoint": primary.display().to_string(),
+                "pid": pid,
+            });
+            print_output(json_mode, OutputKind::AgentStart, &payload)
+        }
+        AgentSubcommand::Stop => {
+            let mut was_running = false;
+            if let Ok(mut client) = AgentClient::connect(primary).await {
+                was_running = true;
+                let _ = call_agent(&mut client, AgentRequest::Lock).await;
+            }
+            let stopped_pid = stop_agent_by_pid_file(primary)?;
+            if was_running && !stopped_pid {
+                return Err(CliError::InvalidInput(format!(
+                    "fw-agent at {} is running without a managed PID file; stop it manually",
+                    primary.display()
+                )));
+            }
+            let payload = json!({
+                "stopped": stopped_pid,
+                "was_running": was_running || stopped_pid,
+                "endpoint": primary.display().to_string(),
+            });
+            print_output(json_mode, OutputKind::AgentStop, &payload)
+        }
+    }
+}
+
+async fn run_vault_command(
+    json_mode: bool,
+    client: &mut AgentClient,
+    command: Command,
+) -> Result<(), CliError> {
+    match command {
+        Command::Unlock(args) => {
+            let account_id = args.account.or(args.account_flag).ok_or_else(|| {
+                CliError::InvalidInput("account ID is required for unlock".into())
+            })?;
+            let mut password = read_password_secure("Master password: ", args.password_stdin)?;
+            let req = AgentRequest::Unlock {
+                account_id,
+                password: std::mem::take(&mut *password),
+            };
+            let val = call_agent(client, req).await?;
+            print_output(json_mode, OutputKind::Unlock, &val)
+        }
+        Command::Lock => {
+            let val = call_agent(client, AgentRequest::Lock).await?;
+            print_output(json_mode, OutputKind::Lock, &val)
+        }
+        Command::Status => {
+            let val = call_agent(client, AgentRequest::Status).await?;
+            print_output(json_mode, OutputKind::Status, &val)
+        }
+        Command::Sync => {
+            let val = call_agent(client, AgentRequest::Sync).await?;
+            print_output(json_mode, OutputKind::Sync, &val)
+        }
+        Command::List => {
+            let val = call_agent(client, AgentRequest::List).await?;
+            print_output(json_mode, OutputKind::List, &val)
+        }
+        Command::Search { query } => {
+            let val = call_agent(client, AgentRequest::Search { query }).await?;
+            print_output(json_mode, OutputKind::List, &val)
+        }
+        Command::Get { id } => {
+            let val = call_agent(client, AgentRequest::Get { id }).await?;
+            print_output(json_mode, OutputKind::Item, &val)
+        }
+        Command::Add(args) => {
+            let item = build_new_item_json(args)?;
+            let val = call_agent(client, AgentRequest::Create { item }).await?;
+            print_output(json_mode, OutputKind::Item, &val)
+        }
+        Command::Edit(args) => {
+            let id = args.id.clone();
+            let item = build_updated_item_json(client, args).await?;
+            let val = call_agent(client, AgentRequest::Update { id, item }).await?;
+            print_output(json_mode, OutputKind::Item, &val)
+        }
+        Command::Delete { id, permanent } => {
+            let req = if permanent {
+                AgentRequest::Delete { id }
+            } else {
+                AgentRequest::Trash { id }
+            };
+            let val = call_agent(client, req).await?;
+            print_output(json_mode, OutputKind::Delete, &val)
+        }
+        Command::Restore { id } => {
+            let val = call_agent(client, AgentRequest::Restore { id }).await?;
+            print_output(json_mode, OutputKind::Restore, &val)
+        }
+        Command::Totp { target, secret } => {
+            let secret_or_uri = resolve_totp_target(client, target, secret).await?;
+            let val = call_agent(client, AgentRequest::Totp { secret_or_uri }).await?;
+            print_output(json_mode, OutputKind::Totp, &val)
+        }
+        Command::Gen(args) => {
+            let opts = build_password_gen_opts(&args);
+            let val = call_agent(client, AgentRequest::GeneratePassword { opts }).await?;
+            print_output(json_mode, OutputKind::GeneratePassword, &val)
+        }
+        Command::Login(_)
+        | Command::Logout
+        | Command::Agent { .. }
+        | Command::NativeMessaging { .. } => {
+            unreachable!("handled before run_vault_command")
+        }
+    }
+}
+
+async fn call_agent(client: &mut AgentClient, req: AgentRequest) -> Result<Value, CliError> {
+    match client.call(req).await? {
+        AgentResponse::Ok(val) => Ok(val),
+        AgentResponse::Err { code, message } => Err(CliError::Remote { code, message }),
+        AgentResponse::VersionMismatch { expected, got } => {
+            Err(CliError::VersionMismatch { expected, got })
+        }
+        AgentResponse::Event(_) => Err(CliError::Protocol(format!(
+            "unexpected event frame on request-response call (protocol v{AGENT_PROTOCOL_VERSION})"
+        ))),
+    }
+}
+
+async fn resolve_totp_target(
+    client: &mut AgentClient,
+    target: String,
+    force_secret: bool,
+) -> Result<String, CliError> {
+    if force_secret || target.starts_with("otpauth://") {
+        return Ok(target);
+    }
+
+    match call_agent(client, AgentRequest::Get { id: target.clone() }).await {
+        Ok(item) => {
+            let totp = item
+                .get("data")
+                .and_then(|d| d.get("totp"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            totp.ok_or_else(|| {
+                CliError::InvalidInput(format!("item `{target}` has no TOTP secret configured"))
+            })
+        }
+        Err(CliError::Remote { code, .. }) if code == "NOT_FOUND" => Ok(target),
+        Err(err) => Err(err),
+    }
+}
+
+fn build_password_gen_opts(args: &GenArgs) -> Value {
+    let mut map = Map::new();
+    if let Some(len) = args.length {
+        map.insert("length".into(), json!(len));
+    }
+    if args.uppercase {
+        map.insert("uppercase".into(), json!(true));
+    } else if args.no_uppercase {
+        map.insert("uppercase".into(), json!(false));
+    }
+    if args.lowercase {
+        map.insert("lowercase".into(), json!(true));
+    } else if args.no_lowercase {
+        map.insert("lowercase".into(), json!(false));
+    }
+    if args.numbers {
+        map.insert("numbers".into(), json!(true));
+    } else if args.no_numbers {
+        map.insert("numbers".into(), json!(false));
+    }
+    if args.special {
+        map.insert("special".into(), json!(true));
+    } else if args.no_special {
+        map.insert("special".into(), json!(false));
+    }
+    if let Some(min_num) = args.min_numbers {
+        map.insert("min_numbers".into(), json!(min_num));
+    }
+    if let Some(min_sp) = args.min_special {
+        map.insert("min_special".into(), json!(min_sp));
+    }
+    if args.avoid_ambiguous {
+        map.insert("avoid_ambiguous".into(), json!(true));
+    }
+    Value::Object(map)
+}
+
+fn build_new_item_json(args: AddArgs) -> Result<Value, CliError> {
+    if let Some(spec) = args.from_json {
+        return load_json_arg(&spec);
+    }
+
+    let name = args
+        .name
+        .ok_or_else(|| CliError::InvalidInput("`--name` or `--from-json` is required".into()))?;
+
+    let data = match args.item_type.as_str() {
+        "login" => {
+            let password = if args.password_stdin {
+                Some((*read_password_secure("Item password: ", true)?).clone())
+            } else {
+                None
+            };
+            let uris: Vec<Value> = args
+                .uris
+                .into_iter()
+                .map(|uri| json!({ "uri": uri, "match_type": Value::Null }))
+                .collect();
+            json!({
+                "type": "login",
+                "username": args.username,
+                "password": password,
+                "totp": args.totp,
+                "uris": uris,
+                "fido2_credentials": [],
+            })
+        }
+        "secure_note" | "note" => json!({
+            "type": "secure_note",
+            "note_type": 0,
+        }),
+        other => {
+            return Err(CliError::InvalidInput(format!(
+                "unsupported --item-type `{other}` for flag creation; use --from-json for full item schemas"
+            )));
+        }
+    };
+
+    Ok(json!({
+        "name": name,
+        "notes": args.notes,
+        "folder_id": args.folder_id,
+        "favorite": args.favorite,
+        "data": data,
+    }))
+}
+
+async fn build_updated_item_json(
+    client: &mut AgentClient,
+    args: EditArgs,
+) -> Result<Value, CliError> {
+    if let Some(spec) = args.from_json {
+        return load_json_arg(&spec);
+    }
+
+    let mut item = call_agent(
+        client,
+        AgentRequest::Get {
+            id: args.id.clone(),
+        },
+    )
+    .await?;
+
+    let obj = item
+        .as_object_mut()
+        .ok_or_else(|| CliError::Protocol("agent returned non-object item".into()))?;
+    if let Some(name) = args.name {
+        obj.insert("name".into(), json!(name));
+    }
+    if let Some(notes) = args.notes {
+        obj.insert("notes".into(), json!(notes));
+    }
+    if let Some(fav) = args.favorite {
+        obj.insert("favorite".into(), json!(fav));
+    }
+
+    let new_pw = if args.password_stdin {
+        Some(read_password_secure("New item password: ", true)?)
+    } else {
+        None
+    };
+
+    if args.username.is_some() || new_pw.is_some() {
+        let data = obj
+            .get_mut("data")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| CliError::Protocol("item missing `data` object".into()))?;
+        if let Some(username) = args.username {
+            data.insert("username".into(), json!(username));
+        }
+        if let Some(pw) = new_pw {
+            data.insert("password".into(), json!(&*pw));
+        }
+    }
+
+    Ok(item)
+}
+
+fn load_json_arg(spec: &str) -> Result<Value, CliError> {
+    let raw = if spec == "-" {
+        let mut buf = Zeroizing::new(String::new());
+        std::io::stdin().read_to_string(&mut buf)?;
+        buf
+    } else if let Some(path) = spec.strip_prefix('@') {
+        Zeroizing::new(fs::read_to_string(path)?)
+    } else {
+        Zeroizing::new(spec.to_owned())
+    };
+    Ok(serde_json::from_str(&raw)?)
+}
+
+/// Reads a secret from stdin without terminal echo when interactive.
+fn read_password_secure(prompt: &str, force_stdin: bool) -> Result<Zeroizing<String>, CliError> {
+    let stdin = std::io::stdin();
+    let is_tty = !force_stdin && stdin.is_terminal();
+
+    if !is_tty {
+        let mut buf = Zeroizing::new(String::new());
+        let bytes = stdin.lock().read_line(&mut buf)?;
+        if bytes == 0 && buf.is_empty() {
+            return Err(CliError::InvalidInput(
+                "no password provided on stdin".into(),
+            ));
+        }
+        trim_trailing_newline(&mut buf);
+        return Ok(buf);
+    }
+
+    read_password_no_echo_tty(prompt)
+}
+
+fn trim_trailing_newline(buf: &mut Zeroizing<String>) {
+    while buf.ends_with('\n') || buf.ends_with('\r') {
+        buf.pop();
+    }
+}
+
+#[cfg(unix)]
+fn read_password_no_echo_tty(prompt: &str) -> Result<Zeroizing<String>, CliError> {
+    struct TermiosGuard {
+        fd: libc::c_int,
+        orig: libc::termios,
+    }
+    impl Drop for TermiosGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.orig` was initialized by `tcgetattr` for `self.fd`.
+            unsafe {
+                libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+            }
+        }
+    }
+
+    let fd = libc::STDIN_FILENO;
+    let mut orig = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: `orig` is valid for writing `termios` for `fd`.
+    if unsafe { libc::tcgetattr(fd, orig.as_mut_ptr()) } != 0 {
+        return Err(CliError::Io(std::io::Error::last_os_error()));
+    }
+    // SAFETY: `tcgetattr` succeeded above.
+    let orig = unsafe { orig.assume_init() };
+    let mut no_echo = orig;
+    no_echo.c_lflag &= !libc::ECHO;
+
+    // SAFETY: `no_echo` is a valid modified copy of `orig`.
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &no_echo) } != 0 {
+        return Err(CliError::Io(std::io::Error::last_os_error()));
+    }
+    let _guard = TermiosGuard { fd, orig };
+
+    {
+        let mut stderr = std::io::stderr().lock();
+        write!(stderr, "{prompt}")?;
+        stderr.flush()?;
+    }
+
+    let mut buf = Zeroizing::new(String::new());
+    let read_res = std::io::stdin().lock().read_line(&mut buf);
+    {
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(stderr);
+    }
+    let bytes = read_res?;
+    if bytes == 0 && buf.is_empty() {
+        return Err(CliError::InvalidInput("no password provided".into()));
+    }
+    trim_trailing_newline(&mut buf);
+    Ok(buf)
+}
+
+#[cfg(windows)]
+fn read_password_no_echo_tty(prompt: &str) -> Result<Zeroizing<String>, CliError> {
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE,
+    };
+
+    struct ConsoleModeGuard {
+        handle: HANDLE,
+        orig_mode: u32,
+    }
+    impl Drop for ConsoleModeGuard {
+        fn drop(&mut self) {
+            unsafe {
+                SetConsoleMode(self.handle, self.orig_mode);
+            }
+        }
+    }
+
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Err(CliError::Io(std::io::Error::last_os_error()));
+    }
+    let mut orig_mode = 0u32;
+    if unsafe { GetConsoleMode(handle, &mut orig_mode) } == 0 {
+        return Err(CliError::Io(std::io::Error::last_os_error()));
+    }
+    if unsafe { SetConsoleMode(handle, orig_mode & !ENABLE_ECHO_INPUT) } == 0 {
+        return Err(CliError::Io(std::io::Error::last_os_error()));
+    }
+    let _guard = ConsoleModeGuard { handle, orig_mode };
+
+    {
+        let mut stderr = std::io::stderr().lock();
+        write!(stderr, "{prompt}")?;
+        stderr.flush()?;
+    }
+
+    let mut buf = Zeroizing::new(String::new());
+    let read_res = std::io::stdin().lock().read_line(&mut buf);
+    {
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(stderr);
+    }
+    let bytes = read_res?;
+    if bytes == 0 && buf.is_empty() {
+        return Err(CliError::InvalidInput("no password provided".into()));
+    }
+    trim_trailing_newline(&mut buf);
+    Ok(buf)
+}
+
+struct DefaultEndpoints {
+    primary: PathBuf,
+    nm: PathBuf,
+}
+
+fn default_endpoints() -> Result<DefaultEndpoints, CliError> {
+    #[cfg(unix)]
+    {
+        let runtime_dir = env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+            .unwrap_or_else(|| PathBuf::from(".freshwarden"))
+            .join("freshwarden");
+        Ok(DefaultEndpoints {
+            primary: runtime_dir.join("agent.sock"),
+            nm: runtime_dir.join("nm.sock"),
+        })
+    }
+    #[cfg(windows)]
+    {
+        let sid = fw_agent::transport::current_user_sid()?;
+        let sanitized: String = sid
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        Ok(DefaultEndpoints {
+            primary: PathBuf::from(format!(r"\\.\pipe\freshwarden-agent-{sanitized}")),
+            nm: PathBuf::from(format!(r"\\.\pipe\freshwarden-nm-{sanitized}")),
+        })
+    }
+}
+
+fn pid_file_path(primary: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        primary.with_extension("pid")
+    }
+    #[cfg(windows)]
+    {
+        let base = env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(env::temp_dir)
+            .join("freshwarden");
+        let name = primary
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("agent");
+        base.join(format!("{name}.pid"))
+    }
+}
+
+async fn connect_client(
+    primary: &Path,
+    allow_auto_spawn: bool,
+    default_nm: Option<&Path>,
+) -> Result<AgentClient, CliError> {
+    match AgentClient::connect(primary).await {
+        Ok(client) => Ok(client),
+        Err(err) if allow_auto_spawn && is_unreachable_agent_error(&err) => {
+            spawn_and_wait_agent(primary, default_nm, None, None, None).await?;
+            Ok(AgentClient::connect(primary).await?)
+        }
+        Err(err) => Err(CliError::Agent(err)),
+    }
+}
+
+async fn ensure_nm_agent_running(primary: &Path, nm: &Path) -> Result<(), CliError> {
+    if AgentClient::connect(nm).await.is_ok() {
+        return Ok(());
+    }
+    spawn_and_wait_agent(primary, Some(nm), None, None, None)
+        .await
+        .map(|_| ())
+}
+
+fn is_unreachable_agent_error(err: &AgentError) -> bool {
+    match err {
+        AgentError::Io(io_err) => matches!(
+            io_err.kind(),
+            std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::ConnectionReset
+        ),
+        _ => false,
+    }
+}
+
+fn find_agent_binary() -> PathBuf {
+    if let Some(explicit) = env::var_os("FW_AGENT_BIN") {
+        return PathBuf::from(explicit);
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(format!("fw-agent{}", env::consts::EXE_SUFFIX));
+            if sibling.exists() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from(format!("fw-agent{}", env::consts::EXE_SUFFIX))
+}
+
+fn spawn_agent_process(
+    primary: &Path,
+    nm: Option<&Path>,
+    db: Option<&Path>,
+    server_url: Option<&str>,
+    idle_timeout_secs: Option<u64>,
+) -> Result<Child, CliError> {
+    let bin = find_agent_binary();
+    let mut cmd = ProcessCommand::new(&bin);
+    cmd.arg("--primary").arg(primary);
+    if let Some(nm_path) = nm {
+        cmd.arg("--nm").arg(nm_path);
+    }
+    if let Some(db_path) = db {
+        cmd.arg("--db").arg(db_path);
+    }
+    if let Some(url) = server_url {
+        cmd.arg("--server-url").arg(url);
+    }
+    if let Some(timeout) = idle_timeout_secs {
+        cmd.arg("--idle-timeout-secs").arg(timeout.to_string());
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setsid` is async-signal-safe and detaches the background daemon from
+        // the caller's controlling terminal session.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+    }
+
+    cmd.spawn().map_err(|err| {
+        CliError::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to spawn fw-agent ({}): {err}", bin.display()),
+        ))
+    })
+}
+
+async fn spawn_and_wait_agent(
+    primary: &Path,
+    nm: Option<&Path>,
+    db: Option<&Path>,
+    server_url: Option<&str>,
+    idle_timeout_secs: Option<u64>,
+) -> Result<u32, CliError> {
+    let mut child = spawn_agent_process(primary, nm, db, server_url, idle_timeout_secs)?;
+    let pid = child.id();
+
+    let deadline = Instant::now() + AUTO_SPAWN_TIMEOUT;
+    let mut delay = Duration::from_millis(15);
+
+    loop {
+        if AgentClient::connect(primary).await.is_ok() {
+            // Write the PID file only after our child (or a racing peer) is listening
+            // so `fw-agent` has already created the private runtime directory (0700).
+            if let Ok(None) = child.try_wait() {
+                write_pid_file(primary, pid);
+            }
+            return Ok(pid);
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            // Another concurrent fw-agent may have won the bind race.
+            if AgentClient::connect(primary).await.is_ok() {
+                return Ok(pid);
+            }
+            return Err(CliError::Protocol(format!(
+                "fw-agent exited early during startup with status {status}"
+            )));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CliError::Protocol(format!(
+                "timed out waiting for fw-agent to listen at {}",
+                primary.display()
+            )));
+        }
+        tokio::time::sleep(delay.min(deadline - now)).await;
+        delay = (delay * 2).min(Duration::from_millis(200));
+    }
+}
+
+fn write_pid_file(primary: &Path, pid: u32) {
+    let path = pid_file_path(primary);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if !parent.exists() {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            let _ = builder.create(parent);
+        }
+    }
+    let _ = fs::write(&path, format!("{pid}\n"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+}
+
+fn stop_agent_by_pid_file(primary: &Path) -> Result<bool, CliError> {
+    let path = pid_file_path(primary);
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    let pid: u32 = match raw.trim().parse::<u32>().ok().filter(|&p| p > 0) {
+        Some(p) => p,
+        None => {
+            let _ = fs::remove_file(&path);
+            return Ok(false);
+        }
+    };
+
+    let terminated = terminate_pid(pid)?;
+    let _ = fs::remove_file(&path);
+    Ok(terminated)
+}
+
+#[cfg(unix)]
+fn terminate_pid(pid: u32) -> Result<bool, CliError> {
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return Ok(false);
+    };
+    if raw_pid <= 0 {
+        return Ok(false);
+    }
+    // SAFETY: `raw_pid` is strictly positive, so `kill` targets only that single process.
+    let rc = unsafe { libc::kill(raw_pid, libc::SIGTERM) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(false);
+        }
+        return Err(CliError::Io(err));
+    }
+
+    for _ in 0..40 {
+        // SAFETY: `kill(pid, 0)` probes whether the process still exists.
+        let alive = unsafe { libc::kill(raw_pid, 0) };
+        if alive != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(true)
+}
+
+#[cfg(windows)]
+fn terminate_pid(pid: u32) -> Result<bool, CliError> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if handle.is_null() {
+        return Ok(false);
+    }
+    let ok = unsafe { TerminateProcess(handle, 0) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok == 0 {
+        return Err(CliError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(true)
+}
