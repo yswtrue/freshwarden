@@ -84,6 +84,8 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
               lowercase: _pwLower,
               numbers: _pwNumbers,
               special: _pwSpecial,
+              minNumbers: _pwNumbers ? 1 : 0,
+              minSpecial: _pwSpecial ? 1 : 0,
               avoidAmbiguous: _pwAvoidAmbiguous,
             ),
           ),

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -382,5 +384,209 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(GeneratorDialog), findsNothing);
     });
+
+    testWidgets(
+        'test_totp_tile_ignores_stale_inflight_fetch_on_item_switch',
+        (tester) async {
+      final itemACompleter = Completer<TotpCodeDto>();
+      final bridge = _DelayedTotpBridge(
+        delayedSecret: 'SECRET-ITEM-A',
+        delayedCompleter: itemACompleter,
+        immediateCodes: const {
+          'SECRET-ITEM-B': TotpCodeDto(
+            code: '222222',
+            period: 30,
+            remainingSecs: 25,
+          ),
+        },
+      );
+      bridge.seedItem(
+        const VaultItem(
+          id: 'item-totp-a',
+          name: 'Account Alpha',
+          data: LoginData(
+            username: 'alpha@example.com',
+            totp: 'SECRET-ITEM-A',
+          ),
+          profile: EncryptionProfile.v2,
+          signature: SignatureStatus.verified,
+        ),
+      );
+      bridge.seedItem(
+        const VaultItem(
+          id: 'item-totp-b',
+          name: 'Account Beta',
+          data: LoginData(
+            username: 'beta@example.com',
+            totp: 'SECRET-ITEM-B',
+          ),
+          profile: EncryptionProfile.v2,
+          signature: SignatureStatus.verified,
+        ),
+      );
+
+      // 1. Verify switching items in DesktopShell with ValueKey(item.id)
+      // never displays Item A's late response after switching to Item B.
+      await pumpDesktopApp(tester, bridge);
+
+      await tester.tap(find.text('Account Alpha'));
+      await tester.pump();
+      await tester.pump();
+
+      await tester.tap(find.text('Account Beta'));
+      await tester.pump();
+      await tester.pump();
+
+      expect(
+        tester.widget<Text>(find.byKey(const Key('totp_code_text'))).data,
+        '222 222',
+      );
+
+      // Complete stale Item A fetch after Item B is already shown.
+      itemACompleter.complete(
+        const TotpCodeDto(code: '111111', period: 30, remainingSecs: 10),
+      );
+      await tester.pump();
+
+      expect(
+        tester.widget<Text>(find.byKey(const Key('totp_code_text'))).data,
+        '222 222',
+      );
+
+      // 2. Verify TotpTile itself (same instance updated via didUpdateWidget)
+      // drops stale in-flight fetches via _fetchEpoch without dropping B's fetch.
+      final directCompleterA = Completer<TotpCodeDto>();
+      final directBridge = _DelayedTotpBridge(
+        delayedSecret: 'DIRECT-A',
+        delayedCompleter: directCompleterA,
+        immediateCodes: const {
+          'DIRECT-B': TotpCodeDto(
+            code: '888888',
+            period: 30,
+            remainingSecs: 20,
+          ),
+        },
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          key: const ValueKey('direct_totp_scope'),
+          overrides: [bridgeProvider.overrideWithValue(directBridge)],
+          child: const MaterialApp(
+            home: Scaffold(
+              body: TotpTile(totpSecretOrUri: 'DIRECT-A'),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Switch prop to DIRECT-B while DIRECT-A is still in flight.
+      await tester.pumpWidget(
+        ProviderScope(
+          key: const ValueKey('direct_totp_scope'),
+          overrides: [bridgeProvider.overrideWithValue(directBridge)],
+          child: const MaterialApp(
+            home: Scaffold(
+              body: TotpTile(totpSecretOrUri: 'DIRECT-B'),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      expect(
+        tester.widget<Text>(find.byKey(const Key('totp_code_text'))).data,
+        '888 888',
+      );
+
+      directCompleterA.complete(
+        const TotpCodeDto(code: '777777', period: 30, remainingSecs: 12),
+      );
+      await tester.pump();
+
+      expect(
+        tester.widget<Text>(find.byKey(const Key('totp_code_text'))).data,
+        '888 888',
+      );
+    });
+
+    testWidgets(
+        'test_generator_dialog_zeroes_min_counts_when_charsets_disabled',
+        (tester) async {
+      final bridge = _RecordingGeneratorBridge();
+
+      await pumpDesktopApp(tester, bridge);
+
+      await tester.tap(find.byKey(const Key('sidebar_generator_button')));
+      await tester.pumpAndSettle();
+
+      expect(bridge.lastPasswordOptions?.numbers, isTrue);
+      expect(bridge.lastPasswordOptions?.minNumbers, 1);
+      expect(bridge.lastPasswordOptions?.special, isTrue);
+      expect(bridge.lastPasswordOptions?.minSpecial, 1);
+
+      await tester.tap(find.text('0-9'));
+      await tester.pumpAndSettle();
+      expect(bridge.lastPasswordOptions?.numbers, isFalse);
+      expect(bridge.lastPasswordOptions?.minNumbers, 0);
+      expect(bridge.lastPasswordOptions?.special, isTrue);
+      expect(bridge.lastPasswordOptions?.minSpecial, 1);
+
+      await tester.tap(find.text('!@#\$%'));
+      await tester.pumpAndSettle();
+      expect(bridge.lastPasswordOptions?.numbers, isFalse);
+      expect(bridge.lastPasswordOptions?.minNumbers, 0);
+      expect(bridge.lastPasswordOptions?.special, isFalse);
+      expect(bridge.lastPasswordOptions?.minSpecial, 0);
+    });
   });
+}
+
+class _DelayedTotpBridge extends FakeFreshWardenBridge {
+  _DelayedTotpBridge({
+    required this.delayedSecret,
+    required this.delayedCompleter,
+    required this.immediateCodes,
+  }) : super(
+          initialAuthState: SessionAuthState.unlocked,
+          accountId: 'acct-1',
+          email: 'alice@example.com',
+          serverUrl: 'https://vault.example.com',
+        );
+
+  final String delayedSecret;
+  final Completer<TotpCodeDto> delayedCompleter;
+  final Map<String, TotpCodeDto> immediateCodes;
+
+  @override
+  Future<TotpCodeDto> computeTotp(String secretOrUri) {
+    if (secretOrUri == delayedSecret) {
+      return delayedCompleter.future;
+    }
+    final immediate = immediateCodes[secretOrUri];
+    if (immediate != null) {
+      return Future.value(immediate);
+    }
+    return super.computeTotp(secretOrUri);
+  }
+}
+
+class _RecordingGeneratorBridge extends FakeFreshWardenBridge {
+  _RecordingGeneratorBridge()
+      : super(
+          initialAuthState: SessionAuthState.unlocked,
+          accountId: 'acct-1',
+          email: 'alice@example.com',
+          serverUrl: 'https://vault.example.com',
+        );
+
+  PasswordGenOptions? lastPasswordOptions;
+
+  @override
+  Future<String> generatePassword(PasswordGenOptions options) {
+    lastPasswordOptions = options;
+    return super.generatePassword(options);
+  }
 }

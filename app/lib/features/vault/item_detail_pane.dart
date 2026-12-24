@@ -366,7 +366,7 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
 
   Widget _buildTypePayload(BuildContext context, VaultItem item) {
     return switch (item.data) {
-      LoginData data => _buildLoginDetails(context, data),
+      LoginData data => _buildLoginDetails(context, item.id, data),
       CardData data => _buildCardDetails(context, data),
       IdentityData data => _buildIdentityDetails(context, data),
       SecureNoteData() => _SectionCard(
@@ -384,7 +384,11 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
     };
   }
 
-  Widget _buildLoginDetails(BuildContext context, LoginData data) {
+  Widget _buildLoginDetails(
+    BuildContext context,
+    String itemId,
+    LoginData data,
+  ) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -421,7 +425,10 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
         ),
         if (data.totp != null && data.totp!.isNotEmpty) ...[
           const SizedBox(height: 16),
-          TotpTile(totpSecretOrUri: data.totp!),
+          TotpTile(
+            key: ValueKey(itemId),
+            totpSecretOrUri: data.totp!,
+          ),
         ],
         if (data.uris.isNotEmpty) ...[
           const SizedBox(height: 16),

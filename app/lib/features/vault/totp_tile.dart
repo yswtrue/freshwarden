@@ -30,7 +30,8 @@ class _TotpTileState extends ConsumerState<TotpTile> {
   int _period = 30;
   String? _error;
   bool _revealSecret = false;
-  bool _isRefreshing = false;
+  int _fetchEpoch = 0;
+  int? _inFlightEpoch;
 
   @override
   void initState() {
@@ -43,6 +44,7 @@ class _TotpTileState extends ConsumerState<TotpTile> {
   void didUpdateWidget(covariant TotpTile oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.totpSecretOrUri != widget.totpSecretOrUri) {
+      _fetchEpoch++;
       _revealSecret = false;
       _totp = null;
       _error = null;
@@ -52,18 +54,23 @@ class _TotpTileState extends ConsumerState<TotpTile> {
 
   @override
   void dispose() {
+    _fetchEpoch++;
     _timer?.cancel();
     super.dispose();
   }
 
   Future<void> _fetchTotp() async {
-    if (_isRefreshing) return;
-    _isRefreshing = true;
+    final epoch = _fetchEpoch;
+    if (_inFlightEpoch == epoch) return;
+    final secret = widget.totpSecretOrUri;
+    _inFlightEpoch = epoch;
     try {
-      final result = await ref
-          .read(bridgeProvider)
-          .computeTotp(widget.totpSecretOrUri);
-      if (!mounted) return;
+      final result = await ref.read(bridgeProvider).computeTotp(secret);
+      if (!mounted ||
+          epoch != _fetchEpoch ||
+          secret != widget.totpSecretOrUri) {
+        return;
+      }
       setState(() {
         _totp = result;
         _period = result.period > 0 ? result.period : 30;
@@ -71,12 +78,18 @@ class _TotpTileState extends ConsumerState<TotpTile> {
         _error = null;
       });
     } on FreshWardenException catch (e) {
-      if (!mounted) return;
+      if (!mounted ||
+          epoch != _fetchEpoch ||
+          secret != widget.totpSecretOrUri) {
+        return;
+      }
       setState(() {
         _error = e.message;
       });
     } finally {
-      _isRefreshing = false;
+      if (_inFlightEpoch == epoch) {
+        _inFlightEpoch = null;
+      }
     }
   }
 
