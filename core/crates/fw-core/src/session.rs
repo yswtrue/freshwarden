@@ -895,7 +895,7 @@ impl VaultCore {
         req: PasskeyAssertionRequest,
     ) -> Result<PasskeyAssertionResponse, CoreError> {
         let session = self.require_unlocked()?;
-        let cred = find_matching_passkey(session, &req)?;
+        let (cred, _item) = find_matching_passkey(session, &req)?;
         passkey::sign_assertion(cred, &req)
     }
 
@@ -1111,7 +1111,7 @@ impl VaultCore {
     }
 }
 
-struct StagedVaultState {
+pub(crate) struct StagedVaultState {
     org_keys: HashMap<String, OrgKey>,
     org_profiles: HashMap<String, EncryptionProfile>,
     org_verifying_keys: HashMap<String, VerifyingKeyHandle>,
@@ -1132,7 +1132,7 @@ impl Drop for StagedVaultState {
 }
 
 impl StagedVaultState {
-    fn apply_to(mut self, session: &mut UnlockedSession) {
+    pub(crate) fn apply_to(mut self, session: &mut UnlockedSession) {
         session.org_keys = std::mem::take(&mut self.org_keys);
         session.org_profiles = std::mem::take(&mut self.org_profiles);
         session.org_verifying_keys = std::mem::take(&mut self.org_verifying_keys);
@@ -1147,7 +1147,7 @@ impl StagedVaultState {
     }
 }
 
-fn build_session_from_snapshot<'a>(
+pub(crate) fn build_session_from_snapshot<'a>(
     crypto: &dyn CryptoEngine,
     session: &UnlockedSession,
     raw_organizations: impl IntoIterator<Item = &'a str>,
@@ -1401,7 +1401,10 @@ fn build_session_from_snapshot<'a>(
     })
 }
 
-fn resolve_user_profile(hint: &str, encrypted_key: &str) -> Result<EncryptionProfile, CoreError> {
+pub(crate) fn resolve_user_profile(
+    hint: &str,
+    encrypted_key: &str,
+) -> Result<EncryptionProfile, CoreError> {
     let detected = detect_profile(encrypted_key);
     if let EncryptionProfile::Unknown(tag) = &detected {
         return Err(CoreError::Crypto(
@@ -1440,14 +1443,9 @@ fn load_signing_key(
         .map(SigningKeyHandle::new))
 }
 
-fn load_verifying_key(
-    secrets: &dyn SecretStore,
-    account_id: &AccountId,
+pub(crate) fn load_verifying_key_from_options(
     user_decryption_options_json: Option<&str>,
 ) -> Result<Option<VerifyingKeyHandle>, CoreError> {
-    if let Some(bytes) = secrets.get_secret(account_id, SECRET_VERIFYING_KEY)? {
-        return Ok(Some(VerifyingKeyHandle::new(bytes)));
-    }
     if let Some(raw_opts) = user_decryption_options_json {
         if let Ok(val) = serde_json::from_str::<Value>(raw_opts) {
             if let Some(vk_b64) = get_json_str(val.as_object(), &["verifyingKey", "VerifyingKey"]) {
@@ -1459,6 +1457,17 @@ fn load_verifying_key(
         }
     }
     Ok(None)
+}
+
+fn load_verifying_key(
+    secrets: &dyn SecretStore,
+    account_id: &AccountId,
+    user_decryption_options_json: Option<&str>,
+) -> Result<Option<VerifyingKeyHandle>, CoreError> {
+    if let Some(bytes) = secrets.get_secret(account_id, SECRET_VERIFYING_KEY)? {
+        return Ok(Some(VerifyingKeyHandle::new(bytes)));
+    }
+    load_verifying_key_from_options(user_decryption_options_json)
 }
 
 fn kdf_from_prelogin(prelogin: &PreloginResponse) -> Result<KdfConfig, CoreError> {
@@ -1576,10 +1585,10 @@ fn check_passkey_target_item(session: &UnlockedSession, cipher_id: &str) -> Resu
     Ok(())
 }
 
-fn find_matching_passkey<'a>(
+pub(crate) fn find_matching_passkey<'a>(
     session: &'a UnlockedSession,
     req: &PasskeyAssertionRequest,
-) -> Result<&'a Fido2Credential, CoreError> {
+) -> Result<(&'a Fido2Credential, Option<&'a VaultItem>), CoreError> {
     for item in session.items.values() {
         if item.deleted_date.is_some() {
             continue;
@@ -1591,7 +1600,7 @@ fn find_matching_passkey<'a>(
                     .as_deref()
                     .is_none_or(|wanted| wanted == cred.credential_id);
                 if id_matches && cred.rp_id.eq_ignore_ascii_case(&req.rp_id) {
-                    return Ok(cred);
+                    return Ok((cred, Some(item)));
                 }
             }
         }
@@ -1602,7 +1611,7 @@ fn find_matching_passkey<'a>(
             .as_deref()
             .is_none_or(|wanted| wanted == cred.credential_id);
         if id_matches && cred.rp_id.eq_ignore_ascii_case(&req.rp_id) {
-            return Ok(cred);
+            return Ok((cred, None));
         }
     }
     Err(CoreError::NotFound)

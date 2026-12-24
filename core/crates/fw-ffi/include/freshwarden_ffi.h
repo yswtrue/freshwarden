@@ -34,7 +34,8 @@ FwFfiResult fw_ffi_open_readonly(const char* db_path, FwFfiHandle** out_handle);
 /**
  * Unlocks the handle strictly from a pre-unwrapped UserKey (zero Argon2id,
  * zero network I/O, zero SQLite writes). Copies `user_key` into a zeroizing buffer.
- * On failure, any previously unlocked session on `handle` is cleared.
+ * On any failure (including invalid arguments), any previously unlocked session on
+ * `handle` is cleared.
  */
 FwFfiResult fw_ffi_unlock_with_wrapped_key(
     FwFfiHandle* handle,
@@ -53,6 +54,7 @@ FwFfiResult fw_ffi_session_status(FwFfiHandle* handle, char** out_json);
 /**
  * Matches active login items for `url` using Bitwarden URI match rules and writes
  * a JSON array of item summaries into `*out_json`.
+ * Items whose signature failed verification are excluded.
  * Free `*out_json` with `fw_ffi_string_free`.
  */
 FwFfiResult fw_ffi_match_domain(
@@ -63,7 +65,9 @@ FwFfiResult fw_ffi_match_domain(
 
 /**
  * Decrypts and returns a single active vault item as JSON into `*out_json`.
- * Passkey private key material (`fido2_credentials[].key_value`) is intentionally omitted.
+ * Returns `FW_FFI_SIGNATURE_INVALID` if the item's signature failed verification.
+ * Private passkey keys (`fido2_credentials[].key_value`), SSH private keys
+ * (`data.private_key`), and attachment decryption keys (`attachments[].key`) are omitted.
  * Free `*out_json` with `fw_ffi_string_free`.
  */
 FwFfiResult fw_ffi_get_credential(

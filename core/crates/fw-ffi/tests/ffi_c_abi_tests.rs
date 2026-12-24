@@ -5,9 +5,13 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use fw_crypto::{CryptoEngine, DefaultCryptoEngine};
+use fw_crypto::{
+    generate_signing_keypair, generate_xaes256_gcm_key, wrap_org_key_v2, wrap_user_key_v2,
+    ContainerKey, CryptoEngine, DefaultCryptoEngine, EncryptContext, EncryptionProfile, MasterKey,
+    OrgKey, SigningKeyHandle, UserKey,
+};
 use fw_ffi::{
     fw_ffi_get_credential, fw_ffi_lock_and_free, fw_ffi_match_domain, fw_ffi_open_readonly,
     fw_ffi_passkey_assert, fw_ffi_session_status, fw_ffi_string_free,
@@ -79,6 +83,28 @@ fn enc_v1(crypto: &DefaultCryptoEngine, key: &[u8], plaintext: &str) -> String {
         .0
 }
 
+fn enc_v2(
+    crypto: &DefaultCryptoEngine,
+    container_key: ContainerKey<'_>,
+    signing_key: &SigningKeyHandle,
+    plaintext: &str,
+) -> String {
+    crypto
+        .encrypt_for_container(
+            plaintext.as_bytes(),
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key,
+                existing_item_profile: Some(EncryptionProfile::V2),
+                cipher_key: None,
+                signing_key: Some(signing_key),
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .expect("encrypt_for_container v2")
+        .0
+}
+
 fn seed_wal_vault(
     db_path: &std::path::Path,
     account_id: &str,
@@ -104,6 +130,14 @@ fn seed_wal_vault(
         "favorite": true,
         "reprompt": 0,
         "revisionDate": "2026-12-24T10:00:00.000Z",
+        "attachments": [
+            {
+                "id": "att-1",
+                "fileName": enc_v1(&crypto, user_key, "recovery.txt"),
+                "size": 128,
+                "key": enc_v1(&crypto, user_key, "attachment-secret-key-material")
+            }
+        ],
         "login": {
             "username": enc_v1(&crypto, user_key, "alice@example.com"),
             "password": enc_v1(&crypto, user_key, "s3cr3t-pass!"),
@@ -131,6 +165,17 @@ fn seed_wal_vault(
                     "creationDate": "2026-12-24T09:00:00.000Z"
                 }
             ]
+        }
+    });
+
+    let ssh_cipher = json!({
+        "id": "cipher-ssh-4",
+        "type": 5,
+        "name": enc_v1(&crypto, user_key, "Deploy SSH Key"),
+        "sshKey": {
+            "privateKey": enc_v1(&crypto, user_key, "-----BEGIN OPENSSH PRIVATE KEY-----SECRET"),
+            "publicKey": enc_v1(&crypto, user_key, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITEST"),
+            "keyFingerprint": enc_v1(&crypto, user_key, "SHA256:testfingerprint")
         }
     });
 
@@ -190,6 +235,7 @@ fn seed_wal_vault(
             ("cipher-example-1".to_string(), example_cipher.to_string()),
             ("cipher-other-2".to_string(), other_cipher.to_string()),
             ("cipher-deleted-3".to_string(), deleted_cipher.to_string()),
+            ("cipher-ssh-4".to_string(), ssh_cipher.to_string()),
         ],
         folders: Vec::new(),
         collections: Vec::new(),
@@ -209,8 +255,8 @@ fn test_ffi_readonly_wal_concurrent_read_and_null_safety() {
     let user_key = deterministic_user_key();
 
     // Keep the writable WAL connection open concurrently throughout the test.
-    let writer = seed_wal_vault(&db_path, account_id, &user_key);
-    let (_writer_store, cred_id, passkey_pub_sec1) = writer;
+    let (_writer_store, cred_id, passkey_pub_sec1) =
+        seed_wal_vault(&db_path, account_id, &user_key);
 
     // Verify direct VaultStore::open_read_only enforces PRAGMA query_only and rejects writes.
     let ro_store = VaultStore::open_read_only(&db_path).expect("open_read_only");
@@ -228,6 +274,7 @@ fn test_ffi_readonly_wal_concurrent_read_and_null_safety() {
     let acct_c = CString::new(account_id).unwrap();
     let url_c = CString::new("https://app.example.com/login").unwrap();
     let cipher_c = CString::new("cipher-example-1").unwrap();
+    let ssh_c = CString::new("cipher-ssh-4").unwrap();
     let mut handle: *mut FwFfiHandle = ptr::null_mut();
     let mut out_json: *mut c_char = ptr::null_mut();
 
@@ -317,6 +364,23 @@ fn test_ffi_readonly_wal_concurrent_read_and_null_safety() {
             fw_ffi_unlock_with_wrapped_key(handle, acct_c.as_ptr(), user_key.as_ptr(), 0),
             FwFfiResult::InvalidArg
         );
+        // Oversized key length (> MAX_USER_KEY_LEN) rejected safely.
+        assert_eq!(
+            fw_ffi_unlock_with_wrapped_key(handle, acct_c.as_ptr(), user_key.as_ptr(), 4097),
+            FwFfiResult::InvalidArg
+        );
+
+        // Unknown account returns FW_FFI_NOT_FOUND.
+        let unknown_acct_c = CString::new("missing-account").unwrap();
+        assert_eq!(
+            fw_ffi_unlock_with_wrapped_key(
+                handle,
+                unknown_acct_c.as_ptr(),
+                user_key.as_ptr(),
+                user_key.len()
+            ),
+            FwFfiResult::NotFound
+        );
 
         // Locked state checks.
         assert_eq!(
@@ -385,7 +449,7 @@ fn test_ffi_readonly_wal_concurrent_read_and_null_safety() {
         assert_eq!(status["unlocked"], true);
         assert_eq!(status["read_only"], true);
         assert_eq!(status["account_id"], account_id);
-        assert_eq!(status["item_count"], 2);
+        assert_eq!(status["item_count"], 3);
         assert_eq!(status["profile"], "v1");
 
         // Concurrent domain matching excludes unrelated and soft-deleted items.
@@ -401,7 +465,8 @@ fn test_ffi_readonly_wal_concurrent_read_and_null_safety() {
         assert_eq!(matched_arr[0]["name"], "Example App");
         assert_eq!(matched_arr[0]["has_passkey"], true);
 
-        // Credential retrieval decrypts login fields while omitting private passkey key_value.
+        // Credential retrieval decrypts login fields while omitting private passkey key_value
+        // and attachment decryption keys.
         out_json = ptr::null_mut();
         assert_eq!(
             fw_ffi_get_credential(handle, cipher_c.as_ptr(), &mut out_json),
@@ -422,6 +487,30 @@ fn test_ffi_readonly_wal_concurrent_read_and_null_safety() {
             !fido_obj.contains_key("key_value"),
             "fw_ffi_get_credential must never expose private passkey key_value"
         );
+        let att_obj = cred["attachments"][0]
+            .as_object()
+            .expect("attachment object");
+        assert!(
+            !att_obj.contains_key("key"),
+            "fw_ffi_get_credential must never expose attachment decryption keys"
+        );
+
+        // SSH credential omits private_key while preserving public metadata.
+        out_json = ptr::null_mut();
+        assert_eq!(
+            fw_ffi_get_credential(handle, ssh_c.as_ptr(), &mut out_json),
+            FwFfiResult::Ok
+        );
+        let ssh_cred = take_and_free_json(out_json);
+        let ssh_data = ssh_cred["data"].as_object().expect("ssh data object");
+        assert_eq!(
+            ssh_data.get("key_fingerprint").and_then(Value::as_str),
+            Some("SHA256:testfingerprint")
+        );
+        assert!(
+            !ssh_data.contains_key("private_key"),
+            "fw_ffi_get_credential must never expose SSH private_key"
+        );
 
         let missing_c = CString::new("does-not-exist").unwrap();
         let deleted_c = CString::new("cipher-deleted-3").unwrap();
@@ -437,8 +526,29 @@ fn test_ffi_readonly_wal_concurrent_read_and_null_safety() {
         );
         assert!(out_json.is_null());
 
-        // Passkey assertion enforces uv_verified accurately and never forges UV=1.
+        // Malformed JSON and unknown-field req_json rejected.
+        let malformed_req = CString::new("{not-json").unwrap();
+        assert_eq!(
+            fw_ffi_passkey_assert(handle, malformed_req.as_ptr(), &mut out_json),
+            FwFfiResult::InvalidArg
+        );
         let challenge = URL_SAFE_NO_PAD.encode(b"challenge-bytes-12345");
+        let unknown_field_req = CString::new(
+            json!({
+                "rp_id": "example.com",
+                "origin": "https://app.example.com",
+                "challenge": challenge,
+                "unexpected": 123
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            fw_ffi_passkey_assert(handle, unknown_field_req.as_ptr(), &mut out_json),
+            FwFfiResult::InvalidArg
+        );
+
+        // Passkey assertion enforces uv_verified accurately and never forges UV=1.
         let req_required_unverified = CString::new(
             json!({
                 "rp_id": "example.com",
@@ -540,12 +650,322 @@ fn test_ffi_readonly_wal_concurrent_read_and_null_safety() {
             FwFfiResult::InvalidArg
         );
 
+        // Failed unlock clears previously unlocked session, even on early InvalidArg failures.
+        assert_eq!(
+            fw_ffi_unlock_with_wrapped_key(handle, ptr::null(), user_key.as_ptr(), user_key.len()),
+            FwFfiResult::InvalidArg
+        );
+        assert_eq!(
+            fw_ffi_match_domain(handle, url_c.as_ptr(), &mut out_json),
+            FwFfiResult::Locked
+        );
+
+        // Re-unlock, then verify failed unlock with unknown account also clears session.
+        assert_eq!(
+            fw_ffi_unlock_with_wrapped_key(
+                handle,
+                acct_c.as_ptr(),
+                user_key.as_ptr(),
+                user_key.len()
+            ),
+            FwFfiResult::Ok
+        );
+        assert_eq!(
+            fw_ffi_unlock_with_wrapped_key(
+                handle,
+                unknown_acct_c.as_ptr(),
+                user_key.as_ptr(),
+                user_key.len()
+            ),
+            FwFfiResult::NotFound
+        );
+        assert_eq!(
+            fw_ffi_match_domain(handle, url_c.as_ptr(), &mut out_json),
+            FwFfiResult::Locked
+        );
+
         // Verify SQLite files were not mutated by any read-only FFI operation.
         let db_bytes_after = fs::read(&db_path).expect("read db bytes after");
         let wal_bytes_after = fs::read(&wal_path).ok();
         assert_eq!(db_bytes_before, db_bytes_after);
         assert_eq!(wal_bytes_before, wal_bytes_after);
 
+        fw_ffi_lock_and_free(handle);
+    }
+}
+
+#[test]
+fn test_ffi_v2_orgs_collections_folders_and_tampered_signature() {
+    let tmp = TempDir::new("v2-tampered");
+    let db_path = tmp.path.join("vault-v2.db");
+    let crypto = DefaultCryptoEngine;
+    let (sk, vk) = generate_signing_keypair();
+    let master_key = MasterKey::new(vec![0x77u8; 32]);
+    let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let org_key = OrgKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+
+    let wrapped_user_key = wrap_user_key_v2(&master_key, &user_key, Some(&sk)).unwrap();
+    let wrapped_org_key = wrap_org_key_v2(&user_key, &org_key, Some(&sk)).unwrap();
+    let (passkey_pkcs8_b64, _pub_sec1) = make_es256_pkcs8_b64();
+    let tampered_cred_id = URL_SAFE_NO_PAD.encode(b"tampered-v2-passkey-cred-000001!");
+
+    let good_cipher = json!({
+        "id": "cipher-v2-good",
+        "type": 1,
+        "organizationId": "org-v2",
+        "folderId": "folder-v2",
+        "collectionIds": ["col-v2"],
+        "name": enc_v2(&crypto, ContainerKey::Org(&org_key), &sk, "V2 Good"),
+        "login": {
+            "username": enc_v2(&crypto, ContainerKey::Org(&org_key), &sk, "good@v2.example"),
+            "password": enc_v2(&crypto, ContainerKey::Org(&org_key), &sk, "good-v2-pw"),
+            "uris": [{
+                "uri": enc_v2(&crypto, ContainerKey::Org(&org_key), &sk, "https://v2.example"),
+                "match": 0
+            }]
+        }
+    });
+
+    let tampered_name_blob = enc_v2(&crypto, ContainerKey::Org(&org_key), &sk, "V2 Tampered");
+    let (tampered_ct, real_sig) = tampered_name_blob.split_once('|').expect("signed v2 blob");
+    let mut bad_sig_bytes = STANDARD.decode(real_sig).expect("decode sig");
+    bad_sig_bytes[0] ^= 0xFF;
+    let bad_sig = STANDARD.encode(bad_sig_bytes);
+
+    let tampered_cipher = json!({
+        "id": "cipher-v2-tampered",
+        "type": 1,
+        "organizationId": "org-v2",
+        "name": tampered_ct,
+        "fwSignatures": {
+            "name": bad_sig
+        },
+        "login": {
+            "username": enc_v2(&crypto, ContainerKey::Org(&org_key), &sk, "evil@v2.example"),
+            "password": enc_v2(&crypto, ContainerKey::Org(&org_key), &sk, "evil-v2-pw"),
+            "uris": [{
+                "uri": enc_v2(&crypto, ContainerKey::Org(&org_key), &sk, "https://v2.example"),
+                "match": 0
+            }],
+            "fido2Credentials": [{
+                "credentialId": tampered_cred_id,
+                "keyType": "public-key",
+                "keyAlgorithm": "ECDSA",
+                "keyCurve": "P-256",
+                "keyValue": enc_v2(&crypto, ContainerKey::Org(&org_key), &sk, &passkey_pkcs8_b64),
+                "rpId": "v2.example",
+                "rpName": "V2 Example",
+                "userHandle": URL_SAFE_NO_PAD.encode(b"tampered-user"),
+                "userName": enc_v2(&crypto, ContainerKey::Org(&org_key), &sk, "evil@v2.example"),
+                "counter": 0,
+                "discoverable": true,
+                "creationDate": "2026-12-24T09:00:00.000Z"
+            }]
+        }
+    });
+
+    let mut store = VaultStore::open(&db_path).expect("open store");
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: AccountId("acct-v2-ffi".to_string()),
+                server_url: "https://vault.example.test".to_string(),
+                identity_url: "https://identity.example.test".to_string(),
+                email: "alice@v2.example".to_string(),
+                kdf_json: r#"{"kdf":1,"iterations":9999,"memory":65536,"parallelism":64}"#
+                    .to_string(),
+                encrypted_profile_key: wrapped_user_key.0,
+                encrypted_private_key: Some(enc_v2(
+                    &crypto,
+                    ContainerKey::User(&user_key),
+                    &sk,
+                    "v2-priv-key",
+                )),
+                user_decryption_options_json: Some(
+                    json!({ "verifyingKey": STANDARD.encode(vk.as_bytes()) }).to_string(),
+                ),
+                account_revision: Some("rev-v2".to_string()),
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: Some(1_766_570_000),
+            },
+            organizations: vec![(
+                "org-v2".to_string(),
+                json!({
+                    "id": "org-v2",
+                    "name": "Acme V2",
+                    "enabled": true,
+                    "encryptionProfile": "v2",
+                    "key": wrapped_org_key.0,
+                    "verifyingKey": STANDARD.encode(vk.as_bytes()),
+                })
+                .to_string(),
+            )],
+            collections: vec![(
+                "col-v2".to_string(),
+                json!({
+                    "id": "col-v2",
+                    "organizationId": "org-v2",
+                    "name": enc_v2(&crypto, ContainerKey::Org(&org_key), &sk, "Core"),
+                    "readOnly": false,
+                })
+                .to_string(),
+            )],
+            folders: vec![(
+                "folder-v2".to_string(),
+                json!({
+                    "id": "folder-v2",
+                    "name": enc_v2(&crypto, ContainerKey::User(&user_key), &sk, "V2 Folder"),
+                })
+                .to_string(),
+            )],
+            ciphers: vec![
+                ("cipher-v2-good".to_string(), good_cipher.to_string()),
+                (
+                    "cipher-v2-tampered".to_string(),
+                    tampered_cipher.to_string(),
+                ),
+            ],
+        })
+        .expect("seed v2 snapshot");
+
+    let db_c = CString::new(db_path.to_str().unwrap()).unwrap();
+    let acct_c = CString::new("acct-v2-ffi").unwrap();
+    let url_c = CString::new("https://v2.example/login").unwrap();
+    let good_c = CString::new("cipher-v2-good").unwrap();
+    let tampered_c = CString::new("cipher-v2-tampered").unwrap();
+    let mut handle: *mut FwFfiHandle = ptr::null_mut();
+    let mut out_json: *mut c_char = ptr::null_mut();
+
+    unsafe {
+        assert_eq!(
+            fw_ffi_open_readonly(db_c.as_ptr(), &mut handle),
+            FwFfiResult::Ok
+        );
+        assert_eq!(
+            fw_ffi_unlock_with_wrapped_key(
+                handle,
+                acct_c.as_ptr(),
+                user_key.as_bytes().as_ptr(),
+                user_key.as_bytes().len()
+            ),
+            FwFfiResult::Ok
+        );
+
+        assert_eq!(
+            fw_ffi_session_status(handle, &mut out_json),
+            FwFfiResult::Ok
+        );
+        let status = take_and_free_json(out_json);
+        assert_eq!(status["profile"], "v2");
+
+        // match_domain must exclude the tampered-signature item.
+        out_json = ptr::null_mut();
+        assert_eq!(
+            fw_ffi_match_domain(handle, url_c.as_ptr(), &mut out_json),
+            FwFfiResult::Ok
+        );
+        let matched = take_and_free_json(out_json);
+        let arr = matched.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["id"], "cipher-v2-good");
+
+        // Valid v2 item decrypts cleanly.
+        out_json = ptr::null_mut();
+        assert_eq!(
+            fw_ffi_get_credential(handle, good_c.as_ptr(), &mut out_json),
+            FwFfiResult::Ok
+        );
+        let good = take_and_free_json(out_json);
+        assert_eq!(good["name"], "V2 Good");
+        assert_eq!(good["profile"], "v2");
+        assert_eq!(good["signature"]["status"], "verified");
+
+        // Tampered-signature v2 item fails closed with FW_FFI_SIGNATURE_INVALID.
+        out_json = ptr::null_mut();
+        assert_eq!(
+            fw_ffi_get_credential(handle, tampered_c.as_ptr(), &mut out_json),
+            FwFfiResult::SignatureInvalid
+        );
+        assert!(out_json.is_null());
+
+        // Passkey assertion on tampered-signature item fails closed with FW_FFI_SIGNATURE_INVALID.
+        let req_tampered = CString::new(
+            json!({
+                "rp_id": "v2.example",
+                "origin": "https://v2.example",
+                "challenge": URL_SAFE_NO_PAD.encode(b"challenge-v2"),
+                "credential_id": tampered_cred_id,
+                "uv_verified": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            fw_ffi_passkey_assert(handle, req_tampered.as_ptr(), &mut out_json),
+            FwFfiResult::SignatureInvalid
+        );
+        assert!(out_json.is_null());
+
+        fw_ffi_lock_and_free(handle);
+    }
+    drop(store);
+}
+
+#[test]
+fn test_ffi_profile_hint_mismatch_fails_closed() {
+    let tmp = TempDir::new("profile-mismatch");
+    let db_path = tmp.path.join("mismatch.db");
+    let crypto = DefaultCryptoEngine;
+    let user_key = deterministic_user_key();
+
+    let mut store = VaultStore::open(&db_path).expect("open store");
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: AccountId("acct-mismatch".to_string()),
+                server_url: "https://vault.example.test".to_string(),
+                identity_url: "https://identity.example.test".to_string(),
+                email: "mismatch@example.test".to_string(),
+                kdf_json: r#"{"kdf":0,"iterations":600000}"#.to_string(),
+                encrypted_profile_key: enc_v1(&crypto, &user_key, "v1-envelope"),
+                encrypted_private_key: None,
+                user_decryption_options_json: None,
+                account_revision: None,
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: None,
+            },
+            ciphers: Vec::new(),
+            folders: Vec::new(),
+            collections: Vec::new(),
+            organizations: Vec::new(),
+        })
+        .expect("seed mismatch");
+    drop(store);
+
+    let db_c = CString::new(db_path.to_str().unwrap()).unwrap();
+    let acct_c = CString::new("acct-mismatch").unwrap();
+    let mut handle: *mut FwFfiHandle = ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            fw_ffi_open_readonly(db_c.as_ptr(), &mut handle),
+            FwFfiResult::Ok
+        );
+        assert_ne!(
+            fw_ffi_unlock_with_wrapped_key(
+                handle,
+                acct_c.as_ptr(),
+                user_key.as_ptr(),
+                user_key.len()
+            ),
+            FwFfiResult::Ok
+        );
+        let mut out_json: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            fw_ffi_session_status(handle, &mut out_json),
+            FwFfiResult::Ok
+        );
+        let status = take_and_free_json(out_json);
+        assert_eq!(status["unlocked"], false);
         fw_ffi_lock_and_free(handle);
     }
 }

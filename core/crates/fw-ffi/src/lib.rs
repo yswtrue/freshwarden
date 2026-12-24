@@ -3,8 +3,9 @@
 //!
 //! Opens the shared WAL-mode SQLite mirror strictly read-only, unlocks solely from a
 //! Keychain-wrapped `UserKey` (zero Argon2id, zero network, zero writes), wraps every
-//! `extern "C"` entrypoint in `std::panic::catch_unwind`, and zeroizes secret buffers on
-//! drop and inside [`fw_ffi_string_free`].
+//! `extern "C"` entrypoint in `std::panic::catch_unwind`, serializes responses directly
+//! into zeroizing byte buffers without intermediate `serde_json::Value` allocations, and
+//! zeroizes secret buffers on drop and inside [`fw_ffi_string_free`].
 
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
@@ -17,17 +18,19 @@ use std::sync::Mutex;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use fw_core::{
-    CoreError, PasskeyAssertionRequest, PasskeyAssertionResponse, ReadOnlyVaultSession,
-    UriMatchType, VaultItem, VaultItemData, VaultItemSummary,
+    AttachmentMeta, CoreError, CustomField, Fido2Credential, LoginUri, PasskeyAssertionRequest,
+    PasskeyAssertionResponse, ReadOnlyVaultSession, UriMatchType, VaultItem, VaultItemData,
+    VaultItemSummary,
 };
 use fw_crypto::{CryptoError, DefaultCryptoEngine, EncryptionProfile, SignatureStatus, UserKey};
 use fw_storage::{AccountId, VaultStore};
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Upper bound on caller-supplied wrapped `UserKey` byte length to guard against bogus sizes.
 const MAX_USER_KEY_LEN: usize = 4096;
+/// Minimum pre-allocated buffer size for direct JSON serialization into `Zeroizing<Vec<u8>>`.
+const MIN_JSON_BUF_CAPACITY: usize = 4096;
 
 struct FfiState {
     store: VaultStore,
@@ -67,6 +70,352 @@ struct PasskeyAssertionRequestDto {
     user_verification: Option<String>,
     #[serde(default)]
     uv_verified: bool,
+}
+
+#[derive(Serialize)]
+struct SessionStatusPayload<'a> {
+    unlocked: bool,
+    read_only: bool,
+    account_id: Option<&'a str>,
+    item_count: usize,
+    profile: Option<ProfileRef<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ProfileRef<'a> {
+    Known(&'static str),
+    Unknown { unknown: &'a str },
+}
+
+impl<'a> From<&'a EncryptionProfile> for ProfileRef<'a> {
+    fn from(profile: &'a EncryptionProfile) -> Self {
+        match profile {
+            EncryptionProfile::V1 => Self::Known("v1"),
+            EncryptionProfile::V2 => Self::Known("v2"),
+            EncryptionProfile::Unknown(tag) => Self::Unknown {
+                unknown: tag.as_str(),
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum SignatureRef<'a> {
+    Verified,
+    Missing,
+    Invalid { reason: &'a str },
+}
+
+impl<'a> From<&'a SignatureStatus> for SignatureRef<'a> {
+    fn from(sig: &'a SignatureStatus) -> Self {
+        match sig {
+            SignatureStatus::Verified => Self::Verified,
+            SignatureStatus::Missing => Self::Missing,
+            SignatureStatus::Invalid(reason) => Self::Invalid {
+                reason: reason.as_str(),
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SummaryPayload<'a> {
+    id: &'a str,
+    cipher_type: u8,
+    name: &'a str,
+    subtitle: Option<&'a str>,
+    uris: &'a [String],
+    folder_id: Option<&'a str>,
+    organization_id: Option<&'a str>,
+    collection_ids: &'a [String],
+    favorite: bool,
+    deleted_date: Option<&'a str>,
+    has_totp: bool,
+    has_passkey: bool,
+    profile: ProfileRef<'a>,
+    signature: SignatureRef<'a>,
+}
+
+impl<'a> From<&'a VaultItemSummary> for SummaryPayload<'a> {
+    fn from(summary: &'a VaultItemSummary) -> Self {
+        Self {
+            id: summary.id.as_str(),
+            cipher_type: summary.cipher_type.as_u8(),
+            name: summary.name.as_str(),
+            subtitle: summary.subtitle.as_deref(),
+            uris: summary.uris.as_slice(),
+            folder_id: summary.folder_id.as_deref(),
+            organization_id: summary.organization_id.as_deref(),
+            collection_ids: summary.collection_ids.as_slice(),
+            favorite: summary.favorite,
+            deleted_date: summary.deleted_date.as_deref(),
+            has_totp: summary.has_totp,
+            has_passkey: summary.has_passkey,
+            profile: ProfileRef::from(&summary.profile),
+            signature: SignatureRef::from(&summary.signature),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct LoginUriPayload<'a> {
+    uri: &'a str,
+    match_type: Option<u8>,
+}
+
+impl<'a> From<&'a LoginUri> for LoginUriPayload<'a> {
+    fn from(u: &'a LoginUri) -> Self {
+        Self {
+            uri: u.uri.as_str(),
+            match_type: u.match_type.map(UriMatchType::to_code),
+        }
+    }
+}
+
+/// Public passkey metadata; intentionally omits `key_value` (PKCS#8 private key).
+#[derive(Serialize)]
+struct Fido2MetadataPayload<'a> {
+    credential_id: &'a str,
+    key_type: &'a str,
+    key_algorithm: &'a str,
+    key_curve: &'a str,
+    rp_id: &'a str,
+    rp_name: Option<&'a str>,
+    user_handle: &'a str,
+    user_name: Option<&'a str>,
+    user_display_name: Option<&'a str>,
+    counter: u32,
+    discoverable: bool,
+    creation_date: &'a str,
+}
+
+impl<'a> From<&'a Fido2Credential> for Fido2MetadataPayload<'a> {
+    fn from(c: &'a Fido2Credential) -> Self {
+        Self {
+            credential_id: c.credential_id.as_str(),
+            key_type: c.key_type.as_str(),
+            key_algorithm: c.key_algorithm.as_str(),
+            key_curve: c.key_curve.as_str(),
+            rp_id: c.rp_id.as_str(),
+            rp_name: c.rp_name.as_deref(),
+            user_handle: c.user_handle.as_str(),
+            user_name: c.user_name.as_deref(),
+            user_display_name: c.user_display_name.as_deref(),
+            counter: c.counter,
+            discoverable: c.discoverable,
+            creation_date: c.creation_date.as_str(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct CustomFieldPayload<'a> {
+    field_type: u8,
+    name: Option<&'a str>,
+    value: Option<&'a str>,
+    linked_id: Option<u32>,
+}
+
+impl<'a> From<&'a CustomField> for CustomFieldPayload<'a> {
+    fn from(f: &'a CustomField) -> Self {
+        Self {
+            field_type: f.field_type,
+            name: f.name.as_deref(),
+            value: f.value.as_deref(),
+            linked_id: f.linked_id,
+        }
+    }
+}
+
+/// Attachment metadata; intentionally omits `key` (attachment decryption key).
+#[derive(Serialize)]
+struct AttachmentPayload<'a> {
+    id: &'a str,
+    file_name: &'a str,
+    size: Option<u64>,
+    profile: ProfileRef<'a>,
+}
+
+impl<'a> From<&'a AttachmentMeta> for AttachmentPayload<'a> {
+    fn from(a: &'a AttachmentMeta) -> Self {
+        Self {
+            id: a.id.as_str(),
+            file_name: a.file_name.as_str(),
+            size: a.size,
+            profile: ProfileRef::from(&a.profile),
+        }
+    }
+}
+
+/// Redacted credential payload borrowing directly from [`VaultItem`]; omits passkey
+/// `key_value`, SSH `private_key`, and attachment `key`.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum CredentialDataPayload<'a> {
+    Login {
+        username: Option<&'a str>,
+        password: Option<&'a str>,
+        totp: Option<&'a str>,
+        uris: Vec<LoginUriPayload<'a>>,
+        fido2_credentials: Vec<Fido2MetadataPayload<'a>>,
+    },
+    SecureNote {
+        note_type: u8,
+    },
+    Card {
+        cardholder_name: Option<&'a str>,
+        brand: Option<&'a str>,
+        number: Option<&'a str>,
+        exp_month: Option<&'a str>,
+        exp_year: Option<&'a str>,
+        code: Option<&'a str>,
+    },
+    Identity {
+        title: Option<&'a str>,
+        first_name: Option<&'a str>,
+        middle_name: Option<&'a str>,
+        last_name: Option<&'a str>,
+        address1: Option<&'a str>,
+        address2: Option<&'a str>,
+        address3: Option<&'a str>,
+        city: Option<&'a str>,
+        state: Option<&'a str>,
+        postal_code: Option<&'a str>,
+        country: Option<&'a str>,
+        company: Option<&'a str>,
+        email: Option<&'a str>,
+        phone: Option<&'a str>,
+        ssn: Option<&'a str>,
+        username: Option<&'a str>,
+        passport_number: Option<&'a str>,
+        license_number: Option<&'a str>,
+    },
+    SshKey {
+        public_key: Option<&'a str>,
+        key_fingerprint: Option<&'a str>,
+    },
+}
+
+#[derive(Serialize)]
+struct CredentialPayload<'a> {
+    id: &'a str,
+    cipher_type: u8,
+    name: &'a str,
+    notes: Option<&'a str>,
+    folder_id: Option<&'a str>,
+    organization_id: Option<&'a str>,
+    collection_ids: &'a [String],
+    favorite: bool,
+    reprompt: u8,
+    revision_date: Option<&'a str>,
+    deleted_date: Option<&'a str>,
+    fields: Vec<CustomFieldPayload<'a>>,
+    attachments: Vec<AttachmentPayload<'a>>,
+    data: CredentialDataPayload<'a>,
+    profile: ProfileRef<'a>,
+    signature: SignatureRef<'a>,
+}
+
+impl<'a> From<&'a VaultItem> for CredentialPayload<'a> {
+    fn from(item: &'a VaultItem) -> Self {
+        let data = match &item.data {
+            VaultItemData::Login(login) => CredentialDataPayload::Login {
+                username: login.username.as_deref(),
+                password: login.password.as_deref(),
+                totp: login.totp.as_deref(),
+                uris: login.uris.iter().map(LoginUriPayload::from).collect(),
+                fido2_credentials: login
+                    .fido2_credentials
+                    .iter()
+                    .map(Fido2MetadataPayload::from)
+                    .collect(),
+            },
+            VaultItemData::SecureNote(note) => CredentialDataPayload::SecureNote {
+                note_type: note.note_type,
+            },
+            VaultItemData::Card(card) => CredentialDataPayload::Card {
+                cardholder_name: card.cardholder_name.as_deref(),
+                brand: card.brand.as_deref(),
+                number: card.number.as_deref(),
+                exp_month: card.exp_month.as_deref(),
+                exp_year: card.exp_year.as_deref(),
+                code: card.code.as_deref(),
+            },
+            VaultItemData::Identity(id) => CredentialDataPayload::Identity {
+                title: id.title.as_deref(),
+                first_name: id.first_name.as_deref(),
+                middle_name: id.middle_name.as_deref(),
+                last_name: id.last_name.as_deref(),
+                address1: id.address1.as_deref(),
+                address2: id.address2.as_deref(),
+                address3: id.address3.as_deref(),
+                city: id.city.as_deref(),
+                state: id.state.as_deref(),
+                postal_code: id.postal_code.as_deref(),
+                country: id.country.as_deref(),
+                company: id.company.as_deref(),
+                email: id.email.as_deref(),
+                phone: id.phone.as_deref(),
+                ssn: id.ssn.as_deref(),
+                username: id.username.as_deref(),
+                passport_number: id.passport_number.as_deref(),
+                license_number: id.license_number.as_deref(),
+            },
+            // Intentionally omit `private_key`; native AutoFill/Passkey extensions do not need it.
+            VaultItemData::SshKey(ssh) => CredentialDataPayload::SshKey {
+                public_key: ssh.public_key.as_deref(),
+                key_fingerprint: ssh.key_fingerprint.as_deref(),
+            },
+        };
+
+        Self {
+            id: item.id.as_str(),
+            cipher_type: item.data.cipher_type().as_u8(),
+            name: item.name.as_str(),
+            notes: item.notes.as_deref(),
+            folder_id: item.folder_id.as_deref(),
+            organization_id: item.organization_id.as_deref(),
+            collection_ids: item.collection_ids.as_slice(),
+            favorite: item.favorite,
+            reprompt: item.reprompt,
+            revision_date: item.revision_date.as_deref(),
+            deleted_date: item.deleted_date.as_deref(),
+            fields: item.fields.iter().map(CustomFieldPayload::from).collect(),
+            attachments: item
+                .attachments
+                .iter()
+                .map(AttachmentPayload::from)
+                .collect(),
+            data,
+            profile: ProfileRef::from(&item.profile),
+            signature: SignatureRef::from(&item.signature),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct PasskeyAssertionPayload<'a> {
+    credential_id: &'a str,
+    user_handle: String,
+    authenticator_data: String,
+    client_data_json: String,
+    signature: String,
+    public_key_sec1: String,
+}
+
+impl<'a> From<&'a PasskeyAssertionResponse> for PasskeyAssertionPayload<'a> {
+    fn from(resp: &'a PasskeyAssertionResponse) -> Self {
+        Self {
+            credential_id: resp.credential_id.as_str(),
+            user_handle: URL_SAFE_NO_PAD.encode(&resp.user_handle),
+            authenticator_data: URL_SAFE_NO_PAD.encode(&resp.authenticator_data),
+            client_data_json: URL_SAFE_NO_PAD.encode(&resp.client_data_json),
+            signature: URL_SAFE_NO_PAD.encode(&resp.signature),
+            public_key_sec1: URL_SAFE_NO_PAD.encode(&resp.public_key_sec1),
+        }
+    }
 }
 
 /// Opens an existing WAL-mode SQLite mirror strictly in read-only mode.
@@ -111,7 +460,8 @@ pub unsafe extern "C" fn fw_ffi_open_readonly(
 /// Unlocks `handle` using a pre-unwrapped `UserKey` copied from the platform Keychain.
 ///
 /// Performs zero Argon2id/PBKDF2 derivation, zero network I/O, and zero SQLite writes.
-/// Any previous unlocked session on `handle` is cleared before attempting unlock.
+/// Any previous unlocked session on `handle` is cleared immediately, even on early
+/// [`FwFfiResult::InvalidArg`] validation failures.
 ///
 /// # Safety
 /// - `handle` must be a valid live pointer returned by [`fw_ffi_open_readonly`].
@@ -128,6 +478,14 @@ pub unsafe extern "C" fn fw_ffi_unlock_with_wrapped_key(
         let Some(handle_ref) = handle.as_ref() else {
             return FwFfiResult::InvalidArg;
         };
+
+        let mut state = match handle_ref.inner.lock() {
+            Ok(guard) => guard,
+            Err(_) => return FwFfiResult::InternalError,
+        };
+        // Fail closed: drop and zeroize any prior session even on early InvalidArg failures.
+        state.session = None;
+
         let account_str = match parse_non_empty_c_str(account_id) {
             Ok(s) => s,
             Err(code) => return code,
@@ -138,13 +496,6 @@ pub unsafe extern "C" fn fw_ffi_unlock_with_wrapped_key(
 
         let mut key_copy = Zeroizing::new(slice::from_raw_parts(user_key, user_key_len).to_vec());
         let wrapped_key = UserKey::new(std::mem::take(&mut *key_copy));
-
-        let mut state = match handle_ref.inner.lock() {
-            Ok(guard) => guard,
-            Err(_) => return FwFfiResult::InternalError,
-        };
-        // Fail closed: drop and zeroize any prior session before attempting unlock.
-        state.session = None;
 
         let crypto = DefaultCryptoEngine;
         match ReadOnlyVaultSession::unlock_with_user_key(
@@ -189,28 +540,30 @@ pub unsafe extern "C" fn fw_ffi_session_status(
         };
 
         let status = match &state.session {
-            Some(session) => json!({
-                "unlocked": true,
-                "read_only": true,
-                "account_id": session.account_id().0,
-                "item_count": session.item_count(),
-                "profile": profile_to_json(session.user_profile()),
-            }),
-            None => json!({
-                "unlocked": false,
-                "read_only": true,
-                "account_id": Value::Null,
-                "item_count": 0,
-                "profile": Value::Null,
-            }),
+            Some(session) => SessionStatusPayload {
+                unlocked: true,
+                read_only: true,
+                account_id: Some(session.account_id().0.as_str()),
+                item_count: session.item_count(),
+                profile: Some(ProfileRef::from(session.user_profile())),
+            },
+            None => SessionStatusPayload {
+                unlocked: false,
+                read_only: true,
+                account_id: None,
+                item_count: 0,
+                profile: None,
+            },
         };
 
-        write_json_out(out_json, &status)
+        write_serialized_out(out_json, &status, 256)
     }))
     .unwrap_or(FwFfiResult::InternalError)
 }
 
 /// Matches active login items for `url` and writes a JSON array of summaries into `*out_json`.
+///
+/// Tampered-signature items are excluded.
 ///
 /// # Safety
 /// - `handle` must be a valid live pointer returned by [`fw_ffi_open_readonly`].
@@ -244,19 +597,18 @@ pub unsafe extern "C" fn fw_ffi_match_domain(
             return FwFfiResult::Locked;
         };
 
-        let summaries: Vec<Value> = session
-            .match_uris(url_str)
-            .iter()
-            .map(summary_to_json)
-            .collect();
-        write_json_out(out_json, &Value::Array(summaries))
+        let summaries = session.match_uris(url_str);
+        let payload: Vec<SummaryPayload<'_>> = summaries.iter().map(SummaryPayload::from).collect();
+        write_serialized_out(out_json, &payload, MIN_JSON_BUF_CAPACITY)
     }))
     .unwrap_or(FwFfiResult::InternalError)
 }
 
 /// Decrypts a single active vault item by ID and writes it as JSON into `*out_json`.
 ///
-/// Passkey private keys (`fido2_credentials[].key_value`) are intentionally omitted.
+/// Returns [`FwFfiResult::SignatureInvalid`] if the item's signature failed verification.
+/// Passkey private keys (`fido2_credentials[].key_value`), SSH private keys
+/// (`data.private_key`), and attachment decryption keys (`attachments[].key`) are omitted.
 ///
 /// # Safety
 /// - `handle` must be a valid live pointer returned by [`fw_ffi_open_readonly`].
@@ -294,8 +646,9 @@ pub unsafe extern "C" fn fw_ffi_get_credential(
             Ok(item) => item,
             Err(err) => return map_core_error(err),
         };
-        let json = redacted_vault_item_to_json(&item);
-        write_json_out(out_json, &json)
+        let capacity = estimate_item_json_capacity(&item);
+        let payload = CredentialPayload::from(&item);
+        write_serialized_out(out_json, &payload, capacity)
     }))
     .unwrap_or(FwFfiResult::InternalError)
 }
@@ -346,8 +699,8 @@ pub unsafe extern "C" fn fw_ffi_passkey_assert(
             Ok(r) => r,
             Err(err) => return map_core_error(err),
         };
-        let json = passkey_assertion_response_to_json(&resp);
-        write_json_out(out_json, &json)
+        let payload = PasskeyAssertionPayload::from(&resp);
+        write_serialized_out(out_json, &payload, 1024)
     }))
     .unwrap_or(FwFfiResult::InternalError)
 }
@@ -443,7 +796,9 @@ fn map_core_error(err: CoreError) -> FwFfiResult {
     match err {
         CoreError::Locked => FwFfiResult::Locked,
         CoreError::NotFound => FwFfiResult::NotFound,
-        CoreError::SignatureInvalid => FwFfiResult::SignatureInvalid,
+        CoreError::SignatureInvalid | CoreError::Crypto(CryptoError::InvalidSignature(_)) => {
+            FwFfiResult::SignatureInvalid
+        }
         CoreError::Storage(_) => FwFfiResult::StorageError,
         CoreError::InvalidInput(_) => FwFfiResult::InvalidArg,
         CoreError::Crypto(CryptoError::InvalidKey) => FwFfiResult::InvalidArg,
@@ -456,20 +811,92 @@ fn map_core_error(err: CoreError) -> FwFfiResult {
     }
 }
 
-fn write_json_out(out_json: *mut *mut c_char, value: &Value) -> FwFfiResult {
-    let mut bytes = Zeroizing::new(match serde_json::to_vec(value) {
-        Ok(b) => b,
-        Err(_) => return FwFfiResult::InternalError,
-    });
-    if bytes.contains(&0) {
+fn estimate_item_json_capacity(item: &VaultItem) -> usize {
+    let opt_len = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+    let mut approx = 512usize;
+    approx = approx.saturating_add(item.id.len());
+    approx = approx.saturating_add(item.name.len().saturating_mul(2));
+    approx = approx.saturating_add(opt_len(&item.notes).saturating_mul(2));
+    for f in &item.fields {
+        approx = approx
+            .saturating_add(opt_len(&f.name).saturating_mul(2))
+            .saturating_add(opt_len(&f.value).saturating_mul(2))
+            .saturating_add(64);
+    }
+    for a in &item.attachments {
+        approx = approx
+            .saturating_add(a.id.len())
+            .saturating_add(a.file_name.len().saturating_mul(2))
+            .saturating_add(64);
+    }
+    match &item.data {
+        VaultItemData::Login(login) => {
+            approx = approx
+                .saturating_add(opt_len(&login.username).saturating_mul(2))
+                .saturating_add(opt_len(&login.password).saturating_mul(2))
+                .saturating_add(opt_len(&login.totp).saturating_mul(2));
+            for u in &login.uris {
+                approx = approx
+                    .saturating_add(u.uri.len().saturating_mul(2))
+                    .saturating_add(48);
+            }
+            for c in &login.fido2_credentials {
+                approx = approx
+                    .saturating_add(c.credential_id.len())
+                    .saturating_add(c.rp_id.len())
+                    .saturating_add(c.user_handle.len())
+                    .saturating_add(opt_len(&c.user_name).saturating_mul(2))
+                    .saturating_add(opt_len(&c.user_display_name).saturating_mul(2))
+                    .saturating_add(256);
+            }
+        }
+        VaultItemData::Card(card) => {
+            approx = approx
+                .saturating_add(opt_len(&card.cardholder_name).saturating_mul(2))
+                .saturating_add(opt_len(&card.brand).saturating_mul(2))
+                .saturating_add(opt_len(&card.number).saturating_mul(2))
+                .saturating_add(opt_len(&card.code).saturating_mul(2));
+        }
+        VaultItemData::Identity(id) => {
+            approx = approx
+                .saturating_add(opt_len(&id.email).saturating_mul(2))
+                .saturating_add(opt_len(&id.phone).saturating_mul(2))
+                .saturating_add(opt_len(&id.ssn).saturating_mul(2))
+                .saturating_add(opt_len(&id.address1).saturating_mul(2))
+                .saturating_add(512);
+        }
+        VaultItemData::SshKey(ssh) => {
+            approx = approx
+                .saturating_add(opt_len(&ssh.public_key).saturating_mul(2))
+                .saturating_add(opt_len(&ssh.key_fingerprint));
+        }
+        VaultItemData::SecureNote(_) => {}
+    }
+    approx.max(MIN_JSON_BUF_CAPACITY)
+}
+
+fn write_serialized_out<T: Serialize>(
+    out_json: *mut *mut c_char,
+    value: &T,
+    initial_capacity: usize,
+) -> FwFfiResult {
+    let mut buf = Zeroizing::new(Vec::with_capacity(initial_capacity.max(256)));
+    if serde_json::to_writer(&mut *buf, value).is_err() || buf.contains(&0) {
         return FwFfiResult::InternalError;
     }
-    let mut nul_terminated = Vec::with_capacity(bytes.len() + 1);
-    nul_terminated.extend_from_slice(&bytes);
-    nul_terminated.push(0);
-    bytes.zeroize();
 
-    let cstr = match CString::from_vec_with_nul(nul_terminated) {
+    let raw = if buf.len() == buf.capacity() {
+        let mut exact = Vec::with_capacity(buf.len() + 1);
+        exact.extend_from_slice(&buf);
+        exact.push(0);
+        buf.zeroize();
+        exact
+    } else {
+        buf.push(0);
+        std::mem::take(&mut *buf)
+    };
+
+    let cstr = match CString::from_vec_with_nul(raw) {
         Ok(s) => s,
         Err(err) => {
             let mut leftover = err.into_bytes();
@@ -484,158 +911,13 @@ fn write_json_out(out_json: *mut *mut c_char, value: &Value) -> FwFfiResult {
     FwFfiResult::Ok
 }
 
-fn profile_to_json(profile: &EncryptionProfile) -> Value {
-    match profile {
-        EncryptionProfile::V1 => json!("v1"),
-        EncryptionProfile::V2 => json!("v2"),
-        EncryptionProfile::Unknown(tag) => json!({ "unknown": tag }),
-    }
-}
-
-fn signature_to_json(sig: &SignatureStatus) -> Value {
-    match sig {
-        SignatureStatus::Verified => json!({ "status": "verified" }),
-        SignatureStatus::Missing => json!({ "status": "missing" }),
-        SignatureStatus::Invalid(reason) => json!({ "status": "invalid", "reason": reason }),
-    }
-}
-
-fn summary_to_json(summary: &VaultItemSummary) -> Value {
-    json!({
-        "id": summary.id,
-        "cipher_type": summary.cipher_type.as_u8(),
-        "name": summary.name,
-        "subtitle": summary.subtitle,
-        "uris": summary.uris,
-        "folder_id": summary.folder_id,
-        "organization_id": summary.organization_id,
-        "collection_ids": summary.collection_ids,
-        "favorite": summary.favorite,
-        "deleted_date": summary.deleted_date,
-        "has_totp": summary.has_totp,
-        "has_passkey": summary.has_passkey,
-        "profile": profile_to_json(&summary.profile),
-        "signature": signature_to_json(&summary.signature),
-    })
-}
-
-fn redacted_vault_item_to_json(item: &VaultItem) -> Value {
-    let data = match &item.data {
-        VaultItemData::Login(login) => json!({
-            "type": "login",
-            "username": login.username,
-            "password": login.password,
-            "totp": login.totp,
-            "uris": login.uris.iter().map(|u| json!({
-                "uri": u.uri,
-                "match_type": u.match_type.map(UriMatchType::to_code),
-            })).collect::<Vec<_>>(),
-            // Intentionally omit `key_value` (PKCS#8 private key); assertions run in `fw_ffi_passkey_assert`.
-            "fido2_credentials": login.fido2_credentials.iter().map(|c| json!({
-                "credential_id": c.credential_id,
-                "key_type": c.key_type,
-                "key_algorithm": c.key_algorithm,
-                "key_curve": c.key_curve,
-                "rp_id": c.rp_id,
-                "rp_name": c.rp_name,
-                "user_handle": c.user_handle,
-                "user_name": c.user_name,
-                "user_display_name": c.user_display_name,
-                "counter": c.counter,
-                "discoverable": c.discoverable,
-                "creation_date": c.creation_date,
-            })).collect::<Vec<_>>(),
-        }),
-        VaultItemData::SecureNote(note) => json!({
-            "type": "secure_note",
-            "note_type": note.note_type,
-        }),
-        VaultItemData::Card(card) => json!({
-            "type": "card",
-            "cardholder_name": card.cardholder_name,
-            "brand": card.brand,
-            "number": card.number,
-            "exp_month": card.exp_month,
-            "exp_year": card.exp_year,
-            "code": card.code,
-        }),
-        VaultItemData::Identity(id) => json!({
-            "type": "identity",
-            "title": id.title,
-            "first_name": id.first_name,
-            "middle_name": id.middle_name,
-            "last_name": id.last_name,
-            "address1": id.address1,
-            "address2": id.address2,
-            "address3": id.address3,
-            "city": id.city,
-            "state": id.state,
-            "postal_code": id.postal_code,
-            "country": id.country,
-            "company": id.company,
-            "email": id.email,
-            "phone": id.phone,
-            "ssn": id.ssn,
-            "username": id.username,
-            "passport_number": id.passport_number,
-            "license_number": id.license_number,
-        }),
-        VaultItemData::SshKey(ssh) => json!({
-            "type": "ssh_key",
-            "private_key": ssh.private_key,
-            "public_key": ssh.public_key,
-            "key_fingerprint": ssh.key_fingerprint,
-        }),
-    };
-
-    json!({
-        "id": item.id,
-        "cipher_type": item.data.cipher_type().as_u8(),
-        "name": item.name,
-        "notes": item.notes,
-        "folder_id": item.folder_id,
-        "organization_id": item.organization_id,
-        "collection_ids": item.collection_ids,
-        "favorite": item.favorite,
-        "reprompt": item.reprompt,
-        "revision_date": item.revision_date,
-        "deleted_date": item.deleted_date,
-        "fields": item.fields.iter().map(|f| json!({
-            "field_type": f.field_type,
-            "name": f.name,
-            "value": f.value,
-            "linked_id": f.linked_id,
-        })).collect::<Vec<_>>(),
-        "attachments": item.attachments.iter().map(|a| json!({
-            "id": a.id,
-            "file_name": a.file_name,
-            "size": a.size,
-            "key": a.key,
-            "profile": profile_to_json(&a.profile),
-        })).collect::<Vec<_>>(),
-        "data": data,
-        "profile": profile_to_json(&item.profile),
-        "signature": signature_to_json(&item.signature),
-    })
-}
-
-fn passkey_assertion_response_to_json(resp: &PasskeyAssertionResponse) -> Value {
-    json!({
-        "credential_id": resp.credential_id,
-        "user_handle": URL_SAFE_NO_PAD.encode(&resp.user_handle),
-        "authenticator_data": URL_SAFE_NO_PAD.encode(&resp.authenticator_data),
-        "client_data_json": URL_SAFE_NO_PAD.encode(&resp.client_data_json),
-        "signature": URL_SAFE_NO_PAD.encode(&resp.signature),
-        "public_key_sec1": URL_SAFE_NO_PAD.encode(&resp.public_key_sec1),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn test_parse_passkey_request_uv_enforcement() {
+    fn test_parse_passkey_request_uv_enforcement_and_strict_fields() {
         let challenge = URL_SAFE_NO_PAD.encode(b"abc");
         let req_required_false = json!({
             "rp_id": "example.com",
@@ -663,6 +945,18 @@ mod tests {
             Err(FwFfiResult::InvalidArg)
         );
 
+        let req_unknown_field = json!({
+            "rp_id": "example.com",
+            "origin": "https://example.com",
+            "challenge": challenge,
+            "extra_field": true,
+        })
+        .to_string();
+        assert_eq!(
+            parse_passkey_assertion_request(&req_unknown_field),
+            Err(FwFfiResult::InvalidArg)
+        );
+
         let req_default = json!({
             "rp_id": "example.com",
             "origin": "https://example.com",
@@ -671,6 +965,20 @@ mod tests {
         .to_string();
         let parsed = parse_passkey_assertion_request(&req_default).expect("parse default uv");
         assert!(!parsed.uv_verified);
+    }
+
+    #[test]
+    fn test_map_core_error_invalid_signature() {
+        assert_eq!(
+            map_core_error(CoreError::SignatureInvalid),
+            FwFfiResult::SignatureInvalid
+        );
+        assert_eq!(
+            map_core_error(CoreError::Crypto(CryptoError::InvalidSignature(
+                "bad sig".into()
+            ))),
+            FwFfiResult::SignatureInvalid
+        );
     }
 
     #[test]

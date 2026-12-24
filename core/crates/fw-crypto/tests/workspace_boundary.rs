@@ -336,7 +336,10 @@ fn test_unidirectional_crate_dag() {
     {
         let dep_name = dep["name"].as_str().unwrap_or("");
         assert!(
-            dep_name != "fw-agent" && dep_name != "fw-frb" && dep_name != "fw-cli",
+            dep_name != "fw-agent"
+                && dep_name != "fw-frb"
+                && dep_name != "fw-cli"
+                && dep_name != "fw-ffi",
             "fw-core must not depend on upper-layer crate {dep_name}"
         );
     }
@@ -348,7 +351,7 @@ fn test_unidirectional_crate_dag() {
     {
         let dep_name = dep["name"].as_str().unwrap_or("");
         assert!(
-            dep_name != "fw-frb" && dep_name != "fw-cli",
+            dep_name != "fw-frb" && dep_name != "fw-cli" && dep_name != "fw-ffi",
             "fw-agent must not depend on upper-layer crate {dep_name}"
         );
     }
@@ -361,6 +364,7 @@ fn test_unidirectional_crate_dag() {
         let dep_name = dep["name"].as_str().unwrap_or("");
         assert!(
             dep_name != "fw-cli"
+                && dep_name != "fw-ffi"
                 && !dep_name.starts_with("bitwarden-")
                 && !dep_name.starts_with("bitwarden_"),
             "fw-frb must not depend on {dep_name}"
