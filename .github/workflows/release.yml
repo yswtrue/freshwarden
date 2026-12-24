@@ -214,9 +214,6 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Build fw-agent, fw, and fw-frb (release)
-        run: cargo build --release -p fw-agent -p fw-cli -p fw-frb
-
       - name: Build universal libfw_ffi.a for AutoFillExtension
         run: bash packaging/macos/build-appex.sh --profile release --out-dir target/macos-appex
 

@@ -91,3 +91,13 @@ if command -v install_name_tool >/dev/null 2>&1; then
   install_name_tool -id "@rpath/libfw_frb.dylib" "${FRAMEWORKS_DEST}/libfw_frb.dylib" || true
 fi
 chmod +x "${BIN_DEST}/fw-agent" "${BIN_DEST}/fw"
+
+if command -v codesign >/dev/null 2>&1; then
+  SIGN_ID="${EXPANDED_CODE_SIGN_IDENTITY:-}"
+  if [[ -z "${SIGN_ID}" ]]; then
+    SIGN_ID="-"
+  fi
+  codesign --force --sign "${SIGN_ID}" "${FRAMEWORKS_DEST}/libfw_frb.dylib"
+  codesign --force --sign "${SIGN_ID}" "${BIN_DEST}/fw-agent"
+  codesign --force --sign "${SIGN_ID}" "${BIN_DEST}/fw"
+fi

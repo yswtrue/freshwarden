@@ -50,8 +50,11 @@ CARGO_TARGET_ROOT="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 APP_BUNDLE="${REPO_ROOT}/app/build/macos/Build/Products/Release/FreshWarden.app"
 APPEX_BUNDLE=""
 FW_FRB_DYLIB="${CARGO_TARGET_ROOT}/release/libfw_frb.dylib"
+FW_FRB_DYLIB_EXPLICIT=0
 FW_AGENT_BIN="${CARGO_TARGET_ROOT}/release/fw-agent"
+FW_AGENT_BIN_EXPLICIT=0
 FW_BIN="${CARGO_TARGET_ROOT}/release/fw"
+FW_BIN_EXPLICIT=0
 RUNNER_ENTITLEMENTS="${REPO_ROOT}/app/macos/Runner/Release.entitlements"
 OUT_DIR="${REPO_ROOT}/dist/macos"
 CODESIGN_IDENTITY="${APPLE_CODESIGN_IDENTITY:-${CODESIGN_IDENTITY:-}}"
@@ -75,14 +78,17 @@ while [[ $# -gt 0 ]]; do
       ;;
     --fw-frb-dylib)
       FW_FRB_DYLIB="${2:?--fw-frb-dylib requires a path}"
+      FW_FRB_DYLIB_EXPLICIT=1
       shift 2
       ;;
     --fw-agent-bin)
       FW_AGENT_BIN="${2:?--fw-agent-bin requires a path}"
+      FW_AGENT_BIN_EXPLICIT=1
       shift 2
       ;;
     --fw-bin)
       FW_BIN="${2:?--fw-bin requires a path}"
+      FW_BIN_EXPLICIT=1
       shift 2
       ;;
     --runner-entitlements)
@@ -169,15 +175,32 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
-for req in "${FW_FRB_DYLIB}" "${FW_AGENT_BIN}" "${FW_BIN}" "${RUNNER_ENTITLEMENTS}"; do
-  if [[ ! -f "${req}" ]]; then
-    echo "Required build input missing: ${req}" >&2
-    exit 1
-  fi
-done
+if [[ ! -f "${RUNNER_ENTITLEMENTS}" ]]; then
+  echo "Required build input missing: ${RUNNER_ENTITLEMENTS}" >&2
+  exit 1
+fi
 if [[ ! -d "${APP_BUNDLE}" ]]; then
   echo "App bundle not found: ${APP_BUNDLE}" >&2
   exit 1
+fi
+
+if [[ "${FW_FRB_DYLIB_EXPLICIT}" -eq 1 || ! -f "${APP_BUNDLE}/Contents/Frameworks/libfw_frb.dylib" ]]; then
+  if [[ ! -f "${FW_FRB_DYLIB}" ]]; then
+    echo "Required build input missing: ${FW_FRB_DYLIB}" >&2
+    exit 1
+  fi
+fi
+if [[ "${FW_AGENT_BIN_EXPLICIT}" -eq 1 || ! -f "${APP_BUNDLE}/Contents/MacOS/fw-agent" ]]; then
+  if [[ ! -f "${FW_AGENT_BIN}" ]]; then
+    echo "Required build input missing: ${FW_AGENT_BIN}" >&2
+    exit 1
+  fi
+fi
+if [[ "${FW_BIN_EXPLICIT}" -eq 1 || ! -f "${APP_BUNDLE}/Contents/MacOS/fw" ]]; then
+  if [[ ! -f "${FW_BIN}" ]]; then
+    echo "Required build input missing: ${FW_BIN}" >&2
+    exit 1
+  fi
 fi
 
 WORK_DIR="$(mktemp -d)"
@@ -190,9 +213,20 @@ cp -R "${APP_BUNDLE}" "${STAGED_APP}"
 ln -s /Applications "${STAGE_DIR}/Applications"
 
 mkdir -p "${STAGED_APP}/Contents/Frameworks" "${STAGED_APP}/Contents/MacOS"
-cp "${FW_FRB_DYLIB}" "${STAGED_APP}/Contents/Frameworks/libfw_frb.dylib"
-install -m 0755 "${FW_AGENT_BIN}" "${STAGED_APP}/Contents/MacOS/fw-agent"
-install -m 0755 "${FW_BIN}" "${STAGED_APP}/Contents/MacOS/fw"
+if [[ "${FW_FRB_DYLIB_EXPLICIT}" -eq 1 || ! -f "${STAGED_APP}/Contents/Frameworks/libfw_frb.dylib" ]]; then
+  cp "${FW_FRB_DYLIB}" "${STAGED_APP}/Contents/Frameworks/libfw_frb.dylib"
+fi
+if [[ "${FW_AGENT_BIN_EXPLICIT}" -eq 1 || ! -f "${STAGED_APP}/Contents/MacOS/fw-agent" ]]; then
+  install -m 0755 "${FW_AGENT_BIN}" "${STAGED_APP}/Contents/MacOS/fw-agent"
+fi
+if [[ "${FW_BIN_EXPLICIT}" -eq 1 || ! -f "${STAGED_APP}/Contents/MacOS/fw" ]]; then
+  install -m 0755 "${FW_BIN}" "${STAGED_APP}/Contents/MacOS/fw"
+fi
+chmod 0755 "${STAGED_APP}/Contents/MacOS/fw-agent" "${STAGED_APP}/Contents/MacOS/fw"
+
+if command -v install_name_tool >/dev/null 2>&1; then
+  install_name_tool -id "@rpath/libfw_frb.dylib" "${STAGED_APP}/Contents/Frameworks/libfw_frb.dylib" || true
+fi
 
 if [[ -n "${CODESIGN_IDENTITY}" && "${CODESIGN_IDENTITY}" != "-" ]]; then
   SIGN_ARGS=(--force --sign "${CODESIGN_IDENTITY}" --options runtime --timestamp)
