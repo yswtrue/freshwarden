@@ -25,13 +25,13 @@ On macOS, App Group identifiers must carry the Team ID prefix (`<TEAMID>.group.c
 
 The main direct-distribution desktop app (`app/macos/Runner/*.entitlements`) remains non-sandboxed to talk to `fw-agent` over Unix-domain sockets; when embedding `AutoFillExtension.appex` inside `freshwarden_app.app`, **both** `Runner` and `AutoFillExtension` must be signed with the same Apple Developer Team ID and provisioning profiles, and `Runner`'s release entitlements must also declare `com.apple.developer.authentication-services.autofill-credential-provider = true` alongside the matching App Group and Keychain Access Group entries (tracked for Task 7 / release signing; `Runner/*.entitlements` is intentionally untouched in Task 6).
 
-## Passkey `clientDataHash` Follow-Up Note
+## Passkey `clientDataHash` Support
 
-`Info.plist` keeps `ProvidesPasskeys = false` until `fw_ffi_passkey_assert_client_data_hash` lands in `core/crates/fw-ffi`, so macOS/Safari will not route WebAuthn passkey requests into a fail-closed stub.
+`Info.plist` enables `ProvidesPasskeys = true` because `fw_ffi_passkey_assert_client_data_hash` is now wired end-to-end in `FwFfiBridge.swift` and `CredentialProviderViewController.swift`.
 
-`FwFfiBridge.passkeyAssert(request:)` matches the current `fw_ffi_passkey_assert` C ABI verbatim (`rp_id`, `challenge`, `origin`, `credential_id`, `user_verification`, `uv_verified`, all binary fields base64url without padding).
-
-Apple's `ASPasskeyCredentialRequest` supplies only `clientDataHash` (SHA-256 of `clientDataJSON`), not the raw `challenge` or `origin`. Rather than fabricating dummy inputs or exposing PKCS#8 private keys to Swift, `CredentialProviderViewController` fails closed on `ASPasskeyCredentialRequest` until a follow-up `fw_ffi_passkey_assert_client_data_hash` entrypoint is added to `core/crates/fw-ffi`, at which point `ProvidesPasskeys` can be flipped to `true`.
+- `FwFfiBridge.passkeyAssert(request:)` matches `fw_ffi_passkey_assert` (`rp_id`, `challenge`, `origin`, `credential_id`, `user_verification`, `uv_verified`, all binary fields base64url without padding).
+- `FwFfiBridge.passkeyAssertClientDataHash(request:)` matches `fw_ffi_passkey_assert_client_data_hash` (`rp_id`, `client_data_hash`, `credential_id`, `user_verification`, `uv_verified`), validating `clientDataHash` is exactly 32 bytes before crossing FFI and wiping the transient JSON buffer via `resetBytes(in:)`.
+- `CredentialProviderViewController` completes `ASPasskeyCredentialRequest` via `extensionContext.completeAssertionRequest(using: ASPasskeyAssertionCredential(...))`. `uvVerified` is set to `true` strictly when `LAContext.evaluatePolicy` succeeded; silent requests (`provideCredentialWithoutUserInteraction`) always pass `uvVerified = false` and immediately cancel with `ASExtensionError.userInteractionRequired` when `userVerificationPreference == .required`.
 
 ## `com.freshwarden/biometrics` Flutter Method Channel
 

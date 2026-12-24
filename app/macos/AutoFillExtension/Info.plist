@@ -42,9 +42,9 @@
 			<dict>
 				<key>ProvidesPasswords</key>
 				<true/>
-				<!-- Kept false until fw_ffi_passkey_assert_client_data_hash lands in core/crates/fw-ffi. -->
+				<!-- Wired to fw_ffi_passkey_assert_client_data_hash with honest LAContext UV enforcement. -->
 				<key>ProvidesPasskeys</key>
-				<false/>
+				<true/>
 				<key>ShowsConfigurationUI</key>
 				<true/>
 			</dict>
