@@ -12,7 +12,11 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        val platformChannel = MobilePlatformChannel(this)
+        val keystoreStore = AndroidKeystoreStore(this)
+        check(FreshWardenSecretStoreBridge.register(keystoreStore)) {
+            "Failed to register Android Keystore SecretStore bridge."
+        }
+        val platformChannel = MobilePlatformChannel(this, keystoreStore)
         platformChannel.attach(flutterEngine.dartExecutor.binaryMessenger)
         mobilePlatformChannel = platformChannel
     }

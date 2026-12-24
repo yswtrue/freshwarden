@@ -1,3 +1,6 @@
+import java.io.File
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 plugins {
     id("com.android.application")
     id("kotlin-android")
@@ -7,15 +10,11 @@ plugins {
 android {
     namespace = "com.freshwarden"
     compileSdk = 35
-    ndkVersion = flutter.ndkVersion
+    ndkVersion = System.getenv("ANDROID_NDK_HOME")?.let { File(it).name } ?: flutter.ndkVersion
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-    }
-
-    kotlinOptions {
-        jvmTarget = JavaVersion.VERSION_17.toString()
     }
 
     defaultConfig {
@@ -25,8 +24,21 @@ android {
         versionCode = flutter.versionCode
         versionName = flutter.versionName
 
+        val requestedAbis = (project.findProperty("target-platform") as String?)
+            ?.split(',')
+            ?.mapNotNull {
+                when (it.trim()) {
+                    "android-arm64" -> "arm64-v8a"
+                    "android-x64" -> "x86_64"
+                    else -> null
+                }
+            }
+            ?.distinct()
+            ?.takeIf { it.isNotEmpty() }
+            ?: listOf("arm64-v8a", "x86_64")
+
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += requestedAbis
         }
 
         externalNativeBuild {
@@ -35,6 +47,7 @@ android {
                     "-DCMAKE_C_STANDARD=11",
                     "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
                 )
+                abiFilters += requestedAbis
             }
         }
     }
@@ -63,6 +76,12 @@ android {
 
 flutter {
     source = "../.."
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
+    }
 }
 
 dependencies {

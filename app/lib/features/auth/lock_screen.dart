@@ -93,9 +93,10 @@ class _LockScreenState extends ConsumerState<LockScreen> {
     final errorMessage = _validationError ?? session.error?.message;
 
     return Scaffold(
-      body: Column(
-        children: [
-          const OfflineBanner(),
+      body: SafeArea(
+        child: Column(
+          children: [
+            const OfflineBanner(),
           Expanded(
             child: Center(
               child: SingleChildScrollView(
@@ -316,6 +317,7 @@ class _LockScreenState extends ConsumerState<LockScreen> {
             ),
           ),
         ],
+      ),
       ),
     );
   }

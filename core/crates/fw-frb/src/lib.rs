@@ -7,6 +7,8 @@
 
 mod frb_generated; /* AUTO INJECTED BY flutter_rust_bridge. This line may not be accurate, and you can change it according to your needs. */
 
+#[cfg(target_os = "android")]
+mod android_secret_store;
 pub mod api;
 pub mod client;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

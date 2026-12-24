@@ -23,7 +23,7 @@
         android:fullBackupContent="false"
         android:label="FreshWarden"
         android:supportsRtl="true"
-        android:theme="@android:style/Theme.DeviceDefault.DayNight">
+        android:theme="@style/FreshWardenTheme">
 
         <activity
             android:name=".MainActivity"
@@ -31,11 +31,11 @@
             android:exported="true"
             android:hardwareAccelerated="true"
             android:launchMode="singleTop"
-            android:theme="@android:style/Theme.DeviceDefault.DayNight"
+            android:theme="@style/FreshWardenTheme"
             android:windowSoftInputMode="adjustResize">
             <meta-data
                 android:name="io.flutter.embedding.android.NormalTheme"
-                android:resource="@android:style/Theme.DeviceDefault.DayNight" />
+                android:resource="@style/FreshWardenTheme" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

@@ -740,3 +740,70 @@ async fn test_realtime_falls_back_when_websockets_transport_not_advertised() {
         .expect("missing WebSockets transport must fall back cleanly");
     assert!(stream.is_polling_fallback());
 }
+
+#[tokio::test]
+async fn test_default_bitwarden_client_headers_sent() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .and(header("Bitwarden-Client-Name", "desktop"))
+        .and(header("Bitwarden-Client-Version", "2026.6.0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": 600000
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = make_client(&server.uri());
+    let pre = client
+        .prelogin("user@example.com")
+        .await
+        .expect("prelogin with client headers must succeed");
+    assert_eq!(pre.kdf_iterations, 600_000);
+}
+
+#[tokio::test]
+async fn test_attachment_upload_v2_resolves_root_slash_relative_to_api_url() {
+    let api_server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/ciphers/c-vw/attachment/v2"))
+        .and(header("authorization", "Bearer tok-vw"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "attachmentId": "att-vw",
+            "url": "/ciphers/c-vw/attachment/att-vw",
+            "fileUploadType": 0,
+            "cipherResponse": {
+                "id": "c-vw",
+                "type": 2,
+                "name": "2.note|note"
+            }
+        })))
+        .expect(1)
+        .mount(&api_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/ciphers/c-vw/attachment/att-vw"))
+        .and(header("authorization", "Bearer tok-vw"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&api_server)
+        .await;
+
+    let client = make_client(&api_server.uri());
+    let updated = client
+        .upload_attachment(
+            "tok-vw",
+            "c-vw",
+            "2.file|file",
+            "2.key|key",
+            b"vw-bytes".to_vec(),
+        )
+        .await
+        .expect("relative /ciphers/... upload URL should resolve under /api");
+    assert_eq!(updated.id.as_deref(), Some("c-vw"));
+}

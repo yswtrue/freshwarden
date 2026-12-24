@@ -6,4 +6,7 @@ gradle-wrapper.jar
 /local.properties
 GeneratedPluginRegistrant.java
 /app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java
+/app/src/main/jniLibs/
+/app/src/main/rust-libs/
+/build/
 .cxx/

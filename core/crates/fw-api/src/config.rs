@@ -10,6 +10,9 @@ use url::Url;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_USER_AGENT: &str = "FreshWarden/0.1";
+const DEFAULT_CLIENT_NAME: &str = "desktop";
+/// Advertised Bitwarden API client compatibility version required by Vaultwarden 2026+ and Bitwarden cloud.
+const DEFAULT_CLIENT_VERSION: &str = "2026.6.0";
 
 /// Endpoint configuration for official Bitwarden cloud regions or self-hosted servers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,10 +102,21 @@ impl ServerEndpoints {
     pub(crate) fn build_http_client(&self) -> Result<reqwest::Client, ApiError> {
         install_rustls_ring_provider();
 
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::HeaderName::from_static("bitwarden-client-name"),
+            reqwest::header::HeaderValue::from_static(DEFAULT_CLIENT_NAME),
+        );
+        headers.insert(
+            reqwest::header::HeaderName::from_static("bitwarden-client-version"),
+            reqwest::header::HeaderValue::from_static(DEFAULT_CLIENT_VERSION),
+        );
+
         let mut builder = reqwest::Client::builder()
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
             .timeout(DEFAULT_REQUEST_TIMEOUT)
-            .user_agent(DEFAULT_USER_AGENT);
+            .user_agent(DEFAULT_USER_AGENT)
+            .default_headers(headers);
 
         if let Some(pem) = &self.custom_ca_pem {
             let certs = reqwest::Certificate::from_pem_bundle(pem)
@@ -230,12 +244,31 @@ impl BitwardenApiClient {
         if let Ok(abs) = Url::parse(raw) {
             return Ok(abs);
         }
+        if raw.starts_with("//") {
+            return Err(ApiError::Decode(format!(
+                "protocol-relative URL not allowed: '{raw}'"
+            )));
+        }
         let base = Url::parse(&format!(
             "{}/",
             self.endpoints.api_url().trim_end_matches('/')
         ))
         .map_err(|err| ApiError::Decode(format!("invalid api_url: {err}")))?;
-        base.join(raw)
+        let api_path = base.path().trim_end_matches('/');
+        let target = if raw.starts_with('/') {
+            let already_prefixed = !api_path.is_empty()
+                && (raw == api_path || raw.starts_with(&format!("{api_path}/")));
+            if already_prefixed {
+                raw
+            } else {
+                // Bitwarden and Vaultwarden return direct-upload URLs such as
+                // `/ciphers/{id}/attachment/{att}` relative to `api_url`, not the origin root.
+                raw.trim_start_matches('/')
+            }
+        } else {
+            raw
+        };
+        base.join(target)
             .map_err(|err| ApiError::Decode(format!("invalid URL '{raw}': {err}")))
     }
 

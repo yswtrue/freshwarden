@@ -1963,6 +1963,7 @@ dependencies = [
  "fw-crypto",
  "fw-storage",
  "image",
+ "jni",
  "qrcode",
  "ring",
  "rqrr",
