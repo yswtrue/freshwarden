@@ -339,6 +339,26 @@ fn test_v2_attachment_roundtrip() {
             .unwrap_err(),
         CryptoError::UnsupportedEncryptionVersion("99.".to_string())
     );
+
+    // Requesting a signature on a v2 attachment write must fail closed rather than dropping it.
+    let (signing_key, _verifying_key) = generate_signing_keypair();
+    let signed_att_err = engine
+        .encrypt_attachment_auto(
+            &attachment_data,
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::User(&user_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: Some(&signing_key),
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        signed_att_err,
+        CryptoError::UnsupportedEncryptionVersion("v2-attachment-signature".to_string())
+    );
 }
 
 #[test]

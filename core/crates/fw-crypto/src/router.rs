@@ -139,7 +139,14 @@ pub(crate) fn encrypt_attachment_auto<E: CryptoEngine>(
 
     match ctx.container_profile {
         EncryptionProfile::V1 => engine.encrypt_attachment_v1(data, key),
-        EncryptionProfile::V2 => v2::encrypt_attachment_v2(data, key),
+        EncryptionProfile::V2 => {
+            if ctx.signing_key.is_some() {
+                return Err(CryptoError::UnsupportedEncryptionVersion(
+                    "v2-attachment-signature".to_string(),
+                ));
+            }
+            v2::encrypt_attachment_v2(data, key)
+        }
         EncryptionProfile::Unknown(ref tag) => {
             Err(CryptoError::UnsupportedEncryptionVersion(tag.clone()))
         }
