@@ -383,9 +383,14 @@ fn test_dependency_licenses_allowlist() {
             Some(expr) => violations.push(format!("{name} {version}: disallowed license `{expr}`")),
             None => {
                 let license_file = pkg["license_file"].as_str().unwrap_or("<none>");
-                // Audited exception: `allo-isolate` (required by `flutter_rust_bridge =2.13.0`)
-                // omits the SPDX `license` field in Cargo.toml while shipping the Apache-2.0 LICENSE file.
+                // Audited exception: `allo-isolate` 0.1.27 from crates.io (required by
+                // `flutter_rust_bridge =2.13.0`) omits the SPDX `license` field in Cargo.toml
+                // while shipping the Apache-2.0 LICENSE file.
                 let is_audited_allo_isolate = name == "allo-isolate"
+                    && version == "0.1.27"
+                    && pkg["source"].as_str().is_some_and(|s| {
+                        s.starts_with("registry+https://github.com/rust-lang/crates.io-index")
+                    })
                     && license_file == "LICENSE"
                     && pkg["manifest_path"]
                         .as_str()

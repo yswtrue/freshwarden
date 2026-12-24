@@ -12,10 +12,77 @@ use crate::dto::{FrbError, OtpAlgorithmDto, OtpAuthSpecDto};
 pub const MAX_QR_PNG_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum accepted PNG width or height in pixels.
 pub const MAX_QR_DIMENSION: u32 = 4096;
-/// Maximum accepted total PNG pixel count.
-pub const MAX_QR_PIXELS: u64 = 16 * 1024 * 1024;
-const MAX_QR_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum accepted total PNG pixel count (4 Mi pixels, e.g. 2048x2048).
+pub const MAX_QR_PIXELS: u64 = 4 * 1024 * 1024;
+/// Maximum accepted decoded pixel buffer size (32 MiB; fits 4 Mi RGBA16 pixels).
+const MAX_QR_DECODE_ALLOC_BYTES: u64 = 32 * 1024 * 1024;
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+#[inline]
+fn composite_onto_white(channel: u8, alpha: u8) -> u16 {
+    let a = u16::from(alpha);
+    let inv_a = 255u16 - a;
+    (u16::from(channel) * a + 255u16 * inv_a) / 255u16
+}
+
+#[inline]
+fn rgb_to_luma(r: u16, g: u16, b: u16) -> u8 {
+    ((77u16 * r + 150u16 * g + 29u16 * b) / 256u16) as u8
+}
+
+/// Converts a decoded PNG into a single `width * height` grayscale buffer without materializing
+/// an intermediate `RgbaImage` copy. Alpha-bearing formats are composited onto white so
+/// transparent QR backgrounds remain light.
+fn dynamic_image_to_luma(img: DynamicImage) -> Vec<u8> {
+    match img {
+        DynamicImage::ImageLuma8(buf) => buf.into_raw(),
+        DynamicImage::ImageLumaA8(buf) => buf
+            .pixels()
+            .map(|p| composite_onto_white(p[0], p[1]) as u8)
+            .collect(),
+        DynamicImage::ImageRgb8(buf) => buf
+            .pixels()
+            .map(|p| rgb_to_luma(u16::from(p[0]), u16::from(p[1]), u16::from(p[2])))
+            .collect(),
+        DynamicImage::ImageRgba8(buf) => buf
+            .pixels()
+            .map(|p| {
+                rgb_to_luma(
+                    composite_onto_white(p[0], p[3]),
+                    composite_onto_white(p[1], p[3]),
+                    composite_onto_white(p[2], p[3]),
+                )
+            })
+            .collect(),
+        DynamicImage::ImageLuma16(buf) => buf.pixels().map(|p| (p[0] >> 8) as u8).collect(),
+        DynamicImage::ImageLumaA16(buf) => buf
+            .pixels()
+            .map(|p| composite_onto_white((p[0] >> 8) as u8, (p[1] >> 8) as u8) as u8)
+            .collect(),
+        DynamicImage::ImageRgb16(buf) => buf
+            .pixels()
+            .map(|p| {
+                rgb_to_luma(
+                    u16::from((p[0] >> 8) as u8),
+                    u16::from((p[1] >> 8) as u8),
+                    u16::from((p[2] >> 8) as u8),
+                )
+            })
+            .collect(),
+        DynamicImage::ImageRgba16(buf) => buf
+            .pixels()
+            .map(|p| {
+                let a = (p[3] >> 8) as u8;
+                rgb_to_luma(
+                    composite_onto_white((p[0] >> 8) as u8, a),
+                    composite_onto_white((p[1] >> 8) as u8, a),
+                    composite_onto_white((p[2] >> 8) as u8, a),
+                )
+            })
+            .collect(),
+        other => other.to_luma8().into_raw(),
+    }
+}
 
 /// Decodes an `otpauth://` or `otpauth-migration://` QR code from PNG image bytes.
 ///
@@ -64,27 +131,16 @@ pub fn decode_otpauth_qr_png(png_bytes: &[u8]) -> Result<OtpAuthSpecDto, FrbErro
         });
     }
 
-    let has_alpha = decoder.color_type().has_alpha();
+    if decoder.total_bytes() > MAX_QR_DECODE_ALLOC_BYTES {
+        return Err(FrbError::InvalidInput {
+            message: "PNG decoded size exceeds allowed QR decoding limits".to_string(),
+        });
+    }
+
     let img = DynamicImage::from_decoder(decoder).map_err(|_| FrbError::InvalidInput {
         message: "failed to decode PNG image data".to_string(),
     })?;
-
-    let luma: Vec<u8> = if has_alpha {
-        let rgba = img.to_rgba8();
-        rgba.pixels()
-            .map(|p| {
-                // Composite onto a white background so transparent QR backgrounds stay light.
-                let a = u16::from(p[3]);
-                let inv_a = 255u16 - a;
-                let r = (u16::from(p[0]) * a + 255u16 * inv_a) / 255u16;
-                let g = (u16::from(p[1]) * a + 255u16 * inv_a) / 255u16;
-                let b = (u16::from(p[2]) * a + 255u16 * inv_a) / 255u16;
-                ((77u16 * r + 150u16 * g + 29u16 * b) / 256u16) as u8
-            })
-            .collect()
-    } else {
-        img.to_luma8().into_raw()
-    };
+    let luma = dynamic_image_to_luma(img);
 
     let w = width as usize;
     let h = height as usize;

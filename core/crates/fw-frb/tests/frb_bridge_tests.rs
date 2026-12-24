@@ -22,7 +22,7 @@ use fw_frb::{
 };
 use fw_storage::{AccountId, InMemorySecretStore, StoredAccountProfile, SyncSnapshot, VaultStore};
 use image::codecs::png::PngEncoder;
-use image::{ColorType, GrayImage, ImageEncoder, Luma, Rgba, RgbaImage};
+use image::{ColorType, GrayImage, ImageBuffer, ImageEncoder, Luma, Rgba, RgbaImage};
 use qrcode::{Color as QrColor, QrCode};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
@@ -160,6 +160,76 @@ fn encode_solid_white_png(width: u32, height: u32) -> Vec<u8> {
         .write_image(img.as_raw(), width, height, ColorType::L8.into())
         .expect("write solid white png");
     out
+}
+
+fn encode_qr_png_rgba16(payload: &str) -> Vec<u8> {
+    let qr = QrCode::new(payload.as_bytes()).expect("encode qr matrix");
+    let width = qr.width();
+    let quiet = 4usize;
+    let scale = 6usize;
+    let total_modules = width + quiet * 2;
+    let img_size = (total_modules * scale) as u32;
+    let colors = qr.into_colors();
+
+    let mut img =
+        ImageBuffer::<Rgba<u16>, Vec<u16>>::from_pixel(img_size, img_size, Rgba([0, 0, 0, 0]));
+    for my in 0..width {
+        for mx in 0..width {
+            if colors[my * width + mx] == QrColor::Dark {
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let px = ((mx + quiet) * scale + dx) as u32;
+                        let py = ((my + quiet) * scale + dy) as u32;
+                        img.put_pixel(px, py, Rgba([0, 0, 0, u16::MAX]));
+                    }
+                }
+            }
+        }
+    }
+    let raw_bytes: Vec<u8> = img.as_raw().iter().flat_map(|v| v.to_be_bytes()).collect();
+    let mut out = Vec::new();
+    let encoder = PngEncoder::new(Cursor::new(&mut out));
+    encoder
+        .write_image(&raw_bytes, img_size, img_size, ColorType::Rgba16.into())
+        .expect("write rgba16 png");
+    out
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+fn craft_png_header(width: u32, height: u32, bit_depth: u8, color_type: u8) -> Vec<u8> {
+    let mut png = Vec::from(*b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(17);
+    ihdr.extend_from_slice(b"IHDR");
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(bit_depth);
+    ihdr.push(color_type);
+    ihdr.push(0); // compression
+    ihdr.push(0); // filter
+    ihdr.push(0); // interlace
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(&ihdr);
+    png.extend_from_slice(&crc32_ieee(&ihdr).to_be_bytes());
+    let idat = b"IDAT";
+    png.extend_from_slice(&0u32.to_be_bytes());
+    png.extend_from_slice(idat);
+    png.extend_from_slice(&crc32_ieee(idat).to_be_bytes());
+    let iend = b"IEND";
+    png.extend_from_slice(&0u32.to_be_bytes());
+    png.extend_from_slice(iend);
+    png.extend_from_slice(&crc32_ieee(iend).to_be_bytes());
+    png
 }
 
 async fn setup_mocked_agent(
@@ -505,6 +575,12 @@ fn test_decode_otpauth_qr_png_valid_and_invalid() {
     assert_eq!(transparent_spec.issuer.as_deref(), Some("AcmeCorp"));
     assert_eq!(transparent_spec.secret.as_str(), "JBSWY3DPEHPK3PXP");
 
+    // Transparent 16-bit RGBA QR PNG must decode via the direct ImageRgba16 path.
+    let rgba16_png = encode_qr_png_rgba16(uri);
+    let rgba16_spec = decode_otpauth_qr_png(&rgba16_png).expect("decode transparent RGBA16 QR PNG");
+    assert_eq!(rgba16_spec.issuer.as_deref(), Some("AcmeCorp"));
+    assert_eq!(rgba16_spec.secret.as_str(), "JBSWY3DPEHPK3PXP");
+
     // Empty bytes.
     assert!(matches!(
         decode_otpauth_qr_png(&[]),
@@ -552,6 +628,32 @@ fn test_decode_otpauth_qr_png_valid_and_invalid() {
         decode_otpauth_qr_png(&oversized),
         Err(FrbError::InvalidInput { .. })
     ));
+
+    // Oversized IHDR width (4097x1) rejected by dimension limit before pixel allocation.
+    let wide_ihdr = encode_solid_white_png(4097, 1);
+    let err = decode_otpauth_qr_png(&wide_ihdr).expect_err("4097x1 must be rejected");
+    assert!(
+        matches!(err, FrbError::InvalidInput { ref message } if message.contains("limits")),
+        "expected limit rejection for 4097x1, got: {err:?}"
+    );
+
+    // Oversized RGBA16 allocation / pixel count (2049x2049 RGBA16 = ~33.6 MiB > 32 MiB cap,
+    // and 4,198,401 px > 4 Mi px cap) rejected from IHDR before pixel allocation.
+    let bomb_rgba16 = craft_png_header(2049, 2049, 16, 6);
+    let err = decode_otpauth_qr_png(&bomb_rgba16).expect_err("2049x2049 RGBA16 must be rejected");
+    assert!(
+        matches!(err, FrbError::InvalidInput { ref message } if message.contains("limits")),
+        "expected limit rejection for 2049x2049 RGBA16, got: {err:?}"
+    );
+
+    // Exact MAX_QR_DIMENSION x 1025 RGBA16 (4096x1025 = 4,198,400 px > 4 Mi px, ~33.6 MiB).
+    let rect_bomb_rgba16 = craft_png_header(4096, 1025, 16, 6);
+    let err =
+        decode_otpauth_qr_png(&rect_bomb_rgba16).expect_err("4096x1025 RGBA16 must be rejected");
+    assert!(
+        matches!(err, FrbError::InvalidInput { ref message } if message.contains("limits")),
+        "expected limit rejection for 4096x1025 RGBA16, got: {err:?}"
+    );
 }
 
 #[test]
