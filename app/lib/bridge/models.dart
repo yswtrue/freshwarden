@@ -817,6 +817,15 @@ sealed class VaultUiEvent {
     required String keyName,
     required String host,
   }) = SshApprovalRequestedEvent;
+  const factory VaultUiEvent.passkeyUvRequested({
+    required String requestId,
+    required String rpId,
+    required String origin,
+    required String action,
+  }) = PasskeyUvRequestedEvent;
+  const factory VaultUiEvent.desktopUnlockRequested({
+    required String reason,
+  }) = DesktopUnlockRequestedEvent;
   const factory VaultUiEvent.disconnected({String? reason}) = VaultDisconnectedEvent;
 }
 
@@ -848,6 +857,46 @@ final class SshApprovalRequestedEvent extends VaultUiEvent {
   final String requestId;
   final String keyName;
   final String host;
+}
+
+final class PasskeyUvRequestedEvent extends VaultUiEvent {
+  const PasskeyUvRequestedEvent({
+    required this.requestId,
+    required this.rpId,
+    required this.origin,
+    required this.action,
+  });
+
+  final String requestId;
+  final String rpId;
+  final String origin;
+  final String action;
+}
+
+final class DesktopUnlockRequestedEvent extends VaultUiEvent {
+  const DesktopUnlockRequestedEvent({
+    required this.reason,
+  });
+
+  final String reason;
+}
+
+/// Runtime status of the built-in SSH Agent reported by `fw-agent`.
+@immutable
+class SshAgentStatusDto {
+  const SshAgentStatusDto({
+    required this.running,
+    this.socketPath,
+    this.usingFallback = false,
+    this.keyCount = 0,
+    this.notice,
+  });
+
+  final bool running;
+  final String? socketPath;
+  final bool usingFallback;
+  final int keyCount;
+  final String? notice;
 }
 
 final class VaultDisconnectedEvent extends VaultUiEvent {

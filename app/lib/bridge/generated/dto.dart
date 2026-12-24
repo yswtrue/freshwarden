@@ -127,6 +127,8 @@ sealed class FrbError with _$FrbError implements FrbException {
   const factory FrbError.newDeviceVerificationRequired({
     required String message,
   }) = FrbError_NewDeviceVerificationRequired;
+  const factory FrbError.unauthorized({required String message}) =
+      FrbError_Unauthorized;
   const factory FrbError.versionMismatch({required String message}) =
       FrbError_VersionMismatch;
   const factory FrbError.platformUnavailable({required String message}) =
@@ -517,6 +519,42 @@ sealed class SignatureStatusDto with _$SignatureStatusDto {
   const factory SignatureStatusDto.missing() = SignatureStatusDto_Missing;
   const factory SignatureStatusDto.invalid({required String reason}) =
       SignatureStatusDto_Invalid;
+}
+
+/// Built-in SSH Agent runtime status reported by `fw-agent`.
+class SshAgentStatusDto {
+  final bool running;
+  final String? socketPath;
+  final bool usingFallback;
+  final BigInt keyCount;
+  final String? notice;
+
+  const SshAgentStatusDto({
+    required this.running,
+    this.socketPath,
+    required this.usingFallback,
+    required this.keyCount,
+    this.notice,
+  });
+
+  @override
+  int get hashCode =>
+      running.hashCode ^
+      socketPath.hashCode ^
+      usingFallback.hashCode ^
+      keyCount.hashCode ^
+      notice.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SshAgentStatusDto &&
+          runtimeType == other.runtimeType &&
+          running == other.running &&
+          socketPath == other.socketPath &&
+          usingFallback == other.usingFallback &&
+          keyCount == other.keyCount &&
+          notice == other.notice;
 }
 
 /// URI matching strategy mirroring Bitwarden's `UriMatchType`.

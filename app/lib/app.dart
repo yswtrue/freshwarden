@@ -6,8 +6,10 @@ import 'package:material_ui/material_ui.dart';
 import 'bridge/models.dart';
 import 'features/auth/lock_screen.dart';
 import 'features/auth/login_screen.dart';
+import 'features/desktop/passkey_uv_dialog.dart';
 import 'features/desktop/quick_access_overlay.dart';
 import 'features/desktop/settings_screen.dart';
+import 'features/desktop/ssh_approval_dialog.dart';
 import 'features/desktop/tray_controller.dart';
 import 'features/desktop/window_lifecycle.dart';
 import 'features/vault/desktop_shell.dart';
@@ -44,6 +46,8 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp> {
   TrayController? _tray;
   IdleAutoLockTimer? _idleTimer;
   bool _quickAccessOpen = false;
+  final Set<String> _openSshRequestIds = {};
+  final Set<String> _openPasskeyUvRequestIds = {};
 
   bool get _hasDesktopHosts =>
       widget.enableDesktopHosts ||
@@ -110,12 +114,104 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp> {
     await tray.initialize();
   }
 
+  Future<void> _showMainWindow() async {
+    final lifecycle = _lifecycle;
+    if (lifecycle != null) {
+      await lifecycle.showAndFocus();
+      return;
+    }
+    final windowHost = widget.windowHost;
+    if (windowHost != null) {
+      await windowHost.showWindow();
+      await windowHost.focusWindow();
+    }
+  }
+
   void _openQuickAccessFromDesktop() {
     unawaited(() async {
-      await _lifecycle?.showAndFocus();
+      await _showMainWindow();
       if (!mounted) return;
       _showQuickAccessOverlay();
     }());
+  }
+
+  Future<void> _handleSshApprovalRequested(
+    SshApprovalRequestedEvent event,
+  ) async {
+    if (!mounted) return;
+    ref.read(sessionProvider.notifier).consumePendingSshApproval();
+    if (!ref.read(sessionProvider).isUnlocked) return;
+    if (!_openSshRequestIds.add(event.requestId)) return;
+    await _showMainWindow();
+    if (!mounted || !ref.read(sessionProvider).isUnlocked) {
+      _openSshRequestIds.remove(event.requestId);
+      return;
+    }
+    final navContext = _navigatorKey.currentContext;
+    if (navContext == null || !navContext.mounted) {
+      _openSshRequestIds.remove(event.requestId);
+      return;
+    }
+    try {
+      await showSshApprovalDialog(navContext, event: event);
+    } finally {
+      _openSshRequestIds.remove(event.requestId);
+    }
+  }
+
+  Future<void> _handlePasskeyUvRequested(
+    PasskeyUvRequestedEvent event,
+  ) async {
+    if (!mounted) return;
+    ref.read(sessionProvider.notifier).consumePendingPasskeyUv();
+    if (!ref.read(sessionProvider).isUnlocked) return;
+    if (!_openPasskeyUvRequestIds.add(event.requestId)) return;
+    await _showMainWindow();
+    if (!mounted || !ref.read(sessionProvider).isUnlocked) {
+      _openPasskeyUvRequestIds.remove(event.requestId);
+      return;
+    }
+    final navContext = _navigatorKey.currentContext;
+    if (navContext == null || !navContext.mounted) {
+      _openPasskeyUvRequestIds.remove(event.requestId);
+      return;
+    }
+    try {
+      await showPasskeyUvDialog(navContext, event: event);
+    } finally {
+      _openPasskeyUvRequestIds.remove(event.requestId);
+    }
+  }
+
+  Future<void> _handleDesktopUnlockRequested(String reason) async {
+    if (!mounted) return;
+    await _showMainWindow();
+    if (!mounted) return;
+    final authState = ref.read(sessionProvider).authState;
+    if (authState == SessionAuthState.unlocked) {
+      ref.read(sessionProvider.notifier).consumePendingDesktopUnlockReason();
+      return;
+    }
+    if (authState == SessionAuthState.loggedOut) {
+      ref.read(sessionProvider.notifier).consumePendingDesktopUnlockReason();
+      final navContext = _navigatorKey.currentContext;
+      if (navContext == null || !navContext.mounted) return;
+      await showDialog<void>(
+        context: navContext,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Unlock Requested'),
+          content: Text(
+            'Sign in to FreshWarden to continue.\n\nReason: $reason',
+          ),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('OK'),
+            ),
+          ],
+        ),
+      );
+    }
   }
 
   void _showQuickAccessOverlay() {
@@ -165,7 +261,29 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp> {
         _idleTimer?.recordActivity();
       } else if ((prev?.isUnlocked ?? false) && !next.isUnlocked) {
         _idleTimer?.cancel();
+        _openSshRequestIds.clear();
+        _openPasskeyUvRequestIds.clear();
         _navigatorKey.currentState?.popUntil((route) => route.isFirst);
+      }
+
+      final sshEvent = next.pendingSshApproval;
+      if (sshEvent != null && sshEvent != prev?.pendingSshApproval) {
+        unawaited(
+          Future.microtask(() => _handleSshApprovalRequested(sshEvent)),
+        );
+      }
+      final uvEvent = next.pendingPasskeyUv;
+      if (uvEvent != null && uvEvent != prev?.pendingPasskeyUv) {
+        unawaited(
+          Future.microtask(() => _handlePasskeyUvRequested(uvEvent)),
+        );
+      }
+      final unlockReason = next.pendingDesktopUnlockReason;
+      if (unlockReason != null &&
+          unlockReason != prev?.pendingDesktopUnlockReason) {
+        unawaited(
+          Future.microtask(() => _handleDesktopUnlockRequested(unlockReason)),
+        );
       }
     });
 

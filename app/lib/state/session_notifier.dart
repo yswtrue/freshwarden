@@ -22,6 +22,8 @@ class SessionState {
     this.error,
     this.pendingDesktopEditDraftJson,
     this.pendingSshApproval,
+    this.pendingPasskeyUv,
+    this.pendingDesktopUnlockReason,
   });
 
   final SessionAuthState authState;
@@ -36,6 +38,8 @@ class SessionState {
   final FreshWardenException? error;
   final String? pendingDesktopEditDraftJson;
   final SshApprovalRequestedEvent? pendingSshApproval;
+  final PasskeyUvRequestedEvent? pendingPasskeyUv;
+  final String? pendingDesktopUnlockReason;
 
   bool get isUnlocked => authState == SessionAuthState.unlocked;
   bool get isLocked => authState == SessionAuthState.locked;
@@ -61,6 +65,10 @@ class SessionState {
     bool clearPendingDesktopEdit = false,
     SshApprovalRequestedEvent? pendingSshApproval,
     bool clearPendingSshApproval = false,
+    PasskeyUvRequestedEvent? pendingPasskeyUv,
+    bool clearPendingPasskeyUv = false,
+    String? pendingDesktopUnlockReason,
+    bool clearPendingDesktopUnlockReason = false,
   }) {
     return SessionState(
       authState: authState ?? this.authState,
@@ -79,6 +87,12 @@ class SessionState {
       pendingSshApproval: clearPendingSshApproval
           ? null
           : (pendingSshApproval ?? this.pendingSshApproval),
+      pendingPasskeyUv: clearPendingPasskeyUv
+          ? null
+          : (pendingPasskeyUv ?? this.pendingPasskeyUv),
+      pendingDesktopUnlockReason: clearPendingDesktopUnlockReason
+          ? null
+          : (pendingDesktopUnlockReason ?? this.pendingDesktopUnlockReason),
     );
   }
 }
@@ -116,11 +130,13 @@ class SessionNotifier extends Notifier<SessionState> {
           isBusy: false,
           clearPendingDesktopEdit: true,
           clearPendingSshApproval: true,
+          clearPendingPasskeyUv: true,
         );
       case VaultUnlockedEvent():
         if (!state.isLoggedOut) {
           state = state.copyWith(
             authState: SessionAuthState.unlocked,
+            clearPendingDesktopUnlockReason: true,
             clearError: true,
           );
         }
@@ -132,7 +148,15 @@ class SessionNotifier extends Notifier<SessionState> {
       case DesktopEditRequestedEvent(:final draftJson):
         state = state.copyWith(pendingDesktopEditDraftJson: draftJson);
       case SshApprovalRequestedEvent():
-        state = state.copyWith(pendingSshApproval: event);
+        if (state.isUnlocked) {
+          state = state.copyWith(pendingSshApproval: event);
+        }
+      case PasskeyUvRequestedEvent():
+        if (state.isUnlocked) {
+          state = state.copyWith(pendingPasskeyUv: event);
+        }
+      case DesktopUnlockRequestedEvent(:final reason):
+        state = state.copyWith(pendingDesktopUnlockReason: reason);
       case VaultDisconnectedEvent():
         state = state.copyWith(online: false);
     }
@@ -283,6 +307,7 @@ class SessionNotifier extends Notifier<SessionState> {
       isBusy: false,
       clearPendingDesktopEdit: true,
       clearPendingSshApproval: true,
+      clearPendingPasskeyUv: true,
     );
   }
 
@@ -330,6 +355,14 @@ class SessionNotifier extends Notifier<SessionState> {
     state = state.copyWith(clearPendingSshApproval: true);
   }
 
+  void consumePendingPasskeyUv() {
+    state = state.copyWith(clearPendingPasskeyUv: true);
+  }
+
+  void consumePendingDesktopUnlockReason() {
+    state = state.copyWith(clearPendingDesktopUnlockReason: true);
+  }
+
   void clearError() {
     state = state.copyWith(clearError: true);
   }
@@ -358,6 +391,7 @@ class SessionNotifier extends Notifier<SessionState> {
       lastSyncUtc: status.lastSyncUtc,
       clearLastSyncUtc: status.lastSyncUtc == null,
       encryptionProfile: status.encryptionProfile,
+      clearPendingDesktopUnlockReason: status.isUnlocked,
       clearError: true,
     );
   }

@@ -1,0 +1,445 @@
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:freshwarden_app/app.dart';
+import 'package:freshwarden_app/bridge/fake_bridge.dart';
+import 'package:freshwarden_app/bridge/models.dart';
+import 'package:freshwarden_app/features/desktop/settings_screen.dart';
+import 'package:freshwarden_app/features/desktop/ssh_approval_dialog.dart';
+import 'package:freshwarden_app/features/desktop/window_lifecycle.dart';
+import 'package:freshwarden_app/features/vault/sidebar_nav.dart';
+import 'package:freshwarden_app/state/providers.dart';
+import 'package:freshwarden_app/state/settings_notifier.dart';
+import 'package:material_ui/material_ui.dart';
+
+class _SpyWindowHost implements DesktopWindowHost {
+  int showCalls = 0;
+  int hideCalls = 0;
+  int focusCalls = 0;
+  bool visible = false;
+  final List<VoidCallback> _closeListeners = [];
+
+  @override
+  Future<void> ensureInitialized() async {}
+
+  @override
+  Future<void> setPreventClose(bool preventClose) async {}
+
+  @override
+  Future<void> showWindow() async {
+    showCalls++;
+    visible = true;
+  }
+
+  @override
+  Future<void> hideWindow() async {
+    hideCalls++;
+    visible = false;
+  }
+
+  @override
+  Future<void> focusWindow() async {
+    focusCalls++;
+  }
+
+  @override
+  Future<bool> isVisible() async => visible;
+
+  @override
+  void addCloseListener(VoidCallback onCloseRequested) {
+    _closeListeners.add(onCloseRequested);
+  }
+
+  @override
+  void removeCloseListener(VoidCallback onCloseRequested) {
+    _closeListeners.remove(onCloseRequested);
+  }
+
+  @override
+  Future<void> dispose() async {
+    _closeListeners.clear();
+  }
+}
+
+class _NoopHotkeyHost implements HotkeyHost {
+  @override
+  Future<void> ensureInitialized() async {}
+
+  @override
+  Future<void> registerHotkey(String accelerator, VoidCallback onPressed) async {}
+
+  @override
+  Future<void> unregisterAll() async {}
+
+  @override
+  Future<void> dispose() async {}
+}
+
+class _NoopExitHost implements ProcessExitHost {
+  @override
+  void exitUiProcess([int code = 0]) {}
+}
+
+void main() {
+  Future<void> setDesktopViewport(WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+  }
+
+  group('M3 Task 4 — Desktop Ecosystem', () {
+    testWidgets('test_ssh_approval_dialog_allows_once_grace_and_denies',
+        (tester) async {
+      await setDesktopViewport(tester);
+      final bridge = FakeFreshWardenBridge.seeded(
+        initialAuthState: SessionAuthState.unlocked,
+      );
+      final windowHost = _SpyWindowHost();
+      addTearDown(bridge.dispose);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            bridgeProvider.overrideWithValue(bridge),
+            settingsStorageProvider.overrideWithValue(InMemorySettingsStorage()),
+          ],
+          child: FreshWardenApp(
+            windowHost: windowHost,
+            hotkeyHost: _NoopHotkeyHost(),
+            processExitHost: _NoopExitHost(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1. Allow once (also warns for user: host prefix).
+      bridge.emitEvent(
+        const VaultUiEvent.sshApprovalRequested(
+          requestId: 'ssh-req-1',
+          keyName: 'Prod Bastion Ed25519',
+          host: 'user:deploy',
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(windowHost.showCalls, greaterThanOrEqualTo(1));
+      expect(windowHost.focusCalls, greaterThanOrEqualTo(1));
+      expect(find.byType(SshApprovalDialog), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(SshApprovalDialog),
+          matching: find.textContaining('Prod Bastion Ed25519'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byType(SshApprovalDialog),
+          matching: find.textContaining('user:deploy'),
+        ),
+        findsWidgets,
+      );
+      expect(find.byKey(const Key('ssh_approval_host_warning')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('ssh_approval_allow_once_button')));
+      await tester.pumpAndSettle();
+      expect(find.byType(SshApprovalDialog), findsNothing);
+      expect(
+        bridge.sshApprovalResponses.last,
+        (requestId: 'ssh-req-1', approved: true, graceSeconds: 0),
+      );
+
+      // 2. Allow 5 min (warns for unknown host).
+      bridge.emitEvent(
+        const VaultUiEvent.sshApprovalRequested(
+          requestId: 'ssh-req-2',
+          keyName: 'CI Key',
+          host: 'unknown',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('ssh_approval_host_warning')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('ssh_approval_allow_grace_button')));
+      await tester.pumpAndSettle();
+      expect(
+        bridge.sshApprovalResponses.last,
+        (requestId: 'ssh-req-2', approved: true, graceSeconds: 300),
+      );
+
+      // 3. Deny.
+      bridge.emitEvent(
+        const VaultUiEvent.sshApprovalRequested(
+          requestId: 'ssh-req-3',
+          keyName: 'GitHub SSH',
+          host: 'sshsig:git',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('ssh_approval_host_warning')), findsNothing);
+
+      await tester.tap(find.byKey(const Key('ssh_approval_deny_button')));
+      await tester.pumpAndSettle();
+      expect(
+        bridge.sshApprovalResponses.last,
+        (requestId: 'ssh-req-3', approved: false, graceSeconds: 0),
+      );
+
+      // 4. Vault lock auto-dismisses open approval dialog.
+      bridge.emitEvent(
+        const VaultUiEvent.sshApprovalRequested(
+          requestId: 'ssh-req-4',
+          keyName: 'Prod Bastion Ed25519',
+          host: 'sshsig:git',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(SshApprovalDialog), findsOneWidget);
+
+      bridge.emitEvent(const VaultUiEvent.locked());
+      await tester.pumpAndSettle();
+      expect(find.byType(SshApprovalDialog), findsNothing);
+      expect(find.text('FreshWarden — Locked'), findsOneWidget);
+    });
+
+    testWidgets('test_passkey_uv_dialog_forwards_approval_and_blocks_without_uv',
+        (tester) async {
+      await setDesktopViewport(tester);
+      final bridge = FakeFreshWardenBridge.seeded(
+        initialAuthState: SessionAuthState.unlocked,
+        biometricCapability: const BiometricCapabilityDto(
+          available: true,
+          enabledByUser: false,
+          assurance: BiometricAssurance.hardwareBound,
+        ),
+      );
+      final windowHost = _SpyWindowHost();
+      addTearDown(bridge.dispose);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            bridgeProvider.overrideWithValue(bridge),
+            settingsStorageProvider.overrideWithValue(InMemorySettingsStorage()),
+          ],
+          child: FreshWardenApp(
+            windowHost: windowHost,
+            hotkeyHost: _NoopHotkeyHost(),
+            processExitHost: _NoopExitHost(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Path A: Biometrics disabled -> explicit confirmation checkbox gates approval.
+      bridge.emitEvent(
+        const VaultUiEvent.passkeyUvRequested(
+          requestId: 'pk-uv-1',
+          rpId: 'github.com',
+          origin: 'https://github.com',
+          action: 'assert',
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(windowHost.showCalls, greaterThanOrEqualTo(1));
+      expect(windowHost.focusCalls, greaterThanOrEqualTo(1));
+      expect(find.textContaining('github.com'), findsWidgets);
+      expect(find.textContaining('https://github.com'), findsOneWidget);
+      expect(find.textContaining('assert'), findsWidgets);
+
+      final approveButton = find.byKey(const Key('passkey_uv_approve_button'));
+      expect(tester.widget<FilledButton>(approveButton).onPressed, isNull);
+      expect(bridge.passkeyUvResponses, isEmpty);
+
+      // Explicitly check confirmation box then approve.
+      await tester.tap(find.byKey(const Key('passkey_uv_confirm_checkbox')));
+      await tester.pumpAndSettle();
+      expect(tester.widget<FilledButton>(approveButton).onPressed, isNotNull);
+
+      await tester.tap(approveButton);
+      await tester.pumpAndSettle();
+      expect(
+        bridge.passkeyUvResponses.last,
+        (requestId: 'pk-uv-1', approved: true, uvVerified: true),
+      );
+
+      // Path B: Deny never sends uvVerified: true.
+      bridge.emitEvent(
+        const VaultUiEvent.passkeyUvRequested(
+          requestId: 'pk-uv-2',
+          rpId: 'example.com',
+          origin: 'https://example.com',
+          action: 'create',
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('passkey_uv_deny_button')));
+      await tester.pumpAndSettle();
+      expect(
+        bridge.passkeyUvResponses.last,
+        (requestId: 'pk-uv-2', approved: false, uvVerified: false),
+      );
+
+      // Path C: Biometrics enabled -> failed OS auth blocks approval; success approves.
+      bridge.setBiometricCapability(
+        const BiometricCapabilityDto(
+          available: true,
+          enabledByUser: true,
+          assurance: BiometricAssurance.hardwareBound,
+        ),
+      );
+      bridge.setBiometricAuthResult(false);
+      bridge.emitEvent(
+        const VaultUiEvent.passkeyUvRequested(
+          requestId: 'pk-uv-3',
+          rpId: 'bank.example',
+          origin: 'https://bank.example',
+          action: 'assert',
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('passkey_uv_biometric_button')));
+      await tester.pumpAndSettle();
+      expect(
+        bridge.passkeyUvResponses.where((r) => r.requestId == 'pk-uv-3'),
+        isEmpty,
+      );
+      expect(find.textContaining('verification failed'), findsOneWidget);
+
+      bridge.setBiometricAuthResult(true);
+      await tester.tap(find.byKey(const Key('passkey_uv_biometric_button')));
+      await tester.pumpAndSettle();
+      expect(
+        bridge.passkeyUvResponses.last,
+        (requestId: 'pk-uv-3', approved: true, uvVerified: true),
+      );
+    });
+
+    testWidgets('test_desktop_unlock_requested_shows_window_and_prompts_unlock',
+        (tester) async {
+      await setDesktopViewport(tester);
+      final bridge = FakeFreshWardenBridge.seeded(
+        initialAuthState: SessionAuthState.locked,
+      );
+      final windowHost = _SpyWindowHost();
+      addTearDown(bridge.dispose);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            bridgeProvider.overrideWithValue(bridge),
+            settingsStorageProvider.overrideWithValue(InMemorySettingsStorage()),
+          ],
+          child: FreshWardenApp(
+            windowHost: windowHost,
+            hotkeyHost: _NoopHotkeyHost(),
+            processExitHost: _NoopExitHost(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      bridge.emitEvent(
+        const VaultUiEvent.desktopUnlockRequested(
+          reason: 'Browser extension requested unlock for github.com',
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(windowHost.showCalls, greaterThanOrEqualTo(1));
+      expect(windowHost.focusCalls, greaterThanOrEqualTo(1));
+      expect(find.text('FreshWarden — Locked'), findsOneWidget);
+      expect(find.byKey(const Key('lock_desktop_unlock_reason')), findsOneWidget);
+      expect(
+        find.textContaining('Browser extension requested unlock for github.com'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('test_settings_shows_ssh_agent_status_and_fallback_notice',
+        (tester) async {
+      await setDesktopViewport(tester);
+      final bridge = FakeFreshWardenBridge.seeded(
+        initialAuthState: SessionAuthState.unlocked,
+      );
+      bridge.setSshAgentStatus(
+        const SshAgentStatusDto(
+          running: true,
+          socketPath: '/run/user/1000/freshwarden/ssh-fallback.sock',
+          usingFallback: true,
+          keyCount: 3,
+          notice:
+              'Another SSH agent already owns the default socket; using fallback endpoint.',
+        ),
+      );
+      addTearDown(bridge.dispose);
+
+      String? copiedText;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            final args = call.arguments as Map<Object?, Object?>;
+            copiedText = args['text'] as String?;
+          }
+          return null;
+        },
+      );
+      addTearDown(() {
+        tester.binding.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, null);
+      });
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            bridgeProvider.overrideWithValue(bridge),
+            settingsStorageProvider.overrideWithValue(InMemorySettingsStorage()),
+          ],
+          child: const MaterialApp(
+            home: SettingsScreen(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('Running'), findsOneWidget);
+      expect(
+        find.textContaining('/run/user/1000/freshwarden/ssh-fallback.sock'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('3'), findsWidgets);
+      expect(find.byKey(const Key('settings_ssh_fallback_notice')), findsOneWidget);
+      expect(
+        find.textContaining('using fallback endpoint'),
+        findsOneWidget,
+      );
+
+      final copyButton = find.byKey(const Key('settings_ssh_copy_socket_button'));
+      await tester.ensureVisible(copyButton);
+      await tester.tap(copyButton);
+      await tester.pumpAndSettle();
+      expect(copiedText, '/run/user/1000/freshwarden/ssh-fallback.sock');
+    });
+
+    testWidgets('test_unknown_encryption_profile_tooltip_is_not_legacy_v1',
+        (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: EncryptionProfileBadge(profile: EncryptionProfile.unknown),
+          ),
+        ),
+      );
+
+      final tooltip = tester.widget<Tooltip>(find.byType(Tooltip));
+      expect(tooltip.message, 'Unknown encryption profile');
+      expect(tooltip.message, isNot(contains('Legacy v1')));
+    });
+  });
+}

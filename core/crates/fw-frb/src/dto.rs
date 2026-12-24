@@ -24,6 +24,8 @@ pub enum FrbError {
     TwoFactorRequired { message: String },
     #[error("new device verification required: {message}")]
     NewDeviceVerificationRequired { message: String },
+    #[error("unauthorized: {message}")]
+    Unauthorized { message: String },
     #[error("version mismatch: {message}")]
     VersionMismatch { message: String },
     #[error("platform unavailable: {message}")]
@@ -45,6 +47,7 @@ impl FrbError {
             Self::SignatureInvalid { .. } => "SignatureInvalid",
             Self::TwoFactorRequired { .. } => "TwoFactorRequired",
             Self::NewDeviceVerificationRequired { .. } => "NewDeviceVerificationRequired",
+            Self::Unauthorized { .. } => "Unauthorized",
             Self::VersionMismatch { .. } => "VersionMismatch",
             Self::PlatformUnavailable { .. } => "PlatformUnavailable",
             Self::InvalidInput { .. } => "InvalidInput",
@@ -62,6 +65,7 @@ impl FrbError {
             | Self::SignatureInvalid { message }
             | Self::TwoFactorRequired { message }
             | Self::NewDeviceVerificationRequired { message }
+            | Self::Unauthorized { message }
             | Self::VersionMismatch { message }
             | Self::PlatformUnavailable { message }
             | Self::InvalidInput { message }
@@ -79,6 +83,10 @@ impl FrbError {
             "SIGNATURE_INVALID" => Self::SignatureInvalid { message },
             "TWO_FACTOR_REQUIRED" => Self::TwoFactorRequired { message },
             "NEW_DEVICE_OTP_REQUIRED" => Self::NewDeviceVerificationRequired { message },
+            "UNAUTHORIZED" | "AUTH_REQUIRED" => Self::Unauthorized { message },
+            "API_ERROR" if message.trim().eq_ignore_ascii_case("unauthorized") => {
+                Self::Unauthorized { message }
+            }
             "VERSION_MISMATCH" => Self::VersionMismatch { message },
             "INVALID_INPUT" | "INVALID_REQUEST" => Self::InvalidInput { message },
             "NOT_IMPLEMENTED" | "PLATFORM_UNAVAILABLE" => Self::PlatformUnavailable { message },
@@ -138,6 +146,11 @@ impl From<CoreError> for FrbError {
                 message: "item signature is invalid".to_string(),
             },
             CoreError::InvalidInput(message) => Self::InvalidInput { message },
+            CoreError::Api(api_err) if api_err.to_string() == "unauthorized" => {
+                Self::Unauthorized {
+                    message: "unauthorized".to_string(),
+                }
+            }
             other => Self::Internal {
                 message: other.to_string(),
             },
@@ -927,6 +940,16 @@ pub struct BiometricStatusDto {
     pub account_id: Option<String>,
 }
 
+/// Built-in SSH Agent runtime status reported by `fw-agent`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshAgentStatusDto {
+    pub running: bool,
+    pub socket_path: Option<String>,
+    pub using_fallback: bool,
+    pub key_count: u64,
+    pub notice: Option<String>,
+}
+
 /// Options controlling random password generation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PasswordGenOptionsDto {
@@ -1480,6 +1503,37 @@ pub(crate) fn biometric_status_from_wire(value: &Value) -> Result<BiometricStatu
         available: req_bool(value, "available")?,
         enabled_by_user: req_bool(value, "enabled_by_user")?,
         account_id: opt_str(value, "account_id"),
+    })
+}
+
+pub(crate) fn ssh_agent_status_from_wire(value: &Value) -> Result<SshAgentStatusDto, FrbError> {
+    let running = req_bool(value, "running")?;
+    let socket_path = opt_str(value, "socket_path");
+    let using_fallback = value
+        .get("using_fallback")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let key_count = value
+        .get("keys_count")
+        .or_else(|| value.get("key_count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let notice = opt_str(value, "notice").or_else(|| {
+        if using_fallback {
+            Some(
+                "Default SSH agent socket or pipe is already in use; FreshWarden is using a fallback endpoint."
+                    .to_string(),
+            )
+        } else {
+            None
+        }
+    });
+    Ok(SshAgentStatusDto {
+        running,
+        socket_path,
+        using_fallback,
+        key_count,
+        notice,
     })
 }
 

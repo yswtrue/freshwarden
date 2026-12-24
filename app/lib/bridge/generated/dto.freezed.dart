@@ -390,7 +390,7 @@ extension FrbErrorPatterns on FrbError {
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( FrbError_Locked value)?  locked,TResult Function( FrbError_NetworkRequired value)?  networkRequired,TResult Function( FrbError_DowngradeConfirmationRequired value)?  downgradeConfirmationRequired,TResult Function( FrbError_ReadOnlyCollection value)?  readOnlyCollection,TResult Function( FrbError_SignatureInvalid value)?  signatureInvalid,TResult Function( FrbError_TwoFactorRequired value)?  twoFactorRequired,TResult Function( FrbError_NewDeviceVerificationRequired value)?  newDeviceVerificationRequired,TResult Function( FrbError_VersionMismatch value)?  versionMismatch,TResult Function( FrbError_PlatformUnavailable value)?  platformUnavailable,TResult Function( FrbError_InvalidInput value)?  invalidInput,TResult Function( FrbError_Internal value)?  internal,required TResult orElse(),}){
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( FrbError_Locked value)?  locked,TResult Function( FrbError_NetworkRequired value)?  networkRequired,TResult Function( FrbError_DowngradeConfirmationRequired value)?  downgradeConfirmationRequired,TResult Function( FrbError_ReadOnlyCollection value)?  readOnlyCollection,TResult Function( FrbError_SignatureInvalid value)?  signatureInvalid,TResult Function( FrbError_TwoFactorRequired value)?  twoFactorRequired,TResult Function( FrbError_NewDeviceVerificationRequired value)?  newDeviceVerificationRequired,TResult Function( FrbError_Unauthorized value)?  unauthorized,TResult Function( FrbError_VersionMismatch value)?  versionMismatch,TResult Function( FrbError_PlatformUnavailable value)?  platformUnavailable,TResult Function( FrbError_InvalidInput value)?  invalidInput,TResult Function( FrbError_Internal value)?  internal,required TResult orElse(),}){
 final _that = this;
 switch (_that) {
 case FrbError_Locked() when locked != null:
@@ -400,7 +400,8 @@ return downgradeConfirmationRequired(_that);case FrbError_ReadOnlyCollection() w
 return readOnlyCollection(_that);case FrbError_SignatureInvalid() when signatureInvalid != null:
 return signatureInvalid(_that);case FrbError_TwoFactorRequired() when twoFactorRequired != null:
 return twoFactorRequired(_that);case FrbError_NewDeviceVerificationRequired() when newDeviceVerificationRequired != null:
-return newDeviceVerificationRequired(_that);case FrbError_VersionMismatch() when versionMismatch != null:
+return newDeviceVerificationRequired(_that);case FrbError_Unauthorized() when unauthorized != null:
+return unauthorized(_that);case FrbError_VersionMismatch() when versionMismatch != null:
 return versionMismatch(_that);case FrbError_PlatformUnavailable() when platformUnavailable != null:
 return platformUnavailable(_that);case FrbError_InvalidInput() when invalidInput != null:
 return invalidInput(_that);case FrbError_Internal() when internal != null:
@@ -422,7 +423,7 @@ return internal(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( FrbError_Locked value)  locked,required TResult Function( FrbError_NetworkRequired value)  networkRequired,required TResult Function( FrbError_DowngradeConfirmationRequired value)  downgradeConfirmationRequired,required TResult Function( FrbError_ReadOnlyCollection value)  readOnlyCollection,required TResult Function( FrbError_SignatureInvalid value)  signatureInvalid,required TResult Function( FrbError_TwoFactorRequired value)  twoFactorRequired,required TResult Function( FrbError_NewDeviceVerificationRequired value)  newDeviceVerificationRequired,required TResult Function( FrbError_VersionMismatch value)  versionMismatch,required TResult Function( FrbError_PlatformUnavailable value)  platformUnavailable,required TResult Function( FrbError_InvalidInput value)  invalidInput,required TResult Function( FrbError_Internal value)  internal,}){
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( FrbError_Locked value)  locked,required TResult Function( FrbError_NetworkRequired value)  networkRequired,required TResult Function( FrbError_DowngradeConfirmationRequired value)  downgradeConfirmationRequired,required TResult Function( FrbError_ReadOnlyCollection value)  readOnlyCollection,required TResult Function( FrbError_SignatureInvalid value)  signatureInvalid,required TResult Function( FrbError_TwoFactorRequired value)  twoFactorRequired,required TResult Function( FrbError_NewDeviceVerificationRequired value)  newDeviceVerificationRequired,required TResult Function( FrbError_Unauthorized value)  unauthorized,required TResult Function( FrbError_VersionMismatch value)  versionMismatch,required TResult Function( FrbError_PlatformUnavailable value)  platformUnavailable,required TResult Function( FrbError_InvalidInput value)  invalidInput,required TResult Function( FrbError_Internal value)  internal,}){
 final _that = this;
 switch (_that) {
 case FrbError_Locked():
@@ -432,7 +433,8 @@ return downgradeConfirmationRequired(_that);case FrbError_ReadOnlyCollection():
 return readOnlyCollection(_that);case FrbError_SignatureInvalid():
 return signatureInvalid(_that);case FrbError_TwoFactorRequired():
 return twoFactorRequired(_that);case FrbError_NewDeviceVerificationRequired():
-return newDeviceVerificationRequired(_that);case FrbError_VersionMismatch():
+return newDeviceVerificationRequired(_that);case FrbError_Unauthorized():
+return unauthorized(_that);case FrbError_VersionMismatch():
 return versionMismatch(_that);case FrbError_PlatformUnavailable():
 return platformUnavailable(_that);case FrbError_InvalidInput():
 return invalidInput(_that);case FrbError_Internal():
@@ -450,7 +452,7 @@ return internal(_that);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( FrbError_Locked value)?  locked,TResult? Function( FrbError_NetworkRequired value)?  networkRequired,TResult? Function( FrbError_DowngradeConfirmationRequired value)?  downgradeConfirmationRequired,TResult? Function( FrbError_ReadOnlyCollection value)?  readOnlyCollection,TResult? Function( FrbError_SignatureInvalid value)?  signatureInvalid,TResult? Function( FrbError_TwoFactorRequired value)?  twoFactorRequired,TResult? Function( FrbError_NewDeviceVerificationRequired value)?  newDeviceVerificationRequired,TResult? Function( FrbError_VersionMismatch value)?  versionMismatch,TResult? Function( FrbError_PlatformUnavailable value)?  platformUnavailable,TResult? Function( FrbError_InvalidInput value)?  invalidInput,TResult? Function( FrbError_Internal value)?  internal,}){
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( FrbError_Locked value)?  locked,TResult? Function( FrbError_NetworkRequired value)?  networkRequired,TResult? Function( FrbError_DowngradeConfirmationRequired value)?  downgradeConfirmationRequired,TResult? Function( FrbError_ReadOnlyCollection value)?  readOnlyCollection,TResult? Function( FrbError_SignatureInvalid value)?  signatureInvalid,TResult? Function( FrbError_TwoFactorRequired value)?  twoFactorRequired,TResult? Function( FrbError_NewDeviceVerificationRequired value)?  newDeviceVerificationRequired,TResult? Function( FrbError_Unauthorized value)?  unauthorized,TResult? Function( FrbError_VersionMismatch value)?  versionMismatch,TResult? Function( FrbError_PlatformUnavailable value)?  platformUnavailable,TResult? Function( FrbError_InvalidInput value)?  invalidInput,TResult? Function( FrbError_Internal value)?  internal,}){
 final _that = this;
 switch (_that) {
 case FrbError_Locked() when locked != null:
@@ -460,7 +462,8 @@ return downgradeConfirmationRequired(_that);case FrbError_ReadOnlyCollection() w
 return readOnlyCollection(_that);case FrbError_SignatureInvalid() when signatureInvalid != null:
 return signatureInvalid(_that);case FrbError_TwoFactorRequired() when twoFactorRequired != null:
 return twoFactorRequired(_that);case FrbError_NewDeviceVerificationRequired() when newDeviceVerificationRequired != null:
-return newDeviceVerificationRequired(_that);case FrbError_VersionMismatch() when versionMismatch != null:
+return newDeviceVerificationRequired(_that);case FrbError_Unauthorized() when unauthorized != null:
+return unauthorized(_that);case FrbError_VersionMismatch() when versionMismatch != null:
 return versionMismatch(_that);case FrbError_PlatformUnavailable() when platformUnavailable != null:
 return platformUnavailable(_that);case FrbError_InvalidInput() when invalidInput != null:
 return invalidInput(_that);case FrbError_Internal() when internal != null:
@@ -481,7 +484,7 @@ return internal(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String message)?  locked,TResult Function( String message)?  networkRequired,TResult Function( String message)?  downgradeConfirmationRequired,TResult Function( String message)?  readOnlyCollection,TResult Function( String message)?  signatureInvalid,TResult Function( String message)?  twoFactorRequired,TResult Function( String message)?  newDeviceVerificationRequired,TResult Function( String message)?  versionMismatch,TResult Function( String message)?  platformUnavailable,TResult Function( String message)?  invalidInput,TResult Function( String message)?  internal,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String message)?  locked,TResult Function( String message)?  networkRequired,TResult Function( String message)?  downgradeConfirmationRequired,TResult Function( String message)?  readOnlyCollection,TResult Function( String message)?  signatureInvalid,TResult Function( String message)?  twoFactorRequired,TResult Function( String message)?  newDeviceVerificationRequired,TResult Function( String message)?  unauthorized,TResult Function( String message)?  versionMismatch,TResult Function( String message)?  platformUnavailable,TResult Function( String message)?  invalidInput,TResult Function( String message)?  internal,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case FrbError_Locked() when locked != null:
 return locked(_that.message);case FrbError_NetworkRequired() when networkRequired != null:
@@ -490,7 +493,8 @@ return downgradeConfirmationRequired(_that.message);case FrbError_ReadOnlyCollec
 return readOnlyCollection(_that.message);case FrbError_SignatureInvalid() when signatureInvalid != null:
 return signatureInvalid(_that.message);case FrbError_TwoFactorRequired() when twoFactorRequired != null:
 return twoFactorRequired(_that.message);case FrbError_NewDeviceVerificationRequired() when newDeviceVerificationRequired != null:
-return newDeviceVerificationRequired(_that.message);case FrbError_VersionMismatch() when versionMismatch != null:
+return newDeviceVerificationRequired(_that.message);case FrbError_Unauthorized() when unauthorized != null:
+return unauthorized(_that.message);case FrbError_VersionMismatch() when versionMismatch != null:
 return versionMismatch(_that.message);case FrbError_PlatformUnavailable() when platformUnavailable != null:
 return platformUnavailable(_that.message);case FrbError_InvalidInput() when invalidInput != null:
 return invalidInput(_that.message);case FrbError_Internal() when internal != null:
@@ -512,7 +516,7 @@ return internal(_that.message);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String message)  locked,required TResult Function( String message)  networkRequired,required TResult Function( String message)  downgradeConfirmationRequired,required TResult Function( String message)  readOnlyCollection,required TResult Function( String message)  signatureInvalid,required TResult Function( String message)  twoFactorRequired,required TResult Function( String message)  newDeviceVerificationRequired,required TResult Function( String message)  versionMismatch,required TResult Function( String message)  platformUnavailable,required TResult Function( String message)  invalidInput,required TResult Function( String message)  internal,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String message)  locked,required TResult Function( String message)  networkRequired,required TResult Function( String message)  downgradeConfirmationRequired,required TResult Function( String message)  readOnlyCollection,required TResult Function( String message)  signatureInvalid,required TResult Function( String message)  twoFactorRequired,required TResult Function( String message)  newDeviceVerificationRequired,required TResult Function( String message)  unauthorized,required TResult Function( String message)  versionMismatch,required TResult Function( String message)  platformUnavailable,required TResult Function( String message)  invalidInput,required TResult Function( String message)  internal,}) {final _that = this;
 switch (_that) {
 case FrbError_Locked():
 return locked(_that.message);case FrbError_NetworkRequired():
@@ -521,7 +525,8 @@ return downgradeConfirmationRequired(_that.message);case FrbError_ReadOnlyCollec
 return readOnlyCollection(_that.message);case FrbError_SignatureInvalid():
 return signatureInvalid(_that.message);case FrbError_TwoFactorRequired():
 return twoFactorRequired(_that.message);case FrbError_NewDeviceVerificationRequired():
-return newDeviceVerificationRequired(_that.message);case FrbError_VersionMismatch():
+return newDeviceVerificationRequired(_that.message);case FrbError_Unauthorized():
+return unauthorized(_that.message);case FrbError_VersionMismatch():
 return versionMismatch(_that.message);case FrbError_PlatformUnavailable():
 return platformUnavailable(_that.message);case FrbError_InvalidInput():
 return invalidInput(_that.message);case FrbError_Internal():
@@ -539,7 +544,7 @@ return internal(_that.message);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String message)?  locked,TResult? Function( String message)?  networkRequired,TResult? Function( String message)?  downgradeConfirmationRequired,TResult? Function( String message)?  readOnlyCollection,TResult? Function( String message)?  signatureInvalid,TResult? Function( String message)?  twoFactorRequired,TResult? Function( String message)?  newDeviceVerificationRequired,TResult? Function( String message)?  versionMismatch,TResult? Function( String message)?  platformUnavailable,TResult? Function( String message)?  invalidInput,TResult? Function( String message)?  internal,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String message)?  locked,TResult? Function( String message)?  networkRequired,TResult? Function( String message)?  downgradeConfirmationRequired,TResult? Function( String message)?  readOnlyCollection,TResult? Function( String message)?  signatureInvalid,TResult? Function( String message)?  twoFactorRequired,TResult? Function( String message)?  newDeviceVerificationRequired,TResult? Function( String message)?  unauthorized,TResult? Function( String message)?  versionMismatch,TResult? Function( String message)?  platformUnavailable,TResult? Function( String message)?  invalidInput,TResult? Function( String message)?  internal,}) {final _that = this;
 switch (_that) {
 case FrbError_Locked() when locked != null:
 return locked(_that.message);case FrbError_NetworkRequired() when networkRequired != null:
@@ -548,7 +553,8 @@ return downgradeConfirmationRequired(_that.message);case FrbError_ReadOnlyCollec
 return readOnlyCollection(_that.message);case FrbError_SignatureInvalid() when signatureInvalid != null:
 return signatureInvalid(_that.message);case FrbError_TwoFactorRequired() when twoFactorRequired != null:
 return twoFactorRequired(_that.message);case FrbError_NewDeviceVerificationRequired() when newDeviceVerificationRequired != null:
-return newDeviceVerificationRequired(_that.message);case FrbError_VersionMismatch() when versionMismatch != null:
+return newDeviceVerificationRequired(_that.message);case FrbError_Unauthorized() when unauthorized != null:
+return unauthorized(_that.message);case FrbError_VersionMismatch() when versionMismatch != null:
 return versionMismatch(_that.message);case FrbError_PlatformUnavailable() when platformUnavailable != null:
 return platformUnavailable(_that.message);case FrbError_InvalidInput() when invalidInput != null:
 return invalidInput(_that.message);case FrbError_Internal() when internal != null:
@@ -1028,6 +1034,74 @@ class _$FrbError_NewDeviceVerificationRequiredCopyWithImpl<$Res>
 /// with the given fields replaced by the non-null parameter values.
 @override @pragma('vm:prefer-inline') $Res call({Object? message = null,}) {
   return _then(FrbError_NewDeviceVerificationRequired(
+message: null == message ? _self.message : message // ignore: cast_nullable_to_non_nullable
+as String,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class FrbError_Unauthorized extends FrbError {
+  const FrbError_Unauthorized({required this.message}): super._();
+  
+
+@override final  String message;
+
+/// Create a copy of FrbError
+/// with the given fields replaced by the non-null parameter values.
+@override @JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$FrbError_UnauthorizedCopyWith<FrbError_Unauthorized> get copyWith => _$FrbError_UnauthorizedCopyWithImpl<FrbError_Unauthorized>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is FrbError_Unauthorized&&(identical(other.message, message) || other.message == message));
+}
+
+
+@override
+int get hashCode {
+    return Object.hash(runtimeType,message);
+}
+
+@override
+String toString() {
+    return 'FrbError.unauthorized(message: $message)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $FrbError_UnauthorizedCopyWith<$Res> implements $FrbErrorCopyWith<$Res> {
+  factory $FrbError_UnauthorizedCopyWith(FrbError_Unauthorized value, $Res Function(FrbError_Unauthorized) _then) = _$FrbError_UnauthorizedCopyWithImpl;
+@override @useResult
+$Res call({
+ String message
+});
+
+
+
+
+}
+/// @nodoc
+class _$FrbError_UnauthorizedCopyWithImpl<$Res>
+    implements $FrbError_UnauthorizedCopyWith<$Res> {
+  _$FrbError_UnauthorizedCopyWithImpl(this._self, this._then);
+
+  final FrbError_Unauthorized _self;
+  final $Res Function(FrbError_Unauthorized) _then;
+
+/// Create a copy of FrbError
+/// with the given fields replaced by the non-null parameter values.
+@override @pragma('vm:prefer-inline') $Res call({Object? message = null,}) {
+  return _then(FrbError_Unauthorized(
 message: null == message ? _self.message : message // ignore: cast_nullable_to_non_nullable
 as String,
   ));

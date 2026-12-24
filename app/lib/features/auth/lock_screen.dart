@@ -140,6 +140,42 @@ class _LockScreenState extends ConsumerState<LockScreen> {
                               style: Theme.of(context).textTheme.bodySmall,
                             ),
                           ],
+                          if (session.pendingDesktopUnlockReason != null &&
+                              session.pendingDesktopUnlockReason!
+                                  .trim()
+                                  .isNotEmpty) ...[
+                            const SizedBox(height: 12),
+                            Container(
+                              key: const Key('lock_desktop_unlock_reason'),
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: scheme.secondaryContainer,
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Icon(
+                                    Icons.notifications_active_outlined,
+                                    size: 18,
+                                    color: scheme.onSecondaryContainer,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      'Unlock requested: ${session.pendingDesktopUnlockReason!}',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodySmall
+                                          ?.copyWith(
+                                            color: scheme.onSecondaryContainer,
+                                          ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
                           const SizedBox(height: 20),
                           TextField(
                             key: const Key('lock_password_field'),

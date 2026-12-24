@@ -18,13 +18,13 @@ use zeroize::Zeroizing;
 use crate::client::CoreClient;
 use crate::dto::{
     biometric_status_from_wire, collection_from_wire, folder_from_wire, item_from_wire,
-    item_to_wire, new_item_to_wire, organization_from_wire, summary_from_wire, totp_from_wire,
-    BiometricStatusDto, CollectionDto, DownloadedAttachmentDto, FolderDto, FrbError,
-    LoginApiKeyRequest, LoginPasswordRequest, NewVaultItemDto, OrganizationDto,
-    PasskeyAssertionRequestDto, PasskeyAssertionResponseDto, PasskeyCreateRequestDto,
-    PasskeyCreateResponseDto, PassphraseGenOptionsDto, PasswordGenOptionsDto, SessionStatusDto,
-    TotpCodeDto, UnlockRequest, UploadAttachmentRequest, UsernameGenOptionsDto, VaultItemDto,
-    VaultItemSummaryDto,
+    item_to_wire, new_item_to_wire, organization_from_wire, ssh_agent_status_from_wire,
+    summary_from_wire, totp_from_wire, BiometricStatusDto, CollectionDto, DownloadedAttachmentDto,
+    FolderDto, FrbError, LoginApiKeyRequest, LoginPasswordRequest, NewVaultItemDto,
+    OrganizationDto, PasskeyAssertionRequestDto, PasskeyAssertionResponseDto,
+    PasskeyCreateRequestDto, PasskeyCreateResponseDto, PassphraseGenOptionsDto,
+    PasswordGenOptionsDto, SessionStatusDto, SshAgentStatusDto, TotpCodeDto, UnlockRequest,
+    UploadAttachmentRequest, UsernameGenOptionsDto, VaultItemDto, VaultItemSummaryDto,
 };
 use crate::events::{VaultEventStream, VaultUiEvent};
 
@@ -727,6 +727,51 @@ impl CoreClient for DesktopAgentClient {
         serde_json::from_value(val).map_err(|e| FrbError::Internal {
             message: format!("invalid passkey assertion response: {e}"),
         })
+    }
+
+    async fn ssh_agent_status(&self) -> Result<SshAgentStatusDto, FrbError> {
+        let val = self.request(AgentRequest::SshAgentStatus).await?;
+        ssh_agent_status_from_wire(&val)
+    }
+
+    async fn respond_ssh_approval(
+        &self,
+        request_id: &str,
+        approved: bool,
+        grace_seconds: u64,
+    ) -> Result<(), FrbError> {
+        if request_id.trim().is_empty() {
+            return Err(FrbError::InvalidInput {
+                message: "request_id must not be empty".to_string(),
+            });
+        }
+        self.request(AgentRequest::RespondSshApproval {
+            request_id: request_id.to_string(),
+            approved,
+            grace_seconds: if approved { grace_seconds } else { 0 },
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn respond_passkey_uv(
+        &self,
+        request_id: &str,
+        approved: bool,
+        uv_verified: bool,
+    ) -> Result<(), FrbError> {
+        if request_id.trim().is_empty() {
+            return Err(FrbError::InvalidInput {
+                message: "request_id must not be empty".to_string(),
+            });
+        }
+        self.request(AgentRequest::RespondPasskeyUv {
+            request_id: request_id.to_string(),
+            approved,
+            uv_verified: approved && uv_verified,
+        })
+        .await?;
+        Ok(())
     }
 
     async fn subscribe_events(&self) -> Result<VaultEventStream, FrbError> {

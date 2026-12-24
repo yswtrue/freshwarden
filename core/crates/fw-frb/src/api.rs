@@ -21,7 +21,7 @@ use crate::dto::{
     LoginPasswordRequest, NewVaultItemDto, OrganizationDto, OtpAlgorithmDto, OtpAuthSpecDto,
     PasskeyAssertionRequestDto, PasskeyAssertionResponseDto, PasskeyCreateRequestDto,
     PasskeyCreateResponseDto, PassphraseGenOptionsDto, PasswordGenOptionsDto, SessionStatusDto,
-    TotpCodeDto, TwoFactorSubmissionDto, UnlockRequest, UploadAttachmentRequest,
+    SshAgentStatusDto, TotpCodeDto, TwoFactorSubmissionDto, UnlockRequest, UploadAttachmentRequest,
     UsernameGenOptionsDto, VaultItemDto, VaultItemSummaryDto,
 };
 use crate::events::VaultEventStream;
@@ -478,6 +478,32 @@ pub async fn passkey_assert(
     req: PasskeyAssertionRequestDto,
 ) -> Result<PasskeyAssertionResponseDto, FrbError> {
     get_client().await?.passkey_assert(req).await
+}
+
+pub async fn ssh_agent_status() -> Result<SshAgentStatusDto, FrbError> {
+    get_client().await?.ssh_agent_status().await
+}
+
+pub async fn respond_ssh_approval(
+    request_id: String,
+    approved: bool,
+    grace_seconds: u64,
+) -> Result<(), FrbError> {
+    get_client()
+        .await?
+        .respond_ssh_approval(&request_id, approved, grace_seconds)
+        .await
+}
+
+pub async fn respond_passkey_uv(
+    request_id: String,
+    approved: bool,
+    uv_verified: bool,
+) -> Result<(), FrbError> {
+    get_client()
+        .await?
+        .respond_passkey_uv(&request_id, approved, uv_verified)
+        .await
 }
 
 #[frb(sync)]

@@ -512,6 +512,52 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
       });
 
   @override
+  Future<bool> authenticateBiometrics({required String reason}) =>
+      _guard(() => ffi_api.authenticatePlatformBiometrics(reason: reason));
+
+  @override
+  Future<SshAgentStatusDto> sshAgentStatus() => _guard(() async {
+        final status = await ffi_api.sshAgentStatus();
+        return SshAgentStatusDto(
+          running: status.running,
+          socketPath: status.socketPath,
+          usingFallback: status.usingFallback,
+          keyCount: status.keyCount.toInt(),
+          notice: status.notice,
+        );
+      });
+
+  @override
+  Future<void> respondSshApproval({
+    required String requestId,
+    required bool approved,
+    int graceSeconds = 0,
+  }) =>
+      _guard(
+        () => ffi_api.respondSshApproval(
+          requestId: requestId,
+          approved: approved,
+          graceSeconds: BigInt.from(
+            approved ? (graceSeconds < 0 ? 0 : graceSeconds) : 0,
+          ),
+        ),
+      );
+
+  @override
+  Future<void> respondPasskeyUv({
+    required String requestId,
+    required bool approved,
+    required bool uvVerified,
+  }) =>
+      _guard(
+        () => ffi_api.respondPasskeyUv(
+          requestId: requestId,
+          approved: approved,
+          uvVerified: approved && uvVerified,
+        ),
+      );
+
+  @override
   void dispose() {
     _disposed = true;
     _eventSub?.cancel();
@@ -878,6 +924,20 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
             keyName: keyName,
             host: host,
           ),
+        ffi_events.VaultUiEvent_PasskeyUvRequested(
+          :final requestId,
+          :final rpId,
+          :final origin,
+          :final action,
+        ) =>
+          VaultUiEvent.passkeyUvRequested(
+            requestId: requestId,
+            rpId: rpId,
+            origin: origin,
+            action: action,
+          ),
+        ffi_events.VaultUiEvent_DesktopUnlockRequested(:final reason) =>
+          VaultUiEvent.desktopUnlockRequested(reason: reason),
         ffi_events.VaultUiEvent_Disconnected() =>
           const VaultUiEvent.disconnected(),
       };
@@ -918,6 +978,10 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
         ffi_dto.FrbError_NewDeviceVerificationRequired(:final message) =>
           FreshWardenException(
             code: FreshWardenErrorCode.newDeviceVerificationRequired,
+            message: message,
+          ),
+        ffi_dto.FrbError_Unauthorized(:final message) => FreshWardenException(
+            code: FreshWardenErrorCode.unauthorized,
             message: message,
           ),
         ffi_dto.FrbError_VersionMismatch(:final message) =>

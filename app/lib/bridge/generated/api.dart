@@ -171,6 +171,29 @@ Future<PasskeyAssertionResponseDto> passkeyAssert({
   required PasskeyAssertionRequestDto req,
 }) => RustLib.instance.api.crateApiPasskeyAssert(req: req);
 
+Future<SshAgentStatusDto> sshAgentStatus() =>
+    RustLib.instance.api.crateApiSshAgentStatus();
+
+Future<void> respondSshApproval({
+  required String requestId,
+  required bool approved,
+  required BigInt graceSeconds,
+}) => RustLib.instance.api.crateApiRespondSshApproval(
+  requestId: requestId,
+  approved: approved,
+  graceSeconds: graceSeconds,
+);
+
+Future<void> respondPasskeyUv({
+  required String requestId,
+  required bool approved,
+  required bool uvVerified,
+}) => RustLib.instance.api.crateApiRespondPasskeyUv(
+  requestId: requestId,
+  approved: approved,
+  uvVerified: uvVerified,
+);
+
 OtpAuthSpecFfi decodeOtpauthQrPng({required List<int> pngBytes}) =>
     RustLib.instance.api.crateApiDecodeOtpauthQrPng(pngBytes: pngBytes);
 

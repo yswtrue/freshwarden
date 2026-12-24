@@ -549,6 +549,25 @@ impl CoreClient for MockBiometricClient {
     ) -> Result<PasskeyAssertionResponseDto, FrbError> {
         unimplemented!()
     }
+    async fn ssh_agent_status(&self) -> Result<fw_frb::SshAgentStatusDto, FrbError> {
+        unimplemented!()
+    }
+    async fn respond_ssh_approval(
+        &self,
+        _request_id: &str,
+        _approved: bool,
+        _grace_seconds: u64,
+    ) -> Result<(), FrbError> {
+        unimplemented!()
+    }
+    async fn respond_passkey_uv(
+        &self,
+        _request_id: &str,
+        _approved: bool,
+        _uv_verified: bool,
+    ) -> Result<(), FrbError> {
+        unimplemented!()
+    }
     async fn subscribe_events(&self) -> Result<VaultEventStream, FrbError> {
         unimplemented!()
     }

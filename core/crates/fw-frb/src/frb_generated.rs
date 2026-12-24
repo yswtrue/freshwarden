@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1039595456;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1669805789;
 
 // Section: executor
 
@@ -1235,6 +1235,92 @@ fn wire__crate__api__perform_autotype_impl(
         },
     )
 }
+fn wire__crate__api__respond_passkey_uv_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "respond_passkey_uv",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_request_id = <String>::sse_decode(&mut deserializer);
+            let api_approved = <bool>::sse_decode(&mut deserializer);
+            let api_uv_verified = <bool>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::dto::FrbError>(
+                    (move || async move {
+                        let output_ok = crate::api::respond_passkey_uv(
+                            api_request_id,
+                            api_approved,
+                            api_uv_verified,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__respond_ssh_approval_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "respond_ssh_approval",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_request_id = <String>::sse_decode(&mut deserializer);
+            let api_approved = <bool>::sse_decode(&mut deserializer);
+            let api_grace_seconds = <u64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::dto::FrbError>(
+                    (move || async move {
+                        let output_ok = crate::api::respond_ssh_approval(
+                            api_request_id,
+                            api_approved,
+                            api_grace_seconds,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__restore_item_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -1370,6 +1456,41 @@ fn wire__crate__api__set_biometric_unlock_impl(
                 transform_result_sse::<_, crate::dto::FrbError>(
                     (move || async move {
                         let output_ok = crate::api::set_biometric_unlock(api_enabled).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__ssh_agent_status_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "ssh_agent_status",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::dto::FrbError>(
+                    (move || async move {
+                        let output_ok = crate::api::ssh_agent_status().await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -1978,23 +2099,29 @@ impl SseDecode for crate::dto::FrbError {
             }
             7 => {
                 let mut var_message = <String>::sse_decode(deserializer);
-                return crate::dto::FrbError::VersionMismatch {
+                return crate::dto::FrbError::Unauthorized {
                     message: var_message,
                 };
             }
             8 => {
                 let mut var_message = <String>::sse_decode(deserializer);
-                return crate::dto::FrbError::PlatformUnavailable {
+                return crate::dto::FrbError::VersionMismatch {
                     message: var_message,
                 };
             }
             9 => {
                 let mut var_message = <String>::sse_decode(deserializer);
-                return crate::dto::FrbError::InvalidInput {
+                return crate::dto::FrbError::PlatformUnavailable {
                     message: var_message,
                 };
             }
             10 => {
+                let mut var_message = <String>::sse_decode(deserializer);
+                return crate::dto::FrbError::InvalidInput {
+                    message: var_message,
+                };
+            }
+            11 => {
                 let mut var_message = <String>::sse_decode(deserializer);
                 return crate::dto::FrbError::Internal {
                     message: var_message,
@@ -2533,6 +2660,24 @@ impl SseDecode for crate::dto::SignatureStatusDto {
     }
 }
 
+impl SseDecode for crate::dto::SshAgentStatusDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_running = <bool>::sse_decode(deserializer);
+        let mut var_socketPath = <Option<String>>::sse_decode(deserializer);
+        let mut var_usingFallback = <bool>::sse_decode(deserializer);
+        let mut var_keyCount = <u64>::sse_decode(deserializer);
+        let mut var_notice = <Option<String>>::sse_decode(deserializer);
+        return crate::dto::SshAgentStatusDto {
+            running: var_running,
+            socket_path: var_socketPath,
+            using_fallback: var_usingFallback,
+            key_count: var_keyCount,
+            notice: var_notice,
+        };
+    }
+}
+
 impl SseDecode for crate::ffi_types::SshKeyDataFfi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2790,6 +2935,22 @@ impl SseDecode for crate::events::VaultUiEvent {
                 };
             }
             5 => {
+                let mut var_requestId = <String>::sse_decode(deserializer);
+                let mut var_rpId = <String>::sse_decode(deserializer);
+                let mut var_origin = <String>::sse_decode(deserializer);
+                let mut var_action = <String>::sse_decode(deserializer);
+                return crate::events::VaultUiEvent::PasskeyUvRequested {
+                    request_id: var_requestId,
+                    rp_id: var_rpId,
+                    origin: var_origin,
+                    action: var_action,
+                };
+            }
+            6 => {
+                let mut var_reason = <String>::sse_decode(deserializer);
+                return crate::events::VaultUiEvent::DesktopUnlockRequested { reason: var_reason };
+            }
+            7 => {
                 return crate::events::VaultUiEvent::Disconnected;
             }
             _ => {
@@ -2851,18 +3012,21 @@ fn pde_ffi_dispatcher_primary_impl(
         31 => wire__crate__api__passkey_assert_impl(port, ptr, rust_vec_len, data_len),
         32 => wire__crate__api__passkey_create_impl(port, ptr, rust_vec_len, data_len),
         33 => wire__crate__api__perform_autotype_impl(port, ptr, rust_vec_len, data_len),
-        34 => wire__crate__api__restore_item_impl(port, ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__scan_qr_from_screenshot_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__search_items_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__set_biometric_unlock_impl(port, ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__subscribe_events_stream_impl(port, ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__sync_vault_impl(port, ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__trash_item_impl(port, ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__unlock_with_biometrics_impl(port, ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__unlock_with_password_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__update_folder_impl(port, ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__update_item_impl(port, ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__upload_attachment_impl(port, ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__respond_passkey_uv_impl(port, ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__respond_ssh_approval_impl(port, ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__restore_item_impl(port, ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__scan_qr_from_screenshot_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__search_items_impl(port, ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__set_biometric_unlock_impl(port, ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__ssh_agent_status_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__subscribe_events_stream_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__sync_vault_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__trash_item_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__unlock_with_biometrics_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__unlock_with_password_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__update_folder_impl(port, ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__update_item_impl(port, ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__upload_attachment_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3183,17 +3347,20 @@ impl flutter_rust_bridge::IntoDart for crate::dto::FrbError {
             crate::dto::FrbError::NewDeviceVerificationRequired { message } => {
                 [6.into_dart(), message.into_into_dart().into_dart()].into_dart()
             }
-            crate::dto::FrbError::VersionMismatch { message } => {
+            crate::dto::FrbError::Unauthorized { message } => {
                 [7.into_dart(), message.into_into_dart().into_dart()].into_dart()
             }
-            crate::dto::FrbError::PlatformUnavailable { message } => {
+            crate::dto::FrbError::VersionMismatch { message } => {
                 [8.into_dart(), message.into_into_dart().into_dart()].into_dart()
             }
-            crate::dto::FrbError::InvalidInput { message } => {
+            crate::dto::FrbError::PlatformUnavailable { message } => {
                 [9.into_dart(), message.into_into_dart().into_dart()].into_dart()
             }
-            crate::dto::FrbError::Internal { message } => {
+            crate::dto::FrbError::InvalidInput { message } => {
                 [10.into_dart(), message.into_into_dart().into_dart()].into_dart()
+            }
+            crate::dto::FrbError::Internal { message } => {
+                [11.into_dart(), message.into_into_dart().into_dart()].into_dart()
             }
             _ => {
                 unimplemented!("");
@@ -3593,6 +3760,27 @@ impl flutter_rust_bridge::IntoIntoDart<crate::dto::SignatureStatusDto>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::dto::SshAgentStatusDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.running.into_into_dart().into_dart(),
+            self.socket_path.into_into_dart().into_dart(),
+            self.using_fallback.into_into_dart().into_dart(),
+            self.key_count.into_into_dart().into_dart(),
+            self.notice.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::dto::SshAgentStatusDto {}
+impl flutter_rust_bridge::IntoIntoDart<crate::dto::SshAgentStatusDto>
+    for crate::dto::SshAgentStatusDto
+{
+    fn into_into_dart(self) -> crate::dto::SshAgentStatusDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::ffi_types::SshKeyDataFfi {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -3824,7 +4012,23 @@ impl flutter_rust_bridge::IntoDart for crate::events::VaultUiEvent {
                 host.into_into_dart().into_dart(),
             ]
             .into_dart(),
-            crate::events::VaultUiEvent::Disconnected => [5.into_dart()].into_dart(),
+            crate::events::VaultUiEvent::PasskeyUvRequested {
+                request_id,
+                rp_id,
+                origin,
+                action,
+            } => [
+                5.into_dart(),
+                request_id.into_into_dart().into_dart(),
+                rp_id.into_into_dart().into_dart(),
+                origin.into_into_dart().into_dart(),
+                action.into_into_dart().into_dart(),
+            ]
+            .into_dart(),
+            crate::events::VaultUiEvent::DesktopUnlockRequested { reason } => {
+                [6.into_dart(), reason.into_into_dart().into_dart()].into_dart()
+            }
+            crate::events::VaultUiEvent::Disconnected => [7.into_dart()].into_dart(),
             _ => {
                 unimplemented!("");
             }
@@ -4060,20 +4264,24 @@ impl SseEncode for crate::dto::FrbError {
                 <i32>::sse_encode(6, serializer);
                 <String>::sse_encode(message, serializer);
             }
-            crate::dto::FrbError::VersionMismatch { message } => {
+            crate::dto::FrbError::Unauthorized { message } => {
                 <i32>::sse_encode(7, serializer);
                 <String>::sse_encode(message, serializer);
             }
-            crate::dto::FrbError::PlatformUnavailable { message } => {
+            crate::dto::FrbError::VersionMismatch { message } => {
                 <i32>::sse_encode(8, serializer);
                 <String>::sse_encode(message, serializer);
             }
-            crate::dto::FrbError::InvalidInput { message } => {
+            crate::dto::FrbError::PlatformUnavailable { message } => {
                 <i32>::sse_encode(9, serializer);
                 <String>::sse_encode(message, serializer);
             }
-            crate::dto::FrbError::Internal { message } => {
+            crate::dto::FrbError::InvalidInput { message } => {
                 <i32>::sse_encode(10, serializer);
+                <String>::sse_encode(message, serializer);
+            }
+            crate::dto::FrbError::Internal { message } => {
+                <i32>::sse_encode(11, serializer);
                 <String>::sse_encode(message, serializer);
             }
             _ => {
@@ -4458,6 +4666,17 @@ impl SseEncode for crate::dto::SignatureStatusDto {
     }
 }
 
+impl SseEncode for crate::dto::SshAgentStatusDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.running, serializer);
+        <Option<String>>::sse_encode(self.socket_path, serializer);
+        <bool>::sse_encode(self.using_fallback, serializer);
+        <u64>::sse_encode(self.key_count, serializer);
+        <Option<String>>::sse_encode(self.notice, serializer);
+    }
+}
+
 impl SseEncode for crate::ffi_types::SshKeyDataFfi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -4663,8 +4882,24 @@ impl SseEncode for crate::events::VaultUiEvent {
                 <String>::sse_encode(key_name, serializer);
                 <String>::sse_encode(host, serializer);
             }
-            crate::events::VaultUiEvent::Disconnected => {
+            crate::events::VaultUiEvent::PasskeyUvRequested {
+                request_id,
+                rp_id,
+                origin,
+                action,
+            } => {
                 <i32>::sse_encode(5, serializer);
+                <String>::sse_encode(request_id, serializer);
+                <String>::sse_encode(rp_id, serializer);
+                <String>::sse_encode(origin, serializer);
+                <String>::sse_encode(action, serializer);
+            }
+            crate::events::VaultUiEvent::DesktopUnlockRequested { reason } => {
+                <i32>::sse_encode(6, serializer);
+                <String>::sse_encode(reason, serializer);
+            }
+            crate::events::VaultUiEvent::Disconnected => {
+                <i32>::sse_encode(7, serializer);
             }
             _ => {
                 unimplemented!("");

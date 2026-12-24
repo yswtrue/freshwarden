@@ -69,7 +69,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -1039595456;
+  int get rustContentHash => 1669805789;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -180,6 +180,18 @@ abstract class RustLibApi extends BaseApi {
     required bool submit,
   });
 
+  Future<void> crateApiRespondPasskeyUv({
+    required String requestId,
+    required bool approved,
+    required bool uvVerified,
+  });
+
+  Future<void> crateApiRespondSshApproval({
+    required String requestId,
+    required bool approved,
+    required BigInt graceSeconds,
+  });
+
   Future<VaultItemFfi> crateApiRestoreItem({required String id});
 
   Future<OtpAuthSpecFfi> crateApiScanQrFromScreenshot();
@@ -191,6 +203,8 @@ abstract class RustLibApi extends BaseApi {
   Future<BiometricStatusDto> crateApiSetBiometricUnlock({
     required bool enabled,
   });
+
+  Future<SshAgentStatusDto> crateApiSshAgentStatus();
 
   Stream<VaultUiEvent> crateApiSubscribeEventsStream();
 
@@ -1213,6 +1227,78 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   );
 
   @override
+  Future<void> crateApiRespondPasskeyUv({
+    required String requestId,
+    required bool approved,
+    required bool uvVerified,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(requestId, serializer);
+          sse_encode_bool(approved, serializer);
+          sse_encode_bool(uvVerified, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 34,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_frb_error,
+        ),
+        constMeta: kCrateApiRespondPasskeyUvConstMeta,
+        argValues: [requestId, approved, uvVerified],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiRespondPasskeyUvConstMeta => const TaskConstMeta(
+    debugName: "respond_passkey_uv",
+    argNames: ["requestId", "approved", "uvVerified"],
+  );
+
+  @override
+  Future<void> crateApiRespondSshApproval({
+    required String requestId,
+    required bool approved,
+    required BigInt graceSeconds,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(requestId, serializer);
+          sse_encode_bool(approved, serializer);
+          sse_encode_u_64(graceSeconds, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 35,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_frb_error,
+        ),
+        constMeta: kCrateApiRespondSshApprovalConstMeta,
+        argValues: [requestId, approved, graceSeconds],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiRespondSshApprovalConstMeta => const TaskConstMeta(
+    debugName: "respond_ssh_approval",
+    argNames: ["requestId", "approved", "graceSeconds"],
+  );
+
+  @override
   Future<VaultItemFfi> crateApiRestoreItem({required String id}) {
     return handler.executeNormal(
       NormalTask(
@@ -1222,7 +1308,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 34,
+            funcId: 36,
             port: port_,
           );
         },
@@ -1249,7 +1335,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 35,
+            funcId: 37,
             port: port_,
           );
         },
@@ -1279,7 +1365,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 36,
+            funcId: 38,
             port: port_,
           );
         },
@@ -1309,7 +1395,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 37,
+            funcId: 39,
             port: port_,
           );
         },
@@ -1330,6 +1416,33 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   );
 
   @override
+  Future<SshAgentStatusDto> crateApiSshAgentStatus() {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 40,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_ssh_agent_status_dto,
+          decodeErrorData: sse_decode_frb_error,
+        ),
+        constMeta: kCrateApiSshAgentStatusConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSshAgentStatusConstMeta =>
+      const TaskConstMeta(debugName: "ssh_agent_status", argNames: []);
+
+  @override
   Stream<VaultUiEvent> crateApiSubscribeEventsStream() {
     final sink = RustStreamSink<VaultUiEvent>();
     unawaited(
@@ -1341,7 +1454,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 38,
+              funcId: 41,
               port: port_,
             );
           },
@@ -1373,7 +1486,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 39,
+            funcId: 42,
             port: port_,
           );
         },
@@ -1401,7 +1514,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 40,
+            funcId: 43,
             port: port_,
           );
         },
@@ -1431,7 +1544,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 41,
+            funcId: 44,
             port: port_,
           );
         },
@@ -1466,7 +1579,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 42,
+            funcId: 45,
             port: port_,
           );
         },
@@ -1500,7 +1613,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 43,
+            funcId: 46,
             port: port_,
           );
         },
@@ -1532,7 +1645,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 44,
+            funcId: 47,
             port: port_,
           );
         },
@@ -1566,7 +1679,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 45,
+            funcId: 48,
             port: port_,
           );
         },
@@ -1904,12 +2017,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           message: dco_decode_String(raw[1]),
         );
       case 7:
-        return FrbError_VersionMismatch(message: dco_decode_String(raw[1]));
+        return FrbError_Unauthorized(message: dco_decode_String(raw[1]));
       case 8:
-        return FrbError_PlatformUnavailable(message: dco_decode_String(raw[1]));
+        return FrbError_VersionMismatch(message: dco_decode_String(raw[1]));
       case 9:
-        return FrbError_InvalidInput(message: dco_decode_String(raw[1]));
+        return FrbError_PlatformUnavailable(message: dco_decode_String(raw[1]));
       case 10:
+        return FrbError_InvalidInput(message: dco_decode_String(raw[1]));
+      case 11:
         return FrbError_Internal(message: dco_decode_String(raw[1]));
       default:
         throw Exception("unreachable");
@@ -2284,6 +2399,21 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  SshAgentStatusDto dco_decode_ssh_agent_status_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 5)
+      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    return SshAgentStatusDto(
+      running: dco_decode_bool(arr[0]),
+      socketPath: dco_decode_opt_String(arr[1]),
+      usingFallback: dco_decode_bool(arr[2]),
+      keyCount: dco_decode_u_64(arr[3]),
+      notice: dco_decode_opt_String(arr[4]),
+    );
+  }
+
+  @protected
   SshKeyDataFfi dco_decode_ssh_key_data_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -2478,6 +2608,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           host: dco_decode_String(raw[3]),
         );
       case 5:
+        return VaultUiEvent_PasskeyUvRequested(
+          requestId: dco_decode_String(raw[1]),
+          rpId: dco_decode_String(raw[2]),
+          origin: dco_decode_String(raw[3]),
+          action: dco_decode_String(raw[4]),
+        );
+      case 6:
+        return VaultUiEvent_DesktopUnlockRequested(
+          reason: dco_decode_String(raw[1]),
+        );
+      case 7:
         return const VaultUiEvent_Disconnected();
       default:
         throw Exception("unreachable");
@@ -2867,14 +3008,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         return FrbError_NewDeviceVerificationRequired(message: var_message);
       case 7:
         var var_message = sse_decode_String(deserializer);
-        return FrbError_VersionMismatch(message: var_message);
+        return FrbError_Unauthorized(message: var_message);
       case 8:
         var var_message = sse_decode_String(deserializer);
-        return FrbError_PlatformUnavailable(message: var_message);
+        return FrbError_VersionMismatch(message: var_message);
       case 9:
         var var_message = sse_decode_String(deserializer);
-        return FrbError_InvalidInput(message: var_message);
+        return FrbError_PlatformUnavailable(message: var_message);
       case 10:
+        var var_message = sse_decode_String(deserializer);
+        return FrbError_InvalidInput(message: var_message);
+      case 11:
         var var_message = sse_decode_String(deserializer);
         return FrbError_Internal(message: var_message);
       default:
@@ -3414,6 +3558,25 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  SshAgentStatusDto sse_decode_ssh_agent_status_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_running = sse_decode_bool(deserializer);
+    var var_socketPath = sse_decode_opt_String(deserializer);
+    var var_usingFallback = sse_decode_bool(deserializer);
+    var var_keyCount = sse_decode_u_64(deserializer);
+    var var_notice = sse_decode_opt_String(deserializer);
+    return SshAgentStatusDto(
+      running: var_running,
+      socketPath: var_socketPath,
+      usingFallback: var_usingFallback,
+      keyCount: var_keyCount,
+      notice: var_notice,
+    );
+  }
+
+  @protected
   SshKeyDataFfi sse_decode_ssh_key_data_ffi(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_privateKey = sse_decode_opt_String(deserializer);
@@ -3643,6 +3806,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           host: var_host,
         );
       case 5:
+        var var_requestId = sse_decode_String(deserializer);
+        var var_rpId = sse_decode_String(deserializer);
+        var var_origin = sse_decode_String(deserializer);
+        var var_action = sse_decode_String(deserializer);
+        return VaultUiEvent_PasskeyUvRequested(
+          requestId: var_requestId,
+          rpId: var_rpId,
+          origin: var_origin,
+          action: var_action,
+        );
+      case 6:
+        var var_reason = sse_decode_String(deserializer);
+        return VaultUiEvent_DesktopUnlockRequested(reason: var_reason);
+      case 7:
         return const VaultUiEvent_Disconnected();
       default:
         throw UnimplementedError('');
@@ -3995,17 +4172,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       case FrbError_NewDeviceVerificationRequired(message: final message):
         sse_encode_i_32(6, serializer);
         sse_encode_String(message, serializer);
-      case FrbError_VersionMismatch(message: final message):
+      case FrbError_Unauthorized(message: final message):
         sse_encode_i_32(7, serializer);
         sse_encode_String(message, serializer);
-      case FrbError_PlatformUnavailable(message: final message):
+      case FrbError_VersionMismatch(message: final message):
         sse_encode_i_32(8, serializer);
         sse_encode_String(message, serializer);
-      case FrbError_InvalidInput(message: final message):
+      case FrbError_PlatformUnavailable(message: final message):
         sse_encode_i_32(9, serializer);
         sse_encode_String(message, serializer);
-      case FrbError_Internal(message: final message):
+      case FrbError_InvalidInput(message: final message):
         sse_encode_i_32(10, serializer);
+        sse_encode_String(message, serializer);
+      case FrbError_Internal(message: final message):
+        sse_encode_i_32(11, serializer);
         sse_encode_String(message, serializer);
     }
   }
@@ -4428,6 +4608,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_ssh_agent_status_dto(
+    SshAgentStatusDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_bool(self.running, serializer);
+    sse_encode_opt_String(self.socketPath, serializer);
+    sse_encode_bool(self.usingFallback, serializer);
+    sse_encode_u_64(self.keyCount, serializer);
+    sse_encode_opt_String(self.notice, serializer);
+  }
+
+  @protected
   void sse_encode_ssh_key_data_ffi(
     SshKeyDataFfi self,
     SseSerializer serializer,
@@ -4600,8 +4793,22 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         sse_encode_String(requestId, serializer);
         sse_encode_String(keyName, serializer);
         sse_encode_String(host, serializer);
-      case VaultUiEvent_Disconnected():
+      case VaultUiEvent_PasskeyUvRequested(
+        requestId: final requestId,
+        rpId: final rpId,
+        origin: final origin,
+        action: final action,
+      ):
         sse_encode_i_32(5, serializer);
+        sse_encode_String(requestId, serializer);
+        sse_encode_String(rpId, serializer);
+        sse_encode_String(origin, serializer);
+        sse_encode_String(action, serializer);
+      case VaultUiEvent_DesktopUnlockRequested(reason: final reason):
+        sse_encode_i_32(6, serializer);
+        sse_encode_String(reason, serializer);
+      case VaultUiEvent_Disconnected():
+        sse_encode_i_32(7, serializer);
     }
   }
 }

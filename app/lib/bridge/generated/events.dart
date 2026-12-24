@@ -22,5 +22,13 @@ sealed class VaultUiEvent with _$VaultUiEvent {
     required String keyName,
     required String host,
   }) = VaultUiEvent_SshApprovalRequested;
+  const factory VaultUiEvent.passkeyUvRequested({
+    required String requestId,
+    required String rpId,
+    required String origin,
+    required String action,
+  }) = VaultUiEvent_PasskeyUvRequested;
+  const factory VaultUiEvent.desktopUnlockRequested({required String reason}) =
+      VaultUiEvent_DesktopUnlockRequested;
   const factory VaultUiEvent.disconnected() = VaultUiEvent_Disconnected;
 }

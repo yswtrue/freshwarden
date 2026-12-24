@@ -45,10 +45,14 @@ class EncryptionProfileBadge extends StatelessWidget {
         ? scheme.onPrimaryContainer
         : scheme.onSurfaceVariant;
 
+    final tooltipMessage = switch (profile) {
+      EncryptionProfile.v2 => 'Authenticated v2 encryption',
+      EncryptionProfile.v1 => 'Legacy v1 encryption',
+      EncryptionProfile.unknown => 'Unknown encryption profile',
+    };
+
     return Tooltip(
-      message: isV2
-          ? 'Authenticated v2 encryption'
-          : 'Legacy v1 encryption',
+      message: tooltipMessage,
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
         decoration: BoxDecoration(

@@ -264,6 +264,37 @@ class _SpyBridge implements FreshWardenBridge {
       inner.setBiometricEnabled(enabled);
 
   @override
+  Future<bool> authenticateBiometrics({required String reason}) =>
+      inner.authenticateBiometrics(reason: reason);
+
+  @override
+  Future<SshAgentStatusDto> sshAgentStatus() => inner.sshAgentStatus();
+
+  @override
+  Future<void> respondSshApproval({
+    required String requestId,
+    required bool approved,
+    int graceSeconds = 0,
+  }) =>
+      inner.respondSshApproval(
+        requestId: requestId,
+        approved: approved,
+        graceSeconds: graceSeconds,
+      );
+
+  @override
+  Future<void> respondPasskeyUv({
+    required String requestId,
+    required bool approved,
+    required bool uvVerified,
+  }) =>
+      inner.respondPasskeyUv(
+        requestId: requestId,
+        approved: approved,
+        uvVerified: uvVerified,
+      );
+
+  @override
   void dispose() => inner.dispose();
 }
 

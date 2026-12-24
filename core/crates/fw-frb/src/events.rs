@@ -17,6 +17,15 @@ pub enum VaultUiEvent {
         key_name: String,
         host: String,
     },
+    PasskeyUvRequested {
+        request_id: String,
+        rp_id: String,
+        origin: String,
+        action: String,
+    },
+    DesktopUnlockRequested {
+        reason: String,
+    },
     Disconnected,
 }
 
@@ -40,14 +49,29 @@ impl fmt::Debug for VaultUiEvent {
                 .field("key_name", key_name)
                 .field("host", host)
                 .finish(),
+            Self::PasskeyUvRequested {
+                request_id,
+                rp_id,
+                origin,
+                action,
+            } => f
+                .debug_struct("PasskeyUvRequested")
+                .field("request_id", request_id)
+                .field("rp_id", rp_id)
+                .field("origin", origin)
+                .field("action", action)
+                .finish(),
+            Self::DesktopUnlockRequested { reason } => f
+                .debug_struct("DesktopUnlockRequested")
+                .field("reason", reason)
+                .finish(),
             Self::Disconnected => f.write_str("Disconnected"),
         }
     }
 }
 
 impl VaultUiEvent {
-    /// Converts an [`AgentEvent`] into a [`VaultUiEvent`], returning `None` for events not yet
-    /// exposed in the generated FRB enum (wired in Milestone 3 Task 4).
+    /// Converts an [`AgentEvent`] into a [`VaultUiEvent`].
     pub(crate) fn from_agent_event(event: AgentEvent) -> Option<Self> {
         match event {
             AgentEvent::Locked => Some(Self::Locked),
@@ -65,8 +89,19 @@ impl VaultUiEvent {
                 key_name,
                 host,
             }),
-            AgentEvent::PasskeyUvRequested { .. } | AgentEvent::DesktopUnlockRequested { .. } => {
-                None
+            AgentEvent::PasskeyUvRequested {
+                request_id,
+                rp_id,
+                origin,
+                action,
+            } => Some(Self::PasskeyUvRequested {
+                request_id,
+                rp_id,
+                origin,
+                action,
+            }),
+            AgentEvent::DesktopUnlockRequested { reason } => {
+                Some(Self::DesktopUnlockRequested { reason })
             }
         }
     }

@@ -239,6 +239,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SignatureStatusDto dco_decode_signature_status_dto(dynamic raw);
 
   @protected
+  SshAgentStatusDto dco_decode_ssh_agent_status_dto(dynamic raw);
+
+  @protected
   SshKeyDataFfi dco_decode_ssh_key_data_ffi(dynamic raw);
 
   @protected
@@ -550,6 +553,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SignatureStatusDto sse_decode_signature_status_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SshAgentStatusDto sse_decode_ssh_agent_status_dto(
     SseDeserializer deserializer,
   );
 
@@ -941,6 +949,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_signature_status_dto(
     SignatureStatusDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ssh_agent_status_dto(
+    SshAgentStatusDto self,
     SseSerializer serializer,
   );
 

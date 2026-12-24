@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use fw_agent::{AgentConfig, AgentServer};
-use fw_api::{BitwardenApiClient, ServerEndpoints};
-use fw_core::{MockClock, VaultCore};
+use fw_agent::{AgentClient, AgentConfig, AgentRequest, AgentServer, SshAgentConfig};
+use fw_api::{ApiError, BitwardenApiClient, ServerEndpoints};
+use fw_core::{CoreError, MockClock, VaultCore};
 use fw_crypto::{
     generate_xaes256_gcm_key, wrap_user_key_v2, ContainerKey, CryptoEngine, DefaultCryptoEngine,
     EncryptContext, EncryptionProfile, KdfConfig, UserKey,
@@ -16,9 +16,9 @@ use fw_frb::{
     decode_otpauth_qr_png, CardDataDto, CoreClient, CustomFieldDto, EncryptionProfileDto,
     Fido2CredentialDto, FrbError, LoginApiKeyRequest, LoginDataDto, LoginPasswordRequest,
     LoginUriDto, NewVaultItemDto, OtpAlgorithmDto, OtpAuthSpecDto, PassphraseGenOptionsDto,
-    PasswordGenOptionsDto, SignatureStatusDto, SshKeyDataDto, TotpCodeDto, TwoFactorSubmissionDto,
-    UnlockRequest, UriMatchTypeDto, UsernameGenOptionsDto, VaultItemDataDto, VaultUiEvent,
-    MAX_QR_PNG_BYTES,
+    PasswordGenOptionsDto, SignatureStatusDto, SshAgentStatusDto, SshKeyDataDto, TotpCodeDto,
+    TwoFactorSubmissionDto, UnlockRequest, UriMatchTypeDto, UsernameGenOptionsDto,
+    VaultItemDataDto, VaultUiEvent, MAX_QR_PNG_BYTES,
 };
 use fw_storage::{AccountId, InMemorySecretStore, StoredAccountProfile, SyncSnapshot, VaultStore};
 use image::codecs::png::PngEncoder;
@@ -782,12 +782,254 @@ fn test_sensitive_dto_debug_redaction_and_error_mapping() {
         ("VERSION_MISMATCH", "VersionMismatch"),
         ("INVALID_INPUT", "InvalidInput"),
         ("NOT_IMPLEMENTED", "PlatformUnavailable"),
+        ("UNAUTHORIZED", "Unauthorized"),
+        ("AUTH_REQUIRED", "Unauthorized"),
         ("UNKNOWN_CODE", "Internal"),
     ];
     for (agent_code, expected) in cases {
         let err = FrbError::from_agent_error_code(agent_code, "detail".to_string());
         assert_eq!(err.code(), expected, "code mismatch for {agent_code}");
     }
+
+    let api_unauth = FrbError::from_agent_error_code("API_ERROR", "unauthorized".to_string());
+    assert_eq!(api_unauth.code(), "Unauthorized");
+
+    let api_other = FrbError::from_agent_error_code("API_ERROR", "server error 500".to_string());
+    assert_eq!(api_other.code(), "Internal");
+
+    let core_unauth = FrbError::from(CoreError::Api(ApiError::Unauthorized));
+    assert_eq!(core_unauth.code(), "Unauthorized");
+    assert!(matches!(core_unauth, FrbError::Unauthorized { .. }));
+}
+
+#[tokio::test]
+async fn test_ssh_agent_status_passkey_uv_and_desktop_unlock_forwarding() {
+    let dir = TempEndpointDir::new("fw-frb-ecosystem");
+    let (_mock, server, handle) = setup_mocked_agent(&dir).await;
+    let client = DesktopAgentClient::with_endpoint(dir.primary());
+
+    let mut events = client
+        .subscribe_events()
+        .await
+        .expect("subscribe to agent events");
+
+    // SSH agent disabled on setup_mocked_agent.
+    let disabled_status: SshAgentStatusDto = client
+        .ssh_agent_status()
+        .await
+        .expect("ssh_agent_status while disabled");
+    assert!(!disabled_status.running);
+    assert!(disabled_status.socket_path.is_none());
+    assert!(!disabled_status.using_fallback);
+    assert_eq!(disabled_status.key_count, 0);
+
+    // RequestDesktopUnlock forwarded from NM endpoint to PrimaryUser stream.
+    let mut nm_client = AgentClient::connect(&dir.nm())
+        .await
+        .expect("connect nm client");
+    nm_client
+        .call(AgentRequest::RequestDesktopUnlock {
+            reason: "Browser extension needs vault unlock".to_string(),
+        })
+        .await
+        .expect("send RequestDesktopUnlock");
+    let ev = timeout(Duration::from_secs(2), events.next())
+        .await
+        .expect("wait desktop unlock event")
+        .expect("desktop unlock event present");
+    assert_eq!(
+        ev,
+        VaultUiEvent::DesktopUnlockRequested {
+            reason: "Browser extension needs vault unlock".to_string(),
+        }
+    );
+
+    // Unlock vault so PasskeyCreate triggers PasskeyUvRequested.
+    client
+        .unlock(UnlockRequest {
+            account_id: TEST_ACCOUNT_ID.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
+        })
+        .await
+        .expect("unlock vault");
+    let unlocked_ev = timeout(Duration::from_secs(2), events.next())
+        .await
+        .expect("wait unlocked event")
+        .expect("unlocked event present");
+    assert_eq!(unlocked_ev, VaultUiEvent::Unlocked);
+
+    // Spawn PasskeyCreate requiring UV in a separate task using a raw AgentClient.
+    let pk_endpoint = dir.nm();
+    let pk_task = tokio::spawn(async move {
+        let mut pk_client = AgentClient::connect(&pk_endpoint)
+            .await
+            .expect("connect nm client for passkey");
+        pk_client
+            .call(AgentRequest::PasskeyCreate {
+                req: json!({
+                    "rp_id": "example.com",
+                    "rp_name": "Example",
+                    "user_id": "dXNlci0x",
+                    "user_name": "alice@example.com",
+                    "user_display_name": "Alice",
+                    "challenge": "Y2hhbGxlbmdl",
+                    "origin": "https://example.com",
+                    "cipher_id": null,
+                    "user_verification": "required",
+                    "uv_verified": false
+                }),
+            })
+            .await
+            .expect("passkey create call")
+    });
+
+    let uv_ev = timeout(Duration::from_secs(2), events.next())
+        .await
+        .expect("wait passkey uv event")
+        .expect("passkey uv event present");
+    let request_id = match uv_ev {
+        VaultUiEvent::PasskeyUvRequested {
+            request_id,
+            rp_id,
+            origin,
+            action,
+        } => {
+            assert_eq!(rp_id, "example.com");
+            assert_eq!(origin, "https://example.com");
+            assert!(!action.is_empty());
+            request_id
+        }
+        other => panic!("expected PasskeyUvRequested, got {other:?}"),
+    };
+
+    // Deny with uv_verified=true must fail closed (forces uv_verified=false and cancels).
+    client
+        .respond_passkey_uv(&request_id, false, true)
+        .await
+        .expect("respond_passkey_uv deny");
+    let pk_resp = timeout(Duration::from_secs(2), pk_task)
+        .await
+        .expect("wait passkey task")
+        .expect("join passkey task");
+    match pk_resp {
+        fw_agent::AgentResponse::Err { code, .. } => assert_eq!(code, "USER_CANCELLED"),
+        other => panic!("expected USER_CANCELLED, got {other:?}"),
+    }
+
+    // Empty request_id rejected cleanly.
+    let empty_ssh = client.respond_ssh_approval("   ", true, 0).await;
+    assert!(matches!(empty_ssh, Err(FrbError::InvalidInput { .. })));
+
+    server.shutdown();
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn test_ssh_agent_status_enabled_and_respond_ssh_approval() {
+    let dir = TempEndpointDir::new("fw-frb-ssh");
+    let mock = MockServer::start().await;
+    let mock_url = mock.uri();
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let master_key = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .expect("derive master key");
+    let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let enc_user_key = wrap_user_key_v2(&master_key, &user_key, None)
+        .expect("wrap user key v2")
+        .0;
+
+    let mut store = VaultStore::open(Path::new(":memory:")).expect("open store");
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: AccountId(TEST_ACCOUNT_ID.to_string()),
+                server_url: mock_url.clone(),
+                identity_url: format!("{mock_url}/identity"),
+                email: TEST_EMAIL.to_string(),
+                kdf_json: json!({
+                    "kdf": 0,
+                    "kdfIterations": TEST_KDF_ITERATIONS
+                })
+                .to_string(),
+                encrypted_profile_key: enc_user_key,
+                encrypted_private_key: None,
+                user_decryption_options_json: None,
+                account_revision: Some("2026-12-24T00:00:00.000Z".to_string()),
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: Some(1_700_000_000),
+            },
+            ciphers: vec![],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .expect("seed snapshot");
+
+    let endpoints = ServerEndpoints::self_hosted(&mock_url, None).expect("endpoints");
+    let api = BitwardenApiClient::new(
+        endpoints,
+        "frb-ssh-dev".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .expect("api client");
+    let clock = Arc::new(MockClock::new(1_700_000_000));
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let core = Arc::new(Mutex::new(VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        store,
+        secrets,
+        api,
+        clock,
+        300,
+    )));
+
+    #[cfg(unix)]
+    let ssh_path = dir.dir.join("ssh.sock");
+    #[cfg(windows)]
+    let ssh_path = PathBuf::from(format!("{}-ssh", dir.pipe_prefix));
+
+    let server = Arc::new(
+        AgentServer::bind_with_ssh(
+            AgentConfig {
+                primary_endpoint: dir.primary(),
+                nm_endpoint: dir.nm(),
+                lock_check_interval_ms: 50,
+            },
+            Some(SshAgentConfig {
+                socket_path: Some(ssh_path.clone()),
+                ..SshAgentConfig::default()
+            }),
+            core,
+        )
+        .expect("bind agent server with ssh"),
+    );
+    let handle = tokio::spawn({
+        let server = server.clone();
+        async move {
+            let _ = server.run().await;
+        }
+    });
+
+    let client = DesktopAgentClient::with_endpoint(dir.primary());
+    let status = client.ssh_agent_status().await.expect("ssh_agent_status");
+    assert!(status.running);
+    assert_eq!(status.socket_path.as_deref(), ssh_path.to_str());
+    assert!(!status.using_fallback);
+    assert_eq!(status.key_count, 0);
+    assert!(status.notice.is_none());
+
+    // Unknown request ID fails cleanly.
+    let err = client
+        .respond_ssh_approval("ssh-sign-missing", false, 300)
+        .await
+        .expect_err("unknown ssh request id");
+    assert!(err.message().contains("NOT_FOUND"));
+
+    server.shutdown();
+    let _ = handle.await;
 }
 
 #[tokio::test]

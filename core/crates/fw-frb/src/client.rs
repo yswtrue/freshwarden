@@ -5,8 +5,8 @@ use crate::dto::{
     LoginApiKeyRequest, LoginPasswordRequest, NewVaultItemDto, OrganizationDto,
     PasskeyAssertionRequestDto, PasskeyAssertionResponseDto, PasskeyCreateRequestDto,
     PasskeyCreateResponseDto, PassphraseGenOptionsDto, PasswordGenOptionsDto, SessionStatusDto,
-    TotpCodeDto, UnlockRequest, UploadAttachmentRequest, UsernameGenOptionsDto, VaultItemDto,
-    VaultItemSummaryDto,
+    SshAgentStatusDto, TotpCodeDto, UnlockRequest, UploadAttachmentRequest, UsernameGenOptionsDto,
+    VaultItemDto, VaultItemSummaryDto,
 };
 use crate::events::VaultEventStream;
 
@@ -71,5 +71,18 @@ pub trait CoreClient: Send + Sync {
         &self,
         req: PasskeyAssertionRequestDto,
     ) -> Result<PasskeyAssertionResponseDto, FrbError>;
+    async fn ssh_agent_status(&self) -> Result<SshAgentStatusDto, FrbError>;
+    async fn respond_ssh_approval(
+        &self,
+        request_id: &str,
+        approved: bool,
+        grace_seconds: u64,
+    ) -> Result<(), FrbError>;
+    async fn respond_passkey_uv(
+        &self,
+        request_id: &str,
+        approved: bool,
+        uv_verified: bool,
+    ) -> Result<(), FrbError>;
     async fn subscribe_events(&self) -> Result<VaultEventStream, FrbError>;
 }

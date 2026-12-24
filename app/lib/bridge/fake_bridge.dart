@@ -83,10 +83,17 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
     period: 30,
   );
   AutoTypeError? _autoTypeError;
+  bool _nextBiometricAuthResult = false;
+  SshAgentStatusDto _sshAgentStatus = const SshAgentStatusDto(running: false);
 
   final List<String> copiedSensitiveHistory = [];
   Duration? lastClipboardAutoClearAfter;
   ({String username, String password, bool submit})? lastAutoTyped;
+  final List<({String requestId, bool approved, int graceSeconds})>
+      sshApprovalResponses = [];
+  final List<({String requestId, bool approved, bool uvVerified})>
+      passkeyUvResponses = [];
+  int biometricAuthCalls = 0;
 
   void _seedData() {
     _folders['folder-work'] = const FolderDto(
@@ -281,6 +288,8 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
       case VaultSyncCompletedEvent():
       case DesktopEditRequestedEvent():
       case SshApprovalRequestedEvent():
+      case PasskeyUvRequestedEvent():
+      case DesktopUnlockRequestedEvent():
         break;
     }
     if (!_eventsController.isClosed) {
@@ -329,6 +338,16 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
   /// Configures an [AutoTypeError] to throw on subsequent `autoType` calls.
   void setAutoTypeError(AutoTypeError? error) {
     _autoTypeError = error;
+  }
+
+  /// Configures the next `authenticateBiometrics` verification outcome.
+  void setBiometricAuthResult(bool result) {
+    _nextBiometricAuthResult = result;
+  }
+
+  /// Overrides the SSH Agent status returned by `sshAgentStatus`.
+  void setSshAgentStatus(SshAgentStatusDto status) {
+    _sshAgentStatus = status;
   }
 
   /// Seeds or replaces an item directly in the in-memory store for tests.
@@ -1020,6 +1039,53 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
   Future<BiometricCapabilityDto> setBiometricEnabled(bool enabled) async {
     _biometricCapability = _biometricCapability.copyWith(enabledByUser: enabled);
     return _biometricCapability;
+  }
+
+  @override
+  Future<bool> authenticateBiometrics({required String reason}) async {
+    biometricAuthCalls++;
+    return _nextBiometricAuthResult;
+  }
+
+  @override
+  Future<SshAgentStatusDto> sshAgentStatus() async => _sshAgentStatus;
+
+  @override
+  Future<void> respondSshApproval({
+    required String requestId,
+    required bool approved,
+    int graceSeconds = 0,
+  }) async {
+    if (requestId.trim().isEmpty) {
+      throw const FreshWardenException(
+        code: FreshWardenErrorCode.invalidInput,
+        message: 'requestId must not be empty',
+      );
+    }
+    sshApprovalResponses.add((
+      requestId: requestId,
+      approved: approved,
+      graceSeconds: approved ? (graceSeconds < 0 ? 0 : graceSeconds) : 0,
+    ));
+  }
+
+  @override
+  Future<void> respondPasskeyUv({
+    required String requestId,
+    required bool approved,
+    required bool uvVerified,
+  }) async {
+    if (requestId.trim().isEmpty) {
+      throw const FreshWardenException(
+        code: FreshWardenErrorCode.invalidInput,
+        message: 'requestId must not be empty',
+      );
+    }
+    passkeyUvResponses.add((
+      requestId: requestId,
+      approved: approved,
+      uvVerified: approved && uvVerified,
+    ));
   }
 
   @override

@@ -140,6 +140,26 @@ abstract class FreshWardenBridge {
   /// Enables or disables biometric unlock for the current account.
   Future<BiometricCapabilityDto> setBiometricEnabled(bool enabled);
 
+  /// Prompts interactive OS biometric verification without unlocking the vault.
+  Future<bool> authenticateBiometrics({required String reason});
+
+  /// Returns the current runtime status of the built-in SSH Agent.
+  Future<SshAgentStatusDto> sshAgentStatus();
+
+  /// Responds to a pending SSH signature approval request from `fw-agent`.
+  Future<void> respondSshApproval({
+    required String requestId,
+    required bool approved,
+    int graceSeconds = 0,
+  });
+
+  /// Responds to a pending WebAuthn Passkey user-verification request.
+  Future<void> respondPasskeyUv({
+    required String requestId,
+    required bool approved,
+    required bool uvVerified,
+  });
+
   /// Releases any resources owned by this bridge instance.
   void dispose() {}
 }

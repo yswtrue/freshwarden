@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../bridge/bridge.dart';
 import '../bridge/frb_bridge.dart';
+import '../bridge/models.dart';
 import 'session_notifier.dart';
 import 'settings_notifier.dart';
 import 'vault_notifier.dart';
@@ -46,4 +47,11 @@ final autoTypeStatusProvider = Provider<AutoTypeStatusInfo>((ref) {
     available: true,
     session: 'desktop',
   );
+});
+
+/// Fetches built-in SSH Agent runtime status from `fw-agent`.
+final sshAgentStatusProvider =
+    FutureProvider.autoDispose<SshAgentStatusDto>((ref) async {
+  final bridge = ref.watch(bridgeProvider);
+  return bridge.sshAgentStatus();
 });

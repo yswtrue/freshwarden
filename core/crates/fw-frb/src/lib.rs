@@ -27,9 +27,9 @@ pub use dto::{
     NewVaultItemDto, OrganizationDto, OtpAlgorithmDto, OtpAuthSpecDto, PasskeyAssertionRequestDto,
     PasskeyAssertionResponseDto, PasskeyCreateRequestDto, PasskeyCreateResponseDto,
     PassphraseGenOptionsDto, PasswordGenOptionsDto, SecureNoteDataDto, SessionStatusDto,
-    SignatureStatusDto, SshKeyDataDto, TotpCodeDto, TwoFactorSubmissionDto, UnlockRequest,
-    UploadAttachmentRequest, UriMatchTypeDto, UsernameGenOptionsDto, VaultItemDataDto,
-    VaultItemDto, VaultItemSummaryDto,
+    SignatureStatusDto, SshAgentStatusDto, SshKeyDataDto, TotpCodeDto, TwoFactorSubmissionDto,
+    UnlockRequest, UploadAttachmentRequest, UriMatchTypeDto, UsernameGenOptionsDto,
+    VaultItemDataDto, VaultItemDto, VaultItemSummaryDto,
 };
 pub use events::{VaultEventStream, VaultUiEvent};
 pub use platform::{
