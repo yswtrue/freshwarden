@@ -2,6 +2,7 @@
 flutter = "3.50.4"
 ast-grep = "0.51.4"
 cargo-deny = "0.22.3"
+lefthook = "2.3.3"
 "cargo:flutter_rust_bridge_codegen" = "2.13.0"
 
 [settings]
@@ -9,23 +10,15 @@ locked = true
 idiomatic_version_file_enable_tools = ["rust"]
 
 [hooks]
-postinstall = "if [ -d .git/hooks ] && [ ! -f .git/hooks/pre-commit ]; then mise generate git-pre-commit --write --task pre-commit; fi"
+postinstall = "if [ -d .git/hooks ]; then lefthook install; fi"
 
 [tasks.install-hooks]
-description = "Install Git pre-commit hook managed by mise"
-run = "mise generate git-pre-commit --write --task pre-commit"
+description = "Install Git hooks via lefthook"
+run = "lefthook install"
 
 [tasks.pre-commit]
-description = "Run fast static checks before git commit"
-run = [
-  "ast-grep test",
-  "ast-grep scan --error",
-  "bash packaging/scripts/validate-packaging.sh",
-  "bash packaging/scripts/validate-mobile.sh",
-  "cargo fmt --check",
-  "cargo clippy --workspace --all-targets -- -D warnings",
-  "cd app && dart analyze --fatal-infos && flutter analyze",
-]
+description = "Run all Lefthook pre-commit static checks"
+run = "lefthook run pre-commit --all-files"
 
 [tasks.check]
 description = "Run full local CI suite (static checks + unit tests)"

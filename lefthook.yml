@@ -1,0 +1,34 @@
+pre-commit:
+  parallel: true
+  jobs:
+    - name: ast-grep-test
+      run: mise exec -- ast-grep test
+
+    - name: ast-grep-scan
+      run: mise exec -- ast-grep scan --error
+
+    - name: validate-packaging
+      glob: "{packaging/**,.github/workflows/**,browser/manifest.*.json,docs/**}"
+      run: bash packaging/scripts/validate-packaging.sh
+
+    - name: validate-mobile
+      glob: "{packaging/**,.github/workflows/**,app/android/**,app/ios/**,app/macos/**,app/lib/features/mobile/**,core/crates/fw-ffi/**,docs/mobile-architecture-and-signing.md}"
+      run: bash packaging/scripts/validate-mobile.sh
+
+    - name: rust-fmt
+      glob: "{Cargo.toml,Cargo.lock,core/**/*.rs,core/**/Cargo.toml}"
+      run: cargo fmt --check
+
+    - name: rust-clippy
+      glob: "{Cargo.toml,Cargo.lock,core/**/*.rs,core/**/Cargo.toml}"
+      run: cargo clippy --workspace --all-targets -- -D warnings
+
+    - name: flutter-analyze
+      root: "app/"
+      glob: "**/*.{dart,yaml}"
+      run: mise exec -- dart analyze --fatal-infos && mise exec -- flutter analyze
+
+    - name: browser-test
+      root: "browser/"
+      glob: "**/*.{mjs,js,json,html,css}"
+      run: node scripts/build.mjs && node --test
