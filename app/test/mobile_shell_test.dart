@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:freshwarden_app/app.dart';
 import 'package:freshwarden_app/bridge/fake_bridge.dart';
+import 'package:freshwarden_app/bridge/frb_bridge.dart';
 import 'package:freshwarden_app/bridge/models.dart';
 import 'package:freshwarden_app/features/desktop/settings_screen.dart';
 import 'package:freshwarden_app/features/desktop/tray_controller.dart';
@@ -107,24 +108,36 @@ class _SpyProcessExitHost implements ProcessExitHost {
 class _FakeMobilePlatformHost implements MobilePlatformHost {
   String? nextScanResult;
   int scanCalls = 0;
+  int capabilityCalls = 0;
+  final List<String> authReasons = [];
+  final List<(String, int)> clipboardCopies = [];
+  BiometricCapabilityDto nextCapability = const BiometricCapabilityDto(
+    available: true,
+    enabledByUser: false,
+    assurance: BiometricAssurance.hardwareBound,
+  );
+  bool nextAuthResult = true;
   final Map<String, Uint8List> store = {};
 
   @override
-  Future<BiometricCapabilityDto> biometricCapability() async =>
-      const BiometricCapabilityDto(
-        available: true,
-        enabledByUser: false,
-        assurance: BiometricAssurance.hardwareBound,
-      );
+  Future<BiometricCapabilityDto> biometricCapability() async {
+    capabilityCalls++;
+    return nextCapability;
+  }
 
   @override
-  Future<bool> authenticateBiometrics({required String reason}) async => true;
+  Future<bool> authenticateBiometrics({required String reason}) async {
+    authReasons.add(reason);
+    return nextAuthResult;
+  }
 
   @override
   Future<void> copySensitiveClipboard({
     required String text,
     required int ttlSeconds,
-  }) async {}
+  }) async {
+    clipboardCopies.add((text, ttlSeconds));
+  }
 
   @override
   Future<String?> scanQrCode() async {
@@ -633,6 +646,109 @@ void main() {
       final unavailableCap = await mobile.biometricCapability();
       expect(unavailableCap.available, isFalse);
       expect(unavailableCap.assurance, BiometricAssurance.unavailable);
+    },
+  );
+
+  test(
+    'test_frb_bridge_mobile_mode_configures_embedded_client',
+    () async {
+      final calls = <({String dbPath, String? serverUrl, BigInt idleSecs})>[];
+      final defaultBridge = FrbFreshWardenBridge(
+        forceMobileMode: true,
+        embeddedIdleTimeoutSecs: 0,
+        initRustLibFn: () async {},
+        configureEmbeddedClientFn: ({
+          required dbPath,
+          serverUrl,
+          required idleTimeoutSecs,
+        }) async {
+          calls.add((
+            dbPath: dbPath,
+            serverUrl: serverUrl,
+            idleSecs: idleTimeoutSecs,
+          ));
+        },
+      );
+      addTearDown(defaultBridge.dispose);
+
+      // getStatus runs _guard -> _doInitialize (configureEmbeddedClient) before
+      // touching uninitialized native FRB symbols on Linux.
+      await expectLater(
+        defaultBridge.getStatus(),
+        throwsA(isA<FreshWardenException>()),
+      );
+      expect(calls, hasLength(1));
+      expect(calls.single.dbPath.trim(), isNotEmpty);
+      expect(calls.single.serverUrl, isNull);
+      expect(calls.single.idleSecs, BigInt.one);
+
+      final customBridge = FrbFreshWardenBridge(
+        forceMobileMode: true,
+        embeddedDbPath: '/custom/no_backup/vault.db',
+        embeddedIdleTimeoutSecs: 300,
+        initRustLibFn: () async {},
+        configureEmbeddedClientFn: ({
+          required dbPath,
+          serverUrl,
+          required idleTimeoutSecs,
+        }) async {
+          calls.add((
+            dbPath: dbPath,
+            serverUrl: serverUrl,
+            idleSecs: idleTimeoutSecs,
+          ));
+        },
+      );
+      addTearDown(customBridge.dispose);
+
+      await expectLater(
+        customBridge.getStatus(),
+        throwsA(isA<FreshWardenException>()),
+      );
+      expect(calls, hasLength(2));
+      expect(calls.last.dbPath, '/custom/no_backup/vault.db');
+      expect(calls.last.serverUrl, isNull);
+      expect(calls.last.idleSecs, BigInt.from(300));
+    },
+  );
+
+  test(
+    'test_frb_bridge_mobile_mode_routes_clipboard_and_biometrics_to_host',
+    () async {
+      final host = _FakeMobilePlatformHost()
+        ..nextCapability = const BiometricCapabilityDto(
+          available: true,
+          enabledByUser: true,
+          assurance: BiometricAssurance.hardwareBound,
+          notice: 'BiometricPrompt ready',
+        )
+        ..nextAuthResult = false;
+      final bridge = FrbFreshWardenBridge(
+        forceMobileMode: true,
+        mobilePlatformHost: host,
+      );
+      addTearDown(bridge.dispose);
+
+      await bridge.copySensitive(
+        's3cr3t',
+        autoClearAfter: const Duration(seconds: 45),
+      );
+      await bridge.copySensitive(
+        'ephemeral',
+        autoClearAfter: Duration.zero,
+      );
+      expect(host.clipboardCopies, [('s3cr3t', 45), ('ephemeral', 1)]);
+
+      final cap = await bridge.getBiometricCapability();
+      expect(host.capabilityCalls, 1);
+      expect(cap.available, isTrue);
+      expect(cap.enabledByUser, isTrue);
+      expect(cap.assurance, BiometricAssurance.hardwareBound);
+      expect(cap.notice, 'BiometricPrompt ready');
+
+      final ok = await bridge.authenticateBiometrics(reason: 'Unlock vault');
+      expect(ok, isFalse);
+      expect(host.authReasons, ['Unlock vault']);
     },
   );
 }

@@ -134,6 +134,17 @@ jobs:
       - name: Build Android Rust libraries (arm64-v8a)
         run: bash packaging/android/build-android.sh --abi arm64-v8a
 
+      - name: Compile-check Android JNI shim (fw_ffi_jni.c)
+        run: |
+          CLANG="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          if [ ! -x "${CLANG}" ]; then
+            echo "aarch64-linux-android26-clang not found at ${CLANG}" >&2
+            exit 1
+          fi
+          "${CLANG}" -fsyntax-only -Wall -Wextra -Werror -std=c11 \
+            -I core/crates/fw-ffi/include \
+            app/android/app/src/main/cpp/fw_ffi_jni.c
+
       # Gradle / APK assembly step (enable once generated flutter_rust_bridge bindings,
       # assets/privileged_browsers.json, and release upload keystore secrets are wired):
       #   - Install Flutter 3.50.4 (subosito/flutter-action@v2)

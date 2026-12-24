@@ -31,7 +31,6 @@ import android.os.Build
 import androidx.annotation.RequiresApi
 import androidx.credentials.provider.CallingAppInfo
 import java.net.URI
-import java.util.Locale
 
 internal object TrustedBrowserAllowlist {
     /**

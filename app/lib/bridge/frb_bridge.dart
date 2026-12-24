@@ -2,9 +2,11 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
     show AnyhowException, ExternalLibrary, FrbException;
 
+import '../features/mobile/mobile_platform_channel.dart';
 import '../state/settings_notifier.dart';
 import 'bridge.dart';
 import 'generated/api.dart' as ffi_api;
@@ -18,10 +20,45 @@ import 'models.dart';
 
 /// Production `flutter_rust_bridge` v2 adapter calling native `fw-frb` symbols.
 class FrbFreshWardenBridge implements FreshWardenBridge {
-  FrbFreshWardenBridge({this.endpoint});
+  FrbFreshWardenBridge({
+    this.endpoint,
+    MobilePlatformHost? mobilePlatformHost,
+    this.forceMobileMode,
+    this.embeddedDbPath,
+    this.embeddedIdleTimeoutSecs = 900,
+    Future<void> Function({
+      required String dbPath,
+      String? serverUrl,
+      required BigInt idleTimeoutSecs,
+    })? configureEmbeddedClientFn,
+    Future<void> Function()? initRustLibFn,
+  })  : _mobilePlatformHost =
+            mobilePlatformHost ?? const MobilePlatformChannel(),
+        _configureEmbeddedClientFn =
+            configureEmbeddedClientFn ?? ffi_api.configureEmbeddedClient,
+        _initRustLibFn = initRustLibFn ?? ensureRustLibInitialized;
 
   /// Optional override for the `fw-agent` IPC socket / named-pipe endpoint.
   final String? endpoint;
+
+  /// Optional platform-mode override for tests (defaults to [isMobilePlatform]).
+  final bool? forceMobileMode;
+
+  /// Optional vault SQLite path passed to `configureEmbeddedClient` on mobile.
+  final String? embeddedDbPath;
+
+  /// Idle lock timeout in seconds for the embedded mobile client (`>= 1`).
+  final int embeddedIdleTimeoutSecs;
+
+  final MobilePlatformHost _mobilePlatformHost;
+  final Future<void> Function({
+    required String dbPath,
+    String? serverUrl,
+    required BigInt idleTimeoutSecs,
+  }) _configureEmbeddedClientFn;
+  final Future<void> Function() _initRustLibFn;
+
+  bool get _isMobileMode => forceMobileMode ?? isMobilePlatform;
 
   final StreamController<VaultUiEvent> _eventsController =
       StreamController<VaultUiEvent>.broadcast();
@@ -63,10 +100,36 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
     return _initFuture ??= _doInitialize();
   }
 
+  String _resolveEmbeddedDbPath() {
+    final override = embeddedDbPath?.trim();
+    if (override != null && override.isNotEmpty) {
+      return override;
+    }
+    if (!kIsWeb && Platform.isIOS) {
+      final home = Platform.environment['HOME']?.trim();
+      if (home != null && home.isNotEmpty) {
+        final normalized = home == '/'
+            ? ''
+            : (home.endsWith('/') ? home.substring(0, home.length - 1) : home);
+        return '$normalized/Documents/vault.db';
+      }
+    }
+    return '/data/user/0/com.freshwarden/no_backup/vault.db';
+  }
+
   Future<void> _doInitialize() async {
     try {
-      await ensureRustLibInitialized();
-      if (endpoint != null) {
+      await _initRustLibFn();
+      if (_isMobileMode) {
+        final idleSecs =
+            embeddedIdleTimeoutSecs < 1 ? 1 : embeddedIdleTimeoutSecs;
+        // Cross-process noBackupFilesDir/App Group CallbackSecretStore enrollment follows docs/mobile-architecture-and-signing.md §5.
+        await _configureEmbeddedClientFn(
+          dbPath: _resolveEmbeddedDbPath(),
+          serverUrl: null,
+          idleTimeoutSecs: BigInt.from(idleSecs),
+        );
+      } else if (endpoint != null) {
         await ffi_api.initDesktopAgent(endpoint: endpoint);
       }
       _initialized = true;
@@ -479,11 +542,24 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
   Future<void> copySensitive(
     String text, {
     Duration autoClearAfter = const Duration(seconds: 30),
-  }) =>
-      _guard(() => ffi_api.copySensitiveToClipboard(
-            text: text,
-            clearAfterSecs: BigInt.from(autoClearAfter.inSeconds.clamp(0, 86400)),
-          ));
+  }) async {
+    if (_isMobileMode) {
+      final effectiveTtl = autoClearAfter.inSeconds.clamp(1, 86400);
+      try {
+        await _mobilePlatformHost.copySensitiveClipboard(
+          text: text,
+          ttlSeconds: effectiveTtl,
+        );
+      } catch (err) {
+        throw _mapError(err);
+      }
+      return;
+    }
+    return _guard(() => ffi_api.copySensitiveToClipboard(
+          text: text,
+          clearAfterSecs: BigInt.from(autoClearAfter.inSeconds.clamp(0, 86400)),
+        ));
+  }
 
   @override
   Future<void> autoType({
@@ -498,10 +574,19 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
           ));
 
   @override
-  Future<BiometricCapabilityDto> getBiometricCapability() => _guard(() async {
-        final cap = await ffi_api.getCombinedBiometricCapability();
-        return _fromFfiBiometricCapability(cap);
-      });
+  Future<BiometricCapabilityDto> getBiometricCapability() async {
+    if (_isMobileMode) {
+      try {
+        return await _mobilePlatformHost.biometricCapability();
+      } catch (err) {
+        throw _mapError(err);
+      }
+    }
+    return _guard(() async {
+      final cap = await ffi_api.getCombinedBiometricCapability();
+      return _fromFfiBiometricCapability(cap);
+    });
+  }
 
   @override
   Future<BiometricCapabilityDto> setBiometricEnabled(bool enabled) =>
@@ -512,8 +597,18 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
       });
 
   @override
-  Future<bool> authenticateBiometrics({required String reason}) =>
-      _guard(() => ffi_api.authenticatePlatformBiometrics(reason: reason));
+  Future<bool> authenticateBiometrics({required String reason}) async {
+    if (_isMobileMode) {
+      try {
+        return await _mobilePlatformHost.authenticateBiometrics(
+          reason: reason,
+        );
+      } catch (err) {
+        throw _mapError(err);
+      }
+    }
+    return _guard(() => ffi_api.authenticatePlatformBiometrics(reason: reason));
+  }
 
   @override
   Future<SshAgentStatusDto> sshAgentStatus() => _guard(() async {

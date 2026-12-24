@@ -13,7 +13,10 @@ import 'vault_notifier.dart';
 /// Defaults to [FrbFreshWardenBridge] in production and is overridden with
 /// [FakeFreshWardenBridge] in widget/unit tests.
 final bridgeProvider = Provider<FreshWardenBridge>((ref) {
-  final bridge = FrbFreshWardenBridge();
+  final mobilePlatformHost = ref.watch(mobilePlatformHostProvider);
+  final bridge = FrbFreshWardenBridge(
+    mobilePlatformHost: mobilePlatformHost,
+  );
   ref.onDispose(bridge.dispose);
   return bridge;
 });
