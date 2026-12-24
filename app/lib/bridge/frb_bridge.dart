@@ -551,7 +551,7 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
       accountId: status.accountId,
       email: email,
       serverUrl: serverUrl,
-      online: true,
+      online: status.online,
       lastSyncUtc: lastSyncUtc,
     );
   }

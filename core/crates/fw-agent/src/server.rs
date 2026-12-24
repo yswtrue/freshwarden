@@ -377,19 +377,26 @@ async fn dispatch_request(
 ) -> AgentResponse {
     match req {
         AgentRequest::Status => {
-            let (unlocked, newly_locked) = {
+            let (unlocked, online, account_id, newly_locked) = {
                 let mut guard = core.lock().await;
                 let newly_locked = guard.check_idle_timeout();
                 if newly_locked {
                     session_state.lock().await.ephemeral_passkeys_created = 0;
                 }
-                (guard.is_unlocked(), newly_locked)
+                (
+                    guard.is_unlocked(),
+                    guard.is_online(),
+                    guard.active_account_id().map(|id| id.0),
+                    newly_locked,
+                )
             };
             if newly_locked {
                 let _ = events_tx.send(AgentEvent::Locked);
             }
             AgentResponse::Ok(json!({
                 "unlocked": unlocked,
+                "online": online,
+                "account_id": account_id,
                 "protocol_version": AGENT_PROTOCOL_VERSION,
             }))
         }
@@ -405,7 +412,7 @@ async fn dispatch_request(
                 Ok(v) => v,
                 Err(err) => return core_error_to_response(err),
             };
-            let result = {
+            let (online, result) = {
                 let mut guard = core.lock().await;
                 let locked_on_switch =
                     match guard.configure_server(server_url, custom_ca_pem.as_deref()) {
@@ -422,7 +429,7 @@ async fn dispatch_request(
                 if res.is_ok() {
                     session_state.lock().await.ephemeral_passkeys_created = 0;
                 }
-                res
+                (guard.is_online(), res)
             };
             match result {
                 Ok(account_id) => {
@@ -430,6 +437,7 @@ async fn dispatch_request(
                     AgentResponse::Ok(json!({
                         "account_id": account_id.0,
                         "unlocked": true,
+                        "online": online,
                     }))
                 }
                 Err(err) => core_error_to_response(err),
@@ -441,7 +449,7 @@ async fn dispatch_request(
             client_id,
             client_secret,
         } => {
-            let (was_unlocked, result) = {
+            let (was_unlocked, online, result) = {
                 let mut guard = core.lock().await;
                 let locked_on_switch =
                     match guard.configure_server(server_url, custom_ca_pem.as_deref()) {
@@ -457,7 +465,7 @@ async fn dispatch_request(
                 if res.is_ok() {
                     session_state.lock().await.ephemeral_passkeys_created = 0;
                 }
-                (was_unlocked, res)
+                (was_unlocked, guard.is_online(), res)
             };
             match result {
                 Ok(account_id) => {
@@ -467,6 +475,7 @@ async fn dispatch_request(
                     AgentResponse::Ok(json!({
                         "account_id": account_id.0,
                         "unlocked": false,
+                        "online": online,
                     }))
                 }
                 Err(err) => core_error_to_response(err),
@@ -492,18 +501,22 @@ async fn dispatch_request(
             account_id,
             password,
         } => {
-            let result = {
+            let (online, result) = {
                 let mut guard = core.lock().await;
                 let res = guard.unlock_with_password(&AccountId(account_id.clone()), password);
                 if res.is_ok() {
                     session_state.lock().await.ephemeral_passkeys_created = 0;
                 }
-                res
+                (guard.is_online(), res)
             };
             match result {
                 Ok(()) => {
                     let _ = events_tx.send(AgentEvent::Unlocked);
-                    AgentResponse::Ok(json!({ "unlocked": true }))
+                    AgentResponse::Ok(json!({
+                        "account_id": account_id,
+                        "unlocked": true,
+                        "online": online,
+                    }))
                 }
                 Err(err) => core_error_to_response(err),
             }
@@ -788,19 +801,20 @@ async fn dispatch_request(
             // only and is NOT a standalone OS biometric barrier. Desktop callers (`fw-frb` /
             // Flutter shell) must gate this IPC request behind genuine platform biometric
             // verification (`LocalAuthentication` / Windows Hello / software-gated `fprintd`).
-            let result = {
+            let (online, result) = {
                 let mut guard = core.lock().await;
                 let res = guard.unlock_with_biometrics(&AccountId(account_id.clone()));
                 if res.is_ok() {
                     session_state.lock().await.ephemeral_passkeys_created = 0;
                 }
-                res
+                (guard.is_online(), res)
             };
             match result {
                 Ok(()) => {
                     let _ = events_tx.send(AgentEvent::Unlocked);
                     AgentResponse::Ok(json!({
                         "unlocked": true,
+                        "online": online,
                         "account_id": account_id,
                     }))
                 }

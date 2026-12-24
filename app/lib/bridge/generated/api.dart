@@ -225,7 +225,10 @@ Future<void> performAutotype({
 Stream<VaultUiEvent> subscribeEventsStream() =>
     RustLib.instance.api.crateApiSubscribeEventsStream();
 
-/// FRB-friendly OTP specification view with `Drop`-time zeroization and redacted `Debug`.
+/// Non-`Drop` FRB v2 wire view for OTP specs with `Zeroize` impl and redacted `Debug`.
+///
+/// FRB v2 moves fields out of wire structs during serialization, which forbids `Drop`;
+/// callers should explicitly call `.zeroize()` when done or convert into `Zeroizing`.
 class OtpAuthSpecFfi {
   final String rawUri;
   final String secret;
@@ -277,7 +280,10 @@ class OtpAuthSpecFfi {
           counter == other.counter;
 }
 
-/// FRB-friendly TOTP code view with `Drop`-time zeroization and redacted `Debug`.
+/// Non-`Drop` FRB v2 wire view for TOTP codes with `Zeroize` impl and redacted `Debug`.
+///
+/// FRB v2 moves fields out of wire structs during serialization, which forbids `Drop`;
+/// internal `TotpCodeDto` retains `Zeroizing<String>` `Drop`-time zeroization.
 class TotpCodeFfi {
   final String code;
   final BigInt period;
@@ -302,7 +308,10 @@ class TotpCodeFfi {
           remainingSecs == other.remainingSecs;
 }
 
-/// FRB-friendly two-factor verification input with `Drop`-time zeroization and redacted `Debug`.
+/// Non-`Drop` FRB v2 wire input for 2FA verification with `Zeroize` impl and redacted `Debug`.
+///
+/// FRB v2 forbids `Drop` on wire structs; `login_password` immediately moves `token` out
+/// via `std::mem::take` into `Zeroizing<String>` before calling `DesktopAgentClient`.
 class TwoFactorFfi {
   final int provider;
   final String token;

@@ -7,10 +7,11 @@ use async_trait::async_trait;
 use fw_frb::api::unlock_with_biometrics_gated;
 use fw_frb::platform::{
     combine_biometric_capability, detect_linux_session_type, linux_biometric_capability,
-    resolve_linux_autotype_backend, scan_qr_from_screenshot, AutoTypeError, AutoTypeProvider,
-    BiometricAssurance, BiometricCapability, BiometricProvider, ClipboardGuard, ClipboardProvider,
-    LinuxAutoTypeBackend, LinuxAutoTypeProvider, LinuxSessionType, ScreenshotProvider,
-    LINUX_SOFTWARE_GATED_NOTICE,
+    macos_system_biometric_capability, resolve_linux_autotype_backend, scan_qr_from_screenshot,
+    AutoTypeError, AutoTypeProvider, BiometricAssurance, BiometricCapability, BiometricProvider,
+    ClipboardGuard, ClipboardProvider, LinuxAutoTypeBackend, LinuxAutoTypeProvider,
+    LinuxSessionType, ScreenshotProvider, LINUX_SOFTWARE_GATED_NOTICE,
+    MACOS_NATIVE_BRIDGE_PENDING_NOTICE,
 };
 use fw_frb::{
     BiometricStatusDto, CollectionDto, CoreClient, DownloadedAttachmentDto, FolderDto, FrbError,
@@ -246,6 +247,48 @@ fn test_linux_biometric_defaults_off_and_marks_software_gated() {
 }
 
 #[test]
+fn test_macos_system_biometric_capability_is_honestly_unavailable() {
+    let cap = macos_system_biometric_capability();
+    assert!(!cap.available);
+    assert!(!cap.enabled_by_user);
+    assert_eq!(cap.assurance, BiometricAssurance::Unavailable);
+    let notice = cap
+        .notice
+        .as_deref()
+        .expect("macOS pending notice required");
+    assert_eq!(notice, MACOS_NATIVE_BRIDGE_PENDING_NOTICE);
+    assert!(notice.contains("LocalAuthentication"));
+    assert!(notice.contains("master password"));
+
+    // Even if fw-agent reports available + opted in, combined macOS capability remains unavailable.
+    let combined = combine_biometric_capability(
+        cap,
+        &BiometricStatusDto {
+            available: true,
+            enabled_by_user: true,
+            account_id: Some("acct-mac".to_string()),
+        },
+    );
+    assert!(!combined.available);
+    assert!(!combined.enabled_by_user);
+    assert_eq!(combined.assurance, BiometricAssurance::Unavailable);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_macos_system_biometric_provider_matches_authenticate() {
+    let provider = fw_frb::platform::SystemBiometricProvider;
+    let cap = provider.probe_capability();
+    assert!(!cap.available);
+    assert!(!cap.enabled_by_user);
+    assert_eq!(cap.assurance, BiometricAssurance::Unavailable);
+    let err = provider
+        .authenticate("Unlock FreshWarden vault")
+        .expect_err("macOS authenticate must fail while native bridge is disabled");
+    assert!(matches!(err, FrbError::PlatformUnavailable { .. }));
+}
+
+#[test]
 fn test_wayland_autotype_returns_structured_degradation_error() {
     // Even when XWayland sets DISPLAY alongside WAYLAND_DISPLAY, Wayland MUST take precedence.
     let session = detect_linux_session_type(Some("wayland-0"), Some(":0"), Some("wayland"));
@@ -395,6 +438,7 @@ impl CoreClient for MockBiometricClient {
         self.unlock_calls.fetch_add(1, Ordering::SeqCst);
         Ok(SessionStatusDto {
             unlocked: true,
+            online: false,
             protocol_version: 1,
             account_id: Some(account_id.to_string()),
         })

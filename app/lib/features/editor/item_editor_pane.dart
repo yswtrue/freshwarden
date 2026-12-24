@@ -756,17 +756,19 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
       return;
     }
 
-    final safety = _resolveLiveSafety(vault);
-    final existing = safety.liveItem;
+    // Pin save payload metadata (including revisionDate for optimistic concurrency)
+    // to the snapshot opened in the editor so background sync never refreshes it silently.
+    // Safety checks above still fail closed using the live vault state.
+    final baseItem = widget.editingItem;
     final payload = NewVaultItem(
       name: name,
       notes: _nullIfEmpty(_notesController.text),
       folderId: _folderId,
-      organizationId: existing?.organizationId,
-      collectionIds: existing?.collectionIds ?? const [],
+      organizationId: baseItem?.organizationId,
+      collectionIds: baseItem?.collectionIds ?? const [],
       favorite: _favorite,
       reprompt: _reprompt,
-      revisionDate: existing?.revisionDate,
+      revisionDate: baseItem?.revisionDate,
       fields: _buildCustomFields(),
       data: _buildPayload(),
     );
@@ -778,9 +780,9 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
 
     try {
       final notifier = ref.read(vaultProvider.notifier);
-      final saved = existing == null
+      final saved = baseItem == null
           ? await notifier.createItem(payload)
-          : await notifier.updateItem(existing.id, payload);
+          : await notifier.updateItem(baseItem.id, payload);
       if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
       widget.onSaved(saved);
     } on FreshWardenException catch (e) {

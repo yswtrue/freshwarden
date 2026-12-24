@@ -2499,10 +2499,12 @@ impl SseDecode for crate::dto::SessionStatusDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_unlocked = <bool>::sse_decode(deserializer);
+        let mut var_online = <bool>::sse_decode(deserializer);
         let mut var_protocolVersion = <u32>::sse_decode(deserializer);
         let mut var_accountId = <Option<String>>::sse_decode(deserializer);
         return crate::dto::SessionStatusDto {
             unlocked: var_unlocked,
+            online: var_online,
             protocol_version: var_protocolVersion,
             account_id: var_accountId,
         };
@@ -3549,6 +3551,7 @@ impl flutter_rust_bridge::IntoDart for crate::dto::SessionStatusDto {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
             self.unlocked.into_into_dart().into_dart(),
+            self.online.into_into_dart().into_dart(),
             self.protocol_version.into_into_dart().into_dart(),
             self.account_id.into_into_dart().into_dart(),
         ]
@@ -4428,6 +4431,7 @@ impl SseEncode for crate::dto::SessionStatusDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <bool>::sse_encode(self.unlocked, serializer);
+        <bool>::sse_encode(self.online, serializer);
         <u32>::sse_encode(self.protocol_version, serializer);
         <Option<String>>::sse_encode(self.account_id, serializer);
     }

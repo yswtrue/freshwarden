@@ -247,6 +247,7 @@ impl DesktopAgentClient {
             .ok_or_else(|| FrbError::Internal {
                 message: "agent response missing `unlocked` field".to_string(),
             })?;
+        let online = val.get("online").and_then(Value::as_bool).unwrap_or(false);
         let protocol_version = match val.get("protocol_version").and_then(Value::as_u64) {
             Some(v) => v as u32,
             None => fw_agent::AGENT_PROTOCOL_VERSION,
@@ -258,6 +259,7 @@ impl DesktopAgentClient {
             .or(fallback_account_id);
         Ok(SessionStatusDto {
             unlocked,
+            online,
             protocol_version,
             account_id,
         })

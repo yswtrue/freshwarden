@@ -30,6 +30,11 @@ pub const LINUX_SOFTWARE_GATED_NOTICE: &str =
      assurance than hardware-bound biometrics (Touch ID / Windows Hello). It is disabled by \
      default and requires explicit opt-in.";
 
+/// Honest unavailability notice while macOS `LocalAuthentication` native plugin verification is pending.
+pub const MACOS_NATIVE_BRIDGE_PENDING_NOTICE: &str =
+    "macOS LocalAuthentication native bridge is not yet enabled. Unlock with your master password \
+     until M3.";
+
 /// Abstraction over platform biometric capability probing and user verification.
 pub trait BiometricProvider: Send + Sync {
     /// Probes the OS biometric backend and returns capability metadata with `enabled_by_user = false`.
@@ -87,6 +92,17 @@ pub fn macos_biometric_capability(available: bool) -> BiometricCapability {
             assurance: BiometricAssurance::Unavailable,
             notice: Some("Touch ID / LocalAuthentication is unavailable on this Mac.".to_string()),
         }
+    }
+}
+
+/// Capability returned by [`SystemBiometricProvider`] on macOS until the native
+/// `LocalAuthentication` bridge is enabled in M3.
+pub fn macos_system_biometric_capability() -> BiometricCapability {
+    BiometricCapability {
+        available: false,
+        enabled_by_user: false,
+        assurance: BiometricAssurance::Unavailable,
+        notice: Some(MACOS_NATIVE_BRIDGE_PENDING_NOTICE.to_string()),
     }
 }
 
@@ -151,23 +167,7 @@ impl BiometricProvider for SystemBiometricProvider {
         }
         #[cfg(target_os = "macos")]
         {
-            let output = std::process::Command::new("/usr/bin/osascript")
-                .args([
-                    "-l",
-                    "JavaScript",
-                    "-e",
-                    "ObjC.import('LocalAuthentication'); \
-                     var ctx = $.LAContext.alloc.init; \
-                     ctx.canEvaluatePolicyError($.LAPolicyDeviceOwnerAuthenticationWithBiometrics, null) ? 'true' : 'false';",
-                ])
-                .stdin(std::process::Stdio::null())
-                .output();
-            let available = output
-                .map(|out| {
-                    out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true"
-                })
-                .unwrap_or(false);
-            macos_biometric_capability(available)
+            macos_system_biometric_capability()
         }
         #[cfg(target_os = "windows")]
         {
@@ -237,7 +237,7 @@ impl BiometricProvider for SystemBiometricProvider {
         {
             let _ = reason;
             Err(FrbError::PlatformUnavailable {
-                message: "macOS LocalAuthentication verification requires the native desktop plugin bridge".to_string(),
+                message: MACOS_NATIVE_BRIDGE_PENDING_NOTICE.to_string(),
             })
         }
         #[cfg(target_os = "windows")]

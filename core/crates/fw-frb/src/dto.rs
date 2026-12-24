@@ -415,6 +415,7 @@ impl fmt::Debug for DownloadedAttachmentDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionStatusDto {
     pub unlocked: bool,
+    pub online: bool,
     pub protocol_version: u32,
     pub account_id: Option<String>,
 }

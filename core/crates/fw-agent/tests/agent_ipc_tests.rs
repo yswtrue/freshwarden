@@ -280,7 +280,11 @@ async fn test_agent_unlock_search_lock_and_event_stream() {
 
     let status = client.call(AgentRequest::Status).await.expect("status");
     match status {
-        AgentResponse::Ok(v) => assert_eq!(v["unlocked"], json!(false)),
+        AgentResponse::Ok(v) => {
+            assert_eq!(v["unlocked"], json!(false));
+            assert_eq!(v["online"], json!(false));
+            assert_eq!(v["account_id"], json!(TEST_ACCOUNT_ID));
+        }
         other => panic!("unexpected status response: {other:?}"),
     }
 
@@ -302,7 +306,14 @@ async fn test_agent_unlock_search_lock_and_event_stream() {
         })
         .await
         .expect("unlock");
-    assert!(matches!(unlock, AgentResponse::Ok(_)));
+    match unlock {
+        AgentResponse::Ok(v) => {
+            assert_eq!(v["unlocked"], json!(true));
+            assert_eq!(v["online"], json!(false));
+            assert_eq!(v["account_id"], json!(TEST_ACCOUNT_ID));
+        }
+        other => panic!("unexpected unlock response: {other:?}"),
+    }
 
     let ev = timeout(Duration::from_secs(2), events.next())
         .await
@@ -1546,7 +1557,11 @@ async fn test_agent_login_logout_folder_and_attachment_ipc() {
         .await
         .expect("bio unlock after opt-in")
     {
-        AgentResponse::Ok(v) => assert_eq!(v["unlocked"], json!(true)),
+        AgentResponse::Ok(v) => {
+            assert_eq!(v["unlocked"], json!(true));
+            assert_eq!(v["online"], json!(false));
+            assert_eq!(v["account_id"], json!(TEST_ACCOUNT_ID));
+        }
         other => panic!("unexpected bio unlock response: {other:?}"),
     }
     match client
@@ -1572,8 +1587,21 @@ async fn test_agent_login_logout_folder_and_attachment_ipc() {
         AgentResponse::Ok(v) => {
             assert_eq!(v["account_id"], json!(TEST_ACCOUNT_ID));
             assert_eq!(v["unlocked"], json!(false));
+            assert_eq!(v["online"], json!(false));
         }
         other => panic!("unexpected api key login response: {other:?}"),
+    }
+    match client
+        .call(AgentRequest::Status)
+        .await
+        .expect("status after api key login")
+    {
+        AgentResponse::Ok(v) => {
+            assert_eq!(v["account_id"], json!(TEST_ACCOUNT_ID));
+            assert_eq!(v["unlocked"], json!(false));
+            assert_eq!(v["online"], json!(false));
+        }
+        other => panic!("unexpected status after api key login: {other:?}"),
     }
     assert!(secrets
         .get_secret(&AccountId(TEST_ACCOUNT_ID.to_string()), "access_token")

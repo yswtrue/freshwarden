@@ -480,18 +480,23 @@ class SecureNoteDataDto {
 /// Current agent session status snapshot.
 class SessionStatusDto {
   final bool unlocked;
+  final bool online;
   final int protocolVersion;
   final String? accountId;
 
   const SessionStatusDto({
     required this.unlocked,
+    required this.online,
     required this.protocolVersion,
     this.accountId,
   });
 
   @override
   int get hashCode =>
-      unlocked.hashCode ^ protocolVersion.hashCode ^ accountId.hashCode;
+      unlocked.hashCode ^
+      online.hashCode ^
+      protocolVersion.hashCode ^
+      accountId.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -499,6 +504,7 @@ class SessionStatusDto {
       other is SessionStatusDto &&
           runtimeType == other.runtimeType &&
           unlocked == other.unlocked &&
+          online == other.online &&
           protocolVersion == other.protocolVersion &&
           accountId == other.accountId;
 }

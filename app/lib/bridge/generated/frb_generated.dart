@@ -2258,12 +2258,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   SessionStatusDto dco_decode_session_status_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 3)
-      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
     return SessionStatusDto(
       unlocked: dco_decode_bool(arr[0]),
-      protocolVersion: dco_decode_u_32(arr[1]),
-      accountId: dco_decode_opt_String(arr[2]),
+      online: dco_decode_bool(arr[1]),
+      protocolVersion: dco_decode_u_32(arr[2]),
+      accountId: dco_decode_opt_String(arr[3]),
     );
   }
 
@@ -3381,10 +3382,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   SessionStatusDto sse_decode_session_status_dto(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_unlocked = sse_decode_bool(deserializer);
+    var var_online = sse_decode_bool(deserializer);
     var var_protocolVersion = sse_decode_u_32(deserializer);
     var var_accountId = sse_decode_opt_String(deserializer);
     return SessionStatusDto(
       unlocked: var_unlocked,
+      online: var_online,
       protocolVersion: var_protocolVersion,
       accountId: var_accountId,
     );
@@ -4402,6 +4405,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_bool(self.unlocked, serializer);
+    sse_encode_bool(self.online, serializer);
     sse_encode_u_32(self.protocolVersion, serializer);
     sse_encode_opt_String(self.accountId, serializer);
   }

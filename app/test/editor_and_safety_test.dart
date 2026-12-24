@@ -23,6 +23,7 @@ class _SpyBridge implements FreshWardenBridge {
 
   final List<({String id, String orgId, List<String> collectionIds, bool confirmV1Downgrade})>
       moveCalls = [];
+  final List<({String id, NewVaultItem item})> updateCalls = [];
   int mutationCallCount = 0;
   int scanQrCallCount = 0;
   bool throwDowngradeOnce = false;
@@ -108,6 +109,7 @@ class _SpyBridge implements FreshWardenBridge {
   @override
   Future<VaultItem> updateItem(String id, NewVaultItem item) {
     mutationCallCount++;
+    updateCalls.add((id: id, item: item));
     final err = updateItemError;
     if (err != null) {
       updateItemError = null;
@@ -1174,6 +1176,77 @@ void main() {
           'https://github.com/login',
           'https://github.com/settings/tokens',
         ]),
+      );
+    });
+
+    testWidgets(
+        'test_editor_pins_revision_date_and_metadata_while_honoring_live_safety',
+        (tester) async {
+      final fake = FakeFreshWardenBridge.seeded(
+        initialAuthState: SessionAuthState.unlocked,
+      );
+      fake.seedItem(
+        const VaultItem(
+          id: 'item-concurrency',
+          name: 'Concurrency Login',
+          organizationId: 'org-original',
+          collectionIds: ['col-original'],
+          revisionDate: '2026-12-01T10:00:00Z',
+          data: LoginData(username: 'alice', password: 'pw-1'),
+        ),
+      );
+      final bridge = _SpyBridge(fake);
+      final container = await pumpDesktopApp(tester, bridge);
+
+      await tapKey(tester, const Key('vault_list_item_item-concurrency'));
+      await tapKey(tester, const Key('detail_edit_button'));
+      await tester.pumpAndSettle();
+
+      // Simulate a background sync updating selectedItem with a newer revisionDate
+      // and changed org/collection metadata while the editor stays open.
+      final currentVault = container.read(vaultProvider);
+      final newerItem = currentVault.selectedItem!.copyWith(
+        revisionDate: '2026-12-24T12:34:56Z',
+        organizationId: 'org-synced-later',
+        collectionIds: const ['col-synced-later'],
+      );
+      container.read(vaultProvider.notifier).state = currentVault.copyWith(
+        selectedItem: newerItem,
+      );
+      await tester.pumpAndSettle();
+
+      await enterEditorText(
+        tester,
+        const Key('editor_notes_field'),
+        'Edited against original snapshot',
+      );
+      await tapKey(tester, const Key('editor_save_button'));
+
+      expect(bridge.updateCalls, hasLength(1));
+      final call = bridge.updateCalls.single;
+      expect(call.id, 'item-concurrency');
+      expect(call.item.revisionDate, '2026-12-01T10:00:00Z');
+      expect(call.item.organizationId, 'org-original');
+      expect(call.item.collectionIds, ['col-original']);
+
+      // Reopen and confirm live safety locks (e.g., invalid signature) still block saving.
+      await tapKey(tester, const Key('detail_edit_button'));
+      await tester.pumpAndSettle();
+      final vaultBeforeSafety = container.read(vaultProvider);
+      container.read(vaultProvider.notifier).state = vaultBeforeSafety.copyWith(
+        selectedItem: vaultBeforeSafety.selectedItem!.copyWith(
+          signature: SignatureStatus.invalid,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('editor_signature_invalid_banner')), findsOneWidget);
+      expect(
+        tester
+            .widget<ButtonStyleButton>(
+              find.byKey(const Key('editor_save_button')),
+            )
+            .onPressed,
+        isNull,
       );
     });
   });

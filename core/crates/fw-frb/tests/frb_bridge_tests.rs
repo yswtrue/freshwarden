@@ -432,6 +432,7 @@ async fn test_desktop_agent_client_unlock_sync_crud_and_events() {
         .await
         .expect("login via DesktopAgentClient");
     assert!(login_status.unlocked);
+    assert!(login_status.online);
     assert_eq!(login_status.account_id.as_deref(), Some(TEST_ACCOUNT_ID));
 
     let ev = timeout(Duration::from_secs(2), events.next())
@@ -508,6 +509,11 @@ async fn test_desktop_agent_client_unlock_sync_crud_and_events() {
         .expect("locked event present");
     assert_eq!(ev, VaultUiEvent::Locked);
 
+    let locked_status = client.status().await.expect("status while locked");
+    assert!(!locked_status.unlocked);
+    assert!(!locked_status.online);
+    assert_eq!(locked_status.account_id.as_deref(), Some(TEST_ACCOUNT_ID));
+
     let locked_err = client.list_items().await.expect_err("list while locked");
     assert!(matches!(locked_err, FrbError::Locked { .. }));
 
@@ -519,6 +525,8 @@ async fn test_desktop_agent_client_unlock_sync_crud_and_events() {
         .await
         .expect("unlock via DesktopAgentClient");
     assert!(unlock_status.unlocked);
+    assert!(!unlock_status.online);
+    assert_eq!(unlock_status.account_id.as_deref(), Some(TEST_ACCOUNT_ID));
 
     let ev = timeout(Duration::from_secs(2), events.next())
         .await

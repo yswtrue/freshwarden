@@ -219,7 +219,11 @@ class SessionNotifier extends Notifier<SessionState> {
       final bio = await _safeGetBiometricCapability();
       if (_disposed) return;
       _applyStatus(status, biometricCapability: bio);
-      await ref.read(vaultProvider.notifier).loadAll();
+      if (status.isUnlocked) {
+        await ref.read(vaultProvider.notifier).loadAll();
+      } else {
+        ref.read(vaultProvider.notifier).clear();
+      }
     } on FreshWardenException catch (e) {
       if (!_disposed) {
         state = state.copyWith(isBusy: false, error: e);

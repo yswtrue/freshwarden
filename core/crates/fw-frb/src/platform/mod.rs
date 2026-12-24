@@ -13,8 +13,9 @@ pub use autotype::{
 };
 pub use biometrics::{
     combine_biometric_capability, linux_biometric_capability, macos_biometric_capability,
-    windows_biometric_capability, BiometricAssurance, BiometricCapability, BiometricProvider,
-    SystemBiometricProvider, LINUX_SOFTWARE_GATED_NOTICE,
+    macos_system_biometric_capability, windows_biometric_capability, BiometricAssurance,
+    BiometricCapability, BiometricProvider, SystemBiometricProvider, LINUX_SOFTWARE_GATED_NOTICE,
+    MACOS_NATIVE_BRIDGE_PENDING_NOTICE,
 };
 pub use clipboard::{
     ClipboardGuard, ClipboardProvider, SystemClipboardProvider, DEFAULT_CLIPBOARD_CLEAR_SECS,

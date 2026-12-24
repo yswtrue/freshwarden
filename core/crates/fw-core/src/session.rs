@@ -335,19 +335,7 @@ impl VaultCore {
     /// `available` reflects `SecretStore` reachability only; desktop layers (`fw-frb` Task 3)
     /// must combine it with genuine platform `BiometricProvider` availability.
     pub fn biometric_status(&self) -> BiometricStatus {
-        let account_id = self
-            .session
-            .as_ref()
-            .map(|s| s.account_id.clone())
-            .or_else(|| self.last_account_id.clone())
-            .or_else(|| {
-                self.store
-                    .list_account_ids()
-                    .ok()
-                    .and_then(|mut ids| (ids.len() == 1).then(|| ids.pop()).flatten())
-            });
-
-        let Some(account_id) = account_id else {
+        let Some(account_id) = self.active_account_id() else {
             let available = self
                 .secrets
                 .get_secret(
@@ -617,6 +605,28 @@ impl VaultCore {
     /// Returns whether the vault currently holds an unlocked session.
     pub fn is_unlocked(&self) -> bool {
         self.session.is_some()
+    }
+
+    /// Returns whether the vault currently holds an unlocked online session with an access token.
+    pub fn is_online(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.online && session.access_token.is_some())
+    }
+
+    /// Returns the active or last-known account identifier, falling back to the sole stored
+    /// account when locked (e.g., after an agent restart).
+    pub fn active_account_id(&self) -> Option<AccountId> {
+        self.session
+            .as_ref()
+            .map(|s| s.account_id.clone())
+            .or_else(|| self.last_account_id.clone())
+            .or_else(|| {
+                self.store
+                    .list_account_ids()
+                    .ok()
+                    .and_then(|mut ids| (ids.len() == 1).then(|| ids.pop()).flatten())
+            })
     }
 
     /// Checks dual-clock idle expiration; locks immediately and returns `true` when expired.

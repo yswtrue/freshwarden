@@ -9,6 +9,35 @@ import 'package:freshwarden_app/bridge/models.dart';
 import 'package:freshwarden_app/state/providers.dart';
 import 'package:freshwarden_app/state/settings_notifier.dart';
 
+class _LockedApiKeyFakeBridge extends FakeFreshWardenBridge {
+  _LockedApiKeyFakeBridge({
+    super.initialAuthState,
+  });
+
+  int listItemsCalls = 0;
+
+  @override
+  Future<SessionStatus> loginApiKey({
+    required String serverUrl,
+    String? customCaPem,
+    required String clientId,
+    required String clientSecret,
+  }) async {
+    return SessionStatus(
+      authState: SessionAuthState.locked,
+      accountId: 'acct-api-locked',
+      serverUrl: serverUrl,
+      online: false,
+    );
+  }
+
+  @override
+  Future<List<VaultItemSummary>> listItems() {
+    listItemsCalls++;
+    return super.listItems();
+  }
+}
+
 void main() {
   group('SessionNotifier', () {
     test('test_session_notifier_tracks_login_unlock_offline_and_lock_wipe', () async {
@@ -73,6 +102,41 @@ void main() {
       expect(unlockedOffline.authState, SessionAuthState.unlocked);
       expect(unlockedOffline.online, isFalse);
       expect(container.read(vaultProvider).items, isNotEmpty);
+    });
+
+    test('loginApiKey skips loadAll and clears vault when bridge returns locked status', () async {
+      final bridge = _LockedApiKeyFakeBridge(
+        initialAuthState: SessionAuthState.loggedOut,
+      );
+      final container = ProviderContainer(
+        overrides: [
+          bridgeProvider.overrideWithValue(bridge),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      // Seed in-memory vault state first via password login so we also confirm
+      // locked API-key login clears it without invoking loadAll().
+      await container.read(sessionProvider.notifier).loginPassword(
+            serverUrl: 'https://vault.example.com',
+            email: 'alice@example.com',
+            password: 'correct-horse-battery-staple',
+          );
+      expect(container.read(vaultProvider).items, isNotEmpty);
+      bridge.listItemsCalls = 0;
+
+      await container.read(sessionProvider.notifier).loginApiKey(
+            serverUrl: 'https://vault.example.com',
+            clientId: 'user.api-id',
+            clientSecret: 'super-secret',
+          );
+
+      final session = container.read(sessionProvider);
+      expect(session.authState, SessionAuthState.locked);
+      expect(session.accountId, 'acct-api-locked');
+      expect(session.online, isFalse);
+      expect(bridge.listItemsCalls, 0);
+      expect(container.read(vaultProvider).items, isEmpty);
     });
   });
 
