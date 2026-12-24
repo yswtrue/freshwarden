@@ -238,7 +238,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
             let primary = cli.socket.unwrap_or_else(|| defaults.primary.clone());
             run_agent_subcommand(json_mode, action, &primary, custom_socket, &defaults.nm).await
         }
-        Command::Login(args) => handle_login(args).await,
+        Command::Login(_args) => handle_login().await,
         Command::Logout => {
             let primary = cli.socket.unwrap_or_else(|| defaults.primary.clone());
             if let Ok(mut client) = AgentClient::connect(&primary).await {
@@ -257,10 +257,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
     }
 }
 
-async fn handle_login(args: LoginArgs) -> Result<(), CliError> {
-    if !args.api_key {
-        let _pw = read_password_secure("Master password: ", false)?;
-    }
+async fn handle_login() -> Result<(), CliError> {
     Err(CliError::NotImplemented(
         "online login over fw-agent IPC is not implemented in this milestone; use `fw unlock <account_id>` for synced vaults"
             .into(),

@@ -784,3 +784,25 @@ async fn test_cli_auto_spawn_agent_and_agent_stop() {
     let stop_json = parse_json_stdout(&stop_out);
     assert_eq!(stop_json["stopped"], json!(true));
 }
+
+#[tokio::test]
+async fn test_cli_login_returns_not_implemented_without_reading_stdin() {
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "login".into(),
+            "--email".into(),
+            "user@example.com".into(),
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !out.status.success(),
+        "login should fail with NotImplemented"
+    );
+    let err_json: Value =
+        serde_json::from_slice(&out.stderr).expect("parse structured JSON error from stderr");
+    assert_eq!(err_json["ok"], json!(false));
+    assert_eq!(err_json["error"]["code"], json!("NOT_IMPLEMENTED"));
+}
