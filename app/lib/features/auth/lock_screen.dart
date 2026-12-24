@@ -4,7 +4,6 @@ import 'package:material_ui/material_ui.dart';
 import '../../bridge/models.dart';
 import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
-import '../../widgets/offline_banner.dart';
 
 /// Vault lock screen requiring master password or optional platform biometrics to unlock.
 class LockScreen extends ConsumerStatefulWidget {
@@ -98,8 +97,7 @@ class _LockScreenState extends ConsumerState<LockScreen> {
       body: SafeArea(
         child: Column(
           children: [
-            const OfflineBanner(),
-          Expanded(
+            Expanded(
             child: Center(
               child: SingleChildScrollView(
                 padding: const EdgeInsets.all(24),

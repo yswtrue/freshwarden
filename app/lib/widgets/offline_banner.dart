@@ -20,7 +20,7 @@ class OfflineBanner extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final session = ref.watch(sessionProvider);
-    if (session.online) {
+    if (!session.isUnlocked || session.online) {
       return const SizedBox.shrink();
     }
     final l10n = AppLocalizations.of(context);

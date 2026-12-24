@@ -4,7 +4,6 @@ import 'package:material_ui/material_ui.dart';
 import '../../bridge/models.dart';
 import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
-import '../../widgets/offline_banner.dart';
 import 'new_device_otp_dialog.dart';
 import 'two_factor_dialog.dart';
 
@@ -236,8 +235,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
       body: SafeArea(
         child: Column(
           children: [
-            const OfflineBanner(),
-          Expanded(
+            Expanded(
             child: Center(
               child: SingleChildScrollView(
                 padding: const EdgeInsets.all(16),

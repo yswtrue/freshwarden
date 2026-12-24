@@ -65,21 +65,49 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Default English fallback.
+      // Default English fallback (LoginScreen must not display OfflineBanner).
       expect(find.text('FreshWarden — Sign In'), findsOneWidget);
-      expect(find.text('Offline Read-Only Mode'), findsOneWidget);
+      expect(find.text('Offline Read-Only Mode'), findsNothing);
 
       // Switch to Simplified Chinese.
       container.read(settingsProvider.notifier).setLanguage(AppLanguage.zh);
       await tester.pumpAndSettle();
       expect(find.text('FreshWarden — 登录'), findsOneWidget);
-      expect(find.text('离线只读模式'), findsOneWidget);
+      expect(find.text('离线只读模式'), findsNothing);
 
       // Switch back to English.
       container.read(settingsProvider.notifier).setLanguage(AppLanguage.en);
       await tester.pumpAndSettle();
       expect(find.text('FreshWarden — Sign In'), findsOneWidget);
+      expect(find.text('Offline Read-Only Mode'), findsNothing);
+
+      // Once unlocked offline, OfflineBanner displays and follows language switches.
+      final unlockedFake = FakeFreshWardenBridge.seeded(
+        initialAuthState: SessionAuthState.unlocked,
+        online: false,
+      );
+      final unlockedContainer = ProviderContainer(
+        overrides: [
+          bridgeProvider.overrideWithValue(unlockedFake),
+          settingsStorageProvider.overrideWithValue(storage),
+        ],
+      );
+      addTearDown(unlockedContainer.dispose);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          key: const ValueKey('unlocked_offline_l10n'),
+          container: unlockedContainer,
+          child: const FreshWardenApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
       expect(find.text('Offline Read-Only Mode'), findsOneWidget);
+
+      unlockedContainer
+          .read(settingsProvider.notifier)
+          .setLanguage(AppLanguage.zh);
+      await tester.pumpAndSettle();
+      expect(find.text('离线只读模式'), findsOneWidget);
     });
 
     testWidgets('mobile Settings shows Android copy without Linux/Polkit/fw-agent leaks',

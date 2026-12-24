@@ -463,7 +463,7 @@ void main() {
     testWidgets(
         'test_retry_sync_hidden_when_locked_or_logged_out_and_catches_errors',
         (tester) async {
-      // 1. Offline on LoginScreen -> OfflineBanner visible, Retry Sync hidden.
+      // 1. Offline on LoginScreen -> OfflineBanner hidden (only shown after unlock).
       final loggedOutOfflineBridge = FakeFreshWardenBridge(
         initialAuthState: SessionAuthState.loggedOut,
         online: false,
@@ -481,10 +481,11 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byType(LoginScreen), findsOneWidget);
-      expect(find.byType(OfflineBanner), findsOneWidget);
+      expect(find.byType(OfflineBanner), findsNothing);
+      expect(find.text('Offline Read-Only Mode'), findsNothing);
       expect(find.text('Retry Sync'), findsNothing);
 
-      // 2. Offline on LockScreen -> OfflineBanner visible, Retry Sync hidden.
+      // 2. Offline on LockScreen -> OfflineBanner hidden (only shown after unlock).
       final lockedOfflineBridge = FakeFreshWardenBridge.seeded(
         initialAuthState: SessionAuthState.locked,
         online: false,
@@ -502,7 +503,8 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byType(LockScreen), findsOneWidget);
-      expect(find.byType(OfflineBanner), findsOneWidget);
+      expect(find.byType(OfflineBanner), findsNothing);
+      expect(find.text('Offline Read-Only Mode'), findsNothing);
       expect(find.text('Retry Sync'), findsNothing);
 
       // 3. Offline when unlocked -> Retry Sync visible and catches FreshWardenException cleanly.
