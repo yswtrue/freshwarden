@@ -1,0 +1,776 @@
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use fw_api::{BitwardenApiClient, RawCipherJson, ServerEndpoints};
+use fw_core::{
+    CoreError, CustomField, LoginData, LoginUri, NewVaultItem, SystemClock, UriMatchType,
+    VaultCore, VaultItem, VaultItemData,
+};
+use fw_crypto::{
+    generate_signing_keypair, DefaultCryptoEngine, EncryptionProfile, SignatureStatus,
+};
+use fw_storage::{AccountId, InMemorySecretStore, SecretStore, VaultStore};
+use serde_json::Value;
+use uuid::Uuid;
+
+struct TempSqliteDb {
+    path: PathBuf,
+}
+
+impl TempSqliteDb {
+    fn new(prefix: &str) -> Self {
+        let file_name = format!("fw_interop_{prefix}_{}.db", Uuid::new_v4());
+        Self {
+            path: std::env::temp_dir().join(file_name),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempSqliteDb {
+    fn drop(&mut self) {
+        let sidecar = |suffix: &str| -> PathBuf {
+            let mut os = OsString::from(self.path.as_os_str());
+            os.push(suffix);
+            PathBuf::from(os)
+        };
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(sidecar("-wal"));
+        let _ = std::fs::remove_file(sidecar("-shm"));
+    }
+}
+
+fn required_env(name: &str) -> String {
+    std::env::var(name)
+        .unwrap_or_else(|_| panic!("missing required live interop environment variable: {name}"))
+}
+
+fn resolve_endpoints(raw_url: &str) -> Result<ServerEndpoints, String> {
+    let trimmed = raw_url.trim().trim_end_matches('/');
+    match trimmed {
+        "us"
+        | "https://bitwarden.com"
+        | "https://vault.bitwarden.com"
+        | "https://api.bitwarden.com" => Ok(ServerEndpoints::official_us()),
+        "eu"
+        | "https://bitwarden.eu"
+        | "https://vault.bitwarden.eu"
+        | "https://api.bitwarden.eu" => Ok(ServerEndpoints::official_eu()),
+        other => ServerEndpoints::self_hosted(other, None)
+            .map_err(|err| format!("invalid server URL '{other}': {err}")),
+    }
+}
+
+fn build_core(
+    endpoints: ServerEndpoints,
+    db_path: &Path,
+    secrets: Arc<dyn SecretStore>,
+) -> Result<VaultCore, String> {
+    let store = VaultStore::open(db_path).map_err(|err| format!("open VaultStore: {err}"))?;
+    let api = BitwardenApiClient::new(
+        endpoints,
+        Uuid::new_v4().to_string(),
+        "FreshWarden Interop Test".to_string(),
+    )
+    .map_err(|err| format!("build BitwardenApiClient: {err}"))?;
+    Ok(VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        store,
+        secrets,
+        api,
+        Arc::new(SystemClock),
+        900,
+    ))
+}
+
+fn find_raw_cipher(
+    store: &VaultStore,
+    account_id: &AccountId,
+    cipher_id: &str,
+) -> Result<RawCipherJson, String> {
+    let raws = store
+        .list_raw_ciphers(account_id)
+        .map_err(|err| format!("list_raw_ciphers: {err}"))?;
+    for raw_json in raws {
+        let parsed: RawCipherJson = serde_json::from_str(&raw_json)
+            .map_err(|err| format!("parse stored RawCipherJson: {err}"))?;
+        if parsed.id.as_deref() == Some(cipher_id) {
+            return Ok(parsed);
+        }
+    }
+    Err(format!(
+        "cipher '{cipher_id}' not found in local VaultStore"
+    ))
+}
+
+fn find_readonly_collection(
+    store: &VaultStore,
+    account_id: &AccountId,
+) -> Result<Option<(String, Option<String>)>, String> {
+    let raws = store
+        .list_raw_collections(account_id)
+        .map_err(|err| format!("list_raw_collections: {err}"))?;
+    for raw_json in raws {
+        let val: Value = serde_json::from_str(&raw_json)
+            .map_err(|err| format!("parse stored collection JSON: {err}"))?;
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let is_ro = obj
+            .get("readOnly")
+            .or_else(|| obj.get("ReadOnly"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if is_ro {
+            let col_id = obj
+                .get("id")
+                .or_else(|| obj.get("Id"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let org_id = obj
+                .get("organizationId")
+                .or_else(|| obj.get("OrganizationId"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            if let Some(id) = col_id {
+                return Ok(Some((id, org_id)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn sample_login_item(
+    name: &str,
+    username: &str,
+    password: &str,
+    organization_id: Option<String>,
+    collection_ids: Vec<String>,
+) -> NewVaultItem {
+    NewVaultItem {
+        name: name.to_string(),
+        notes: Some("FreshWarden automated interop test item".to_string()),
+        folder_id: None,
+        organization_id,
+        collection_ids,
+        favorite: false,
+        reprompt: 0,
+        fields: vec![CustomField {
+            field_type: 0,
+            name: Some("interop-env".to_string()),
+            value: Some("milestone-1".to_string()),
+            linked_id: None,
+        }],
+        data: VaultItemData::Login(LoginData {
+            username: Some(username.to_string()),
+            password: Some(password.to_string()),
+            totp: Some("JBSWY3DPEHPK3PXP".to_string()),
+            uris: vec![LoginUri {
+                uri: "https://interop.example.com/login".to_string(),
+                match_type: Some(UriMatchType::BaseDomain),
+            }],
+            fido2_credentials: Vec::new(),
+        }),
+    }
+}
+
+struct OfflineReadonlyCheck<'a> {
+    endpoints: ServerEndpoints,
+    db_path: &'a Path,
+    account_id: &'a AccountId,
+    password: &'a str,
+    cipher_id: &'a str,
+    expected_name: &'a str,
+    attachment_id: &'a str,
+    expected_attachment: &'a [u8],
+}
+
+async fn assert_offline_readonly(check: OfflineReadonlyCheck<'_>) -> Result<(), String> {
+    let offline_secrets = Arc::new(InMemorySecretStore::new());
+    let mut offline_core = build_core(check.endpoints, check.db_path, offline_secrets)?;
+    offline_core
+        .unlock_with_password(check.account_id, check.password)
+        .map_err(|err| format!("offline unlock_with_password failed: {err}"))?;
+    if !offline_core.is_unlocked() {
+        return Err("offline_core must be unlocked after unlock_with_password".into());
+    }
+
+    let offline_item = offline_core
+        .get_item(check.cipher_id)
+        .map_err(|err| format!("offline get_item failed: {err}"))?;
+    if offline_item.name != check.expected_name {
+        return Err(format!(
+            "offline item name mismatch: expected '{}', got '{}'",
+            check.expected_name, offline_item.name
+        ));
+    }
+
+    let offline_att = offline_core
+        .download_attachment(check.cipher_id, check.attachment_id)
+        .await
+        .map_err(|err| format!("offline cached download_attachment failed: {err}"))?;
+    if offline_att.as_slice() != check.expected_attachment {
+        return Err("offline decrypted attachment bytes did not match original payload".into());
+    }
+
+    let create_err = offline_core
+        .create_item(sample_login_item(
+            "should-fail-offline",
+            "alice",
+            "pw",
+            None,
+            Vec::new(),
+        ))
+        .await;
+    if !matches!(create_err, Err(CoreError::NetworkRequired)) {
+        return Err(format!(
+            "offline create_item expected CoreError::NetworkRequired, got {create_err:?}"
+        ));
+    }
+
+    let update_err = offline_core
+        .update_item(check.cipher_id, offline_item)
+        .await;
+    if !matches!(update_err, Err(CoreError::NetworkRequired)) {
+        return Err(format!(
+            "offline update_item expected CoreError::NetworkRequired, got {update_err:?}"
+        ));
+    }
+
+    let delete_err = offline_core.delete_item(check.cipher_id).await;
+    if !matches!(delete_err, Err(CoreError::NetworkRequired)) {
+        return Err(format!(
+            "offline delete_item expected CoreError::NetworkRequired, got {delete_err:?}"
+        ));
+    }
+
+    offline_core.lock();
+    if offline_core.is_unlocked() {
+        return Err("offline_core should report locked after lock()".into());
+    }
+    Ok(())
+}
+
+async fn run_vaultwarden_v1_interop(
+    core: &mut VaultCore,
+    endpoints: ServerEndpoints,
+    db_path: &Path,
+    email: &str,
+    password: &str,
+    created_ids: &mut Vec<String>,
+) -> Result<(), String> {
+    let account_id = core
+        .login_password(email, password, None, None)
+        .await
+        .map_err(|err| format!("Vaultwarden login_password failed: {err}"))?;
+    if !core.is_unlocked() {
+        return Err("VaultCore must be unlocked after login_password".into());
+    }
+
+    let tag = Uuid::new_v4().to_string();
+    let initial_name = format!("fw-vw-v1-{tag}");
+    let created = core
+        .create_item(sample_login_item(
+            &initial_name,
+            "vw-interop-user",
+            "vw-initial-secret-123!",
+            None,
+            Vec::new(),
+        ))
+        .await
+        .map_err(|err| format!("create_item failed: {err}"))?;
+    created_ids.push(created.id.clone());
+
+    if created.profile != EncryptionProfile::V1 {
+        return Err(format!(
+            "expected Vaultwarden item profile V1, got {:?}",
+            created.profile
+        ));
+    }
+
+    let fetched = core
+        .get_item(&created.id)
+        .map_err(|err| format!("get_item failed: {err}"))?;
+    if fetched.name != initial_name {
+        return Err(format!(
+            "get_item name mismatch: expected '{initial_name}', got '{}'",
+            fetched.name
+        ));
+    }
+
+    let search_hits = core
+        .search_items(&tag)
+        .map_err(|err| format!("search_items failed: {err}"))?;
+    if !search_hits.iter().any(|s| s.id == created.id) {
+        return Err("search_items did not return newly created Vaultwarden item".into());
+    }
+
+    let uri_hits = core
+        .match_uris("https://sub.interop.example.com/auth")
+        .map_err(|err| format!("match_uris failed: {err}"))?;
+    if !uri_hits.iter().any(|s| s.id == created.id) {
+        return Err("match_uris did not match BaseDomain URI on Vaultwarden item".into());
+    }
+
+    let mut patched: VaultItem = fetched;
+    let updated_name = format!("fw-vw-v1-updated-{tag}");
+    patched.name = updated_name.clone();
+    patched.notes = Some("updated note body".to_string());
+    if let VaultItemData::Login(ref mut login) = patched.data {
+        login.password = Some("vw-rotated-secret-456!".to_string());
+    }
+
+    let updated = core
+        .update_item(&created.id, patched)
+        .await
+        .map_err(|err| format!("update_item failed: {err}"))?;
+    if updated.profile != EncryptionProfile::V1 || updated.name != updated_name {
+        return Err(format!(
+            "unexpected updated item state: profile={:?}, name={}",
+            updated.profile, updated.name
+        ));
+    }
+
+    let att_payload = b"FreshWarden Vaultwarden v1 attachment payload\nline-2".to_vec();
+    let with_att = core
+        .upload_attachment(&created.id, "vw-interop.txt", &att_payload)
+        .await
+        .map_err(|err| format!("upload_attachment failed: {err}"))?;
+    let att_meta = with_att
+        .attachments
+        .first()
+        .ok_or("upload_attachment response missing attachment metadata")?;
+    if att_meta.file_name != "vw-interop.txt" {
+        return Err(format!(
+            "attachment filename mismatch: expected 'vw-interop.txt', got '{}'",
+            att_meta.file_name
+        ));
+    }
+
+    let downloaded = core
+        .download_attachment(&created.id, &att_meta.id)
+        .await
+        .map_err(|err| format!("download_attachment failed: {err}"))?;
+    if downloaded.as_slice() != att_payload.as_slice() {
+        return Err("downloaded attachment bytes mismatched uploaded plaintext".into());
+    }
+
+    core.trash_item(&created.id)
+        .await
+        .map_err(|err| format!("trash_item failed: {err}"))?;
+    let trashed = core
+        .get_item(&created.id)
+        .map_err(|err| format!("get_item after trash failed: {err}"))?;
+    if trashed.deleted_date.is_none() {
+        return Err("trashed item missing deleted_date".into());
+    }
+
+    let restored = core
+        .restore_item(&created.id)
+        .await
+        .map_err(|err| format!("restore_item failed: {err}"))?;
+    if restored.deleted_date.is_some() {
+        return Err("restored item still has deleted_date".into());
+    }
+
+    assert_offline_readonly(OfflineReadonlyCheck {
+        endpoints,
+        db_path,
+        account_id: &account_id,
+        password,
+        cipher_id: &created.id,
+        expected_name: &updated_name,
+        attachment_id: &att_meta.id,
+        expected_attachment: &att_payload,
+    })
+    .await?;
+
+    core.delete_item(&created.id)
+        .await
+        .map_err(|err| format!("delete_item failed: {err}"))?;
+    created_ids.retain(|id| id != &created.id);
+
+    if !matches!(core.get_item(&created.id), Err(CoreError::NotFound)) {
+        return Err("deleted item still present after delete_item".into());
+    }
+
+    core.sync()
+        .await
+        .map_err(|err| format!("post-delete sync failed: {err}"))?;
+    if !matches!(core.get_item(&created.id), Err(CoreError::NotFound)) {
+        return Err("deleted item reappeared after sync".into());
+    }
+
+    Ok(())
+}
+
+struct V2InteropConfig<'a> {
+    endpoints: ServerEndpoints,
+    db_path: &'a Path,
+    email: &'a str,
+    password: &'a str,
+    org_id: &'a str,
+    collection_id: &'a str,
+}
+
+async fn run_official_bitwarden_v2_interop(
+    core: &mut VaultCore,
+    secrets: &Arc<dyn SecretStore>,
+    cfg: V2InteropConfig<'_>,
+    created_ids: &mut Vec<String>,
+) -> Result<(), String> {
+    let V2InteropConfig {
+        endpoints,
+        db_path,
+        email,
+        password,
+        org_id,
+        collection_id,
+    } = cfg;
+    let account_id = core
+        .login_password(email, password, None, None)
+        .await
+        .map_err(|err| format!("official Bitwarden login_password failed: {err}"))?;
+
+    let inspect_store =
+        VaultStore::open(db_path).map_err(|err| format!("open inspect_store: {err}"))?;
+    let profile = inspect_store
+        .get_account_profile(&account_id)
+        .map_err(|err| format!("get_account_profile: {err}"))?
+        .ok_or("missing account profile after login")?;
+
+    let has_server_vk = profile
+        .user_decryption_options_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|val| {
+            val.get("verifyingKey")
+                .or_else(|| val.get("VerifyingKey"))
+                .and_then(Value::as_str)
+                .map(|s| !s.is_empty())
+        })
+        .unwrap_or(false);
+
+    if !has_server_vk {
+        let (sk, vk) = generate_signing_keypair();
+        secrets
+            .set_secret(&account_id, "signing_key", sk.as_bytes())
+            .map_err(|err| format!("store signing_key: {err}"))?;
+        secrets
+            .set_secret(&account_id, "verifying_key", vk.as_bytes())
+            .map_err(|err| format!("store verifying_key: {err}"))?;
+        core.login_password(email, password, None, None)
+            .await
+            .map_err(|err| format!("re-login with signing keys failed: {err}"))?;
+    }
+
+    let tag = Uuid::new_v4().to_string();
+    let personal_name = format!("fw-bw-v2-personal-{tag}");
+    let created_personal = core
+        .create_item(sample_login_item(
+            &personal_name,
+            "bw-v2-user",
+            "bw-v2-initial-secret!",
+            None,
+            Vec::new(),
+        ))
+        .await
+        .map_err(|err| format!("personal create_item failed: {err}"))?;
+    created_ids.push(created_personal.id.clone());
+
+    if created_personal.profile != EncryptionProfile::V2 {
+        return Err(format!(
+            "expected personal item profile V2, got {:?}",
+            created_personal.profile
+        ));
+    }
+
+    let initial_personal_raw = find_raw_cipher(&inspect_store, &account_id, &created_personal.id)?;
+    eprintln!(
+        "[v2 interop] personal cipher {} key={:?} fwSignatures={:?}",
+        created_personal.id,
+        initial_personal_raw.key.as_deref(),
+        initial_personal_raw.extra.get("fwSignatures")
+    );
+    if created_personal.signature != SignatureStatus::Verified {
+        return Err(format!(
+            "expected personal item SignatureStatus::Verified, got {:?}",
+            created_personal.signature
+        ));
+    }
+
+    let initial_per_cipher_key = initial_personal_raw
+        .key
+        .clone()
+        .ok_or("personal v2 cipher missing per-cipher key")?;
+    if !initial_per_cipher_key.starts_with("7.") {
+        return Err(format!(
+            "expected v2 per-cipher key prefix '7.', got '{initial_per_cipher_key}'"
+        ));
+    }
+
+    let preserved_extra_keys: Vec<(String, Value)> = initial_personal_raw
+        .extra
+        .iter()
+        .filter(|(k, _)| {
+            matches!(
+                k.as_str(),
+                "creationDate" | "edit" | "viewPassword" | "permissions"
+            )
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    let mut personal_patch = created_personal.clone();
+    let updated_personal_name = format!("fw-bw-v2-personal-updated-{tag}");
+    personal_patch.name = updated_personal_name.clone();
+    personal_patch.notes = Some("updated personal v2 note".to_string());
+    if let VaultItemData::Login(ref mut login) = personal_patch.data {
+        login.password = Some("bw-v2-rotated-secret!".to_string());
+    }
+
+    let updated_personal = core
+        .update_item(&created_personal.id, personal_patch)
+        .await
+        .map_err(|err| format!("personal update_item failed: {err}"))?;
+    if updated_personal.profile != EncryptionProfile::V2 {
+        return Err(format!(
+            "updated personal item downgraded/changed profile: {:?}",
+            updated_personal.profile
+        ));
+    }
+    if updated_personal.signature != SignatureStatus::Verified {
+        return Err(format!(
+            "updated personal item signature expected Verified, got {:?}",
+            updated_personal.signature
+        ));
+    }
+
+    core.sync()
+        .await
+        .map_err(|err| format!("sync after personal update failed: {err}"))?;
+    let synced_personal_raw = find_raw_cipher(&inspect_store, &account_id, &created_personal.id)?;
+    if synced_personal_raw.key.as_deref() != Some(initial_per_cipher_key.as_str()) {
+        return Err(format!(
+            "per-cipher key changed or disappeared after update: before={:?}, after={:?}",
+            Some(&initial_per_cipher_key),
+            synced_personal_raw.key
+        ));
+    }
+    for (extra_key, expected_val) in &preserved_extra_keys {
+        let actual = synced_personal_raw.extra.get(extra_key);
+        if actual != Some(expected_val) {
+            return Err(format!(
+                "unknown/extra field '{extra_key}' did not roundtrip intact: expected {expected_val:?}, got {actual:?}"
+            ));
+        }
+    }
+
+    let personal_att_bytes = b"FreshWarden Bitwarden v2 attachment bytes".to_vec();
+    let personal_with_att = core
+        .upload_attachment(&created_personal.id, "bw-v2-att.bin", &personal_att_bytes)
+        .await
+        .map_err(|err| format!("v2 upload_attachment failed: {err}"))?;
+    let personal_att_meta = personal_with_att
+        .attachments
+        .first()
+        .ok_or("v2 upload_attachment returned no attachment metadata")?;
+    let downloaded_att = core
+        .download_attachment(&created_personal.id, &personal_att_meta.id)
+        .await
+        .map_err(|err| format!("v2 download_attachment failed: {err}"))?;
+    if downloaded_att.as_slice() != personal_att_bytes.as_slice() {
+        return Err("v2 downloaded attachment bytes did not match uploaded payload".into());
+    }
+
+    // Organization v2 item CRUD + per-cipher key check.
+    let org_item_name = format!("fw-bw-v2-org-{tag}");
+    let created_org = core
+        .create_item(sample_login_item(
+            &org_item_name,
+            "org-v2-user",
+            "org-v2-secret!",
+            Some(org_id.to_string()),
+            vec![collection_id.to_string()],
+        ))
+        .await
+        .map_err(|err| format!("org create_item failed: {err}"))?;
+    created_ids.push(created_org.id.clone());
+
+    if created_org.organization_id.as_deref() != Some(org_id) {
+        return Err("org item organization_id mismatch".into());
+    }
+    if created_org.profile != EncryptionProfile::V2 {
+        return Err(format!(
+            "expected org item profile V2, got {:?}",
+            created_org.profile
+        ));
+    }
+    if created_org.signature != SignatureStatus::Verified {
+        return Err(format!(
+            "expected org item SignatureStatus::Verified, got {:?}",
+            created_org.signature
+        ));
+    }
+
+    let initial_org_raw = find_raw_cipher(&inspect_store, &account_id, &created_org.id)?;
+    let initial_org_ck = initial_org_raw
+        .key
+        .clone()
+        .ok_or("org v2 cipher missing per-cipher key")?;
+
+    let mut org_patch = created_org.clone();
+    org_patch.name = format!("fw-bw-v2-org-updated-{tag}");
+    if let VaultItemData::Login(ref mut login) = org_patch.data {
+        login.password = Some("org-v2-rotated-secret!".to_string());
+    }
+    let updated_org = core
+        .update_item(&created_org.id, org_patch)
+        .await
+        .map_err(|err| format!("org update_item failed: {err}"))?;
+    if updated_org.profile != EncryptionProfile::V2 {
+        return Err(format!(
+            "updated org item profile changed: {:?}",
+            updated_org.profile
+        ));
+    }
+    if updated_org.signature != SignatureStatus::Verified {
+        return Err(format!(
+            "updated org item signature expected Verified, got {:?}",
+            updated_org.signature
+        ));
+    }
+
+    let updated_org_raw = find_raw_cipher(&inspect_store, &account_id, &created_org.id)?;
+    if updated_org_raw.key.as_deref() != Some(initial_org_ck.as_str()) {
+        return Err("org per-cipher key changed or disappeared after update".into());
+    }
+
+    // Read-only collection permission guard check (uses optional env var or discovered read-only collection).
+    let ro_target = std::env::var("FW_TEST_BW_READONLY_COLLECTION_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|col| (col, Some(org_id.to_string())))
+        .or(find_readonly_collection(&inspect_store, &account_id)?);
+
+    if let Some((ro_col_id, ro_org_id)) = ro_target {
+        let ro_res = core
+            .create_item(sample_login_item(
+                "fw-ro-guard-should-fail",
+                "ro",
+                "ro",
+                ro_org_id.or_else(|| Some(org_id.to_string())),
+                vec![ro_col_id],
+            ))
+            .await;
+        if !matches!(ro_res, Err(CoreError::ReadOnlyCollection)) {
+            return Err(format!(
+                "expected CoreError::ReadOnlyCollection when writing to read-only collection, got {ro_res:?}"
+            ));
+        }
+    }
+
+    // Offline read-only verification for the personal v2 cipher + cached attachment.
+    assert_offline_readonly(OfflineReadonlyCheck {
+        endpoints,
+        db_path,
+        account_id: &account_id,
+        password,
+        cipher_id: &created_personal.id,
+        expected_name: &updated_personal_name,
+        attachment_id: &personal_att_meta.id,
+        expected_attachment: &personal_att_bytes,
+    })
+    .await?;
+
+    // Clean up both test items explicitly and verify removal.
+    for id in [created_org.id.clone(), created_personal.id.clone()] {
+        core.delete_item(&id)
+            .await
+            .map_err(|err| format!("delete_item({id}) failed: {err}"))?;
+        created_ids.retain(|x| x != &id);
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires live Vaultwarden v1 server credentials via FW_TEST_VW_* env vars"]
+async fn test_vaultwarden_v1_full_crud_and_offline_readonly() {
+    let vw_url = required_env("FW_TEST_VW_URL");
+    let email = required_env("FW_TEST_VW_EMAIL");
+    let password = required_env("FW_TEST_VW_PASSWORD");
+
+    let endpoints = resolve_endpoints(&vw_url).expect("valid FW_TEST_VW_URL");
+    let temp_db = TempSqliteDb::new("vw_v1");
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let mut core =
+        build_core(endpoints.clone(), temp_db.path(), secrets).expect("construct VaultCore");
+
+    let mut created_ids = Vec::new();
+    let result = run_vaultwarden_v1_interop(
+        &mut core,
+        endpoints,
+        temp_db.path(),
+        &email,
+        &password,
+        &mut created_ids,
+    )
+    .await;
+
+    for id in created_ids.into_iter().rev() {
+        if let Err(err) = core.delete_item(&id).await {
+            eprintln!("cleanup warning: failed to delete Vaultwarden cipher {id}: {err}");
+        }
+    }
+
+    if let Err(err) = result {
+        panic!("Vaultwarden v1 live interop failed: {err}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires live official Bitwarden v2 server credentials via FW_TEST_BW_* env vars"]
+async fn test_official_bitwarden_v2_personal_org_per_cipher_key_roundtrip() {
+    let bw_url = required_env("FW_TEST_BW_URL");
+    let email = required_env("FW_TEST_BW_EMAIL");
+    let password = required_env("FW_TEST_BW_PASSWORD");
+    let org_id = required_env("FW_TEST_BW_ORG_ID");
+    let collection_id = required_env("FW_TEST_BW_COLLECTION_ID");
+
+    let endpoints = resolve_endpoints(&bw_url).expect("valid FW_TEST_BW_URL");
+    let temp_db = TempSqliteDb::new("bw_v2");
+    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+    let mut core = build_core(endpoints.clone(), temp_db.path(), Arc::clone(&secrets))
+        .expect("construct VaultCore");
+
+    let mut created_ids = Vec::new();
+    let result = run_official_bitwarden_v2_interop(
+        &mut core,
+        &secrets,
+        V2InteropConfig {
+            endpoints,
+            db_path: temp_db.path(),
+            email: &email,
+            password: &password,
+            org_id: &org_id,
+            collection_id: &collection_id,
+        },
+        &mut created_ids,
+    )
+    .await;
+
+    for id in created_ids.into_iter().rev() {
+        if let Err(err) = core.delete_item(&id).await {
+            eprintln!("cleanup warning: failed to delete Bitwarden cipher {id}: {err}");
+        }
+    }
+
+    if let Err(err) = result {
+        panic!("Official Bitwarden v2 live interop failed: {err}");
+    }
+}
