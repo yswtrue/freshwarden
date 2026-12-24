@@ -305,6 +305,454 @@ class AppLocalizations {
   String get folderDialogDeleteTitle => _t('Delete Folder', '删除文件夹');
   String get moveToOrgTitle =>
       _t('Move to Organization', '移至组织');
+  String get verify => _t('Verify', '验证');
+
+  // ---------- 2FA & New Device OTP ----------
+  String newDeviceOtpBody(String emailSuffix) => _t(
+        'A verification code was sent to your email$emailSuffix because this is a new device.',
+        '由于这是一台新设备，验证码已发送至您的邮箱$emailSuffix。',
+      );
+  String get newDeviceEmailCodeLabel =>
+      _t('New Device Email Code', '新设备邮箱验证码');
+  String get enterEmailOtpError => _t(
+        'Please enter the verification code sent to your email.',
+        '请输入发送至您邮箱的验证码。',
+      );
+  String get twoFactorAuthTitle =>
+      _t('Two-Factor Authentication', '双重验证 (2FA)');
+  String get twoFactorAuthBody => _t(
+        'Enter the verification code from your second factor to finish signing in.',
+        '请输入您的第二重验证码以完成登录。',
+      );
+  String get verificationMethodLabel => _t('Verification Method', '验证方式');
+  String methodPrefix(String label) => _t('Method: $label', '验证方式：$label');
+  String get enterTwoFactorCodeError =>
+      _t('Please enter a verification code.', '请输入验证码。');
+  String get twoFactorTotpLabel =>
+      _t('Authenticator App (TOTP)', '验证器应用 (TOTP)');
+  String get twoFactorEmailLabel => _t('Email Verification', '邮箱验证');
+  String get twoFactorDuoLabel => _t('Duo Security', 'Duo 安全验证');
+  String get twoFactorYubiKeyLabel => _t('YubiKey OTP', 'YubiKey OTP');
+  String get twoFactorU2fLabel =>
+      _t('FIDO U2F Security Key', 'FIDO U2F 安全密钥');
+  String get twoFactorRememberLabel =>
+      _t('Remembered Device Token', '已记住设备令牌');
+  String get twoFactorOrgDuoLabel => _t('Organization Duo', '组织 Duo');
+  String get twoFactorWebAuthnLabel => _t('FIDO2 / WebAuthn', 'FIDO2 / WebAuthn');
+
+  // ---------- SSH & Passkey UV Approval ----------
+  String get sshApprovalBody => _t(
+        'An SSH client is requesting a signature using the following key:',
+        'SSH 客户端正请求使用以下密钥进行签名：',
+      );
+  String get sshKeyLabel => _t('Key', '密钥');
+  String get sshHostContextLabel => _t('Host / Context', '主机 / 上下文');
+  String sshUnverifiedUserHostWarning(String user) => _t(
+        'Unverified destination host: SSH only provided the username "$user". The target server cannot be verified from this signing request.',
+        '目标主机未经验证：SSH 仅提供了用户名“$user”，无法从此签名请求验证目标服务器。',
+      );
+  String get sshUnverifiedHostWarning => _t(
+        'Unverified host: the SSH client did not provide a recognizable host or context. Only approve if you just initiated this SSH operation.',
+        '主机未经验证：SSH 客户端未提供可识别的主机或上下文。请仅在您刚发起该 SSH 操作时批准。',
+      );
+  String get allowFiveMinutes => _t('Allow 5 min', '允许 5 分钟');
+  String get allowOnce => _t('Allow once', '仅允许一次');
+  String get passkeyUvTitleFull =>
+      _t('Passkey Verification Request', 'Passkey 验证请求');
+  String get passkeyUvBody => _t(
+        'A site requires user verification to complete this passkey operation:',
+        '网站需要用户验证以完成此 Passkey 操作：',
+      );
+  String get relyingPartyLabel => _t('Relying Party', '依赖方 (RP)');
+  String get originLabel => _t('Origin', '来源 (Origin)');
+  String get actionLabel => _t('Action', '操作');
+  String passkeyVerifyReason(String action, String rpId) => _t(
+        'Verify passkey $action for $rpId',
+        '验证 $rpId 的 Passkey 操作（$action）',
+      );
+  String passkeyBioFailedWithError(String error) => _t(
+        'Biometric verification failed: $error. Passkey request was not approved.',
+        '生物识别验证失败：$error。未批准该 Passkey 请求。',
+      );
+  String get passkeyBioFailed => _t(
+        'Biometric verification failed. Passkey request was not approved.',
+        '生物识别验证失败，未批准该 Passkey 请求。',
+      );
+  String get passkeySoftwareGatedFallback => _t(
+        'OS biometric verification on this platform is software-gated.',
+        '此平台上的系统生物识别验证属于软件门控。',
+      );
+  String get passkeyUvUnavailableNotice => _t(
+        'Genuine user verification requires OS biometric unlock, which is currently unavailable or disabled in Settings. Master-password verification (VerifyPassword IPC) is not yet implemented. Continuing without UV will not verify this request and the agent will reject UV-required operations.',
+        '真实的用户验证需要系统生物识别解锁，但当前不可用或已在设置中关闭。主密码验证（VerifyPassword IPC）尚未实现。无 UV 继续不会通过验证，agent 将拒绝要求 UV 的操作。',
+      );
+  String get verifyWithBiometrics =>
+      _t('Verify with Biometrics', '使用生物识别验证');
+  String get continueWithoutUv =>
+      _t('Continue without UV', '不使用 UV 继续');
+
+  // ---------- TOTP Tile ----------
+  String totpCopiedAutoClear(int seconds) => _t(
+        'TOTP copied to clipboard — auto-clears in ${seconds}s',
+        '动态口令已复制 — 将在 $seconds 秒后自动清空',
+      );
+  String get copyTotpCode => _t('Copy TOTP code', '复制动态口令');
+  String get hideTotpSeed => _t('Hide TOTP seed', '隐藏密钥种子');
+  String get revealTotpSeed => _t('Reveal TOTP seed', '显示密钥种子');
+  String copiedAutoClear(int seconds) => _t(
+        'Copied — auto-clears in ${seconds}s',
+        '已复制 — 将在 $seconds 秒后自动清空',
+      );
+  String copiedLabelAutoClear(String label, int seconds) => _t(
+        '$label copied — auto-clears in ${seconds}s',
+        '$label 已复制 — 将在 $seconds 秒后自动清空',
+      );
+  String copiedToClipboardAutoClear(int seconds) => _t(
+        'Copied to clipboard — auto-clears in ${seconds}s',
+        '已复制到剪贴板 — 将在 $seconds 秒后自动清空',
+      );
+
+  // ---------- Sidebar & List ----------
+  String get allItems => _t('All Items', '全部条目');
+  String get sectionTypes => _t('TYPES', '类型');
+  String get sectionFolders => _t('FOLDERS', '文件夹');
+  String get sectionOrganizations => _t('ORGANIZATIONS', '组织');
+  String get createFolder => _t('Create folder', '新建文件夹');
+  String get noFolders => _t('No folders', '无文件夹');
+  String get noOrganizations => _t('No organizations', '无组织');
+  String manageFolder(String name) => _t('Manage folder $name', '管理文件夹 $name');
+  String get rename => _t('Rename', '重命名');
+  String get lockVault => _t('Lock Vault', '锁定密码库');
+  String get newShort => _t('New', '新建');
+  String get clearSearch => _t('Clear search', '清空搜索');
+  String cipherTypeName(String typeKey) => switch (typeKey) {
+        'login' => typeLogin,
+        'card' => typeCard,
+        'identity' => typeIdentity,
+        'secureNote' => typeSecureNote,
+        'sshKey' => typeSshKey,
+        _ => typeKey,
+      };
+
+  // ---------- Quick Access ----------
+  String get quickAccessLockedMessage => _t(
+        'Vault is locked. Unlock FreshWarden to use Quick Access.',
+        '密码库已锁定。请先解锁 FreshWarden 以使用快速访问。',
+      );
+  String get closeEsc => _t('Close (Esc)', '关闭 (Esc)');
+  String get quickAccessSearchHint => _t(
+        'Quick Access — fuzzy search vault (Esc to hide)',
+        '快速访问 — 模糊搜索密码库（按 Esc 隐藏）',
+      );
+  String quickAccessEnterHint(bool autoType) => _t(
+        'Enter: ${autoType ? 'Auto-Type' : 'Copy secret'}  •  Esc: Hide',
+        'Enter：${autoType ? '自动输入' : '复制密码'}  •  Esc：隐藏',
+      );
+  String get enterAutoTypeChip => _t('Enter → Auto-Type', 'Enter → 自动输入');
+  String get copyPassword => _t('Copy Password', '复制密码');
+  String get noMatchingVaultItems =>
+      _t('No matching vault items.', '没有匹配的密码库条目。');
+
+  // ---------- Settings (Auto-Type & SSH Agent) ----------
+  String autoTypeStatusTitle(String session, bool available) => _t(
+        'Auto-Type ($session) — ${available ? 'Available' : 'Restricted'}',
+        '自动输入 ($session) — ${available ? '可用' : '受限'}',
+      );
+  String get sshAgentTitle => _t('SSH Agent', 'SSH Agent');
+  String get refreshSshAgentStatus =>
+      _t('Refresh SSH Agent status', '刷新 SSH Agent 状态');
+  String sshAgentQueryError(String err) => _t(
+        'Unable to query SSH Agent status: $err',
+        '无法查询 SSH Agent 状态：$err',
+      );
+  String sshAgentStatusLabel(bool running) => _t(
+        running ? 'Status: Running' : 'Status: Stopped',
+        running ? '状态：运行中' : '状态：已停止',
+      );
+  String sshAgentKeysCount(int count) => _t('Keys: $count', '密钥数：$count');
+  String get copySshAuthSock => _t('Copy SSH_AUTH_SOCK', '复制 SSH_AUTH_SOCK');
+  String get sshFallbackNotice => _t(
+        'Default SSH agent socket or pipe is already in use; FreshWarden is using a fallback endpoint.',
+        '默认 SSH Agent 套接字或管道已被占用，FreshWarden 正在使用备用端点。',
+      );
+
+  // ---------- Generator Extras ----------
+  String get copyGeneratedValue => _t('Copy generated value', '复制生成结果');
+  String get lengthTitle => _t('Length', '长度');
+  String get avoidAmbiguousShort => _t('Avoid Ambiguous', '避免易混淆字符');
+  String get numberOfWords => _t('Number of Words', '单词数量');
+  String wordsCountLabel(int count) => _t('Words: $count', '词数：$count');
+  String get separatorHyphen => _t('Hyphen (-)', '连字符 (-)');
+  String get separatorDot => _t('Dot (.)', '点 (.)');
+  String get separatorUnderscore => _t('Underscore (_)', '下划线 (_)');
+  String get separatorSpace => _t('Space', '空格');
+  String get capitalizeWords => _t('Capitalize words', '单词首字母大写');
+
+  // ---------- Item Detail Pane ----------
+  String get selectItemToInspect =>
+      _t('Select an item to inspect details.', '选择一个条目以查看详情。');
+  String get signatureInvalidBannerTitle => _t(
+        'Signature Verification Failed (SignatureInvalid)',
+        '签名验证失败 (SignatureInvalid)',
+      );
+  String get signatureInvalidBannerBody => _t(
+        'Cryptographic signature verification failed for this payload. Editing and deletion are blocked to prevent tampering.',
+        '此条目的密码学签名校验失败。为防止篡改，已阻止编辑与删除。',
+      );
+  String get readOnlyCollectionBanner => _t(
+        'Read-Only Collection — Editing and deletion are disabled.',
+        '只读集合 — 已禁用编辑与删除。',
+      );
+  String get copyNotes => _t('Copy notes', '复制备注');
+  String get offlineModeLabel => _t('Offline mode', '离线模式');
+  String get emptySecureNote => _t('Empty secure note.', '空安全笔记。');
+  String get encryptedNoteBelow =>
+      _t('Encrypted note content displayed below.', '加密笔记内容显示在下方。');
+  String get noUsernameOrPassword =>
+      _t('No username or password saved.', '未保存用户名或密码。');
+  String get passkeys => _t('Passkeys', '通行密钥 (Passkeys)');
+  String get cardDetails => _t('Card Details', '卡片详情');
+  String get cardholder => _t('Cardholder', '持卡人');
+  String get cardBrand => _t('Brand', '卡组织');
+  String get cardNumber => _t('Card Number', '卡号');
+  String get expiration => _t('Expiration', '有效期');
+  String get securityCode => _t('Security Code', '安全码');
+  String get identityDetails => _t('Identity Details', '身份详情');
+  String get fullName => _t('Full Name', '全名');
+  String get email => _t('Email', '邮箱');
+  String get phone => _t('Phone', '电话');
+  String get company => _t('Company', '公司');
+  String get address => _t('Address', '地址');
+  String get ssn => _t('SSN', '社保号 (SSN)');
+  String get passport => _t('Passport', '护照号');
+  String get license => _t('License', '驾驶证');
+  String get sshKeyDetails => _t('SSH Key Details', 'SSH 密钥详情');
+  String get publicKey => _t('Public Key', '公钥');
+  String get privateKey => _t('Private Key', '私钥');
+  String get fingerprint => _t('Fingerprint', '指纹');
+  String copiedFieldAutoClear(String label, int seconds) => _t(
+        '$label copied to clipboard — auto-clears in ${seconds}s',
+        '$label 已复制到剪贴板 — 将在 $seconds 秒后自动清空',
+      );
+
+  // ---------- Editor Fields ----------
+  String get cardholderName => _t('Cardholder Name', '持卡人姓名');
+  String get cardBrandHint =>
+      _t('Brand (Visa, Mastercard, Amex, ...)', '卡组织（Visa、Mastercard、Amex 等）');
+  String get hideCardNumber => _t('Hide card number', '隐藏卡号');
+  String get showCardNumber => _t('Show card number', '显示卡号');
+  String get expMonthLabel => _t('Exp. Month (MM)', '过期月份 (MM)');
+  String get expYearLabel => _t('Exp. Year (YYYY)', '过期年份 (YYYY)');
+  String get hideCode => _t('Hide code', '隐藏安全码');
+  String get showCode => _t('Show code', '显示安全码');
+  String get keyFingerprintLabel => _t('Key Fingerprint', '密钥指纹');
+  String get hide => _t('Hide', '隐藏');
+  String get revealOrEdit => _t('Reveal / Edit', '显示 / 编辑');
+  String get titleLabel => _t('Title', '称谓');
+  String get firstNameLabel => _t('First Name', '名');
+  String get middleNameLabel => _t('Middle Name', '中间名');
+  String get lastNameLabel => _t('Last Name', '姓');
+  String get address1Label => _t('Address 1', '地址 1');
+  String get address2Label => _t('Address 2', '地址 2');
+  String get address3Label => _t('Address 3', '地址 3');
+  String get cityLabel => _t('City', '城市');
+  String get stateRegionLabel => _t('State / Region', '州 / 省 / 地区');
+  String get postalCodeLabel => _t('Postal Code', '邮政编码');
+  String get countryLabel => _t('Country', '国家 / 地区');
+  String get ssnNationalIdLabel => _t('SSN / National ID', '社保号 / 身份证号');
+  String get hideSsn => _t('Hide SSN', '隐藏社保号');
+  String get showSsn => _t('Show SSN', '显示社保号');
+  String get passportNumberLabel => _t('Passport Number', '护照号');
+  String get hidePassport => _t('Hide passport', '隐藏护照号');
+  String get showPassport => _t('Show passport', '显示护照号');
+  String get licenseNumberLabel => _t('License Number', '驾驶证号');
+  String get hideLicense => _t('Hide license', '隐藏驾驶证号');
+  String get showLicense => _t('Show license', '显示驾驶证号');
+  String get generateStrongPassword =>
+      _t('Generate strong password', '生成强密码');
+  String get hideTotpSecret => _t('Hide TOTP secret', '隐藏 TOTP 密钥');
+  String get showTotpSecret => _t('Show TOTP secret', '显示 TOTP 密钥');
+  String get scanQrFromScreen =>
+      _t('Scan otpauth:// QR code from screen', '从屏幕扫描 otpauth:// 二维码');
+  String uriIndexedLabel(int index) => _t('URI $index', '网址 $index');
+  String get matchDetectionLabel => _t('Match Detection', '匹配规则');
+  String get removeUri => _t('Remove URI', '移除网址');
+  String uriMatchName(String? key) => switch (key) {
+        null => _t('Default', '默认'),
+        'baseDomain' => _t('Base Domain', '主域名'),
+        'host' => _t('Host', '主机名'),
+        'startsWith' => _t('Starts With', '前缀匹配'),
+        'exact' => _t('Exact', '精确匹配'),
+        'regex' => _t('Regex', '正则表达式'),
+        'never' => _t('Never', '从不匹配'),
+        _ => key,
+      };
+  String passkeysAttachedNotice(int count) => _t(
+        '$count passkey(s) attached — preserved on save.',
+        '已绑定 $count 个通行密钥 — 保存时将保留。',
+      );
+
+  // ---------- Folder Dialog ----------
+  String get folderOfflineError => _t(
+        'Folder changes are disabled in offline mode.',
+        '离线模式下已禁用文件夹修改。',
+      );
+  String get folderNameEmptyError =>
+      _t('Folder name cannot be empty.', '文件夹名称不能为空。');
+  String get folderOfflineNotice => _t(
+        'Offline read-only mode: folder edits are disabled.',
+        '离线只读模式：已禁用文件夹编辑。',
+      );
+  String get folderNameLabel => _t('Folder Name', '文件夹名称');
+  String deleteFolderConfirmBody(String name) => _t(
+        'Delete folder "$name"? Items inside will be moved to "No folder".',
+        '确定删除文件夹“$name”吗？其中条目将移至“无文件夹”。',
+      );
+
+  // ---------- Attachments ----------
+  String get uploadAttachmentTitle => _t('Upload Attachment', '上传附件');
+  String get localFilePathLabel => _t('Local file path', '本地文件路径');
+  String get invalidFileNameError => _t('Invalid file name.', '文件名无效。');
+  String get attachmentTooLargeError => _t(
+        'Attachment exceeds maximum allowed size (10 MiB).',
+        '附件超过最大允许大小（10 MiB）。',
+      );
+  String get saveAttachmentTitle => _t('Save Attachment', '保存附件');
+  String get destinationFilePathLabel =>
+      _t('Destination file path', '目标保存路径');
+  String get attachmentUploadDisabled => _t(
+        'Attachment upload is disabled in the current state.',
+        '当前状态下已禁用附件上传。',
+      );
+  String uploadedFileNotice(String name) =>
+      _t('Uploaded "$name".', '已上传“$name”。');
+  String savedFileNotice(String name, int bytes) =>
+      _t('Saved "$name" ($bytes bytes).', '已保存“$name”（$bytes 字节）。');
+  String downloadFileTooltip(String name) => _t('Download $name', '下载 $name');
+
+  // ---------- Move to Org & V2->V1 Downgrade ----------
+  String get downgradeDialogTitle => _t(
+        'Confirm v2 → v1 Encryption Downgrade',
+        '确认 v2 → v1 加密降级',
+      );
+  String downgradeDialogBody(String itemName, String orgName) => _t(
+        'Moving "$itemName" into "$orgName" will downgrade its encryption from '
+            'authenticated v2 to legacy v1 and remove v2 cryptographic signature protection.\n\n'
+            'Are you sure you want to proceed with this downgrade?',
+        '将“$itemName”移至组织“$orgName”会将其加密方式从带签名的 v2 降级为旧版 v1，并移除 v2 密码学签名保护。\n\n'
+            '确定要继续降级吗？',
+      );
+  String get confirmDowngrade => _t('Confirm Downgrade', '确认降级');
+  String moveItemToOrgTitle(String name) =>
+      _t('Move "$name" to Organization', '将“$name”移至组织');
+  String get targetOrganizationLabel => _t('Target Organization', '目标组织');
+  String get selectOrganizationHint => _t('Select organization', '选择组织');
+  String get noOrganizationsAvailable => _t(
+        'No organizations are available on this account.',
+        '此账户暂无可用组织。',
+      );
+  String get moveOfflineNotice => _t(
+        'Offline read-only mode: moving items is disabled.',
+        '离线只读模式：已禁用移动条目。',
+      );
+  String get collectionsLabel => _t('Collections', '集合');
+  String get noCollectionsInOrg =>
+      _t('No collections in this organization.', '此组织暂无集合。');
+  String get move => _t('Move', '移动');
+  String get readOnlySuffix => _t(' (Read-Only)', '（只读）');
+  String get unsupportedProfileSuffix =>
+      _t(' (Unsupported profile)', '（不支持的加密版本）');
+  String downgradeBannerWarning(String orgName) => _t(
+        'Downgrade warning: this v2 item will be downgraded to v1 when moved to $orgName. Confirmation will be requested before saving.',
+        '降级警告：移至 $orgName 后此 v2 条目将被降级为 v1。保存前会要求您再次确认。',
+      );
+  String get itemCannotBeMovedError => _t(
+        'This item can no longer be moved in its current state.',
+        '此条目当前状态下无法移动。',
+      );
+  String get selectTargetOrgError =>
+      _t('Select a target organization.', '请选择目标组织。');
+  String get selectedOrgUnavailableError => _t(
+        'Selected organization is no longer available.',
+        '所选组织已不可用。',
+      );
+  String get unknownOrgProfileError => _t(
+        'Cannot move item to an organization with unknown encryption profile.',
+        '无法将条目移动到加密版本未知的组织。',
+      );
+  String get selectWritableCollectionError => _t(
+        'Select at least one writable collection.',
+        '请至少选择一个可写集合。',
+      );
+  String get collectionReadOnlyOrUnavailableError => _t(
+        'One or more selected collections are read-only or unavailable.',
+        '所选集合中存在只读或不可用的集合。',
+      );
+
+  // ---------- Mobile QR Scanner Sheet ----------
+  String get addTotpTitle => _t('Add TOTP Authenticator', '添加 TOTP 验证器');
+  String get addTotpSubtitle => _t(
+        'Scan a QR code with your camera or paste an otpauth:// URI manually.',
+        '使用相机扫描二维码，或手动粘贴 otpauth:// 链接。',
+      );
+  String get scanning => _t('Scanning…', '扫描中…');
+  String get scanWithCamera => _t('Scan with Camera', '使用相机扫描');
+  String get pasteOtpUriLabel => _t('Paste otpauth:// URI', '粘贴 otpauth:// 链接');
+  String get useUri => _t('Use URI', '使用此链接');
+  String get qrScannerUnavailable => _t(
+        'Camera QR scanner is unavailable on this device. Paste an otpauth:// URI below.',
+        '此设备无法使用相机扫码，请在下方粘贴 otpauth:// 链接。',
+      );
+  String get qrScannerLaunchFailed => _t(
+        'Failed to launch camera QR scanner. Paste an otpauth:// URI below.',
+        '启动相机扫码失败，请在下方粘贴 otpauth:// 链接。',
+      );
+
+  // ---------- Item Editor Pane ----------
+  String get editorNameRequiredError =>
+      _t('Item name is required.', '条目名称不能为空。');
+  String get editorSignatureInvalidNotice => _t(
+        'Editing blocked: cryptographic signature verification failed (SignatureInvalid).',
+        '已阻止编辑：密码学签名校验失败 (SignatureInvalid)。',
+      );
+  String get editorReadOnlyNotice => _t(
+        'Editing blocked: this item belongs to a read-only collection.',
+        '已阻止编辑：此条目属于只读集合。',
+      );
+  String get editorCustomFieldName => _t('Field Name', '字段名称');
+  String get editorCustomFieldValue => _t('Value', '值');
+  String get editorCustomFieldType => _t('Field Type', '字段类型');
+  String get customFieldText => _t('Text', '文本');
+  String get customFieldHidden => _t('Hidden', '隐藏文本');
+  String get customFieldBoolean => _t('Boolean', '布尔值');
+  String get customFieldLinked => _t('Linked', '关联');
+  String get removeField => _t('Remove field', '移除字段');
+  String get editorSigInvalidSaveMsg => _t(
+        'Saving edits to this item is blocked because cryptographic signature verification failed.',
+        '由于密码学签名校验失败，已阻止保存对此条目的修改。',
+      );
+  String get editorReadOnlyBannerTitle => _t('Read-Only Collection', '只读集合');
+  String get editorReadOnlySaveMsg => _t(
+        'This organization collection is read-only. Saving edits is disabled.',
+        '此组织集合为只读，已禁用保存修改。',
+      );
+  String get editorOfflineSaveMsg => _t(
+        'Cannot save item changes while offline. Reconnect and sync before saving.',
+        '离线状态下无法保存修改，请重新联网并同步后再保存。',
+      );
+  String get editorSecureNoteInfo => _t(
+        'Secure note contents are encrypted and stored in the Notes field below.',
+        '安全笔记内容会加密保存在下方的“备注”字段中。',
+      );
+  String get fieldTypeShort => _t('Type', '类型');
+  String get fieldNameShort => _t('Name', '名称');
+  String get linkedIdLabel => _t('Linked ID', '关联 ID');
+  String get trueLabel => _t('True', '是');
+  String get falseLabel => _t('False', '否');
+  String get hideValue => _t('Hide value', '隐藏值');
+  String get showValue => _t('Show value', '显示值');
+  String get moveUp => _t('Move up', '上移');
+  String get moveDown => _t('Move down', '下移');
 }
 
 class _AppLocalizationsDelegate

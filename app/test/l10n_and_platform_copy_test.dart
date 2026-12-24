@@ -3,8 +3,18 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:freshwarden_app/app.dart';
 import 'package:freshwarden_app/bridge/fake_bridge.dart';
 import 'package:freshwarden_app/bridge/models.dart';
+import 'package:freshwarden_app/features/auth/new_device_otp_dialog.dart';
+import 'package:freshwarden_app/features/auth/two_factor_dialog.dart';
+import 'package:freshwarden_app/features/desktop/passkey_uv_dialog.dart';
 import 'package:freshwarden_app/features/desktop/settings_screen.dart';
+import 'package:freshwarden_app/features/desktop/ssh_approval_dialog.dart';
 import 'package:freshwarden_app/features/desktop/tray_controller.dart';
+import 'package:freshwarden_app/features/editor/folder_dialog.dart';
+import 'package:freshwarden_app/features/editor/item_editor_pane.dart';
+import 'package:freshwarden_app/features/editor/move_to_org_dialog.dart';
+import 'package:freshwarden_app/features/mobile/mobile_qr_scanner_sheet.dart';
+import 'package:freshwarden_app/features/vault/item_detail_pane.dart';
+import 'package:freshwarden_app/features/vault/sidebar_nav.dart';
 import 'package:freshwarden_app/l10n/app_localizations.dart';
 import 'package:freshwarden_app/l10n/platform_copy.dart';
 import 'package:freshwarden_app/state/providers.dart';
@@ -227,6 +237,176 @@ void main() {
         PlatformCopy.waylandAutoTypeHint(TargetPlatform.linux, en, 'blocked'),
         contains('Wayland'),
       );
+    });
+  });
+
+  group('Simplified Chinese widget coverage for vault, editor & dialogs', () {
+    Widget wrapZh(ProviderContainer container, Widget child) {
+      return UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          locale: const Locale('zh'),
+          supportedLocales: AppLocalizations.supportedLocales,
+          localizationsDelegates: const [
+            AppLocalizations.delegate,
+            ...GlobalMaterialLocalizations.delegates,
+          ],
+          home: Scaffold(body: child),
+        ),
+      );
+    }
+
+    testWidgets('SidebarNav, ItemDetailPane, and TotpTile render in zh',
+        (tester) async {
+      final fake = FakeFreshWardenBridge.seeded(
+        initialAuthState: SessionAuthState.unlocked,
+      );
+      final container = ProviderContainer(
+        overrides: [bridgeProvider.overrideWithValue(fake)],
+      );
+      addTearDown(container.dispose);
+      await container.read(sessionProvider.notifier).initialize();
+      await container.read(vaultProvider.notifier).selectItem('item-github');
+
+      await tester.pumpWidget(
+        wrapZh(
+          container,
+          const Row(
+            children: [
+              SizedBox(width: 240, child: SidebarNav()),
+              Expanded(child: ItemDetailPane()),
+            ],
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(find.text('全部条目'), findsOneWidget);
+      expect(find.text('文件夹'), findsOneWidget);
+      expect(find.text('组织'), findsOneWidget);
+      expect(find.text('锁定密码库'), findsOneWidget);
+      expect(find.text('登录凭据'), findsOneWidget);
+      expect(find.text('动态口令 (TOTP)'), findsOneWidget);
+      expect(find.text('编辑'), findsOneWidget);
+      expect(find.text('移至组织'), findsOneWidget);
+    });
+
+    testWidgets('ItemEditorPane renders Simplified Chinese labels and actions',
+        (tester) async {
+      final fake = FakeFreshWardenBridge.seeded(
+        initialAuthState: SessionAuthState.unlocked,
+      );
+      final container = ProviderContainer(
+        overrides: [bridgeProvider.overrideWithValue(fake)],
+      );
+      addTearDown(container.dispose);
+      await container.read(sessionProvider.notifier).initialize();
+
+      await tester.pumpWidget(
+        wrapZh(
+          container,
+          ItemEditorPane(
+            onCancel: () {},
+            onSaved: (_) {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('新建条目'), findsOneWidget);
+      expect(find.text('条目类型'), findsOneWidget);
+      expect(find.text('名称 *'), findsOneWidget);
+      expect(find.text('文件夹'), findsOneWidget);
+      expect(find.text('收藏'), findsOneWidget);
+      expect(find.text('添加网址'), findsOneWidget);
+      expect(find.text('自定义字段'), findsOneWidget);
+      expect(find.text('取消'), findsOneWidget);
+      expect(find.text('创建条目'), findsOneWidget);
+    });
+
+    testWidgets('Auth, approval, folder, move, and QR dialogs render in zh',
+        (tester) async {
+      final fake = FakeFreshWardenBridge.seeded(
+        initialAuthState: SessionAuthState.unlocked,
+      );
+      final container = ProviderContainer(
+        overrides: [bridgeProvider.overrideWithValue(fake)],
+      );
+      addTearDown(container.dispose);
+      await container.read(sessionProvider.notifier).initialize();
+      final item = await fake.getItem('item-github');
+
+      await tester.pumpWidget(
+        wrapZh(
+          container,
+          const TwoFactorDialog(
+            providers: [
+              TwoFactorProvider.authenticator,
+              TwoFactorProvider.email,
+            ],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('双重验证 (2FA)'), findsOneWidget);
+      expect(find.text('验证方式'), findsOneWidget);
+      expect(find.text('记住此设备'), findsOneWidget);
+
+      await tester.pumpWidget(
+        wrapZh(container, const NewDeviceOtpDialog(email: 'a@b.test')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('新设备验证'), findsOneWidget);
+      expect(find.text('新设备邮箱验证码'), findsOneWidget);
+
+      await tester.pumpWidget(
+        wrapZh(
+          container,
+          const SshApprovalDialog(
+            event: SshApprovalRequestedEvent(
+              requestId: 'r1',
+              keyName: 'dev-key',
+              host: 'github.com',
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('SSH 签名请求'), findsOneWidget);
+      expect(find.text('允许 5 分钟'), findsOneWidget);
+      expect(find.text('仅允许一次'), findsOneWidget);
+
+      await tester.pumpWidget(
+        wrapZh(
+          container,
+          const PasskeyUvDialog(
+            event: PasskeyUvRequestedEvent(
+              requestId: 'uv1',
+              rpId: 'example.com',
+              origin: 'https://example.com',
+              action: 'get',
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Passkey 验证请求'), findsOneWidget);
+      expect(find.text('依赖方 (RP)'), findsOneWidget);
+
+      await tester.pumpWidget(wrapZh(container, const FolderDialog()));
+      await tester.pumpAndSettle();
+      expect(find.text('新建文件夹'), findsOneWidget);
+      expect(find.text('文件夹名称'), findsOneWidget);
+
+      await tester.pumpWidget(wrapZh(container, MoveToOrgDialog(item: item)));
+      await tester.pumpAndSettle();
+      expect(find.text('目标组织'), findsOneWidget);
+      expect(find.text('移动'), findsOneWidget);
+
+      await tester.pumpWidget(wrapZh(container, const MobileQrScannerSheet()));
+      await tester.pumpAndSettle();
+      expect(find.text('添加 TOTP 验证器'), findsOneWidget);
+      expect(find.text('使用相机扫描'), findsOneWidget);
     });
   });
 }

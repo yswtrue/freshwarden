@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
+import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
 
 /// Displays a non-dismissible approval prompt for a pending SSH signature request.
@@ -38,12 +39,12 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
   bool get _hasUnverifiedHost =>
       widget.event.host == 'unknown' || widget.event.host.startsWith('user:');
 
-  String get _hostWarningMessage {
+  String _hostWarningMessage(AppLocalizations l10n) {
     if (widget.event.host.startsWith('user:')) {
       final user = widget.event.host.substring('user:'.length);
-      return 'Unverified destination host: SSH only provided the username "$user". The target server cannot be verified from this signing request.';
+      return l10n.sshUnverifiedUserHostWarning(user);
     }
-    return 'Unverified host: the SSH client did not provide a recognizable host or context. Only approve if you just initiated this SSH operation.';
+    return l10n.sshUnverifiedHostWarning;
   }
 
   void _dismissSelf() {
@@ -85,15 +86,16 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final scheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
 
     return AlertDialog(
-      title: const Row(
+      title: Row(
         children: [
-          Icon(Icons.terminal_outlined),
-          SizedBox(width: 8),
-          Expanded(child: Text('SSH Signature Request')),
+          const Icon(Icons.terminal_outlined),
+          const SizedBox(width: 8),
+          Expanded(child: Text(l10n.sshApprovalTitle)),
         ],
       ),
       content: ConstrainedBox(
@@ -103,13 +105,13 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Text(
-              'An SSH client is requesting a signature using the following key:',
+              l10n.sshApprovalBody,
               style: textTheme.bodyMedium,
             ),
             const SizedBox(height: 12),
-            _DetailRow(label: 'Key', value: widget.event.keyName),
+            _DetailRow(label: l10n.sshKeyLabel, value: widget.event.keyName),
             const SizedBox(height: 6),
-            _DetailRow(label: 'Host / Context', value: widget.event.host),
+            _DetailRow(label: l10n.sshHostContextLabel, value: widget.event.host),
             if (_hasUnverifiedHost) ...[
               const SizedBox(height: 12),
               Container(
@@ -131,7 +133,7 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        _hostWarningMessage,
+                        _hostWarningMessage(l10n),
                         style: textTheme.bodySmall?.copyWith(
                           color: scheme.onTertiaryContainer,
                         ),
@@ -156,13 +158,13 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
           TextButton(
             key: const Key('ssh_approval_close_button'),
             onPressed: _busy ? null : _dismissSelf,
-            child: const Text('Close'),
+            child: Text(l10n.close),
           ),
         TextButton(
           key: const Key('ssh_approval_deny_button'),
           onPressed:
               _busy ? null : () => _respond(approved: false, graceSeconds: 0),
-          child: const Text('Deny'),
+          child: Text(l10n.deny),
         ),
         OutlinedButton(
           key: const Key('ssh_approval_allow_grace_button'),
@@ -172,13 +174,13 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
                     approved: true,
                     graceSeconds: _graceFiveMinutesSeconds,
                   ),
-          child: const Text('Allow 5 min'),
+          child: Text(l10n.allowFiveMinutes),
         ),
         FilledButton(
           key: const Key('ssh_approval_allow_once_button'),
           onPressed:
               _busy ? null : () => _respond(approved: true, graceSeconds: 0),
-          child: const Text('Allow once'),
+          child: Text(l10n.allowOnce),
         ),
       ],
     );

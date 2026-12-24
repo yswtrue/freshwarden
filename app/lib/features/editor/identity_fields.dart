@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../l10n/app_localizations.dart';
 import '../../theme/desktop_theme.dart';
 
 /// Identity-specific editor fields covering personal details, contact info,
@@ -59,6 +60,7 @@ class _IdentityFieldsState extends State<IdentityFields> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -70,7 +72,7 @@ class _IdentityFieldsState extends State<IdentityFields> {
                 key: const Key('editor_identity_title_field'),
                 controller: widget.titleController,
                 enabled: widget.enabled,
-                decoration: const InputDecoration(labelText: 'Title'),
+                decoration: InputDecoration(labelText: l10n.titleLabel),
               ),
             ),
             const SizedBox(width: 8),
@@ -79,7 +81,7 @@ class _IdentityFieldsState extends State<IdentityFields> {
                 key: const Key('editor_identity_first_name_field'),
                 controller: widget.firstNameController,
                 enabled: widget.enabled,
-                decoration: const InputDecoration(labelText: 'First Name'),
+                decoration: InputDecoration(labelText: l10n.firstNameLabel),
               ),
             ),
             const SizedBox(width: 8),
@@ -88,7 +90,7 @@ class _IdentityFieldsState extends State<IdentityFields> {
                 key: const Key('editor_identity_middle_name_field'),
                 controller: widget.middleNameController,
                 enabled: widget.enabled,
-                decoration: const InputDecoration(labelText: 'Middle Name'),
+                decoration: InputDecoration(labelText: l10n.middleNameLabel),
               ),
             ),
           ],
@@ -101,7 +103,7 @@ class _IdentityFieldsState extends State<IdentityFields> {
                 key: const Key('editor_identity_last_name_field'),
                 controller: widget.lastNameController,
                 enabled: widget.enabled,
-                decoration: const InputDecoration(labelText: 'Last Name'),
+                decoration: InputDecoration(labelText: l10n.lastNameLabel),
               ),
             ),
             const SizedBox(width: 8),
@@ -110,7 +112,7 @@ class _IdentityFieldsState extends State<IdentityFields> {
                 key: const Key('editor_identity_username_field'),
                 controller: widget.usernameController,
                 enabled: widget.enabled,
-                decoration: const InputDecoration(labelText: 'Username'),
+                decoration: InputDecoration(labelText: l10n.username),
               ),
             ),
           ],
@@ -120,7 +122,7 @@ class _IdentityFieldsState extends State<IdentityFields> {
           key: const Key('editor_identity_company_field'),
           controller: widget.companyController,
           enabled: widget.enabled,
-          decoration: const InputDecoration(labelText: 'Company'),
+          decoration: InputDecoration(labelText: l10n.company),
         ),
         const SizedBox(height: 12),
         Row(
@@ -130,7 +132,7 @@ class _IdentityFieldsState extends State<IdentityFields> {
                 key: const Key('editor_identity_email_field'),
                 controller: widget.emailController,
                 enabled: widget.enabled,
-                decoration: const InputDecoration(labelText: 'Email'),
+                decoration: InputDecoration(labelText: l10n.email),
               ),
             ),
             const SizedBox(width: 8),
@@ -139,7 +141,7 @@ class _IdentityFieldsState extends State<IdentityFields> {
                 key: const Key('editor_identity_phone_field'),
                 controller: widget.phoneController,
                 enabled: widget.enabled,
-                decoration: const InputDecoration(labelText: 'Phone'),
+                decoration: InputDecoration(labelText: l10n.phone),
               ),
             ),
           ],
@@ -149,21 +151,21 @@ class _IdentityFieldsState extends State<IdentityFields> {
           key: const Key('editor_identity_address1_field'),
           controller: widget.address1Controller,
           enabled: widget.enabled,
-          decoration: const InputDecoration(labelText: 'Address 1'),
+          decoration: InputDecoration(labelText: l10n.address1Label),
         ),
         const SizedBox(height: 8),
         TextField(
           key: const Key('editor_identity_address2_field'),
           controller: widget.address2Controller,
           enabled: widget.enabled,
-          decoration: const InputDecoration(labelText: 'Address 2'),
+          decoration: InputDecoration(labelText: l10n.address2Label),
         ),
         const SizedBox(height: 8),
         TextField(
           key: const Key('editor_identity_address3_field'),
           controller: widget.address3Controller,
           enabled: widget.enabled,
-          decoration: const InputDecoration(labelText: 'Address 3'),
+          decoration: InputDecoration(labelText: l10n.address3Label),
         ),
         const SizedBox(height: 12),
         Row(
@@ -173,7 +175,7 @@ class _IdentityFieldsState extends State<IdentityFields> {
                 key: const Key('editor_identity_city_field'),
                 controller: widget.cityController,
                 enabled: widget.enabled,
-                decoration: const InputDecoration(labelText: 'City'),
+                decoration: InputDecoration(labelText: l10n.cityLabel),
               ),
             ),
             const SizedBox(width: 8),
@@ -182,7 +184,7 @@ class _IdentityFieldsState extends State<IdentityFields> {
                 key: const Key('editor_identity_state_field'),
                 controller: widget.stateController,
                 enabled: widget.enabled,
-                decoration: const InputDecoration(labelText: 'State / Region'),
+                decoration: InputDecoration(labelText: l10n.stateRegionLabel),
               ),
             ),
           ],
@@ -195,7 +197,7 @@ class _IdentityFieldsState extends State<IdentityFields> {
                 key: const Key('editor_identity_postal_code_field'),
                 controller: widget.postalCodeController,
                 enabled: widget.enabled,
-                decoration: const InputDecoration(labelText: 'Postal Code'),
+                decoration: InputDecoration(labelText: l10n.postalCodeLabel),
               ),
             ),
             const SizedBox(width: 8),
@@ -204,7 +206,7 @@ class _IdentityFieldsState extends State<IdentityFields> {
                 key: const Key('editor_identity_country_field'),
                 controller: widget.countryController,
                 enabled: widget.enabled,
-                decoration: const InputDecoration(labelText: 'Country'),
+                decoration: InputDecoration(labelText: l10n.countryLabel),
               ),
             ),
           ],
@@ -219,10 +221,10 @@ class _IdentityFieldsState extends State<IdentityFields> {
           autocorrect: false,
           style: FreshWardenTheme.monospace(context),
           decoration: InputDecoration(
-            labelText: 'SSN / National ID',
+            labelText: l10n.ssnNationalIdLabel,
             suffixIcon: IconButton(
               key: const Key('editor_identity_toggle_ssn'),
-              tooltip: _revealSsn ? 'Hide SSN' : 'Show SSN',
+              tooltip: _revealSsn ? l10n.hideSsn : l10n.showSsn,
               onPressed: () => setState(() => _revealSsn = !_revealSsn),
               icon: Icon(
                 _revealSsn
@@ -246,10 +248,12 @@ class _IdentityFieldsState extends State<IdentityFields> {
                 autocorrect: false,
                 style: FreshWardenTheme.monospace(context),
                 decoration: InputDecoration(
-                  labelText: 'Passport Number',
+                  labelText: l10n.passportNumberLabel,
                   suffixIcon: IconButton(
                     key: const Key('editor_identity_toggle_passport'),
-                    tooltip: _revealPassport ? 'Hide passport' : 'Show passport',
+                    tooltip: _revealPassport
+                        ? l10n.hidePassport
+                        : l10n.showPassport,
                     onPressed: () =>
                         setState(() => _revealPassport = !_revealPassport),
                     icon: Icon(
@@ -273,10 +277,12 @@ class _IdentityFieldsState extends State<IdentityFields> {
                 autocorrect: false,
                 style: FreshWardenTheme.monospace(context),
                 decoration: InputDecoration(
-                  labelText: 'License Number',
+                  labelText: l10n.licenseNumberLabel,
                   suffixIcon: IconButton(
                     key: const Key('editor_identity_toggle_license'),
-                    tooltip: _revealLicense ? 'Hide license' : 'Show license',
+                    tooltip: _revealLicense
+                        ? l10n.hideLicense
+                        : l10n.showLicense,
                     onPressed: () =>
                         setState(() => _revealLicense = !_revealLicense),
                     icon: Icon(

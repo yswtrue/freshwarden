@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
+import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
 import '../vault/sidebar_nav.dart';
 
@@ -16,24 +17,21 @@ Future<bool> showV1DowngradeConfirmDialog(
     context: context,
     barrierDismissible: false,
     builder: (dialogContext) {
+      final l10n = AppLocalizations.of(dialogContext);
       final scheme = Theme.of(dialogContext).colorScheme;
       return AlertDialog(
         key: const Key('v1_downgrade_confirm_dialog'),
         icon: Icon(Icons.warning_amber_rounded, color: scheme.error, size: 32),
-        title: const Text('Confirm v2 → v1 Encryption Downgrade'),
+        title: Text(l10n.downgradeDialogTitle),
         content: SizedBox(
           width: 420,
-          child: Text(
-            'Moving "$itemName" into "$orgName" will downgrade its encryption from '
-            'authenticated v2 to legacy v1 and remove v2 cryptographic signature protection.\n\n'
-            'Are you sure you want to proceed with this downgrade?',
-          ),
+          child: Text(l10n.downgradeDialogBody(itemName, orgName)),
         ),
         actions: [
           TextButton(
             key: const Key('v1_downgrade_cancel_button'),
             onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('Cancel'),
+            child: Text(l10n.cancel),
           ),
           FilledButton(
             key: const Key('v1_downgrade_confirm_button'),
@@ -42,7 +40,7 @@ Future<bool> showV1DowngradeConfirmDialog(
               foregroundColor: scheme.onError,
             ),
             onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('Confirm Downgrade'),
+            child: Text(l10n.confirmDowngrade),
           ),
         ],
       );
@@ -76,6 +74,7 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
     if (!session.isUnlocked || !session.online || _isSubmitting) return;
     if (!widget.item.canEdit || widget.item.isTrashed) return;
 
+    final l10n = AppLocalizations.of(context);
     final vault = ref.read(vaultProvider);
     final summary =
         vault.items.where((i) => i.id == widget.item.id).firstOrNull;
@@ -84,14 +83,14 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
             summary.readOnly ||
             summary.signature == SignatureStatus.invalid)) {
       setState(() {
-        _error = 'This item can no longer be moved in its current state.';
+        _error = l10n.itemCannotBeMovedError;
       });
       return;
     }
 
     final orgId = _selectedOrgId;
     if (orgId == null) {
-      setState(() => _error = 'Select a target organization.');
+      setState(() => _error = l10n.selectTargetOrgError);
       return;
     }
 
@@ -100,19 +99,19 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
       setState(() {
         _selectedOrgId = null;
         _selectedCollectionIds.clear();
-        _error = 'Selected organization is no longer available.';
+        _error = l10n.selectedOrgUnavailableError;
       });
       return;
     }
     if (org.profile == EncryptionProfile.unknown) {
       setState(() {
-        _error = 'Cannot move item to an organization with unknown encryption profile.';
+        _error = l10n.unknownOrgProfileError;
       });
       return;
     }
 
     if (_selectedCollectionIds.isEmpty) {
-      setState(() => _error = 'Select at least one writable collection.');
+      setState(() => _error = l10n.selectWritableCollectionError);
       return;
     }
 
@@ -123,7 +122,7 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
           .firstOrNull;
       if (col == null || col.readOnly) {
         setState(() {
-          _error = 'One or more selected collections are read-only or unavailable.';
+          _error = l10n.collectionReadOnlyOrUnavailableError;
         });
         return;
       }
@@ -207,6 +206,7 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final online = ref.watch(sessionProvider).online;
     final vault = ref.watch(vaultProvider);
     final scheme = Theme.of(context).colorScheme;
@@ -232,7 +232,7 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
         _selectedCollectionIds.isNotEmpty;
 
     return AlertDialog(
-      title: Text('Move "${widget.item.name}" to Organization'),
+      title: Text(l10n.moveItemToOrgTitle(widget.item.name)),
       content: SizedBox(
         width: 440,
         child: SingleChildScrollView(
@@ -244,26 +244,26 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
                 Padding(
                   padding: const EdgeInsets.only(bottom: 10),
                   child: Text(
-                    'Offline read-only mode: moving items is disabled.',
+                    l10n.moveOfflineNotice,
                     style: Theme.of(context).textTheme.bodySmall?.copyWith(
                           color: scheme.error,
                         ),
                   ),
                 ),
               if (orgs.isEmpty)
-                const Text('No organizations are available on this account.')
+                Text(l10n.noOrganizationsAvailable)
               else ...[
                 InputDecorator(
-                  decoration: const InputDecoration(
-                    labelText: 'Target Organization',
+                  decoration: InputDecoration(
+                    labelText: l10n.targetOrganizationLabel,
                     contentPadding:
-                        EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
                   ),
                   child: DropdownButtonHideUnderline(
                     child: DropdownButton<String>(
                       key: const Key('move_org_dropdown'),
                       isExpanded: true,
-                      hint: const Text('Select organization'),
+                      hint: Text(l10n.selectOrganizationHint),
                       value: _selectedOrgId,
                       onChanged: online && !_isSubmitting
                           ? (value) {
@@ -285,7 +285,7 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
                                 Expanded(
                                   child: Text(
                                     org.profile == EncryptionProfile.unknown
-                                        ? '${org.name} (Unsupported profile)'
+                                        ? '${org.name}${l10n.unsupportedProfileSuffix}'
                                         : org.name,
                                     overflow: TextOverflow.ellipsis,
                                   ),
@@ -319,7 +319,7 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
                         const SizedBox(width: 8),
                         Expanded(
                           child: Text(
-                            'Downgrade warning: this v2 item will be downgraded to v1 when moved to ${selectedOrg.name}. Confirmation will be requested before saving.',
+                            l10n.downgradeBannerWarning(selectedOrg.name),
                             style:
                                 Theme.of(context).textTheme.bodySmall?.copyWith(
                                       color: scheme.onErrorContainer,
@@ -333,7 +333,7 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
                 if (_selectedOrgId != null) ...[
                   const SizedBox(height: 14),
                   Text(
-                    'Collections',
+                    l10n.collectionsLabel,
                     style: Theme.of(context).textTheme.titleSmall?.copyWith(
                           fontWeight: FontWeight.w600,
                         ),
@@ -341,7 +341,7 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
                   const SizedBox(height: 4),
                   if (collections.isEmpty)
                     Text(
-                      'No collections in this organization.',
+                      l10n.noCollectionsInOrg,
                       style: Theme.of(context).textTheme.bodySmall?.copyWith(
                             color: scheme.onSurfaceVariant,
                           ),
@@ -365,7 +365,9 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
                                 });
                               },
                         title: Text(
-                          col.readOnly ? '${col.name} (Read-Only)' : col.name,
+                          col.readOnly
+                              ? '${col.name}${l10n.readOnlySuffix}'
+                              : col.name,
                         ),
                       ),
                 ],
@@ -387,12 +389,12 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
         TextButton(
           key: const Key('move_org_cancel_button'),
           onPressed: _isSubmitting ? null : () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
+          child: Text(l10n.cancel),
         ),
         FilledButton(
           key: const Key('move_org_submit_button'),
           onPressed: canSubmit ? _submit : null,
-          child: const Text('Move'),
+          child: Text(l10n.move),
         ),
       ],
     );

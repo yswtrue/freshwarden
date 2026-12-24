@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
+import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
 import '../desktop/settings_screen.dart';
 import '../editor/folder_dialog.dart';
@@ -86,6 +87,7 @@ class SidebarNav extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final l10n = AppLocalizations.of(context);
     final session = ref.watch(sessionProvider);
     final vault = ref.watch(vaultProvider);
     final notifier = ref.read(vaultProvider.notifier);
@@ -117,7 +119,7 @@ class SidebarNav extends ConsumerWidget {
                 _NavTile(
                   key: const Key('nav_all_items'),
                   icon: Icons.all_inbox_outlined,
-                  label: 'All Items',
+                  label: l10n.allItems,
                   count: activeItems.length,
                   selected: isAllSelected,
                   onTap: notifier.clearFilters,
@@ -125,17 +127,17 @@ class SidebarNav extends ConsumerWidget {
                 _NavTile(
                   key: const Key('nav_favorites'),
                   icon: Icons.star_outline,
-                  label: 'Favorites',
+                  label: l10n.filterFavorites,
                   count: favoriteCount,
                   selected: filter.favoritesOnly && !filter.inTrash,
                   onTap: () => notifier.setFavoritesOnly(true),
                 ),
-                const _SectionHeader('TYPES'),
+                _SectionHeader(l10n.sectionTypes),
                 for (final type in CipherType.values)
                   _NavTile(
                     key: Key('nav_type_${type.name}'),
                     icon: cipherTypeIcon(type),
-                    label: cipherTypeLabel(type),
+                    label: l10n.cipherTypeName(type.name),
                     count: activeItems
                         .where((item) => item.cipherType == type)
                         .length,
@@ -144,14 +146,14 @@ class SidebarNav extends ConsumerWidget {
                   ),
                 Row(
                   children: [
-                    const Expanded(child: _SectionHeader('FOLDERS')),
+                    Expanded(child: _SectionHeader(l10n.sectionFolders)),
                     Padding(
                       padding: const EdgeInsets.only(top: 10, right: 4),
                       child: IconButton(
                         key: const Key('sidebar_add_folder_button'),
                         tooltip: online
-                            ? 'Create folder'
-                            : 'Disabled in offline read-only mode',
+                            ? l10n.createFolder
+                            : l10n.offlineWritesDisabled,
                         constraints: const BoxConstraints(
                           minWidth: 26,
                           minHeight: 26,
@@ -176,7 +178,7 @@ class SidebarNav extends ConsumerWidget {
                     padding:
                         const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
                     child: Text(
-                      'No folders',
+                      l10n.noFolders,
                       style: Theme.of(context).textTheme.bodySmall?.copyWith(
                             color: scheme.onSurfaceVariant,
                           ),
@@ -204,7 +206,7 @@ class SidebarNav extends ConsumerWidget {
                           ),
                           PopupMenuButton<String>(
                             key: Key('folder_menu_${folder.id}'),
-                            tooltip: 'Manage folder ${folder.name}',
+                            tooltip: l10n.manageFolder(folder.name),
                             enabled: online,
                             padding: EdgeInsets.zero,
                             iconSize: 16,
@@ -237,25 +239,25 @@ class SidebarNav extends ConsumerWidget {
                               PopupMenuItem<String>(
                                 key: Key('folder_rename_${folder.id}'),
                                 value: 'rename',
-                                child: const Text('Rename'),
+                                child: Text(l10n.rename),
                               ),
                               PopupMenuItem<String>(
                                 key: Key('folder_delete_${folder.id}'),
                                 value: 'delete',
-                                child: const Text('Delete'),
+                                child: Text(l10n.delete),
                               ),
                             ],
                           ),
                         ],
                       ),
                     ),
-                const _SectionHeader('ORGANIZATIONS'),
+                _SectionHeader(l10n.sectionOrganizations),
                 if (vault.organizations.isEmpty)
                   Padding(
                     padding:
                         const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
                     child: Text(
-                      'No organizations',
+                      l10n.noOrganizations,
                       style: Theme.of(context).textTheme.bodySmall?.copyWith(
                             color: scheme.onSurfaceVariant,
                           ),
@@ -297,7 +299,7 @@ class SidebarNav extends ConsumerWidget {
             child: _NavTile(
               key: const Key('nav_trash'),
               icon: Icons.delete_outline,
-              label: 'Trash',
+              label: l10n.filterTrash,
               count: trashedCount,
               selected: filter.inTrash,
               onTap: () => notifier.setInTrash(true),
@@ -318,7 +320,7 @@ class SidebarNav extends ConsumerWidget {
                     );
                   },
                   icon: const Icon(Icons.auto_fix_high_outlined, size: 16),
-                  label: const Text('Generator'),
+                  label: Text(l10n.generatorTitle),
                 ),
                 const SizedBox(height: 6),
                 OutlinedButton.icon(
@@ -332,14 +334,14 @@ class SidebarNav extends ConsumerWidget {
                         );
                       },
                   icon: const Icon(Icons.settings_outlined, size: 16),
-                  label: const Text('Settings'),
+                  label: Text(l10n.settingsTitle),
                 ),
                 const SizedBox(height: 6),
                 OutlinedButton.icon(
                   key: const Key('sidebar_lock_button'),
                   onPressed: () => ref.read(sessionProvider.notifier).lock(),
                   icon: const Icon(Icons.lock_outline, size: 16),
-                  label: const Text('Lock Vault'),
+                  label: Text(l10n.lockVault),
                 ),
               ],
             ),

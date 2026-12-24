@@ -283,6 +283,7 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final session = ref.watch(sessionProvider);
     final vault = ref.watch(vaultProvider);
     final scheme = Theme.of(context).colorScheme;
@@ -302,14 +303,14 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
                 Icon(Icons.lock_outline, size: 36, color: scheme.primary),
                 const SizedBox(height: 12),
                 Text(
-                  'Vault is locked. Unlock FreshWarden to use Quick Access.',
+                  l10n.quickAccessLockedMessage,
                   textAlign: TextAlign.center,
                   style: Theme.of(context).textTheme.bodyMedium,
                 ),
                 const SizedBox(height: 16),
                 TextButton(
                   onPressed: widget.onDismiss,
-                  child: const Text('Close (Esc)'),
+                  child: Text(l10n.closeEsc),
                 ),
               ],
             ),
@@ -338,9 +339,9 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
                     key: const Key('quick_access_search_field'),
                     controller: _searchController,
                     focusNode: _searchFocusNode,
-                    decoration: const InputDecoration(
-                      hintText: 'Quick Access — fuzzy search vault (Esc to hide)',
-                      prefixIcon: Icon(Icons.bolt_outlined, size: 18),
+                    decoration: InputDecoration(
+                      hintText: l10n.quickAccessSearchHint,
+                      prefixIcon: const Icon(Icons.bolt_outlined, size: 18),
                     ),
                     onChanged: (value) {
                       setState(() {
@@ -356,7 +357,7 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
                 const SizedBox(width: 8),
                 IconButton(
                   key: const Key('quick_access_close_button'),
-                  tooltip: 'Close (Esc)',
+                  tooltip: l10n.closeEsc,
                   onPressed: widget.onDismiss,
                   icon: const Icon(Icons.close, size: 18),
                 ),
@@ -366,14 +367,14 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
             Row(
               children: [
                 Text(
-                  'Enter: ${_enterTriggersAutoType ? 'Auto-Type' : 'Copy secret'}  •  Esc: Hide',
+                  l10n.quickAccessEnterHint(_enterTriggersAutoType),
                   style: Theme.of(context).textTheme.labelSmall?.copyWith(
                         color: scheme.onSurfaceVariant,
                       ),
                 ),
                 const Spacer(),
                 FilterChip(
-                  label: const Text('Enter → Auto-Type'),
+                  label: Text(l10n.enterAutoTypeChip),
                   selected: _enterTriggersAutoType,
                   onSelected: (value) =>
                       setState(() => _enterTriggersAutoType = value),
@@ -412,7 +413,7 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
                       key: const Key('quick_access_copy_fallback_button'),
                       onPressed: () => _copyPassword(_waylandFallbackItem!),
                       icon: const Icon(Icons.copy, size: 14),
-                      label: const Text('Copy Password'),
+                      label: Text(l10n.copyPassword),
                     ),
                   ],
                 ),
@@ -443,7 +444,7 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
               child: items.isEmpty
                   ? Center(
                       child: Text(
-                        'No matching vault items.',
+                        l10n.noMatchingVaultItems,
                         style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                               color: scheme.onSurfaceVariant,
                             ),

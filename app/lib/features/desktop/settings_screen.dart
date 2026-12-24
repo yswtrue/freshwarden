@@ -461,7 +461,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                     crossAxisAlignment: CrossAxisAlignment.start,
                                     children: [
                                       Text(
-                                        'Auto-Type (${autoTypeStatus.session}) — ${autoTypeStatus.available ? 'Available' : 'Restricted'}',
+                                        l10n.autoTypeStatusTitle(
+                                          autoTypeStatus.session,
+                                          autoTypeStatus.available,
+                                        ),
                                         style: Theme.of(context)
                                             .textTheme
                                             .labelLarge
@@ -500,13 +503,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                             children: [
                               Expanded(
                                 child: Text(
-                                  'SSH Agent',
+                                  l10n.sshAgentTitle,
                                   style: Theme.of(context).textTheme.titleMedium,
                                 ),
                               ),
                               IconButton(
                                 key: const Key('settings_ssh_refresh_button'),
-                                tooltip: 'Refresh SSH Agent status',
+                                tooltip: l10n.refreshSshAgentStatus,
                                 onPressed: () =>
                                     ref.invalidate(sshAgentStatusProvider),
                                 icon: const Icon(Icons.refresh, size: 18),
@@ -520,7 +523,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                               child: LinearProgressIndicator(),
                             ),
                             error: (err, _) => Text(
-                              'Unable to query SSH Agent status: $err',
+                              l10n.sshAgentQueryError('$err'),
                               style: TextStyle(color: scheme.error),
                             ),
                             data: (ssh) => Column(
@@ -540,9 +543,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                     const SizedBox(width: 8),
                                     Expanded(
                                       child: Text(
-                                        ssh.running
-                                            ? 'Status: Running'
-                                            : 'Status: Stopped',
+                                        l10n.sshAgentStatusLabel(ssh.running),
                                         style: Theme.of(context)
                                             .textTheme
                                             .bodyMedium
@@ -552,7 +553,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                       ),
                                     ),
                                     Text(
-                                      'Keys: ${ssh.keyCount}',
+                                      l10n.sshAgentKeysCount(ssh.keyCount),
                                       key: const Key('settings_ssh_key_count'),
                                       style: Theme.of(context)
                                           .textTheme
@@ -594,8 +595,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                             _copySshSocketPath(ssh.socketPath!),
                                           ),
                                           icon: const Icon(Icons.copy, size: 16),
-                                          label:
-                                              const Text('Copy SSH_AUTH_SOCK'),
+                                          label: Text(l10n.copySshAuthSock),
                                         ),
                                       ],
                                     ),
@@ -625,7 +625,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                         Expanded(
                                           child: Text(
                                             ssh.notice ??
-                                                'Default SSH agent socket or pipe is already in use; FreshWarden is using a fallback endpoint.',
+                                                l10n.sshFallbackNotice,
                                             style: Theme.of(context)
                                                 .textTheme
                                                 .bodySmall

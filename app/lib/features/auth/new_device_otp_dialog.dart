@@ -1,5 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../l10n/app_localizations.dart';
+
 /// Prompts the user for the email OTP required when logging in from an unrecognized device.
 Future<String?> showNewDeviceOtpDialog(
   BuildContext context, {
@@ -52,7 +54,7 @@ class _NewDeviceOtpDialogState extends State<NewDeviceOtpDialog> {
     _otpController.clear();
     if (otp.isEmpty) {
       setState(() {
-        _error = 'Please enter the verification code sent to your email.';
+        _error = AppLocalizations.of(context).enterEmailOtpError;
       });
       return;
     }
@@ -61,6 +63,7 @@ class _NewDeviceOtpDialogState extends State<NewDeviceOtpDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final scheme = Theme.of(context).colorScheme;
     final emailSuffix =
         (widget.email != null && widget.email!.trim().isNotEmpty)
@@ -68,16 +71,14 @@ class _NewDeviceOtpDialogState extends State<NewDeviceOtpDialog> {
             : '';
 
     return AlertDialog(
-      title: const Text('New Device Verification'),
+      title: Text(l10n.newDeviceOtpTitle),
       content: SizedBox(
         width: 380,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Text(
-              'A verification code was sent to your email$emailSuffix because this is a new device.',
-            ),
+            Text(l10n.newDeviceOtpBody(emailSuffix)),
             const SizedBox(height: 16),
             TextField(
               key: const Key('new_device_otp_field'),
@@ -85,8 +86,8 @@ class _NewDeviceOtpDialogState extends State<NewDeviceOtpDialog> {
               autofocus: true,
               enableSuggestions: false,
               autocorrect: false,
-              decoration: const InputDecoration(
-                labelText: 'New Device Email Code',
+              decoration: InputDecoration(
+                labelText: l10n.newDeviceEmailCodeLabel,
                 hintText: '654321',
               ),
               onSubmitted: (_) => _submit(),
@@ -107,12 +108,12 @@ class _NewDeviceOtpDialogState extends State<NewDeviceOtpDialog> {
             _otpController.clear();
             Navigator.of(context).pop(null);
           },
-          child: const Text('Cancel'),
+          child: Text(l10n.cancel),
         ),
         FilledButton(
           key: const Key('new_device_otp_verify_button'),
           onPressed: _submit,
-          child: const Text('Verify'),
+          child: Text(l10n.verify),
         ),
       ],
     );

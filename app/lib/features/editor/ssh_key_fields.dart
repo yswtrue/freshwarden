@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../l10n/app_localizations.dart';
 import '../../theme/desktop_theme.dart';
 
 /// SSH key editor fields for public key, fingerprint, and masked multiline private key.
@@ -33,6 +34,7 @@ class _SshKeyFieldsState extends State<SshKeyFields> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final scheme = Theme.of(context).colorScheme;
 
     return Column(
@@ -43,8 +45,8 @@ class _SshKeyFieldsState extends State<SshKeyFields> {
           controller: widget.fingerprintController,
           enabled: widget.enabled,
           style: FreshWardenTheme.monospace(context),
-          decoration: const InputDecoration(
-            labelText: 'Key Fingerprint',
+          decoration: InputDecoration(
+            labelText: l10n.keyFingerprintLabel,
             hintText: 'SHA256:...',
           ),
         ),
@@ -56,8 +58,8 @@ class _SshKeyFieldsState extends State<SshKeyFields> {
           minLines: 2,
           maxLines: 4,
           style: FreshWardenTheme.monospace(context),
-          decoration: const InputDecoration(
-            labelText: 'Public Key',
+          decoration: InputDecoration(
+            labelText: l10n.publicKey,
             hintText: 'ssh-ed25519 AAAA...',
             alignLabelWithHint: true,
           ),
@@ -67,7 +69,7 @@ class _SshKeyFieldsState extends State<SshKeyFields> {
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             Text(
-              'Private Key',
+              l10n.privateKey,
               style: Theme.of(context).textTheme.labelMedium?.copyWith(
                     color: scheme.onSurfaceVariant,
                   ),
@@ -83,7 +85,7 @@ class _SshKeyFieldsState extends State<SshKeyFields> {
                     : Icons.visibility_outlined,
                 size: 16,
               ),
-              label: Text(_revealPrivateKey ? 'Hide' : 'Reveal / Edit'),
+              label: Text(_revealPrivateKey ? l10n.hide : l10n.revealOrEdit),
             ),
           ],
         ),

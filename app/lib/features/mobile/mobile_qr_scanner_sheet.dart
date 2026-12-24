@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
+import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
 
 final RegExp _base32Regex = RegExp(r'^[A-Z2-7]+=*$');
@@ -191,14 +192,13 @@ class _MobileQrScannerSheetState extends ConsumerState<MobileQrScannerSheet> {
     } on MissingPluginException {
       if (!mounted) return;
       setState(() {
-        _errorText =
-            'Camera QR scanner is unavailable on this device. Paste an otpauth:// URI below.';
+        _errorText = AppLocalizations.of(context).qrScannerUnavailable;
       });
     } on PlatformException catch (e) {
       if (!mounted) return;
       setState(() {
         _errorText = e.message ??
-            'Failed to launch camera QR scanner. Paste an otpauth:// URI below.';
+            AppLocalizations.of(context).qrScannerLaunchFailed;
       });
     } on FreshWardenException catch (e) {
       if (!mounted) return;
@@ -212,6 +212,7 @@ class _MobileQrScannerSheetState extends ConsumerState<MobileQrScannerSheet> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final scheme = Theme.of(context).colorScheme;
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
 
@@ -226,14 +227,14 @@ class _MobileQrScannerSheetState extends ConsumerState<MobileQrScannerSheet> {
               children: [
                 Expanded(
                   child: Text(
-                    'Add TOTP Authenticator',
+                    l10n.addTotpTitle,
                     style: Theme.of(context).textTheme.titleMedium?.copyWith(
                           fontWeight: FontWeight.w600,
                         ),
                   ),
                 ),
                 IconButton(
-                  tooltip: 'Close',
+                  tooltip: l10n.close,
                   onPressed: () => Navigator.of(context).pop(),
                   icon: const Icon(Icons.close),
                 ),
@@ -241,7 +242,7 @@ class _MobileQrScannerSheetState extends ConsumerState<MobileQrScannerSheet> {
             ),
             const SizedBox(height: 8),
             Text(
-              'Scan a QR code with your camera or paste an otpauth:// URI manually.',
+              l10n.addTotpSubtitle,
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: scheme.onSurfaceVariant,
                   ),
@@ -257,7 +258,7 @@ class _MobileQrScannerSheetState extends ConsumerState<MobileQrScannerSheet> {
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
                   : const Icon(Icons.qr_code_scanner_outlined),
-              label: Text(_isScanning ? 'Scanning…' : 'Scan with Camera'),
+              label: Text(_isScanning ? l10n.scanning : l10n.scanWithCamera),
             ),
             const SizedBox(height: 16),
             const Divider(),
@@ -267,10 +268,10 @@ class _MobileQrScannerSheetState extends ConsumerState<MobileQrScannerSheet> {
               controller: _manualController,
               autocorrect: false,
               enableSuggestions: false,
-              decoration: const InputDecoration(
-                labelText: 'Paste otpauth:// URI',
+              decoration: InputDecoration(
+                labelText: l10n.pasteOtpUriLabel,
                 hintText: 'otpauth://totp/Issuer:account?secret=...',
-                border: OutlineInputBorder(),
+                border: const OutlineInputBorder(),
               ),
               onSubmitted: _validateAndReturn,
             ),
@@ -290,13 +291,13 @@ class _MobileQrScannerSheetState extends ConsumerState<MobileQrScannerSheet> {
               children: [
                 TextButton(
                   onPressed: () => Navigator.of(context).pop(),
-                  child: const Text('Cancel'),
+                  child: Text(l10n.cancel),
                 ),
                 const SizedBox(width: 8),
                 FilledButton.tonal(
                   key: const Key('mobile_qr_apply_button'),
                   onPressed: () => _validateAndReturn(_manualController.text),
-                  child: const Text('Use URI'),
+                  child: Text(l10n.useUri),
                 ),
               ],
             ),

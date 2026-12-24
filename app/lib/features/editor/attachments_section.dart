@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
+import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
 import '../vault/sidebar_nav.dart';
 
@@ -108,7 +109,7 @@ class _PathPromptDialogState extends State<_PathPromptDialog> {
       actions: [
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
+          child: Text(AppLocalizations.of(context).cancel),
         ),
         FilledButton(
           onPressed: _submit,
@@ -166,14 +167,15 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
   }
 
   Future<PickedAttachmentFile?> _promptLocalFileToUpload() async {
+    final l10n = AppLocalizations.of(context);
     final path = await showDialog<String>(
       context: context,
-      builder: (_) => const _PathPromptDialog(
-        title: 'Upload Attachment',
-        fieldKey: Key('attachment_path_field'),
-        labelText: 'Local file path',
+      builder: (_) => _PathPromptDialog(
+        title: l10n.uploadAttachmentTitle,
+        fieldKey: const Key('attachment_path_field'),
+        labelText: l10n.localFilePathLabel,
         hintText: '/path/to/file',
-        confirmLabel: 'Upload',
+        confirmLabel: l10n.upload,
       ),
     );
     if (path == null || path.isEmpty) return null;
@@ -187,7 +189,7 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
     if (rawSegments.isEmpty ||
         rawSegments.last == '.' ||
         rawSegments.last == '..') {
-      _showMessage('Invalid file name.');
+      _showMessage(l10n.invalidFileNameError);
       return null;
     }
 
@@ -195,12 +197,12 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
       final file = File(path);
       final length = await file.length();
       if (length > maxAttachmentSizeBytes) {
-        _showMessage('Attachment exceeds maximum allowed size (10 MiB).');
+        _showMessage(l10n.attachmentTooLargeError);
         return null;
       }
       final bytes = await file.readAsBytes();
       if (bytes.length > maxAttachmentSizeBytes) {
-        _showMessage('Attachment exceeds maximum allowed size (10 MiB).');
+        _showMessage(l10n.attachmentTooLargeError);
         return null;
       }
       final fileName = sanitizeAttachmentFileName(path);
@@ -212,14 +214,15 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
   }
 
   Future<bool> _promptLocalSavePath(String fileName, List<int> bytes) async {
+    final l10n = AppLocalizations.of(context);
     final safeBaseName = sanitizeAttachmentFileName(fileName);
     final path = await showDialog<String>(
       context: context,
       builder: (_) => _PathPromptDialog(
-        title: 'Save Attachment',
+        title: l10n.saveAttachmentTitle,
         fieldKey: const Key('attachment_save_path_field'),
-        labelText: 'Destination file path',
-        confirmLabel: 'Save',
+        labelText: l10n.destinationFilePathLabel,
+        confirmLabel: l10n.save,
         initialValue: safeBaseName,
       ),
     );
@@ -243,11 +246,11 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
     if (picked == null || !mounted) return;
 
     if (!_canUploadLive()) {
-      _showMessage('Attachment upload is disabled in the current state.');
+      _showMessage(AppLocalizations.of(context).attachmentUploadDisabled);
       return;
     }
     if (picked.bytes.length > maxAttachmentSizeBytes) {
-      _showMessage('Attachment exceeds maximum allowed size (10 MiB).');
+      _showMessage(AppLocalizations.of(context).attachmentTooLargeError);
       return;
     }
     final safeName = sanitizeAttachmentFileName(picked.fileName);
@@ -261,7 +264,8 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
           );
       if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
       await ref.read(vaultProvider.notifier).loadAll();
-      _showMessage('Uploaded "$safeName".');
+      if (!mounted) return;
+      _showMessage(AppLocalizations.of(context).uploadedFileNotice(safeName));
     } on FreshWardenException catch (e) {
       _showMessage(e.message);
     } finally {
@@ -283,8 +287,10 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
       if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
       final saver = widget.saveAttachmentFile ?? _promptLocalSavePath;
       final saved = await saver(safeName, bytes);
-      if (saved) {
-        _showMessage('Saved "$safeName" (${bytes.length} bytes).');
+      if (saved && mounted) {
+        _showMessage(
+          AppLocalizations.of(context).savedFileNotice(safeName, bytes.length),
+        );
       }
     } on FreshWardenException catch (e) {
       _showMessage(e.message);
@@ -297,6 +303,7 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final scheme = Theme.of(context).colorScheme;
     final attachments = widget.item.attachments;
 
@@ -314,7 +321,7 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
               runSpacing: 8,
               children: [
                 Text(
-                  'Attachments',
+                  l10n.attachments,
                   style: Theme.of(context).textTheme.titleSmall?.copyWith(
                         fontWeight: FontWeight.w600,
                       ),
@@ -323,14 +330,14 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
                   key: const Key('attachment_upload_button'),
                   onPressed: widget.canUpload && !_isBusy ? _handleUpload : null,
                   icon: const Icon(Icons.upload_file_outlined, size: 16),
-                  label: const Text('Upload'),
+                  label: Text(l10n.upload),
                 ),
               ],
             ),
             const SizedBox(height: 8),
             if (attachments.isEmpty)
               Text(
-                'No attachments.',
+                l10n.noAttachments,
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
                       color: scheme.onSurfaceVariant,
                     ),
@@ -351,8 +358,9 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
                       const SizedBox(width: 4),
                       IconButton(
                         key: Key('attachment_download_${att.id}'),
-                        tooltip:
-                            'Download ${sanitizeAttachmentFileName(att.fileName)}',
+                        tooltip: l10n.downloadFileTooltip(
+                          sanitizeAttachmentFileName(att.fileName),
+                        ),
                         onPressed: _isBusy ? null : () => _handleDownload(att),
                         icon: const Icon(Icons.download_outlined, size: 18),
                       ),

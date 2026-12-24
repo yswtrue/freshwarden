@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
+import '../../l10n/app_localizations.dart';
 import '../../theme/desktop_theme.dart';
 
 /// Mutable form state for a single login URI row.
@@ -70,6 +71,7 @@ class _LoginFieldsState extends State<LoginFields> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final scheme = Theme.of(context).colorScheme;
 
     return Column(
@@ -79,9 +81,9 @@ class _LoginFieldsState extends State<LoginFields> {
           key: const Key('editor_login_username_field'),
           controller: widget.usernameController,
           enabled: widget.enabled,
-          decoration: const InputDecoration(
-            labelText: 'Username',
-            prefixIcon: Icon(Icons.person_outline, size: 18),
+          decoration: InputDecoration(
+            labelText: l10n.username,
+            prefixIcon: const Icon(Icons.person_outline, size: 18),
           ),
         ),
         const SizedBox(height: 12),
@@ -98,11 +100,13 @@ class _LoginFieldsState extends State<LoginFields> {
                 autocorrect: false,
                 style: FreshWardenTheme.monospace(context),
                 decoration: InputDecoration(
-                  labelText: 'Password',
+                  labelText: l10n.password,
                   prefixIcon: const Icon(Icons.password_outlined, size: 18),
                   suffixIcon: IconButton(
                     key: const Key('editor_toggle_password_visibility'),
-                    tooltip: _revealPassword ? 'Hide password' : 'Show password',
+                    tooltip: _revealPassword
+                        ? l10n.hidePassword
+                        : l10n.showPassword,
                     onPressed: () {
                       setState(() => _revealPassword = !_revealPassword);
                     },
@@ -118,14 +122,14 @@ class _LoginFieldsState extends State<LoginFields> {
             ),
             const SizedBox(width: 8),
             Tooltip(
-              message: 'Generate strong password',
+              message: l10n.generateStrongPassword,
               child: OutlinedButton.icon(
                 key: const Key('editor_generate_password_button'),
                 onPressed: widget.enabled && !widget.isGeneratingPassword
                     ? widget.onGeneratePassword
                     : null,
                 icon: const Icon(Icons.auto_fix_high_outlined, size: 16),
-                label: const Text('Generate'),
+                label: Text(l10n.generate),
               ),
             ),
           ],
@@ -144,11 +148,13 @@ class _LoginFieldsState extends State<LoginFields> {
                 autocorrect: false,
                 style: FreshWardenTheme.monospace(context),
                 decoration: InputDecoration(
-                  labelText: 'Authenticator Key (TOTP / otpauth://)',
+                  labelText: l10n.totpKeyField,
                   prefixIcon: const Icon(Icons.schedule_outlined, size: 18),
                   suffixIcon: IconButton(
                     key: const Key('editor_toggle_totp_visibility'),
-                    tooltip: _revealTotp ? 'Hide TOTP secret' : 'Show TOTP secret',
+                    tooltip: _revealTotp
+                        ? l10n.hideTotpSecret
+                        : l10n.showTotpSecret,
                     onPressed: () {
                       setState(() => _revealTotp = !_revealTotp);
                     },
@@ -164,14 +170,14 @@ class _LoginFieldsState extends State<LoginFields> {
             ),
             const SizedBox(width: 8),
             Tooltip(
-              message: 'Scan otpauth:// QR code from screen',
+              message: l10n.scanQrFromScreen,
               child: OutlinedButton.icon(
                 key: const Key('editor_scan_qr_button'),
                 onPressed: widget.enabled && !widget.isScanningQr
                     ? widget.onScanQr
                     : null,
                 icon: const Icon(Icons.qr_code_scanner_outlined, size: 16),
-                label: const Text('Scan QR'),
+                label: Text(l10n.scanQr),
               ),
             ),
           ],
@@ -181,7 +187,7 @@ class _LoginFieldsState extends State<LoginFields> {
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             Text(
-              'URIs',
+              l10n.uris,
               style: Theme.of(context).textTheme.titleSmall?.copyWith(
                     fontWeight: FontWeight.w600,
                   ),
@@ -190,7 +196,7 @@ class _LoginFieldsState extends State<LoginFields> {
               key: const Key('editor_add_uri_button'),
               onPressed: widget.enabled ? widget.onAddUri : null,
               icon: const Icon(Icons.add, size: 16),
-              label: const Text('Add URI'),
+              label: Text(l10n.addUri),
             ),
           ],
         ),
@@ -198,7 +204,7 @@ class _LoginFieldsState extends State<LoginFields> {
           Padding(
             padding: const EdgeInsets.only(bottom: 4),
             child: Text(
-              'No URIs configured.',
+              l10n.noUrisConfigured,
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: scheme.onSurfaceVariant,
                   ),
@@ -218,7 +224,7 @@ class _LoginFieldsState extends State<LoginFields> {
                       controller: widget.uris[i].controller,
                       enabled: widget.enabled,
                       decoration: InputDecoration(
-                        labelText: 'URI ${i + 1}',
+                        labelText: l10n.uriIndexedLabel(i + 1),
                         hintText: 'https://example.com/login',
                       ),
                     ),
@@ -227,10 +233,10 @@ class _LoginFieldsState extends State<LoginFields> {
                   Expanded(
                     flex: 2,
                     child: InputDecorator(
-                      decoration: const InputDecoration(
-                        labelText: 'Match Detection',
-                        contentPadding:
-                            EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                      decoration: InputDecoration(
+                        labelText: l10n.matchDetectionLabel,
+                        contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 2),
                       ),
                       child: DropdownButtonHideUnderline(
                         child: DropdownButton<UriMatchType?>(
@@ -243,16 +249,16 @@ class _LoginFieldsState extends State<LoginFields> {
                                   widget.onUriMatchTypeChanged(i, value)
                               : null,
                           items: [
-                            const DropdownMenuItem<UriMatchType?>(
-                              key: Key('uri_match_option_default'),
+                            DropdownMenuItem<UriMatchType?>(
+                              key: const Key('uri_match_option_default'),
                               value: null,
-                              child: Text('Default'),
+                              child: Text(l10n.uriMatchName(null)),
                             ),
                             for (final mode in UriMatchType.values)
                               DropdownMenuItem<UriMatchType?>(
                                 key: Key('uri_match_option_${mode.name}'),
                                 value: mode,
-                                child: Text(uriMatchTypeLabel(mode)),
+                                child: Text(l10n.uriMatchName(mode.name)),
                               ),
                           ],
                         ),
@@ -262,7 +268,7 @@ class _LoginFieldsState extends State<LoginFields> {
                   const SizedBox(width: 4),
                   IconButton(
                     key: Key('editor_uri_remove_$i'),
-                    tooltip: 'Remove URI',
+                    tooltip: l10n.removeUri,
                     onPressed: widget.enabled
                         ? () => widget.onRemoveUri(i)
                         : null,
@@ -286,7 +292,7 @@ class _LoginFieldsState extends State<LoginFields> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    '${widget.passkeyCount} passkey(s) attached — preserved on save.',
+                    l10n.passkeysAttachedNotice(widget.passkeyCount),
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                 ),

@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
+import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
 
 /// Displays a non-dismissible WebAuthn Passkey user-verification prompt.
@@ -74,19 +75,21 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
       _busy = true;
       _errorMessage = null;
     });
+    final l10n = AppLocalizations.of(context);
     final bridge = ref.read(bridgeProvider);
     bool verified;
     try {
       verified = await bridge.authenticateBiometrics(
-        reason:
-            'Verify passkey ${widget.event.action} for ${widget.event.rpId}',
+        reason: l10n.passkeyVerifyReason(
+          widget.event.action,
+          widget.event.rpId,
+        ),
       );
     } on FreshWardenException catch (e) {
       if (!mounted) return;
       setState(() {
         _busy = false;
-        _errorMessage =
-            'Biometric verification failed: ${e.message}. Passkey request was not approved.';
+        _errorMessage = l10n.passkeyBioFailedWithError(e.message);
       });
       return;
     }
@@ -95,8 +98,7 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
     if (!verified) {
       setState(() {
         _busy = false;
-        _errorMessage =
-            'Biometric verification failed. Passkey request was not approved.';
+        _errorMessage = l10n.passkeyBioFailed;
       });
       return;
     }
@@ -152,17 +154,18 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final scheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     final isSoftwareGated =
         _bioCapability?.assurance == BiometricAssurance.softwareGated;
 
     return AlertDialog(
-      title: const Row(
+      title: Row(
         children: [
-          Icon(Icons.fingerprint),
-          SizedBox(width: 8),
-          Expanded(child: Text('Passkey Verification Request')),
+          const Icon(Icons.fingerprint),
+          const SizedBox(width: 8),
+          Expanded(child: Text(l10n.passkeyUvTitleFull)),
         ],
       ),
       content: ConstrainedBox(
@@ -172,15 +175,15 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Text(
-              'A site requires user verification to complete this passkey operation:',
+              l10n.passkeyUvBody,
               style: textTheme.bodyMedium,
             ),
             const SizedBox(height: 12),
-            _UvDetailRow(label: 'Relying Party', value: widget.event.rpId),
+            _UvDetailRow(label: l10n.relyingPartyLabel, value: widget.event.rpId),
             const SizedBox(height: 6),
-            _UvDetailRow(label: 'Origin', value: widget.event.origin),
+            _UvDetailRow(label: l10n.originLabel, value: widget.event.origin),
             const SizedBox(height: 6),
-            _UvDetailRow(label: 'Action', value: widget.event.action),
+            _UvDetailRow(label: l10n.actionLabel, value: widget.event.action),
             const SizedBox(height: 12),
             if (_loadingCapability)
               const Padding(
@@ -198,8 +201,7 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
                     border: Border.all(color: scheme.tertiary),
                   ),
                   child: Text(
-                    _bioCapability?.notice ??
-                        'OS biometric verification on this platform is software-gated.',
+                    _bioCapability?.notice ?? l10n.passkeySoftwareGatedFallback,
                     style: textTheme.bodySmall?.copyWith(
                       color: scheme.onTertiaryContainer,
                     ),
@@ -214,7 +216,7 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Text(
-                  'Genuine user verification requires OS biometric unlock, which is currently unavailable or disabled in Settings. Master-password verification (VerifyPassword IPC) is not yet implemented. Continuing without UV will not verify this request and the agent will reject UV-required operations.',
+                  l10n.passkeyUvUnavailableNotice,
                   style: textTheme.bodySmall,
                 ),
               ),
@@ -234,25 +236,25 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
           TextButton(
             key: const Key('passkey_uv_close_button'),
             onPressed: _busy ? null : _dismissSelf,
-            child: const Text('Close'),
+            child: Text(l10n.close),
           ),
         TextButton(
           key: const Key('passkey_uv_deny_button'),
           onPressed: _busy ? null : _deny,
-          child: const Text('Deny'),
+          child: Text(l10n.deny),
         ),
         if (!_loadingCapability && _useBiometrics)
           FilledButton.icon(
             key: const Key('passkey_uv_biometric_button'),
             onPressed: _busy ? null : _verifyWithBiometrics,
             icon: const Icon(Icons.fingerprint, size: 18),
-            label: const Text('Verify with Biometrics'),
+            label: Text(l10n.verifyWithBiometrics),
           )
         else if (!_loadingCapability)
           OutlinedButton(
             key: const Key('passkey_uv_continue_without_uv_button'),
             onPressed: _busy ? null : _continueWithoutUv,
-            child: const Text('Continue without UV'),
+            child: Text(l10n.continueWithoutUv),
           ),
       ],
     );

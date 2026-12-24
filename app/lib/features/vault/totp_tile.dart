@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
+import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
 import '../../theme/desktop_theme.dart';
 
@@ -134,12 +135,11 @@ class _TotpTileState extends ConsumerState<TotpTile> {
       return;
     }
     final messenger = ScaffoldMessenger.maybeOf(context);
+    final l10n = AppLocalizations.of(context);
     messenger?.hideCurrentSnackBar();
     messenger?.showSnackBar(
       SnackBar(
-        content: Text(
-          'TOTP copied to clipboard — auto-clears in ${clearAfter.inSeconds}s',
-        ),
+        content: Text(l10n.totpCopiedAutoClear(clearAfter.inSeconds)),
         duration: const Duration(seconds: 3),
       ),
     );
@@ -147,6 +147,7 @@ class _TotpTileState extends ConsumerState<TotpTile> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final scheme = Theme.of(context).colorScheme;
     final progress =
         _period > 0 ? (_remainingSecs.clamp(0, _period) / _period) : 0.0;
@@ -164,7 +165,7 @@ class _TotpTileState extends ConsumerState<TotpTile> {
               children: [
                 Expanded(
                   child: Text(
-                    'Authenticator (TOTP)',
+                    l10n.authenticatorTotp,
                     overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.labelMedium?.copyWith(
                           color: scheme.onSurfaceVariant,
@@ -228,7 +229,7 @@ class _TotpTileState extends ConsumerState<TotpTile> {
                   ),
                   IconButton(
                     key: const Key('copy_totp_button'),
-                    tooltip: 'Copy TOTP code',
+                    tooltip: l10n.copyTotpCode,
                     onPressed: _totp == null ? null : _copyCode,
                     icon: const Icon(Icons.copy_outlined, size: 18),
                   ),
@@ -238,7 +239,7 @@ class _TotpTileState extends ConsumerState<TotpTile> {
             Row(
               children: [
                 Text(
-                  'Secret Seed',
+                  l10n.secretSeed,
                   style: Theme.of(context).textTheme.labelSmall?.copyWith(
                         color: scheme.onSurfaceVariant,
                       ),
@@ -253,7 +254,9 @@ class _TotpTileState extends ConsumerState<TotpTile> {
                 ),
                 IconButton(
                   key: const Key('reveal_totp_secret_button'),
-                  tooltip: _revealSecret ? 'Hide TOTP seed' : 'Reveal TOTP seed',
+                  tooltip: _revealSecret
+                      ? l10n.hideTotpSeed
+                      : l10n.revealTotpSeed,
                   constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
                   padding: const EdgeInsets.all(4),
                   onPressed: () {

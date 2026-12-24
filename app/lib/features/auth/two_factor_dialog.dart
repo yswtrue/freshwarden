@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
+import '../../l10n/app_localizations.dart';
 
 /// Prompts the user to complete two-factor authentication for a pending login.
 Future<TwoFactorSubmission?> showTwoFactorDialog(
@@ -58,16 +59,16 @@ class _TwoFactorDialogState extends State<TwoFactorDialog> {
     super.dispose();
   }
 
-  String _providerLabel(TwoFactorProvider provider) {
+  String _providerLabel(AppLocalizations l10n, TwoFactorProvider provider) {
     return switch (provider) {
-      TwoFactorProvider.authenticator => 'Authenticator App (TOTP)',
-      TwoFactorProvider.email => 'Email Verification',
-      TwoFactorProvider.duo => 'Duo Security',
-      TwoFactorProvider.yubiKey => 'YubiKey OTP',
-      TwoFactorProvider.u2f => 'FIDO U2F Security Key',
-      TwoFactorProvider.remember => 'Remembered Device Token',
-      TwoFactorProvider.organizationDuo => 'Organization Duo',
-      TwoFactorProvider.webAuthn => 'FIDO2 / WebAuthn',
+      TwoFactorProvider.authenticator => l10n.twoFactorTotpLabel,
+      TwoFactorProvider.email => l10n.twoFactorEmailLabel,
+      TwoFactorProvider.duo => l10n.twoFactorDuoLabel,
+      TwoFactorProvider.yubiKey => l10n.twoFactorYubiKeyLabel,
+      TwoFactorProvider.u2f => l10n.twoFactorU2fLabel,
+      TwoFactorProvider.remember => l10n.twoFactorRememberLabel,
+      TwoFactorProvider.organizationDuo => l10n.twoFactorOrgDuoLabel,
+      TwoFactorProvider.webAuthn => l10n.twoFactorWebAuthnLabel,
     };
   }
 
@@ -76,7 +77,7 @@ class _TwoFactorDialogState extends State<TwoFactorDialog> {
     _codeController.clear();
     if (token.isEmpty) {
       setState(() {
-        _error = 'Please enter a verification code.';
+        _error = AppLocalizations.of(context).enterTwoFactorCodeError;
       });
       return;
     }
@@ -91,31 +92,30 @@ class _TwoFactorDialogState extends State<TwoFactorDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final scheme = Theme.of(context).colorScheme;
     return AlertDialog(
-      title: const Text('Two-Factor Authentication'),
+      title: Text(l10n.twoFactorAuthTitle),
       content: SizedBox(
         width: 380,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const Text(
-              'Enter the verification code from your second factor to finish signing in.',
-            ),
+            Text(l10n.twoFactorAuthBody),
             const SizedBox(height: 16),
             if (_availableProviders.length > 1) ...[
               DropdownButtonFormField<TwoFactorProvider>(
                 key: const Key('two_factor_provider_dropdown'),
                 initialValue: _selectedProvider,
-                decoration: const InputDecoration(
-                  labelText: 'Verification Method',
+                decoration: InputDecoration(
+                  labelText: l10n.verificationMethodLabel,
                 ),
                 items: _availableProviders
                     .map(
                       (p) => DropdownMenuItem(
                         value: p,
-                        child: Text(_providerLabel(p)),
+                        child: Text(_providerLabel(l10n, p)),
                       ),
                     )
                     .toList(growable: false),
@@ -130,7 +130,7 @@ class _TwoFactorDialogState extends State<TwoFactorDialog> {
               const SizedBox(height: 12),
             ] else ...[
               Text(
-                'Method: ${_providerLabel(_selectedProvider)}',
+                l10n.methodPrefix(_providerLabel(l10n, _selectedProvider)),
                 style: Theme.of(context).textTheme.bodySmall,
               ),
               const SizedBox(height: 12),
@@ -141,8 +141,8 @@ class _TwoFactorDialogState extends State<TwoFactorDialog> {
               autofocus: true,
               enableSuggestions: false,
               autocorrect: false,
-              decoration: const InputDecoration(
-                labelText: 'Verification Code',
+              decoration: InputDecoration(
+                labelText: l10n.verificationCode,
                 hintText: '123456',
               ),
               onSubmitted: (_) => _submit(),
@@ -157,7 +157,7 @@ class _TwoFactorDialogState extends State<TwoFactorDialog> {
                   _rememberDevice = value ?? false;
                 });
               },
-              title: const Text('Remember this device'),
+              title: Text(l10n.rememberDevice),
             ),
             if (_error != null) ...[
               const SizedBox(height: 8),
@@ -175,12 +175,12 @@ class _TwoFactorDialogState extends State<TwoFactorDialog> {
             _codeController.clear();
             Navigator.of(context).pop(null);
           },
-          child: const Text('Cancel'),
+          child: Text(l10n.cancel),
         ),
         FilledButton(
           key: const Key('two_factor_verify_button'),
           onPressed: _submit,
-          child: const Text('Verify'),
+          child: Text(l10n.verify),
         ),
       ],
     );

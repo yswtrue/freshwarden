@@ -571,7 +571,7 @@ class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
                   child: FilledButton.icon(
                     onPressed: _isGenerating ? null : _regenerate,
                     icon: const Icon(Icons.refresh, size: 18),
-                    label: const Text('Regenerate'),
+                    label: Text(l10n.regenerate),
                   ),
                 ),
                 const SizedBox(width: 8),
@@ -579,7 +579,7 @@ class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
                   child: FilledButton.tonalIcon(
                     onPressed: _output.isEmpty ? null : _copyOutput,
                     icon: const Icon(Icons.copy, size: 18),
-                    label: const Text('Copy'),
+                    label: Text(l10n.copy),
                   ),
                 ),
               ],
@@ -595,7 +595,7 @@ class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
             ],
             const SizedBox(height: 16),
             if (_mode == _MobileGeneratorMode.password) ...[
-              Text('Length: $_pwLength'),
+              Text(l10n.lengthLabel(_pwLength)),
               Slider(
                 min: 8,
                 max: 64,
@@ -608,7 +608,7 @@ class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
               ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
-                title: const Text('Uppercase (A–Z)'),
+                title: Text(l10n.uppercaseOption),
                 value: _pwUpper,
                 onChanged: (v) {
                   setState(() => _pwUpper = v);
@@ -617,7 +617,7 @@ class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
               ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
-                title: const Text('Lowercase (a–z)'),
+                title: Text(l10n.lowercaseOption),
                 value: _pwLower,
                 onChanged: (v) {
                   setState(() => _pwLower = v);
@@ -626,7 +626,7 @@ class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
               ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
-                title: const Text('Numbers (0–9)'),
+                title: Text(l10n.numbersOption),
                 value: _pwNumbers,
                 onChanged: (v) {
                   setState(() => _pwNumbers = v);
@@ -635,7 +635,7 @@ class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
               ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
-                title: const Text('Symbols (!@#\$)'),
+                title: Text(l10n.symbolsOption),
                 value: _pwSpecial,
                 onChanged: (v) {
                   setState(() => _pwSpecial = v);
@@ -643,7 +643,7 @@ class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
                 },
               ),
             ] else if (_mode == _MobileGeneratorMode.passphrase) ...[
-              Text('Words: $_ppWords'),
+              Text(l10n.wordsCountLabel(_ppWords)),
               Slider(
                 min: 3,
                 max: 12,
@@ -656,7 +656,7 @@ class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
               ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
-                title: const Text('Capitalize words'),
+                title: Text(l10n.capitalizeWords),
                 value: _ppCapitalize,
                 onChanged: (v) {
                   setState(() => _ppCapitalize = v);
@@ -665,7 +665,7 @@ class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
               ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
-                title: const Text('Include number'),
+                title: Text(l10n.includeNumberOption),
                 value: _ppIncludeNumber,
                 onChanged: (v) {
                   setState(() => _ppIncludeNumber = v);
@@ -675,7 +675,7 @@ class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
             ] else ...[
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
-                title: const Text('Include number'),
+                title: Text(l10n.includeNumberOption),
                 value: _usernameIncludeNumber,
                 onChanged: (v) {
                   setState(() => _usernameIncludeNumber = v);

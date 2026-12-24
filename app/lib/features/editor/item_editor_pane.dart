@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
+import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
 import '../../state/vault_notifier.dart';
 import '../../theme/desktop_theme.dart';
@@ -785,7 +786,8 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
 
     final name = _nameController.text.trim();
     if (name.isEmpty) {
-      setState(() => _error = 'Item name is required.');
+      setState(() =>
+          _error = AppLocalizations.of(context).editorNameRequiredError);
       return;
     }
 
@@ -839,6 +841,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final session = ref.watch(sessionProvider);
     final vault = ref.watch(vaultProvider);
     final scheme = Theme.of(context).colorScheme;
@@ -868,9 +871,8 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
               color: scheme.errorContainer,
               borderColor: scheme.error,
               foregroundColor: scheme.onErrorContainer,
-              title: 'Signature Verification Failed (SignatureInvalid)',
-              message:
-                  'Saving edits to this item is blocked because cryptographic signature verification failed.',
+              title: l10n.signatureInvalidBannerTitle,
+              message: l10n.editorSigInvalidSaveMsg,
             ),
           if (isReadOnly)
             _GuardBanner(
@@ -879,9 +881,8 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
               color: scheme.secondaryContainer,
               borderColor: scheme.outlineVariant,
               foregroundColor: scheme.onSecondaryContainer,
-              title: 'Read-Only Collection',
-              message:
-                  'This organization collection is read-only. Saving edits is disabled.',
+              title: l10n.editorReadOnlyBannerTitle,
+              message: l10n.editorReadOnlySaveMsg,
             ),
           if (isOffline)
             _GuardBanner(
@@ -890,9 +891,8 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
               color: scheme.tertiaryContainer,
               borderColor: scheme.outlineVariant,
               foregroundColor: scheme.onTertiaryContainer,
-              title: 'Offline Read-Only Mode',
-              message:
-                  'Cannot save item changes while offline. Reconnect and sync before saving.',
+              title: l10n.offlineBannerTitle,
+              message: l10n.editorOfflineSaveMsg,
             ),
           Row(
             children: [
@@ -904,7 +904,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
               const SizedBox(width: 10),
               Expanded(
                 child: Text(
-                  _isEditing ? 'Edit Item' : 'New Item',
+                  _isEditing ? l10n.editItem : l10n.newItem,
                   style: Theme.of(context).textTheme.headlineSmall,
                 ),
               ),
@@ -928,7 +928,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                         }
                       : null,
                   icon: const Icon(Icons.drive_file_move_outlined, size: 16),
-                  label: const Text('Move to Org'),
+                  label: Text(l10n.moveToOrg),
                 ),
               ],
             ],
@@ -946,9 +946,9 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                       Expanded(
                         flex: 2,
                         child: InputDecorator(
-                          decoration: const InputDecoration(
-                            labelText: 'Item Type',
-                            contentPadding: EdgeInsets.symmetric(
+                          decoration: InputDecoration(
+                            labelText: l10n.itemType,
+                            contentPadding: const EdgeInsets.symmetric(
                               horizontal: 10,
                               vertical: 2,
                             ),
@@ -971,7 +971,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                                   DropdownMenuItem<CipherType>(
                                     key: Key('editor_type_option_${type.name}'),
                                     value: type,
-                                    child: Text(cipherTypeLabel(type)),
+                                    child: Text(l10n.cipherTypeName(type.name)),
                                   ),
                               ],
                             ),
@@ -985,8 +985,8 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                           key: const Key('editor_name_field'),
                           controller: _nameController,
                           enabled: canEdit,
-                          decoration: const InputDecoration(
-                            labelText: 'Name *',
+                          decoration: InputDecoration(
+                            labelText: l10n.nameRequired,
                           ),
                         ),
                       ),
@@ -997,9 +997,9 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                     children: [
                       Expanded(
                         child: InputDecorator(
-                          decoration: const InputDecoration(
-                            labelText: 'Folder',
-                            contentPadding: EdgeInsets.symmetric(
+                          decoration: InputDecoration(
+                            labelText: l10n.folder,
+                            contentPadding: const EdgeInsets.symmetric(
                               horizontal: 10,
                               vertical: 2,
                             ),
@@ -1014,10 +1014,10 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                                   ? (value) => setState(() => _folderId = value)
                                   : null,
                               items: [
-                                const DropdownMenuItem<String?>(
-                                  key: Key('editor_folder_option_none'),
+                                DropdownMenuItem<String?>(
+                                  key: const Key('editor_folder_option_none'),
                                   value: null,
-                                  child: Text('No folder'),
+                                  child: Text(l10n.noFolder),
                                 ),
                                 for (final folder in vault.folders)
                                   DropdownMenuItem<String?>(
@@ -1036,7 +1036,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                       Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          const Text('Favorite'),
+                          Text(l10n.favorite),
                           Switch(
                             key: const Key('editor_favorite_switch'),
                             value: _favorite,
@@ -1111,7 +1111,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                     enabled: canEdit,
                   ),
                 CipherType.secureNote => Text(
-                    'Secure note contents are encrypted and stored in the Notes field below.',
+                    l10n.editorSecureNoteInfo,
                     style: Theme.of(context).textTheme.bodySmall?.copyWith(
                           color: scheme.onSurfaceVariant,
                         ),
@@ -1136,8 +1136,8 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                 enabled: canEdit,
                 minLines: 3,
                 maxLines: 8,
-                decoration: const InputDecoration(
-                  labelText: 'Notes',
+                decoration: InputDecoration(
+                  labelText: l10n.notes,
                   alignLabelWithHint: true,
                 ),
               ),
@@ -1159,7 +1159,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
               child: Padding(
                 padding: const EdgeInsets.all(14),
                 child: Text(
-                  'Save this item first to upload encrypted attachments.',
+                  l10n.saveItemFirstForAttachments,
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
                         color: scheme.onSurfaceVariant,
                       ),
@@ -1184,14 +1184,14 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
               TextButton(
                 key: const Key('editor_cancel_button'),
                 onPressed: _isSaving ? null : widget.onCancel,
-                child: const Text('Cancel'),
+                child: Text(l10n.cancel),
               ),
               const SizedBox(width: 8),
               FilledButton.icon(
                 key: const Key('editor_save_button'),
                 onPressed: canEdit ? _handleSave : null,
                 icon: const Icon(Icons.save_outlined, size: 16),
-                label: Text(_isEditing ? 'Save Changes' : 'Create Item'),
+                label: Text(_isEditing ? l10n.saveChanges : l10n.createItem),
               ),
             ],
           ),
@@ -1201,6 +1201,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
   }
 
   Widget _buildCustomFieldsCard(BuildContext context, bool canEdit) {
+    final l10n = AppLocalizations.of(context);
     final scheme = Theme.of(context).colorScheme;
     return Card(
       margin: EdgeInsets.zero,
@@ -1214,7 +1215,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
               children: [
                 Expanded(
                   child: Text(
-                    'Custom Fields',
+                    l10n.customFields,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.titleSmall?.copyWith(
@@ -1236,13 +1237,13 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                         }
                       : null,
                   icon: const Icon(Icons.add, size: 16),
-                  label: const Text('Add Field'),
+                  label: Text(l10n.addField),
                 ),
               ],
             ),
             if (_customFields.isEmpty)
               Text(
-                'No custom fields.',
+                l10n.noCustomFields,
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
                       color: scheme.onSurfaceVariant,
                     ),
@@ -1262,6 +1263,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
     int index,
     bool canEdit,
   ) {
+    final l10n = AppLocalizations.of(context);
     return Padding(
       padding: const EdgeInsets.only(top: 8),
       child: Row(
@@ -1270,10 +1272,10 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
           SizedBox(
             width: 112,
             child: InputDecorator(
-              decoration: const InputDecoration(
-                labelText: 'Type',
+              decoration: InputDecoration(
+                labelText: l10n.fieldTypeShort,
                 contentPadding:
-                    EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
               ),
               child: DropdownButtonHideUnderline(
                 child: DropdownButton<int>(
@@ -1294,26 +1296,26 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                           });
                         }
                       : null,
-                  items: const [
+                  items: [
                     DropdownMenuItem<int>(
-                      key: Key('custom_field_type_option_0'),
+                      key: const Key('custom_field_type_option_0'),
                       value: CustomFieldType.text,
-                      child: Text('Text'),
+                      child: Text(l10n.customFieldText),
                     ),
                     DropdownMenuItem<int>(
-                      key: Key('custom_field_type_option_1'),
+                      key: const Key('custom_field_type_option_1'),
                       value: CustomFieldType.hidden,
-                      child: Text('Hidden'),
+                      child: Text(l10n.customFieldHidden),
                     ),
                     DropdownMenuItem<int>(
-                      key: Key('custom_field_type_option_2'),
+                      key: const Key('custom_field_type_option_2'),
                       value: CustomFieldType.boolean,
-                      child: Text('Boolean'),
+                      child: Text(l10n.customFieldBoolean),
                     ),
                     DropdownMenuItem<int>(
-                      key: Key('custom_field_type_option_3'),
+                      key: const Key('custom_field_type_option_3'),
                       value: CustomFieldType.linked,
-                      child: Text('Linked'),
+                      child: Text(l10n.customFieldLinked),
                     ),
                   ],
                 ),
@@ -1327,7 +1329,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
               key: Key('editor_custom_field_name_$index'),
               controller: field.nameController,
               enabled: canEdit,
-              decoration: const InputDecoration(labelText: 'Name'),
+              decoration: InputDecoration(labelText: l10n.fieldNameShort),
             ),
           ),
           const SizedBox(width: 8),
@@ -1339,7 +1341,9 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                   dense: true,
                   contentPadding: EdgeInsets.zero,
                   title: Text(
-                    field.valueController.text == 'true' ? 'True' : 'False',
+                    field.valueController.text == 'true'
+                        ? l10n.trueLabel
+                        : l10n.falseLabel,
                   ),
                   value: field.valueController.text == 'true',
                   onChanged: canEdit
@@ -1355,7 +1359,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                   controller: field.linkedIdController,
                   enabled: canEdit,
                   keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(labelText: 'Linked ID'),
+                  decoration: InputDecoration(labelText: l10n.linkedIdLabel),
                 ),
               _ => TextField(
                   key: Key('editor_custom_field_value_$index'),
@@ -1371,11 +1375,11 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                       ? FreshWardenTheme.monospace(context)
                       : null,
                   decoration: InputDecoration(
-                    labelText: 'Value',
+                    labelText: l10n.editorCustomFieldValue,
                     suffixIcon: field.fieldType == CustomFieldType.hidden
                         ? IconButton(
                             tooltip:
-                                field.revealed ? 'Hide value' : 'Show value',
+                                field.revealed ? l10n.hideValue : l10n.showValue,
                             onPressed: () {
                               setState(() => field.revealed = !field.revealed);
                             },
@@ -1393,7 +1397,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
           ),
           IconButton(
             key: Key('editor_custom_field_move_up_$index'),
-            tooltip: 'Move up',
+            tooltip: l10n.moveUp,
             constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
             padding: EdgeInsets.zero,
             onPressed: canEdit && index > 0
@@ -1403,7 +1407,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
           ),
           IconButton(
             key: Key('editor_custom_field_move_down_$index'),
-            tooltip: 'Move down',
+            tooltip: l10n.moveDown,
             constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
             padding: EdgeInsets.zero,
             onPressed: canEdit && index < _customFields.length - 1
@@ -1413,7 +1417,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
           ),
           IconButton(
             key: Key('editor_custom_field_remove_$index'),
-            tooltip: 'Remove field',
+            tooltip: l10n.removeField,
             constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
             padding: EdgeInsets.zero,
             onPressed: canEdit

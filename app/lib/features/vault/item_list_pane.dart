@@ -139,7 +139,7 @@ class ItemListPane extends ConsumerWidget {
                     prefixIcon: const Icon(Icons.search, size: 18),
                     suffixIcon: vault.filter.searchQuery.isNotEmpty
                         ? IconButton(
-                            tooltip: 'Clear search',
+                            tooltip: l10n.clearSearch,
                             onPressed: () {
                               searchController.clear();
                               ref
@@ -171,7 +171,7 @@ class ItemListPane extends ConsumerWidget {
                     ),
                   ),
                   icon: const Icon(Icons.add, size: 16),
-                  label: const Text('New'),
+                  label: Text(l10n.newShort),
                 ),
               ),
             ],

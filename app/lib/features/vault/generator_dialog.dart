@@ -222,13 +222,13 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
                         ),
                         IconButton(
                           key: const Key('generator_regenerate_button'),
-                          tooltip: 'Regenerate',
+                          tooltip: l10n.regenerate,
                           onPressed: _isGenerating ? null : _regenerate,
                           icon: const Icon(Icons.refresh),
                         ),
                         IconButton(
                           key: const Key('generator_copy_button'),
-                          tooltip: 'Copy generated value',
+                          tooltip: l10n.copyGeneratedValue,
                           onPressed: _output.isEmpty ? null : _copyOutput,
                           icon: const Icon(Icons.copy_outlined),
                         ),
@@ -248,8 +248,8 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
               ),
               const SizedBox(height: 16),
               switch (_mode) {
-                _GeneratorMode.password => _buildPasswordOptions(),
-                _GeneratorMode.passphrase => _buildPassphraseOptions(),
+                _GeneratorMode.password => _buildPasswordOptions(l10n),
+                _GeneratorMode.passphrase => _buildPassphraseOptions(l10n),
                 _GeneratorMode.username => _buildUsernameOptions(),
               },
             ],
@@ -260,20 +260,20 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
         TextButton(
           key: const Key('generator_close_button'),
           onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Close'),
+          child: Text(l10n.close),
         ),
       ],
     );
   }
 
-  Widget _buildPasswordOptions() {
+  Widget _buildPasswordOptions(AppLocalizations l10n) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            const Text('Length'),
+            Text(l10n.lengthTitle),
             Text(
               '$_pwLength',
               style: FreshWardenTheme.monospace(
@@ -331,7 +331,7 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
               },
             ),
             FilterChip(
-              label: const Text('Avoid Ambiguous'),
+              label: Text(l10n.avoidAmbiguousShort),
               selected: _pwAvoidAmbiguous,
               onSelected: (v) {
                 setState(() => _pwAvoidAmbiguous = v);
@@ -344,14 +344,14 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
     );
   }
 
-  Widget _buildPassphraseOptions() {
+  Widget _buildPassphraseOptions(AppLocalizations l10n) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            const Text('Number of Words'),
+            Text(l10n.numberOfWords),
             Text(
               '$_ppWords',
               style: FreshWardenTheme.monospace(
@@ -374,15 +374,16 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
         ),
         Row(
           children: [
-            const Text('Separator'),
+            Text(l10n.separatorLabel),
             const SizedBox(width: 12),
             DropdownButton<String>(
               value: _ppSeparator,
-              items: const [
-                DropdownMenuItem(value: '-', child: Text('Hyphen (-)')),
-                DropdownMenuItem(value: '.', child: Text('Dot (.)')),
-                DropdownMenuItem(value: '_', child: Text('Underscore (_)')),
-                DropdownMenuItem(value: ' ', child: Text('Space')),
+              items: [
+                DropdownMenuItem(value: '-', child: Text(l10n.separatorHyphen)),
+                DropdownMenuItem(value: '.', child: Text(l10n.separatorDot)),
+                DropdownMenuItem(
+                    value: '_', child: Text(l10n.separatorUnderscore)),
+                DropdownMenuItem(value: ' ', child: Text(l10n.separatorSpace)),
               ],
               onChanged: (value) {
                 if (value == null) return;
@@ -394,7 +395,7 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
         ),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
-          title: const Text('Capitalize words'),
+          title: Text(l10n.capitalizeWords),
           value: _ppCapitalize,
           onChanged: (v) {
             setState(() => _ppCapitalize = v);
@@ -403,7 +404,7 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
         ),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
-          title: const Text('Include number'),
+          title: Text(l10n.includeNumberOption),
           value: _ppIncludeNumber,
           onChanged: (v) {
             setState(() => _ppIncludeNumber = v);

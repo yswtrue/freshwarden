@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
+import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
 
 /// Modal dialog for creating or renaming a vault folder.
@@ -38,15 +39,16 @@ class _FolderDialogState extends ConsumerState<FolderDialog> {
   }
 
   Future<void> _submit() async {
+    final l10n = AppLocalizations.of(context);
     final online = ref.read(sessionProvider).online;
     if (!online) {
-      setState(() => _error = 'Folder changes are disabled in offline mode.');
+      setState(() => _error = l10n.folderOfflineError);
       return;
     }
 
     final trimmed = _nameController.text.trim();
     if (trimmed.isEmpty) {
-      setState(() => _error = 'Folder name cannot be empty.');
+      setState(() => _error = l10n.folderNameEmptyError);
       return;
     }
 
@@ -76,10 +78,13 @@ class _FolderDialogState extends ConsumerState<FolderDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final online = ref.watch(sessionProvider).online;
 
     return AlertDialog(
-      title: Text(_isEditing ? 'Rename Folder' : 'New Folder'),
+      title: Text(
+        _isEditing ? l10n.folderDialogRenameTitle : l10n.folderDialogNewTitle,
+      ),
       content: SizedBox(
         width: 360,
         child: Column(
@@ -88,7 +93,7 @@ class _FolderDialogState extends ConsumerState<FolderDialog> {
           children: [
             if (!online) ...[
               Text(
-                'Offline read-only mode: folder edits are disabled.',
+                l10n.folderOfflineNotice,
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
                       color: Theme.of(context).colorScheme.error,
                     ),
@@ -101,7 +106,7 @@ class _FolderDialogState extends ConsumerState<FolderDialog> {
               autofocus: true,
               enabled: online && !_isSaving,
               decoration: InputDecoration(
-                labelText: 'Folder Name',
+                labelText: l10n.folderNameLabel,
                 errorText: _error,
               ),
               onSubmitted: (_) => _submit(),
@@ -113,12 +118,12 @@ class _FolderDialogState extends ConsumerState<FolderDialog> {
         TextButton(
           key: const Key('folder_cancel_button'),
           onPressed: _isSaving ? null : () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
+          child: Text(l10n.cancel),
         ),
         FilledButton(
           key: const Key('folder_save_button'),
           onPressed: online && !_isSaving ? _submit : null,
-          child: Text(_isEditing ? 'Save' : 'Create'),
+          child: Text(_isEditing ? l10n.save : l10n.create),
         ),
       ],
     );
@@ -130,19 +135,18 @@ Future<bool> confirmDeleteFolderDialog(
   BuildContext context,
   FolderDto folder,
 ) async {
+  final l10n = AppLocalizations.of(context);
   final confirmed = await showDialog<bool>(
     context: context,
     builder: (dialogContext) => AlertDialog(
       key: const Key('folder_delete_confirm_dialog'),
-      title: const Text('Delete Folder'),
-      content: Text(
-        'Delete folder "${folder.name}"? Items inside will be moved to "No folder".',
-      ),
+      title: Text(l10n.folderDialogDeleteTitle),
+      content: Text(l10n.deleteFolderConfirmBody(folder.name)),
       actions: [
         TextButton(
           key: const Key('folder_delete_cancel_button'),
           onPressed: () => Navigator.of(dialogContext).pop(false),
-          child: const Text('Cancel'),
+          child: Text(l10n.cancel),
         ),
         FilledButton(
           key: const Key('folder_delete_confirm_button'),
@@ -151,7 +155,7 @@ Future<bool> confirmDeleteFolderDialog(
             foregroundColor: Theme.of(dialogContext).colorScheme.onError,
           ),
           onPressed: () => Navigator.of(dialogContext).pop(true),
-          child: const Text('Delete'),
+          child: Text(l10n.delete),
         ),
       ],
     ),

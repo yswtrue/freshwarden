@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
+import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
 import '../../theme/desktop_theme.dart';
 import '../editor/attachments_section.dart';
@@ -57,12 +58,11 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
         );
     if (!mounted) return;
     final messenger = ScaffoldMessenger.maybeOf(context);
+    final l10n = AppLocalizations.of(context);
     messenger?.hideCurrentSnackBar();
     messenger?.showSnackBar(
       SnackBar(
-        content: Text(
-          '$label copied to clipboard — auto-clears in ${clearAfter.inSeconds}s',
-        ),
+        content: Text(l10n.copiedFieldAutoClear(label, clearAfter.inSeconds)),
         duration: const Duration(seconds: 3),
       ),
     );
@@ -83,6 +83,7 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final session = ref.watch(sessionProvider);
     final vault = ref.watch(vaultProvider);
     final item = vault.selectedItem;
@@ -105,7 +106,7 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
             ),
             const SizedBox(height: 12),
             Text(
-              'Select an item to inspect details.',
+              l10n.selectItemToInspect,
               style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                     color: scheme.onSurfaceVariant,
                   ),
@@ -142,7 +143,7 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'Signature Verification Failed (SignatureInvalid)',
+                          l10n.signatureInvalidBannerTitle,
                           style:
                               Theme.of(context).textTheme.titleSmall?.copyWith(
                                     color: scheme.onErrorContainer,
@@ -151,7 +152,7 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
                         ),
                         const SizedBox(height: 4),
                         Text(
-                          'Cryptographic signature verification failed for this payload. Editing and deletion are blocked to prevent tampering.',
+                          l10n.signatureInvalidBannerBody,
                           style:
                               Theme.of(context).textTheme.bodySmall?.copyWith(
                                     color: scheme.onErrorContainer,
@@ -184,7 +185,7 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'Read-Only Collection — Editing and deletion are disabled.',
+                      l10n.readOnlyCollectionBanner,
                       style: Theme.of(context).textTheme.bodySmall?.copyWith(
                             color: scheme.onSecondaryContainer,
                             fontWeight: FontWeight.w600,
@@ -201,7 +202,7 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
           if (item.notes != null && item.notes!.isNotEmpty) ...[
             const SizedBox(height: 16),
             _SectionCard(
-              title: 'Notes',
+              title: l10n.notes,
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -209,8 +210,8 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
                     child: SelectableText(item.notes!),
                   ),
                   IconButton(
-                    tooltip: 'Copy notes',
-                    onPressed: () => _copySensitive(item.notes!, 'Notes'),
+                    tooltip: l10n.copyNotes,
+                    onPressed: () => _copySensitive(item.notes!, l10n.notes),
                     icon: const Icon(Icons.copy_outlined, size: 18),
                   ),
                 ],
@@ -220,7 +221,7 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
           if (item.fields.isNotEmpty) ...[
             const SizedBox(height: 16),
             _SectionCard(
-              title: 'Custom Fields',
+              title: l10n.customFields,
               child: Column(
                 children: [
                   for (var i = 0; i < item.fields.length; i++)
@@ -247,10 +248,11 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
     bool canMutate,
     bool online,
   ) {
+    final l10n = AppLocalizations.of(context);
     final scheme = Theme.of(context).colorScheme;
     final sigLabel = switch (item.signature) {
-      SignatureStatus.verified => 'Verified',
-      SignatureStatus.missing => 'Unsigned',
+      SignatureStatus.verified => l10n.verified,
+      SignatureStatus.missing => l10n.unsigned,
       SignatureStatus.invalid => 'SignatureInvalid',
     };
 
@@ -300,7 +302,7 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
                     ? () => widget.onEditItem?.call(item)
                     : null,
                 icon: const Icon(Icons.edit_outlined, size: 16),
-                label: const Text('Edit'),
+                label: Text(l10n.edit),
               ),
               if (item.organizationId == null)
                 OutlinedButton.icon(
@@ -314,7 +316,7 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
                         }
                       : null,
                   icon: const Icon(Icons.drive_file_move_outlined, size: 16),
-                  label: const Text('Move to Org'),
+                  label: Text(l10n.moveToOrg),
                 ),
               OutlinedButton.icon(
                 key: const Key('detail_trash_button'),
@@ -326,7 +328,7 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
                         )
                     : null,
                 icon: const Icon(Icons.delete_outline, size: 16),
-                label: const Text('Trash'),
+                label: Text(l10n.trash),
               ),
             ] else ...[
               FilledButton.tonalIcon(
@@ -339,7 +341,7 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
                         )
                     : null,
                 icon: const Icon(Icons.restore_from_trash_outlined, size: 16),
-                label: const Text('Restore'),
+                label: Text(l10n.restore),
               ),
               OutlinedButton.icon(
                 key: const Key('detail_delete_button'),
@@ -351,14 +353,14 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
                         )
                     : null,
                 icon: const Icon(Icons.delete_forever_outlined, size: 16),
-                label: const Text('Delete'),
+                label: Text(l10n.delete),
               ),
             ],
             if (!online)
               Padding(
                 padding: const EdgeInsets.only(left: 4, top: 6),
                 child: Text(
-                  'Offline mode',
+                  l10n.offlineModeLabel,
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
                         color: scheme.onSurfaceVariant,
                       ),
@@ -376,11 +378,11 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
       CardData data => _buildCardDetails(context, data),
       IdentityData data => _buildIdentityDetails(context, data),
       SecureNoteData() => _SectionCard(
-          title: 'Secure Note',
+          title: AppLocalizations.of(context).typeSecureNote,
           child: Text(
             item.notes == null || item.notes!.isEmpty
-                ? 'Empty secure note.'
-                : 'Encrypted note content displayed below.',
+                ? AppLocalizations.of(context).emptySecureNote
+                : AppLocalizations.of(context).encryptedNoteBelow,
             style: Theme.of(context).textTheme.bodySmall?.copyWith(
                   color: Theme.of(context).colorScheme.onSurfaceVariant,
                 ),
@@ -395,22 +397,23 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
     String itemId,
     LoginData data,
   ) {
+    final l10n = AppLocalizations.of(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _SectionCard(
-          title: 'Login Credentials',
+          title: l10n.loginCredentials,
           child: Column(
             children: [
               if (data.username != null && data.username!.isNotEmpty)
                 _CopyableFieldRow(
-                  label: 'Username',
+                  label: l10n.username,
                   value: data.username!,
-                  onCopy: () => _copySensitive(data.username!, 'Username'),
+                  onCopy: () => _copySensitive(data.username!, l10n.username),
                 ),
               if (data.password != null && data.password!.isNotEmpty)
                 _SecretFieldRow(
-                  label: 'Password',
+                  label: l10n.password,
                   value: data.password!,
                   revealed: _revealPassword,
                   revealButtonKey: const Key('reveal_password_button'),
@@ -418,13 +421,13 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
                   onToggleReveal: () {
                     setState(() => _revealPassword = !_revealPassword);
                   },
-                  onCopy: () => _copySensitive(data.password!, 'Password'),
+                  onCopy: () => _copySensitive(data.password!, l10n.password),
                 ),
               if ((data.username == null || data.username!.isEmpty) &&
                   (data.password == null || data.password!.isEmpty))
-                const Align(
+                Align(
                   alignment: Alignment.centerLeft,
-                  child: Text('No username or password saved.'),
+                  child: Text(l10n.noUsernameOrPassword),
                 ),
             ],
           ),
@@ -439,14 +442,14 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
         if (data.uris.isNotEmpty) ...[
           const SizedBox(height: 16),
           _SectionCard(
-            title: 'URIs',
+            title: l10n.uris,
             child: Column(
               children: [
                 for (final uri in data.uris)
                   _CopyableFieldRow(
-                    label: uri.matchType?.name ?? 'URI',
+                    label: uri.matchType?.name ?? l10n.uri,
                     value: uri.uri,
-                    onCopy: () => _copySensitive(uri.uri, 'URI'),
+                    onCopy: () => _copySensitive(uri.uri, l10n.uri),
                   ),
               ],
             ),
@@ -455,7 +458,7 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
         if (data.fido2Credentials.isNotEmpty) ...[
           const SizedBox(height: 16),
           _SectionCard(
-            title: 'Passkeys',
+            title: l10n.passkeys,
             child: Column(
               children: [
                 for (final cred in data.fido2Credentials)
@@ -475,52 +478,53 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
   }
 
   Widget _buildCardDetails(BuildContext context, CardData data) {
+    final l10n = AppLocalizations.of(context);
     final exp = [data.expMonth, data.expYear]
         .where((v) => v != null && v.isNotEmpty)
         .join('/');
 
     return _SectionCard(
-      title: 'Card Details',
+      title: l10n.cardDetails,
       child: Column(
         children: [
           if (data.cardholderName != null && data.cardholderName!.isNotEmpty)
             _CopyableFieldRow(
-              label: 'Cardholder',
+              label: l10n.cardholder,
               value: data.cardholderName!,
               onCopy: () =>
-                  _copySensitive(data.cardholderName!, 'Cardholder'),
+                  _copySensitive(data.cardholderName!, l10n.cardholder),
             ),
           if (data.brand != null && data.brand!.isNotEmpty)
             _CopyableFieldRow(
-              label: 'Brand',
+              label: l10n.cardBrand,
               value: data.brand!,
-              onCopy: () => _copySensitive(data.brand!, 'Card brand'),
+              onCopy: () => _copySensitive(data.brand!, l10n.cardBrand),
             ),
           if (data.number != null && data.number!.isNotEmpty)
             _SecretFieldRow(
-              label: 'Card Number',
+              label: l10n.cardNumber,
               value: data.number!,
               revealed: _revealCardNumber,
               onToggleReveal: () {
                 setState(() => _revealCardNumber = !_revealCardNumber);
               },
-              onCopy: () => _copySensitive(data.number!, 'Card number'),
+              onCopy: () => _copySensitive(data.number!, l10n.cardNumber),
             ),
           if (exp.isNotEmpty)
             _CopyableFieldRow(
-              label: 'Expiration',
+              label: l10n.expiration,
               value: exp,
-              onCopy: () => _copySensitive(exp, 'Expiration'),
+              onCopy: () => _copySensitive(exp, l10n.expiration),
             ),
           if (data.code != null && data.code!.isNotEmpty)
             _SecretFieldRow(
-              label: 'Security Code',
+              label: l10n.securityCode,
               value: data.code!,
               revealed: _revealCardCode,
               onToggleReveal: () {
                 setState(() => _revealCardCode = !_revealCardCode);
               },
-              onCopy: () => _copySensitive(data.code!, 'Security code'),
+              onCopy: () => _copySensitive(data.code!, l10n.securityCode),
             ),
         ],
       ),
@@ -528,6 +532,7 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
   }
 
   Widget _buildIdentityDetails(BuildContext context, IdentityData data) {
+    final l10n = AppLocalizations.of(context);
     final fullName = [data.title, data.firstName, data.middleName, data.lastName]
         .where((v) => v != null && v.isNotEmpty)
         .join(' ');
@@ -542,70 +547,70 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
     ].where((v) => v != null && v.isNotEmpty).join(', ');
 
     return _SectionCard(
-      title: 'Identity Details',
+      title: l10n.identityDetails,
       child: Column(
         children: [
           if (fullName.isNotEmpty)
             _CopyableFieldRow(
-              label: 'Full Name',
+              label: l10n.fullName,
               value: fullName,
-              onCopy: () => _copySensitive(fullName, 'Full name'),
+              onCopy: () => _copySensitive(fullName, l10n.fullName),
             ),
           if (data.email != null && data.email!.isNotEmpty)
             _CopyableFieldRow(
-              label: 'Email',
+              label: l10n.email,
               value: data.email!,
-              onCopy: () => _copySensitive(data.email!, 'Email'),
+              onCopy: () => _copySensitive(data.email!, l10n.email),
             ),
           if (data.phone != null && data.phone!.isNotEmpty)
             _CopyableFieldRow(
-              label: 'Phone',
+              label: l10n.phone,
               value: data.phone!,
-              onCopy: () => _copySensitive(data.phone!, 'Phone'),
+              onCopy: () => _copySensitive(data.phone!, l10n.phone),
             ),
           if (data.company != null && data.company!.isNotEmpty)
             _CopyableFieldRow(
-              label: 'Company',
+              label: l10n.company,
               value: data.company!,
-              onCopy: () => _copySensitive(data.company!, 'Company'),
+              onCopy: () => _copySensitive(data.company!, l10n.company),
             ),
           if (data.username != null && data.username!.isNotEmpty)
             _CopyableFieldRow(
-              label: 'Username',
+              label: l10n.username,
               value: data.username!,
-              onCopy: () => _copySensitive(data.username!, 'Username'),
+              onCopy: () => _copySensitive(data.username!, l10n.username),
             ),
           if (address.isNotEmpty)
             _CopyableFieldRow(
-              label: 'Address',
+              label: l10n.address,
               value: address,
-              onCopy: () => _copySensitive(address, 'Address'),
+              onCopy: () => _copySensitive(address, l10n.address),
             ),
           if (data.ssn != null && data.ssn!.isNotEmpty)
             _SecretFieldRow(
-              label: 'SSN',
+              label: l10n.ssn,
               value: data.ssn!,
               revealed: _revealSsn,
               onToggleReveal: () => setState(() => _revealSsn = !_revealSsn),
-              onCopy: () => _copySensitive(data.ssn!, 'SSN'),
+              onCopy: () => _copySensitive(data.ssn!, l10n.ssn),
             ),
           if (data.passportNumber != null && data.passportNumber!.isNotEmpty)
             _SecretFieldRow(
-              label: 'Passport',
+              label: l10n.passport,
               value: data.passportNumber!,
               revealed: _revealPassport,
               onToggleReveal: () =>
                   setState(() => _revealPassport = !_revealPassport),
-              onCopy: () => _copySensitive(data.passportNumber!, 'Passport'),
+              onCopy: () => _copySensitive(data.passportNumber!, l10n.passport),
             ),
           if (data.licenseNumber != null && data.licenseNumber!.isNotEmpty)
             _SecretFieldRow(
-              label: 'License',
+              label: l10n.license,
               value: data.licenseNumber!,
               revealed: _revealLicense,
               onToggleReveal: () =>
                   setState(() => _revealLicense = !_revealLicense),
-              onCopy: () => _copySensitive(data.licenseNumber!, 'License'),
+              onCopy: () => _copySensitive(data.licenseNumber!, l10n.license),
             ),
         ],
       ),
@@ -613,33 +618,34 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
   }
 
   Widget _buildSshKeyDetails(BuildContext context, SshKeyData data) {
+    final l10n = AppLocalizations.of(context);
     return _SectionCard(
-      title: 'SSH Key',
+      title: l10n.sshKeyDetails,
       child: Column(
         children: [
           if (data.keyFingerprint != null && data.keyFingerprint!.isNotEmpty)
             _CopyableFieldRow(
-              label: 'Fingerprint',
+              label: l10n.fingerprint,
               value: data.keyFingerprint!,
               monospace: true,
               onCopy: () =>
-                  _copySensitive(data.keyFingerprint!, 'SSH fingerprint'),
+                  _copySensitive(data.keyFingerprint!, l10n.fingerprint),
             ),
           if (data.publicKey != null && data.publicKey!.isNotEmpty)
             _CopyableFieldRow(
-              label: 'Public Key',
+              label: l10n.publicKey,
               value: data.publicKey!,
               monospace: true,
-              onCopy: () => _copySensitive(data.publicKey!, 'Public key'),
+              onCopy: () => _copySensitive(data.publicKey!, l10n.publicKey),
             ),
           if (data.privateKey != null && data.privateKey!.isNotEmpty)
             _SecretFieldRow(
-              label: 'Private Key',
+              label: l10n.privateKey,
               value: data.privateKey!,
               revealed: _revealSshPrivateKey,
               onToggleReveal: () =>
                   setState(() => _revealSshPrivateKey = !_revealSshPrivateKey),
-              onCopy: () => _copySensitive(data.privateKey!, 'Private key'),
+              onCopy: () => _copySensitive(data.privateKey!, l10n.privateKey),
             ),
         ],
       ),
