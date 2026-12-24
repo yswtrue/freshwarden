@@ -202,9 +202,10 @@ impl ClipboardProvider for SystemClipboardProvider {
         }
         #[cfg(target_os = "windows")]
         {
-            let script = "$sr = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8); \
+            let script = "Add-Type -AssemblyName System.Windows.Forms; \
+                          $sr = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8); \
                           $t = $sr.ReadToEnd(); \
-                          Set-Clipboard -Value $t";
+                          if ($t.Length -eq 0) { [System.Windows.Forms.Clipboard]::Clear() } else { Set-Clipboard -Value $t }";
             pipe_to_command_detached(
                 "powershell.exe",
                 &["-NoProfile", "-NonInteractive", "-STA", "-Command", script],
@@ -288,7 +289,7 @@ impl ClipboardProvider for SystemClipboardProvider {
         #[cfg(target_os = "windows")]
         {
             let script = "$v = Get-Clipboard -Raw; if ($null -ne $v) { $b = [System.Text.Encoding]::UTF8.GetBytes($v); [Console]::OpenStandardOutput().Write($b, 0, $b.Length) }";
-            let output = std::process::Command::new("powershell.exe")
+            let output = super::no_window_command("powershell.exe")
                 .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
                 .stdin(std::process::Stdio::null())
                 .output()
@@ -338,7 +339,7 @@ impl ClipboardProvider for SystemClipboardProvider {
                     "-NonInteractive",
                     "-STA",
                     "-Command",
-                    "Set-Clipboard -Value $null",
+                    "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::Clear()",
                 ],
             )
         }
@@ -374,13 +375,25 @@ fn bytes_to_optional_zeroizing_string(raw: Vec<u8>) -> Result<Option<Zeroizing<S
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn new_platform_command(program: &str) -> std::process::Command {
+    #[cfg(target_os = "windows")]
+    {
+        super::no_window_command(program)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::process::Command::new(program)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn pipe_to_command_detached(program: &str, args: &[&str], input: &[u8]) -> Result<(), FrbError> {
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     // Keep stdout/stderr attached to /dev/null so daemonizing clipboard tools like wl-copy
     // cannot hang wait() on inherited pipes.
-    let mut child = Command::new(program)
+    let mut child = new_platform_command(program)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -391,13 +404,14 @@ fn pipe_to_command_detached(program: &str, args: &[&str], input: &[u8]) -> Resul
         })?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input).map_err(|err| {
-            let _ = child.wait();
-            FrbError::PlatformUnavailable {
-                message: format!("failed to write to {program} stdin: {err}"),
-            }
-        })?;
+        let write_res = stdin.write_all(input);
         drop(stdin);
+        if let Err(err) = write_res {
+            let _ = child.wait();
+            return Err(FrbError::PlatformUnavailable {
+                message: format!("failed to write to {program} stdin: {err}"),
+            });
+        }
     }
 
     let status = child.wait().map_err(|err| FrbError::PlatformUnavailable {
@@ -413,7 +427,7 @@ fn pipe_to_command_detached(program: &str, args: &[&str], input: &[u8]) -> Resul
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn run_status_command(program: &str, args: &[&str]) -> Result<(), FrbError> {
-    let status = std::process::Command::new(program)
+    let status = new_platform_command(program)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

@@ -384,11 +384,14 @@ fn pipe_autotype_stdin(
         .map_err(|err| AutoTypeError::Unavailable(format!("failed to launch {program}: {err}")))?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input).map_err(|err| {
-            let _ = child.wait();
-            AutoTypeError::Unavailable(format!("failed to write to {program} stdin: {err}"))
-        })?;
+        let write_res = stdin.write_all(input);
         drop(stdin);
+        if let Err(err) = write_res {
+            let _ = child.wait();
+            return Err(AutoTypeError::Unavailable(format!(
+                "failed to write to {program} stdin: {err}"
+            )));
+        }
     }
 
     let output = child.wait_with_output().map_err(|err| {
@@ -464,7 +467,7 @@ fn run_macos_osascript_sequence(
     submit: bool,
 ) -> Result<(), AutoTypeError> {
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use zeroize::Zeroizing;
 
     // Pass the script over stdin so neither username nor password ever appears in argv or env.
@@ -496,11 +499,14 @@ fn run_macos_osascript_sequence(
         .map_err(|err| AutoTypeError::Unavailable(format!("failed to launch osascript: {err}")))?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(script.as_bytes()).map_err(|err| {
-            let _ = child.wait();
-            AutoTypeError::Unavailable(format!("failed to write script to osascript: {err}"))
-        })?;
+        let write_res = stdin.write_all(script.as_bytes());
         drop(stdin);
+        if let Err(err) = write_res {
+            let _ = child.wait();
+            return Err(AutoTypeError::Unavailable(format!(
+                "failed to write script to osascript: {err}"
+            )));
+        }
     }
 
     let output = child.wait_with_output().map_err(|err| {
@@ -532,7 +538,7 @@ fn run_windows_sendkeys_sequence(
     submit: bool,
 ) -> Result<(), AutoTypeError> {
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use zeroize::Zeroizing;
 
     // Pass Base64-encoded UTF-8 username/password via stdin lines so secrets never appear in argv
@@ -563,7 +569,7 @@ fn run_windows_sendkeys_sequence(
     payload.push_str(submit_flag);
     payload.push('\n');
 
-    let mut child = Command::new("powershell.exe")
+    let mut child = super::no_window_command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -574,11 +580,14 @@ fn run_windows_sendkeys_sequence(
         })?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(payload.as_bytes()).map_err(|err| {
-            let _ = child.wait();
-            AutoTypeError::Unavailable(format!("failed to pipe Auto-Type payload: {err}"))
-        })?;
+        let write_res = stdin.write_all(payload.as_bytes());
         drop(stdin);
+        if let Err(err) = write_res {
+            let _ = child.wait();
+            return Err(AutoTypeError::Unavailable(format!(
+                "failed to pipe Auto-Type payload: {err}"
+            )));
+        }
     }
 
     let output = child.wait_with_output().map_err(|err| {

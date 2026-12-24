@@ -22,23 +22,28 @@ pub use clipboard::{
 pub use screenshot::{scan_qr_from_screenshot, ScreenshotProvider, SystemScreenshotProvider};
 
 /// Checks whether an executable named `program` exists on `PATH`.
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "linux")]
 pub(crate) fn command_exists(program: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
     std::env::split_paths(&path_var).any(|dir| {
         let candidate = dir.join(program);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::metadata(&candidate)
-                .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-                .unwrap_or(false)
-        }
-        #[cfg(windows)]
-        {
-            candidate.is_file()
-        }
+        std::fs::metadata(&candidate)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
     })
+}
+
+/// Constructs a `Command` with `CREATE_NO_WINDOW` on Windows to avoid console flash and focus theft.
+#[cfg(target_os = "windows")]
+pub(crate) fn no_window_command(program: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
 }

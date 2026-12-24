@@ -104,15 +104,17 @@ impl ScreenshotProvider for SystemScreenshotProvider {
             };
 
             if !output.status.success() {
+                use zeroize::Zeroize;
                 let mut stdout = Zeroizing::new(output.stdout);
-                stdout.clear();
+                stdout.zeroize();
                 return Err(FrbError::PlatformUnavailable {
                     message: "screen capture cancelled or failed".to_string(),
                 });
             }
             if output.stdout.len() > MAX_QR_PNG_BYTES {
+                use zeroize::Zeroize;
                 let mut stdout = Zeroizing::new(output.stdout);
-                stdout.clear();
+                stdout.zeroize();
                 return Err(FrbError::InvalidInput {
                     message: format!("captured PNG exceeds maximum {MAX_QR_PNG_BYTES} bytes"),
                 });

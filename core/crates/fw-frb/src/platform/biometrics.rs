@@ -177,7 +177,7 @@ impl BiometricProvider for SystemBiometricProvider {
                           $task = $asTask.MakeGenericMethod([Windows.Security.Credentials.UI.UserConsentVerifierAvailability]).Invoke($null, @($op)); \
                           $task.Wait(); \
                           Write-Output $task.Result";
-            let output = std::process::Command::new("powershell.exe")
+            let output = super::no_window_command("powershell.exe")
                 .args(["-NoProfile", "-NonInteractive", "-Command", script])
                 .stdin(std::process::Stdio::null())
                 .output();
@@ -248,7 +248,7 @@ impl BiometricProvider for SystemBiometricProvider {
                           $task = $asTask.MakeGenericMethod([Windows.Security.Credentials.UI.UserConsentVerificationResult]).Invoke($null, @($op)); \
                           $task.Wait(); \
                           Write-Output $task.Result";
-            let output = std::process::Command::new("powershell.exe")
+            let output = super::no_window_command("powershell.exe")
                 .args(["-NoProfile", "-NonInteractive", "-Command", script])
                 .env("FW_BIO_REASON", reason)
                 .stdin(std::process::Stdio::null())

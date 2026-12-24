@@ -1,14 +1,25 @@
 use std::io::Cursor;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
+use fw_frb::api::unlock_with_biometrics_gated;
 use fw_frb::platform::{
     combine_biometric_capability, detect_linux_session_type, linux_biometric_capability,
     resolve_linux_autotype_backend, scan_qr_from_screenshot, AutoTypeError, AutoTypeProvider,
-    BiometricAssurance, ClipboardGuard, ClipboardProvider, LinuxAutoTypeBackend,
-    LinuxAutoTypeProvider, LinuxSessionType, ScreenshotProvider, LINUX_SOFTWARE_GATED_NOTICE,
+    BiometricAssurance, BiometricCapability, BiometricProvider, ClipboardGuard, ClipboardProvider,
+    LinuxAutoTypeBackend, LinuxAutoTypeProvider, LinuxSessionType, ScreenshotProvider,
+    LINUX_SOFTWARE_GATED_NOTICE,
 };
-use fw_frb::{BiometricStatusDto, FrbError, OtpAlgorithmDto};
+use fw_frb::{
+    BiometricStatusDto, CollectionDto, CoreClient, DownloadedAttachmentDto, FolderDto, FrbError,
+    LoginApiKeyRequest, LoginPasswordRequest, NewVaultItemDto, OrganizationDto, OtpAlgorithmDto,
+    PasskeyAssertionRequestDto, PasskeyAssertionResponseDto, PasskeyCreateRequestDto,
+    PasskeyCreateResponseDto, PassphraseGenOptionsDto, PasswordGenOptionsDto, SessionStatusDto,
+    TotpCodeDto, UnlockRequest, UploadAttachmentRequest, UsernameGenOptionsDto, VaultEventStream,
+    VaultItemDto, VaultItemSummaryDto,
+};
 use image::codecs::png::PngEncoder;
 use image::{ColorType, GrayImage, ImageEncoder, Luma};
 use qrcode::{Color as QrColor, QrCode};
@@ -309,4 +320,307 @@ fn test_scan_qr_from_mock_screenshot_provider() {
     };
     let err = scan_qr_from_screenshot(&failing).expect_err("propagate capture failure");
     assert!(matches!(err, FrbError::PlatformUnavailable { .. }));
+}
+
+struct MockBiometricProvider {
+    capability: BiometricCapability,
+    auth_result: Result<bool, FrbError>,
+    auth_calls: AtomicUsize,
+}
+
+impl MockBiometricProvider {
+    fn new(capability: BiometricCapability, auth_result: Result<bool, FrbError>) -> Self {
+        Self {
+            capability,
+            auth_result,
+            auth_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn auth_call_count(&self) -> usize {
+        self.auth_calls.load(Ordering::SeqCst)
+    }
+}
+
+impl BiometricProvider for MockBiometricProvider {
+    fn probe_capability(&self) -> BiometricCapability {
+        self.capability.clone()
+    }
+
+    fn authenticate(&self, _reason: &str) -> Result<bool, FrbError> {
+        self.auth_calls.fetch_add(1, Ordering::SeqCst);
+        self.auth_result.clone()
+    }
+}
+
+struct MockBiometricClient {
+    status: BiometricStatusDto,
+    unlock_calls: AtomicUsize,
+}
+
+impl MockBiometricClient {
+    fn new(status: BiometricStatusDto) -> Self {
+        Self {
+            status,
+            unlock_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn unlock_call_count(&self) -> usize {
+        self.unlock_calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl CoreClient for MockBiometricClient {
+    async fn status(&self) -> Result<SessionStatusDto, FrbError> {
+        unimplemented!()
+    }
+    async fn login_password(
+        &self,
+        _req: LoginPasswordRequest,
+    ) -> Result<SessionStatusDto, FrbError> {
+        unimplemented!()
+    }
+    async fn login_api_key(&self, _req: LoginApiKeyRequest) -> Result<SessionStatusDto, FrbError> {
+        unimplemented!()
+    }
+    async fn logout(&self) -> Result<(), FrbError> {
+        unimplemented!()
+    }
+    async fn unlock(&self, _req: UnlockRequest) -> Result<SessionStatusDto, FrbError> {
+        unimplemented!()
+    }
+    async fn unlock_with_biometrics(&self, account_id: &str) -> Result<SessionStatusDto, FrbError> {
+        self.unlock_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(SessionStatusDto {
+            unlocked: true,
+            protocol_version: 1,
+            account_id: Some(account_id.to_string()),
+        })
+    }
+    async fn lock(&self) -> Result<(), FrbError> {
+        unimplemented!()
+    }
+    async fn sync(&self) -> Result<(), FrbError> {
+        unimplemented!()
+    }
+    async fn list_items(&self) -> Result<Vec<VaultItemSummaryDto>, FrbError> {
+        unimplemented!()
+    }
+    async fn search_items(&self, _query: &str) -> Result<Vec<VaultItemSummaryDto>, FrbError> {
+        unimplemented!()
+    }
+    async fn match_uris(&self, _url: &str) -> Result<Vec<VaultItemSummaryDto>, FrbError> {
+        unimplemented!()
+    }
+    async fn get_item(&self, _id: &str) -> Result<VaultItemDto, FrbError> {
+        unimplemented!()
+    }
+    async fn create_item(&self, _item: NewVaultItemDto) -> Result<VaultItemDto, FrbError> {
+        unimplemented!()
+    }
+    async fn update_item(&self, _id: &str, _item: VaultItemDto) -> Result<VaultItemDto, FrbError> {
+        unimplemented!()
+    }
+    async fn move_item_to_org(
+        &self,
+        _id: &str,
+        _org_id: &str,
+        _collection_ids: Vec<String>,
+        _confirm_v1_downgrade: bool,
+    ) -> Result<VaultItemDto, FrbError> {
+        unimplemented!()
+    }
+    async fn trash_item(&self, _id: &str) -> Result<(), FrbError> {
+        unimplemented!()
+    }
+    async fn restore_item(&self, _id: &str) -> Result<VaultItemDto, FrbError> {
+        unimplemented!()
+    }
+    async fn delete_item(&self, _id: &str) -> Result<(), FrbError> {
+        unimplemented!()
+    }
+    async fn list_folders(&self) -> Result<Vec<FolderDto>, FrbError> {
+        unimplemented!()
+    }
+    async fn create_folder(&self, _name: &str) -> Result<FolderDto, FrbError> {
+        unimplemented!()
+    }
+    async fn update_folder(&self, _id: &str, _name: &str) -> Result<FolderDto, FrbError> {
+        unimplemented!()
+    }
+    async fn delete_folder(&self, _id: &str) -> Result<(), FrbError> {
+        unimplemented!()
+    }
+    async fn list_collections(&self) -> Result<Vec<CollectionDto>, FrbError> {
+        unimplemented!()
+    }
+    async fn list_organizations(&self) -> Result<Vec<OrganizationDto>, FrbError> {
+        unimplemented!()
+    }
+    async fn upload_attachment(
+        &self,
+        _req: UploadAttachmentRequest,
+    ) -> Result<VaultItemDto, FrbError> {
+        unimplemented!()
+    }
+    async fn download_attachment(
+        &self,
+        _cipher_id: &str,
+        _attachment_id: &str,
+    ) -> Result<DownloadedAttachmentDto, FrbError> {
+        unimplemented!()
+    }
+    async fn biometric_status(&self) -> Result<BiometricStatusDto, FrbError> {
+        Ok(self.status.clone())
+    }
+    async fn set_biometric_unlock(&self, _enabled: bool) -> Result<BiometricStatusDto, FrbError> {
+        unimplemented!()
+    }
+    async fn compute_totp(&self, _secret_or_uri: &str) -> Result<TotpCodeDto, FrbError> {
+        unimplemented!()
+    }
+    async fn generate_password(&self, _opts: PasswordGenOptionsDto) -> Result<String, FrbError> {
+        unimplemented!()
+    }
+    async fn generate_passphrase(
+        &self,
+        _opts: PassphraseGenOptionsDto,
+    ) -> Result<String, FrbError> {
+        unimplemented!()
+    }
+    async fn generate_username(&self, _opts: UsernameGenOptionsDto) -> Result<String, FrbError> {
+        unimplemented!()
+    }
+    async fn passkey_create(
+        &self,
+        _req: PasskeyCreateRequestDto,
+    ) -> Result<PasskeyCreateResponseDto, FrbError> {
+        unimplemented!()
+    }
+    async fn passkey_assert(
+        &self,
+        _req: PasskeyAssertionRequestDto,
+    ) -> Result<PasskeyAssertionResponseDto, FrbError> {
+        unimplemented!()
+    }
+    async fn subscribe_events(&self) -> Result<VaultEventStream, FrbError> {
+        unimplemented!()
+    }
+}
+
+#[tokio::test]
+async fn test_unlock_with_biometrics_gated_denies_when_auth_false_or_err() {
+    let client = MockBiometricClient::new(BiometricStatusDto {
+        available: true,
+        enabled_by_user: true,
+        account_id: Some("acct-1".to_string()),
+    });
+
+    let denied_bio = Arc::new(MockBiometricProvider::new(
+        linux_biometric_capability(true, true),
+        Ok(false),
+    ));
+    let err = unlock_with_biometrics_gated(
+        &client,
+        Arc::clone(&denied_bio) as Arc<dyn BiometricProvider>,
+        "acct-1",
+        "Unlock FreshWarden vault",
+    )
+    .await
+    .expect_err("auth Ok(false) must deny unlock");
+    assert!(matches!(err, FrbError::PlatformUnavailable { .. }));
+    assert_eq!(denied_bio.auth_call_count(), 1);
+    assert_eq!(client.unlock_call_count(), 0);
+
+    let err_bio = Arc::new(MockBiometricProvider::new(
+        linux_biometric_capability(true, true),
+        Err(FrbError::PlatformUnavailable {
+            message: "sensor busy".to_string(),
+        }),
+    ));
+    let err = unlock_with_biometrics_gated(
+        &client,
+        Arc::clone(&err_bio) as Arc<dyn BiometricProvider>,
+        "acct-1",
+        "Unlock FreshWarden vault",
+    )
+    .await
+    .expect_err("auth Err(_) must deny unlock");
+    assert!(matches!(err, FrbError::PlatformUnavailable { .. }));
+    assert_eq!(err_bio.auth_call_count(), 1);
+    assert_eq!(client.unlock_call_count(), 0);
+}
+
+#[tokio::test]
+async fn test_unlock_with_biometrics_gated_denies_when_disabled_or_unavailable() {
+    // Available on OS and agent, but user opt-in is disabled.
+    let disabled_client = MockBiometricClient::new(BiometricStatusDto {
+        available: true,
+        enabled_by_user: false,
+        account_id: Some("acct-1".to_string()),
+    });
+    let bio = Arc::new(MockBiometricProvider::new(
+        linux_biometric_capability(true, true),
+        Ok(true),
+    ));
+    let err = unlock_with_biometrics_gated(
+        &disabled_client,
+        Arc::clone(&bio) as Arc<dyn BiometricProvider>,
+        "acct-1",
+        "Unlock FreshWarden vault",
+    )
+    .await
+    .expect_err("disabled biometric unlock must fail closed");
+    assert!(matches!(err, FrbError::InvalidInput { .. }));
+    assert_eq!(bio.auth_call_count(), 0);
+    assert_eq!(disabled_client.unlock_call_count(), 0);
+
+    // Enabled in agent, but OS backend is unavailable.
+    let enabled_client = MockBiometricClient::new(BiometricStatusDto {
+        available: true,
+        enabled_by_user: true,
+        account_id: Some("acct-1".to_string()),
+    });
+    let unavailable_bio = Arc::new(MockBiometricProvider::new(
+        linux_biometric_capability(false, true),
+        Ok(true),
+    ));
+    let err = unlock_with_biometrics_gated(
+        &enabled_client,
+        Arc::clone(&unavailable_bio) as Arc<dyn BiometricProvider>,
+        "acct-1",
+        "Unlock FreshWarden vault",
+    )
+    .await
+    .expect_err("unavailable OS backend must fail closed");
+    assert!(matches!(err, FrbError::PlatformUnavailable { .. }));
+    assert_eq!(unavailable_bio.auth_call_count(), 0);
+    assert_eq!(enabled_client.unlock_call_count(), 0);
+}
+
+#[tokio::test]
+async fn test_unlock_with_biometrics_gated_allows_when_enabled_and_verified() {
+    let client = MockBiometricClient::new(BiometricStatusDto {
+        available: true,
+        enabled_by_user: true,
+        account_id: Some("acct-1".to_string()),
+    });
+    let bio = Arc::new(MockBiometricProvider::new(
+        linux_biometric_capability(true, true),
+        Ok(true),
+    ));
+    let status = unlock_with_biometrics_gated(
+        &client,
+        Arc::clone(&bio) as Arc<dyn BiometricProvider>,
+        "acct-1",
+        "Unlock FreshWarden vault",
+    )
+    .await
+    .expect("enabled + verified biometrics must unlock");
+    assert!(status.unlocked);
+    assert_eq!(status.account_id.as_deref(), Some("acct-1"));
+    assert_eq!(bio.auth_call_count(), 1);
+    assert_eq!(client.unlock_call_count(), 1);
 }

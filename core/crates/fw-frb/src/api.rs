@@ -266,12 +266,58 @@ pub async fn unlock_with_password(
         .await
 }
 
-/// Unlocks with biometrics. Callers must gate this behind platform biometric verification.
-pub async fn unlock_with_biometrics(account_id: String) -> Result<SessionStatusDto, FrbError> {
-    get_client()
-        .await?
-        .unlock_with_biometrics(&account_id)
+/// Gates biometric unlock behind OS capability, user opt-in, and interactive OS verification.
+///
+/// Fails closed and never invokes `client.unlock_with_biometrics` unless the combined capability
+/// is `available && enabled_by_user` and `bio_provider.authenticate(reason)` returns `Ok(true)`.
+#[frb(ignore)]
+pub async fn unlock_with_biometrics_gated(
+    client: &dyn CoreClient,
+    bio_provider: Arc<dyn BiometricProvider>,
+    account_id: &str,
+    reason: &str,
+) -> Result<SessionStatusDto, FrbError> {
+    let status = client.biometric_status().await?;
+    let capability = bio_provider.capability_with_status(&status);
+    if !capability.available {
+        return Err(FrbError::PlatformUnavailable {
+            message: capability
+                .notice
+                .unwrap_or_else(|| "biometric unlock is unavailable on this device".to_string()),
+        });
+    }
+    if !capability.enabled_by_user {
+        return Err(FrbError::InvalidInput {
+            message: "biometric unlock is not enabled for this account".to_string(),
+        });
+    }
+
+    let reason_owned = reason.to_string();
+    let verified = tokio::task::spawn_blocking(move || bio_provider.authenticate(&reason_owned))
         .await
+        .map_err(|err| FrbError::Internal {
+            message: format!("biometric verification task failed: {err}"),
+        })??;
+    if !verified {
+        return Err(FrbError::PlatformUnavailable {
+            message: "biometric verification was not approved".to_string(),
+        });
+    }
+
+    client.unlock_with_biometrics(account_id).await
+}
+
+/// Unlocks with biometrics after verifying OS capability, user opt-in, and live OS biometrics.
+pub async fn unlock_with_biometrics(account_id: String) -> Result<SessionStatusDto, FrbError> {
+    let client = get_client().await?;
+    let bio_provider: Arc<dyn BiometricProvider> = Arc::new(SystemBiometricProvider);
+    unlock_with_biometrics_gated(
+        client.as_ref(),
+        bio_provider,
+        &account_id,
+        "Unlock FreshWarden vault",
+    )
+    .await
 }
 
 pub async fn lock_vault() -> Result<(), FrbError> {
