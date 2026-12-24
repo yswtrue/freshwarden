@@ -553,6 +553,7 @@ class NewVaultItem {
     this.collectionIds = const [],
     this.favorite = false,
     this.reprompt = 0,
+    this.revisionDate,
     this.fields = const [],
     required this.data,
   });
@@ -564,6 +565,7 @@ class NewVaultItem {
   final List<String> collectionIds;
   final bool favorite;
   final int reprompt;
+  final String? revisionDate;
   final List<CustomField> fields;
   final VaultItemData data;
 

@@ -59,7 +59,10 @@ async fn get_client() -> Result<Arc<DesktopAgentClient>, FrbError> {
     Ok(client)
 }
 
-/// FRB-friendly OTP specification view with `Drop`-time zeroization and redacted `Debug`.
+/// Non-`Drop` FRB v2 wire view for OTP specs with `Zeroize` impl and redacted `Debug`.
+///
+/// FRB v2 moves fields out of wire structs during serialization, which forbids `Drop`;
+/// callers should explicitly call `.zeroize()` when done or convert into `Zeroizing`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OtpAuthSpecFfi {
     pub raw_uri: String,
@@ -112,7 +115,10 @@ impl From<OtpAuthSpecDto> for OtpAuthSpecFfi {
     }
 }
 
-/// FRB-friendly TOTP code view with `Drop`-time zeroization and redacted `Debug`.
+/// Non-`Drop` FRB v2 wire view for TOTP codes with `Zeroize` impl and redacted `Debug`.
+///
+/// FRB v2 moves fields out of wire structs during serialization, which forbids `Drop`;
+/// internal `TotpCodeDto` retains `Zeroizing<String>` `Drop`-time zeroization.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TotpCodeFfi {
     pub code: String,
@@ -146,7 +152,10 @@ impl From<TotpCodeDto> for TotpCodeFfi {
     }
 }
 
-/// FRB-friendly two-factor verification input with `Drop`-time zeroization and redacted `Debug`.
+/// Non-`Drop` FRB v2 wire input for 2FA verification with `Zeroize` impl and redacted `Debug`.
+///
+/// FRB v2 forbids `Drop` on wire structs; `login_password` immediately moves `token` out
+/// via `std::mem::take` into `Zeroizing<String>` before calling `DesktopAgentClient`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TwoFactorFfi {
     pub provider: u8,

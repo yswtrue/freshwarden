@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:freshwarden_app/app.dart';
 import 'package:freshwarden_app/bridge/fake_bridge.dart';
 import 'package:freshwarden_app/bridge/models.dart';
 import 'package:freshwarden_app/features/desktop/quick_access_overlay.dart';
@@ -224,7 +225,11 @@ class _SpyBridge extends FakeFreshWardenBridge {
     await _inner.copySensitive(text, autoClearAfter: autoClearAfter);
   }
 
-  bool clearClipboardIfUnchanged() {
+  /// Test-only stand-in checking UI-layer delegation/callback ordering and TTL forwarding.
+  ///
+  /// Real SHA-256 digest-checked clipboard auto-clear lives in Rust `ClipboardGuard`
+  /// and is verified in `core/crates/fw-frb/tests/platform_adapters_tests.rs`.
+  bool simulateUiClipboardClearIfUnchanged() {
     if (lastCopiedDigest != null && currentClipboard == lastCopiedDigest) {
       currentClipboard = null;
       lastCopiedDigest = null;
@@ -419,14 +424,15 @@ void main() {
         message: 'Wayland compositor blocks cross-window synthetic input.',
       );
 
-      // Verify clipboard auto-clear skips changed content.
+      // UI-layer test: verify copySensitive forwards TTL and callback ordering skips changed content.
+      // (Real SHA-256 ClipboardGuard behavior is tested in Rust platform_adapters_tests.rs.)
       await bridge.copySensitive(
         'secret-password',
         autoClearAfter: const Duration(seconds: 15),
       );
       expect(bridge.lastClipboardAutoClearAfter, const Duration(seconds: 15));
       bridge.currentClipboard = 'user-copied-something-else';
-      expect(bridge.clearClipboardIfUnchanged(), isFalse);
+      expect(bridge.simulateUiClipboardClearIfUnchanged(), isFalse);
       expect(bridge.currentClipboard, 'user-copied-something-else');
 
       // Now verify Wayland Auto-Type degradation banner + one-click copy fallback in Quick Access.
@@ -588,5 +594,172 @@ void main() {
       expect(persisted.clipboardClearSeconds, 45);
       expect(persisted.globalHotkey, 'Alt+Shift+Space');
     });
+
+    test('parseHotkeyAccelerator maps F1-F12 to Flutter LogicalKeyboardKey constants', () {
+      final f1 = parseHotkeyAccelerator('Ctrl+F1');
+      final f12 = parseHotkeyAccelerator('Alt+F12');
+      expect(f1, isNotNull);
+      expect(f1!.logicalKey, LogicalKeyboardKey.f1);
+      expect(f12, isNotNull);
+      expect(f12!.logicalKey, LogicalKeyboardKey.f12);
+      expect(parseHotkeyAccelerator('Ctrl+Foo'), isNull);
+    });
+
+    testWidgets('invalid hotkey is rejected and not persisted', (tester) async {
+      final storage = InMemorySettingsStorage();
+      final bridge = FakeFreshWardenBridge.seeded(
+        initialAuthState: SessionAuthState.unlocked,
+      );
+      addTearDown(bridge.dispose);
+      final windowHost = _FakeDesktopWindowHost();
+      final hotkeyHost = _FakeHotkeyHost();
+      final exitHost = _FakeProcessExitHost();
+      final lifecycle = WindowLifecycleController(
+        windowHost: windowHost,
+        hotkeyHost: hotkeyHost,
+        processExitHost: exitHost,
+        closeToTrayReader: () => true,
+      );
+      addTearDown(lifecycle.dispose);
+      await lifecycle.initialize(
+        globalHotkey: 'Ctrl+Shift+Space',
+        onQuickAccess: () {},
+      );
+
+      await expectLater(
+        lifecycle.updateHotkey('Ctrl+Foo'),
+        throwsA(isA<FormatException>()),
+      );
+      expect(lifecycle.currentHotkey, 'Ctrl+Shift+Space');
+
+      String? callbackHotkey;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            bridgeProvider.overrideWithValue(bridge),
+            settingsStorageProvider.overrideWithValue(storage),
+          ],
+          child: MaterialApp(
+            home: SettingsScreen(
+              onHotkeyChanged: (hk) => callbackHotkey = hk,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_hotkey_field')),
+      );
+      await tester.enterText(
+        find.byKey(const Key('settings_hotkey_field')),
+        'Ctrl+Foo',
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_hotkey_apply_button')),
+      );
+      await tester.tap(find.byKey(const Key('settings_hotkey_apply_button')));
+      await tester.pumpAndSettle();
+
+      expect(callbackHotkey, isNull);
+      expect(find.textContaining('Invalid hotkey'), findsOneWidget);
+      expect(await storage.read(), isNull);
+    });
+
+    test('refreshStatus and sync preserve email and serverUrl when bridge omits them', () async {
+      final bridge = _MinimalStatusBridge();
+      addTearDown(bridge.dispose);
+      final container = ProviderContainer(
+        overrides: [
+          bridgeProvider.overrideWithValue(bridge),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await container.read(sessionProvider.notifier).loginPassword(
+            serverUrl: 'https://vault.example.com',
+            email: 'alice@example.com',
+            password: 'correct-horse-battery-staple',
+          );
+      expect(container.read(sessionProvider).email, 'alice@example.com');
+      expect(
+        container.read(sessionProvider).serverUrl,
+        'https://vault.example.com',
+      );
+
+      await container.read(sessionProvider.notifier).refreshStatus();
+      expect(container.read(sessionProvider).email, 'alice@example.com');
+      expect(
+        container.read(sessionProvider).serverUrl,
+        'https://vault.example.com',
+      );
+
+      await container.read(sessionProvider.notifier).sync();
+      expect(container.read(sessionProvider).email, 'alice@example.com');
+      expect(
+        container.read(sessionProvider).serverUrl,
+        'https://vault.example.com',
+      );
+
+      await container.read(sessionProvider.notifier).logout();
+      expect(container.read(sessionProvider).email, isNull);
+      expect(container.read(sessionProvider).serverUrl, isNull);
+    });
+
+    testWidgets('locking while SettingsScreen is open pops back to LockScreen', (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final bridge = FakeFreshWardenBridge.seeded(
+        initialAuthState: SessionAuthState.unlocked,
+      );
+      addTearDown(bridge.dispose);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            bridgeProvider.overrideWithValue(bridge),
+            settingsStorageProvider.overrideWithValue(InMemorySettingsStorage()),
+          ],
+          child: const FreshWardenApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('appbar_settings_button')));
+      await tester.pumpAndSettle();
+      expect(find.byType(SettingsScreen), findsOneWidget);
+
+      bridge.emitEvent(const VaultUiEvent.locked());
+      await tester.pumpAndSettle();
+
+      expect(find.byType(SettingsScreen), findsNothing);
+      expect(find.text('FreshWarden — Locked'), findsOneWidget);
+    });
   });
+}
+
+class _MinimalStatusBridge extends FakeFreshWardenBridge {
+  _MinimalStatusBridge() : super();
+
+  @override
+  Future<SessionStatus> getStatus() async => const SessionStatus(
+        authState: SessionAuthState.unlocked,
+        accountId: 'acct-1',
+        email: null,
+        serverUrl: null,
+      );
+
+  @override
+  Future<SessionStatus> sync() async => SessionStatus(
+        authState: SessionAuthState.unlocked,
+        accountId: 'acct-1',
+        email: null,
+        serverUrl: null,
+        lastSyncUtc: DateTime.now().toUtc(),
+      );
 }

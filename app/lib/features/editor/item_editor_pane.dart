@@ -766,6 +766,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
       collectionIds: existing?.collectionIds ?? const [],
       favorite: _favorite,
       reprompt: _reprompt,
+      revisionDate: existing?.revisionDate,
       fields: _buildCustomFields(),
       data: _buildPayload(),
     );

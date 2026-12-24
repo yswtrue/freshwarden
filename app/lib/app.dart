@@ -165,6 +165,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp> {
         _idleTimer?.recordActivity();
       } else if (!next.isUnlocked) {
         _idleTimer?.cancel();
+        _navigatorKey.currentState?.popUntil((route) => route.isFirst);
       }
     });
 

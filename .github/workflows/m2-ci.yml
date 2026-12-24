@@ -110,11 +110,17 @@ jobs:
         working-directory: app
         run: ${{ matrix.build_cmd }}
 
-      - name: Bundle fw-frb library on macOS
+      - name: Bundle and ad-hoc sign fw-frb library on macOS
         if: matrix.os == 'macos-latest'
         run: |
-          cp target/release/libfw_frb.dylib \
-            app/build/macos/Build/Products/Release/freshwarden_app.app/Contents/Frameworks/
+          APP_BUNDLE="app/build/macos/Build/Products/Release/freshwarden_app.app"
+          DYLIB="${APP_BUNDLE}/Contents/Frameworks/libfw_frb.dylib"
+          cp target/release/libfw_frb.dylib "${DYLIB}"
+          # Ad-hoc sign the copied dylib and re-sign the app bundle for CI launch integrity.
+          # Production Developer ID signing, notarization, and sandbox IPC entitlement
+          # verification land in Milestone 3.
+          codesign --force --sign - "${DYLIB}"
+          codesign --force --sign - "${APP_BUNDLE}"
 
       - name: Bundle fw-frb library on Windows
         if: matrix.os == 'windows-latest'

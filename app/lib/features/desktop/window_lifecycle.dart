@@ -223,7 +223,8 @@ LogicalKeyboardKey? _parseLogicalKey(String lower) {
   final fMatch = RegExp(r'^f([1-9]|1[0-2])$').firstMatch(lower);
   if (fMatch != null) {
     final num = int.parse(fMatch.group(1)!);
-    return LogicalKeyboardKey(0x00100000701 + num - 1);
+    // Flutter 3.50.4 LogicalKeyboardKey.f1..f12 are 0x00100000801..0x0010000080c.
+    return LogicalKeyboardKey(0x00100000801 + num - 1);
   }
 
   return null;
@@ -322,12 +323,17 @@ class WindowLifecycleController {
     }
     final handler = _onQuickAccess;
     if (handler == null) return;
-    _currentHotkey = globalHotkey.trim();
-    if (_currentHotkey!.isEmpty) {
+    final trimmed = globalHotkey.trim();
+    if (trimmed.isEmpty) {
+      _currentHotkey = '';
       await hotkeyHost.unregisterAll();
       return;
     }
-    await hotkeyHost.registerHotkey(_currentHotkey!, handler);
+    if (parseHotkeyAccelerator(trimmed) == null) {
+      throw FormatException('Invalid global hotkey accelerator: "$trimmed".');
+    }
+    _currentHotkey = trimmed;
+    await hotkeyHost.registerHotkey(trimmed, handler);
   }
 
   String? get currentHotkey => _currentHotkey;

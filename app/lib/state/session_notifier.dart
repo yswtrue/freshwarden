@@ -334,14 +334,20 @@ class SessionNotifier extends Notifier<SessionState> {
     SessionStatus status, {
     BiometricCapabilityDto? biometricCapability,
   }) {
+    final accountChanged = status.accountId != null &&
+        state.accountId != null &&
+        status.accountId != state.accountId;
+    final clearIdentity =
+        status.authState == SessionAuthState.loggedOut || accountChanged;
+
     state = state.copyWith(
       authState: status.authState,
       accountId: status.accountId,
       clearAccountId: status.accountId == null,
       email: status.email,
-      clearEmail: status.email == null,
+      clearEmail: clearIdentity && status.email == null,
       serverUrl: status.serverUrl,
-      clearServerUrl: status.serverUrl == null,
+      clearServerUrl: clearIdentity && status.serverUrl == null,
       online: status.online,
       isBusy: false,
       biometricCapability: biometricCapability ?? state.biometricCapability,

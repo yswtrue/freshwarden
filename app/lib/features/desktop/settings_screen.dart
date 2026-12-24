@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../bridge/models.dart';
 import '../../state/providers.dart';
 import '../../state/settings_notifier.dart';
+import 'window_lifecycle.dart';
 
 /// Desktop settings screen for lock/clipboard timeouts, restart-requires-password
 /// policy, opt-in biometrics, tray lifecycle, global hotkey, and Auto-Type status.
@@ -79,6 +80,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     if (hotkey.isEmpty) {
       setState(() {
         _errorMessage = 'Global hotkey cannot be empty.';
+        _statusMessage = null;
+      });
+      return;
+    }
+    if (parseHotkeyAccelerator(hotkey) == null) {
+      setState(() {
+        _errorMessage =
+            'Invalid hotkey "$hotkey". Use modifiers plus a supported key (e.g., Ctrl+Shift+Space or Alt+F12).';
         _statusMessage = null;
       });
       return;

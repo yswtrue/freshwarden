@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../features/desktop/window_lifecycle.dart';
 import 'providers.dart';
 
 enum AppThemeMode {
@@ -237,7 +238,7 @@ class SettingsNotifier extends Notifier<AppSettings> {
 
   void setGlobalHotkey(String hotkey) {
     final trimmed = hotkey.trim();
-    if (trimmed.isEmpty) return;
+    if (trimmed.isEmpty || parseHotkeyAccelerator(trimmed) == null) return;
     state = state.copyWith(globalHotkey: trimmed);
     _persist();
   }

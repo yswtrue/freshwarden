@@ -152,18 +152,22 @@ class VaultNotifier extends Notifier<VaultState> {
     final startEpoch = _epoch;
     state = state.copyWith(isLoading: true, clearError: true);
     try {
+      // Load collections before items so bridges that derive readOnly flags from
+      // cached collection metadata (e.g., FrbFreshWardenBridge) classify items
+      // deterministically with no race.
+      final collections = await _bridge.listCollections();
+      if (_epoch != startEpoch) return;
+
       final results = await Future.wait([
         _bridge.listItems(),
         _bridge.listFolders(),
-        _bridge.listCollections(),
         _bridge.listOrganizations(),
       ]);
       if (_epoch != startEpoch) return;
 
       final items = results[0] as List<VaultItemSummary>;
       final folders = results[1] as List<FolderDto>;
-      final collections = results[2] as List<CollectionDto>;
-      final organizations = results[3] as List<OrganizationDto>;
+      final organizations = results[2] as List<OrganizationDto>;
 
       VaultItem? refreshedSelected;
       var selectedId = state.selectedItemId;

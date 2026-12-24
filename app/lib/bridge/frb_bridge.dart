@@ -32,6 +32,10 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
   bool _disposed = false;
 
   Set<String> _readOnlyCollectionIds = const {};
+  // Caches non-secret item metadata (revisionDate, deletedDate, attachments,
+  // profile, signature) from the last caller-visible fetch/save so updateItem
+  // never silently refreshes and overwrites revisionDate from the server.
+  final Map<String, _CachedItemMeta> _itemMetadataCache = {};
 
   static bool _rustLibInitialized = false;
 
@@ -179,6 +183,7 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
   @override
   Future<void> logout() => _guard(() async {
         _readOnlyCollectionIds = const {};
+        _itemMetadataCache.clear();
         await ffi_api.logout();
       });
 
@@ -207,6 +212,7 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
 
   @override
   Future<void> lock() => _guard(() async {
+        _itemMetadataCache.clear();
         await ffi_api.lockVault();
       });
 
@@ -226,20 +232,24 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
   @override
   Future<VaultItem> getItem(String id) => _guard(() async {
         final item = await ffi_api.getItem(id: id);
+        _cacheItemMeta(item);
         return _fromFfiItem(item);
       });
 
   @override
   Future<VaultItem> createItem(NewVaultItem item) => _guard(() async {
         final created = await ffi_api.createItem(item: _toFfiNewItem(item));
+        _cacheItemMeta(created);
         return _fromFfiItem(created);
       });
 
   @override
   Future<VaultItem> updateItem(String id, NewVaultItem item) => _guard(() async {
-        final existing = await ffi_api.getItem(id: id);
+        // Preserve caller-supplied revisionDate (or last fetched cached metadata)
+        // without silently fetching a fresh revision from the server.
+        final cached = _itemMetadataCache[id];
         final updatedDto = ffi_types.VaultItemFfi(
-          id: existing.id,
+          id: id,
           name: item.name,
           notes: item.notes,
           folderId: item.folderId,
@@ -247,15 +257,17 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
           collectionIds: item.collectionIds,
           favorite: item.favorite,
           reprompt: item.reprompt,
-          revisionDate: existing.revisionDate,
-          deletedDate: existing.deletedDate,
+          revisionDate: item.revisionDate ?? cached?.revisionDate,
+          deletedDate: cached?.deletedDate,
           fields: item.fields.map(_toFfiCustomField).toList(growable: false),
-          attachments: existing.attachments,
+          attachments: cached?.attachments ?? const [],
           data: _toFfiItemData(item.data),
-          profile: existing.profile,
-          signature: existing.signature,
+          profile: cached?.profile ?? const ffi_dto.EncryptionProfileDto.v1(),
+          signature:
+              cached?.signature ?? const ffi_dto.SignatureStatusDto.missing(),
         );
         final saved = await ffi_api.updateItem(id: id, item: updatedDto);
+        _cacheItemMeta(saved);
         return _fromFfiItem(saved);
       });
 
@@ -273,6 +285,7 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
           collectionIds: collectionIds,
           confirmV1Downgrade: confirmV1Downgrade,
         );
+        _cacheItemMeta(moved);
         return _fromFfiItem(moved);
       });
 
@@ -282,6 +295,7 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
   @override
   Future<VaultItem> restoreItem(String id) => _guard(() async {
         final restored = await ffi_api.restoreItem(id: id);
+        _cacheItemMeta(restored);
         return _fromFfiItem(restored);
       });
 
@@ -364,6 +378,7 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
           fileName: fileName,
           bytes: Uint8List.fromList(bytes),
         );
+        _cacheItemMeta(updated);
         final match = updated.attachments
                 .where((a) => a.fileName == fileName)
                 .lastOrNull ??
@@ -501,7 +516,18 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
     _disposed = true;
     _eventSub?.cancel();
     _eventSub = null;
+    _itemMetadataCache.clear();
     _eventsController.close();
+  }
+
+  void _cacheItemMeta(ffi_types.VaultItemFfi item) {
+    _itemMetadataCache[item.id] = _CachedItemMeta(
+      revisionDate: item.revisionDate,
+      deletedDate: item.deletedDate,
+      attachments: item.attachments,
+      profile: item.profile,
+      signature: item.signature,
+    );
   }
 
   bool _isReadOnly(List<String> collectionIds) {
@@ -931,4 +957,20 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
       message: err.toString(),
     );
   }
+}
+
+class _CachedItemMeta {
+  const _CachedItemMeta({
+    required this.revisionDate,
+    required this.deletedDate,
+    required this.attachments,
+    required this.profile,
+    required this.signature,
+  });
+
+  final String? revisionDate;
+  final String? deletedDate;
+  final List<ffi_types.AttachmentMetaFfi> attachments;
+  final ffi_dto.EncryptionProfileDto profile;
+  final ffi_dto.SignatureStatusDto signature;
 }
