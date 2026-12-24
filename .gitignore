@@ -7,3 +7,8 @@
 .env
 .env.*
 /.serena/
+/.devenv/
+/.devenv.flake.nix
+/.direnv/
+/app/build/
+/app/.dart_tool/

@@ -20,7 +20,7 @@
 - **v2 安全守卫**：`SignatureStatus::Invalid` 条目醒目红色告警且禁止编辑保存；`readOnly: true` 组织集合禁止编辑；从 `V2` 个人 Vault 移入 `V1` 组织必须弹出显式降级确认对话框（用户确认后才传 `confirm_v1_downgrade: true`）。
 - **重启与生物识别**：重启 `fw-agent` 或应用后默认要求主密码解锁一次；跨重启生物识别快速解锁为可选开关（Linux `fprintd`/Polkit **默认关闭**，并明确标注“软件门控，安全强度低于硬件绑定”）。
 - **桌面交互标准**：必须是三栏键盘优先桌面应用（禁止放大版手机 UI）。
-- **本地 NixOS 构建说明**：当前主机已安装 `Flutter 3.50.4` 与 `Dart 3.14.4`（`flutter analyze` / `flutter test` 可直接运行）；原生 Linux 桌面编译链接（`clang`、`cmake`、`ninja`、`pkg-config`、`gtk3`、`libayatana-appindicator`）通过新增的 `nix/desktop-shell.nix` 或 GitHub Actions `ubuntu-latest` 验证。
+- **本地 NixOS 构建说明**：跨平台工具（`flutter 3.50.4`、`rust`、`cargo-deny`、`flutter_rust_bridge_codegen 2.13.0`）由 `mise.toml` 管理；原生 Linux 桌面编译链接（`clang`、`cmake`、`ninja`、`pkg-config`、`gtk3`、`libayatana-appindicator`、`libsecret`）由项目根目录 `devenv.nix`（与 CI `ubuntu-latest`）提供。
 
 ## Review Focus
 
@@ -49,7 +49,7 @@
   - `src/platform/{mod.rs,biometrics.rs,clipboard.rs,screenshot.rs,autotype.rs}` — 桌面原生能力 trait 与平台实现。
   - `tests/frb_bridge_tests.rs` — 桥接、事件流与 QR PNG 解码测试。
 - `core/crates/fw-crypto/tests/workspace_boundary.rs` — 扩展 DAG 校验覆盖 `fw-frb`。
-- `nix/desktop-shell.nix` — NixOS 本地 Linux 桌面编译 devShell（`clang`、`cmake`、`ninja`、`pkg-config`、`gtk3`、`libayatana-appindicator`）。
+- `devenv.nix` + `devenv.yaml` — 已在 `main` 配置的 NixOS 本地 Linux 桌面编译 devShell（`clang`、`cmake`、`ninja`、`pkg-config`、`gtk3`、`libayatana-appindicator`、`libsecret`）。
 - `app/`（新增 Tasks 4–8）
   - `pubspec.yaml`, `lib/main.dart`, `lib/app.dart`, `lib/theme/desktop_theme.dart`
   - `lib/bridge/{bridge.dart,models.dart,frb_bridge.dart,fake_bridge.dart}` — `FreshWardenBridge` 抽象、FRB 实接与测试桩。
@@ -189,10 +189,9 @@
 
 ---
 
-### Task 4: Flutter Desktop App Scaffold (`app/`), FRB Bindings, Riverpod State & NixOS DevShell
+### Task 4: Flutter Desktop App Scaffold (`app/`), FRB Bindings & Riverpod State
 
 **Files:**
-- Create: `nix/desktop-shell.nix`
 - Create: `app/pubspec.yaml`, `app/analysis_options.yaml`
 - Create: `app/lib/main.dart`, `app/lib/app.dart`, `app/lib/theme/desktop_theme.dart`
 - Create: `app/lib/bridge/{models.dart,bridge.dart,frb_bridge.dart,fake_bridge.dart}`
@@ -214,15 +213,15 @@
 - [ ] **Step 2: Run tests to verify failure**
   Run: `cd app && flutter pub get && flutter test test/state_notifiers_test.dart`
   Expected: FAIL（notifiers 尚未实现）。
-- [ ] **Step 3: Implement `nix/desktop-shell.nix`, theme, bridge interfaces, and Riverpod state**
-  `nix/desktop-shell.nix` 提供 `clang`, `cmake`, `ninja`, `pkg-config`, `gtk3`, `libayatana-appindicator`, `libsecret`；`desktop_theme.dart` 采用克制的桌面深/浅双主题、等宽 TOTP 字体与紧凑桌面信息密度；`session_notifier` 监听 `bridge.events`，收到 `VaultUiEvent.locked` 立刻清空 `vaultProvider` 并切换至锁定状态。
+- [ ] **Step 3: Implement theme, bridge interfaces, and Riverpod state**
+  `devenv.nix` 已在 `main` 配置完毕，本任务无需再建 `nix/desktop-shell.nix`；`desktop_theme.dart` 采用克制的桌面深/浅双主题、等宽 TOTP 字体与紧凑桌面信息密度；`session_notifier` 监听 `bridge.events`，收到 `VaultUiEvent.locked` 立刻清空 `vaultProvider` 并切换至锁定状态。
 - [ ] **Step 4: Run `flutter analyze` and `flutter test`**
   Run: `cd app && flutter analyze && flutter test`
   Expected: 0 issues, PASS。
 - [ ] **Step 5: Commit**
   ```bash
-  git add app/ nix/desktop-shell.nix
-  git commit -m "feat(app): scaffold Flutter desktop app, FreshWardenBridge, Riverpod state, and NixOS devShell"
+  git add app/
+  git commit -m "feat(app): scaffold Flutter desktop app, FreshWardenBridge, and Riverpod state"
   ```
 
 ---
@@ -376,4 +375,4 @@
 - [x] **Review Focus**: 5 条高风险失败模式全部在对应 Task 中有具名测试覆盖。
 - [x] **M1 follow-up closed**: Task 1 顺手闭环 M1 遗留的 `fw-cli` `fw login` / `fw logout` IPC 缺口。
 - [x] **Type consistency**: `CoreClient`/`DesktopAgentClient`/`FrbError`/`VaultUiEvent`/`FreshWardenBridge`/`BiometricProvider`/`ClipboardProvider`/`ScreenshotProvider`/`AutoTypeProvider` 跨任务命名与签名一致。
-- [x] **Host reality acknowledged**: 明确列出 NixOS 本机缺失 Linux 原生编译链的解法（`nix/desktop-shell.nix` + CI `ubuntu-latest`），`flutter test`/`flutter analyze` 本地可直接执行。
+- [x] **Host reality acknowledged**: 跨平台工具由 `mise.toml` 锁定，NixOS Linux 原生编译链由根目录 `devenv.nix` + CI `ubuntu-latest` 覆盖，`flutter test`/`flutter analyze` 本地可直接执行。
