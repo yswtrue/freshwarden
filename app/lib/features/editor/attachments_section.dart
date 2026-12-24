@@ -7,6 +7,30 @@ import '../../bridge/models.dart';
 import '../../state/providers.dart';
 import '../vault/sidebar_nav.dart';
 
+/// Maximum encrypted attachment upload size matching `fw-agent` limits (10 MiB).
+const int maxAttachmentSizeBytes = 10 * 1024 * 1024;
+
+/// Sanitizes a remote or user-supplied attachment filename into a safe basename.
+///
+/// Strips null bytes, splits on `/` and `\`, takes the final non-empty segment,
+/// and falls back to `'attachment'` for empty, `.`, or `..` names.
+String sanitizeAttachmentFileName(String raw) {
+  final withoutNulls = raw.replaceAll('\x00', '');
+  final segments = withoutNulls
+      .split(RegExp(r'[/\\]'))
+      .map((s) => s.trim())
+      .where((s) => s.isNotEmpty)
+      .toList(growable: false);
+  if (segments.isEmpty) {
+    return 'attachment';
+  }
+  final last = segments.last;
+  if (last == '.' || last == '..') {
+    return 'attachment';
+  }
+  return last;
+}
+
 /// File payload returned by an injected attachment picker callback.
 class PickedAttachmentFile {
   const PickedAttachmentFile({
@@ -26,6 +50,74 @@ typedef SaveAttachmentFile = Future<bool> Function(
   String fileName,
   List<int> bytes,
 );
+
+class _PathPromptDialog extends StatefulWidget {
+  const _PathPromptDialog({
+    required this.title,
+    required this.fieldKey,
+    required this.labelText,
+    required this.confirmLabel,
+    this.hintText,
+    this.initialValue = '',
+  });
+
+  final String title;
+  final Key fieldKey;
+  final String labelText;
+  final String confirmLabel;
+  final String? hintText;
+  final String initialValue;
+
+  @override
+  State<_PathPromptDialog> createState() => _PathPromptDialogState();
+}
+
+class _PathPromptDialogState extends State<_PathPromptDialog> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialValue);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    Navigator.of(context).pop(_controller.text.trim());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
+      content: TextField(
+        key: widget.fieldKey,
+        controller: _controller,
+        autofocus: true,
+        decoration: InputDecoration(
+          labelText: widget.labelText,
+          hintText: widget.hintText,
+        ),
+        onSubmitted: (_) => _submit(),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: _submit,
+          child: Text(widget.confirmLabel),
+        ),
+      ],
+    );
+  }
+}
 
 /// Displays item attachments with encrypted download and guarded upload controls.
 class AttachmentsSection extends ConsumerStatefulWidget {
@@ -56,43 +148,62 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
     messenger?.showSnackBar(SnackBar(content: Text(message)));
   }
 
+  bool _canUploadLive() {
+    if (!widget.canUpload) return false;
+    final session = ref.read(sessionProvider);
+    if (!session.isUnlocked || !session.online) return false;
+    if (!widget.item.canEdit || widget.item.isTrashed) return false;
+    final vault = ref.read(vaultProvider);
+    final summary =
+        vault.items.where((i) => i.id == widget.item.id).firstOrNull;
+    if (summary != null &&
+        (summary.isTrashed ||
+            summary.readOnly ||
+            summary.signature == SignatureStatus.invalid)) {
+      return false;
+    }
+    return true;
+  }
+
   Future<PickedAttachmentFile?> _promptLocalFileToUpload() async {
-    final pathController = TextEditingController();
     final path = await showDialog<String>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Upload Attachment'),
-        content: TextField(
-          key: const Key('attachment_path_field'),
-          controller: pathController,
-          autofocus: true,
-          decoration: const InputDecoration(
-            labelText: 'Local file path',
-            hintText: '/path/to/file',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () =>
-                Navigator.of(dialogContext).pop(pathController.text.trim()),
-            child: const Text('Upload'),
-          ),
-        ],
+      builder: (_) => const _PathPromptDialog(
+        title: 'Upload Attachment',
+        fieldKey: Key('attachment_path_field'),
+        labelText: 'Local file path',
+        hintText: '/path/to/file',
+        confirmLabel: 'Upload',
       ),
     );
-    pathController.dispose();
     if (path == null || path.isEmpty) return null;
+
+    final rawSegments = path
+        .replaceAll('\x00', '')
+        .split(RegExp(r'[/\\]'))
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList(growable: false);
+    if (rawSegments.isEmpty ||
+        rawSegments.last == '.' ||
+        rawSegments.last == '..') {
+      _showMessage('Invalid file name.');
+      return null;
+    }
 
     try {
       final file = File(path);
+      final length = await file.length();
+      if (length > maxAttachmentSizeBytes) {
+        _showMessage('Attachment exceeds maximum allowed size (10 MiB).');
+        return null;
+      }
       final bytes = await file.readAsBytes();
-      final fileName = file.uri.pathSegments.isNotEmpty
-          ? file.uri.pathSegments.last
-          : path;
+      if (bytes.length > maxAttachmentSizeBytes) {
+        _showMessage('Attachment exceeds maximum allowed size (10 MiB).');
+        return null;
+      }
+      final fileName = sanitizeAttachmentFileName(path);
       return PickedAttachmentFile(fileName: fileName, bytes: bytes);
     } on IOException catch (e) {
       _showMessage('Failed to read file: ${e.toString()}');
@@ -101,34 +212,19 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
   }
 
   Future<bool> _promptLocalSavePath(String fileName, List<int> bytes) async {
-    final pathController = TextEditingController(text: fileName);
+    final safeBaseName = sanitizeAttachmentFileName(fileName);
     final path = await showDialog<String>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Save Attachment'),
-        content: TextField(
-          key: const Key('attachment_save_path_field'),
-          controller: pathController,
-          autofocus: true,
-          decoration: const InputDecoration(
-            labelText: 'Destination file path',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () =>
-                Navigator.of(dialogContext).pop(pathController.text.trim()),
-            child: const Text('Save'),
-          ),
-        ],
+      builder: (_) => _PathPromptDialog(
+        title: 'Save Attachment',
+        fieldKey: const Key('attachment_save_path_field'),
+        labelText: 'Destination file path',
+        confirmLabel: 'Save',
+        initialValue: safeBaseName,
       ),
     );
-    pathController.dispose();
     if (path == null || path.isEmpty) return false;
+    if (!mounted || !ref.read(sessionProvider).isUnlocked) return false;
 
     try {
       await File(path).writeAsBytes(bytes, flush: true);
@@ -140,25 +236,32 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
   }
 
   Future<void> _handleUpload() async {
-    if (!widget.canUpload || _isBusy) return;
-    if (!ref.read(sessionProvider).online || !widget.item.canEdit) {
-      _showMessage('Attachment upload is disabled in the current state.');
-      return;
-    }
+    if (_isBusy || !_canUploadLive()) return;
 
     final picker = widget.pickAttachmentFile ?? _promptLocalFileToUpload;
     final picked = await picker();
     if (picked == null || !mounted) return;
 
+    if (!_canUploadLive()) {
+      _showMessage('Attachment upload is disabled in the current state.');
+      return;
+    }
+    if (picked.bytes.length > maxAttachmentSizeBytes) {
+      _showMessage('Attachment exceeds maximum allowed size (10 MiB).');
+      return;
+    }
+    final safeName = sanitizeAttachmentFileName(picked.fileName);
+
     setState(() => _isBusy = true);
     try {
       await ref.read(bridgeProvider).uploadAttachment(
             cipherId: widget.item.id,
-            fileName: picked.fileName,
+            fileName: safeName,
             bytes: picked.bytes,
           );
+      if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
       await ref.read(vaultProvider.notifier).loadAll();
-      _showMessage('Uploaded "${picked.fileName}".');
+      _showMessage('Uploaded "$safeName".');
     } on FreshWardenException catch (e) {
       _showMessage(e.message);
     } finally {
@@ -171,16 +274,17 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
   Future<void> _handleDownload(AttachmentMeta att) async {
     if (_isBusy) return;
     setState(() => _isBusy = true);
+    final safeName = sanitizeAttachmentFileName(att.fileName);
     try {
       final bytes = await ref.read(bridgeProvider).downloadAttachment(
             cipherId: widget.item.id,
             attachmentId: att.id,
           );
-      if (!mounted) return;
+      if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
       final saver = widget.saveAttachmentFile ?? _promptLocalSavePath;
-      final saved = await saver(att.fileName, bytes);
+      final saved = await saver(safeName, bytes);
       if (saved) {
-        _showMessage('Saved "${att.fileName}" (${bytes.length} bytes).');
+        _showMessage('Saved "$safeName" (${bytes.length} bytes).');
       }
     } on FreshWardenException catch (e) {
       _showMessage(e.message);
@@ -247,7 +351,8 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
                       const SizedBox(width: 4),
                       IconButton(
                         key: Key('attachment_download_${att.id}'),
-                        tooltip: 'Download ${att.fileName}',
+                        tooltip:
+                            'Download ${sanitizeAttachmentFileName(att.fileName)}',
                         onPressed: _isBusy ? null : () => _handleDownload(att),
                         icon: const Icon(Icons.download_outlined, size: 18),
                       ),

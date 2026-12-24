@@ -94,6 +94,8 @@ class _SshKeyFieldsState extends State<SshKeyFields> {
             enabled: widget.enabled,
             minLines: 4,
             maxLines: 8,
+            enableSuggestions: false,
+            autocorrect: false,
             style: FreshWardenTheme.monospace(context),
             decoration: const InputDecoration(
               hintText: '-----BEGIN OPENSSH PRIVATE KEY-----',

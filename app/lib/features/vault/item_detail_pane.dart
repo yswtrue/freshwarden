@@ -232,7 +232,7 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
           const SizedBox(height: 16),
           AttachmentsSection(
             item: item,
-            canUpload: canMutate,
+            canUpload: canMutate && !item.isTrashed,
             pickAttachmentFile: widget.pickAttachmentFile,
             saveAttachmentFile: widget.saveAttachmentFile,
           ),

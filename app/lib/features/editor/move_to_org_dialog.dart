@@ -72,21 +72,64 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
   String? _error;
 
   Future<void> _submit() async {
-    final online = ref.read(sessionProvider).online;
-    if (!online || !widget.item.canEdit || _isSubmitting) return;
+    final session = ref.read(sessionProvider);
+    if (!session.isUnlocked || !session.online || _isSubmitting) return;
+    if (!widget.item.canEdit || widget.item.isTrashed) return;
 
     final vault = ref.read(vaultProvider);
+    final summary =
+        vault.items.where((i) => i.id == widget.item.id).firstOrNull;
+    if (summary != null &&
+        (summary.isTrashed ||
+            summary.readOnly ||
+            summary.signature == SignatureStatus.invalid)) {
+      setState(() {
+        _error = 'This item can no longer be moved in its current state.';
+      });
+      return;
+    }
+
     final orgId = _selectedOrgId;
     if (orgId == null) {
       setState(() => _error = 'Select a target organization.');
       return;
     }
+
+    final org = vault.organizations.where((o) => o.id == orgId).firstOrNull;
+    if (org == null) {
+      setState(() {
+        _selectedOrgId = null;
+        _selectedCollectionIds.clear();
+        _error = 'Selected organization is no longer available.';
+      });
+      return;
+    }
+    if (org.profile == EncryptionProfile.unknown) {
+      setState(() {
+        _error = 'Cannot move item to an organization with unknown encryption profile.';
+      });
+      return;
+    }
+
     if (_selectedCollectionIds.isEmpty) {
       setState(() => _error = 'Select at least one writable collection.');
       return;
     }
 
-    final org = vault.organizations.firstWhere((o) => o.id == orgId);
+    final validCollectionIds = <String>[];
+    for (final cid in _selectedCollectionIds) {
+      final col = vault.collections
+          .where((c) => c.id == cid && c.organizationId == orgId)
+          .firstOrNull;
+      if (col == null || col.readOnly) {
+        setState(() {
+          _error = 'One or more selected collections are read-only or unavailable.';
+        });
+        return;
+      }
+      validCollectionIds.add(col.id);
+    }
+
     final requiresDowngrade = widget.item.profile == EncryptionProfile.v2 &&
         org.profile == EncryptionProfile.v1;
 
@@ -98,13 +141,15 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
         orgName: org.name,
       );
       if (!confirmed || !mounted) return;
+      final postSession = ref.read(sessionProvider);
+      if (!postSession.isUnlocked || !postSession.online) return;
       confirmV1Downgrade = true;
     }
 
     await _performMove(
       orgId: orgId,
       orgName: org.name,
-      collectionIds: _selectedCollectionIds.toList(growable: false),
+      collectionIds: validCollectionIds,
       confirmV1Downgrade: confirmV1Downgrade,
     );
   }
@@ -115,6 +160,9 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
     required List<String> collectionIds,
     required bool confirmV1Downgrade,
   }) async {
+    final session = ref.read(sessionProvider);
+    if (!session.isUnlocked || !session.online) return;
+
     setState(() {
       _isSubmitting = true;
       _error = null;
@@ -127,10 +175,10 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
             collectionIds: collectionIds,
             confirmV1Downgrade: confirmV1Downgrade,
           );
-      if (!mounted) return;
+      if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
       Navigator.of(context).pop(moved);
     } on FreshWardenException catch (e) {
-      if (!mounted) return;
+      if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
       if (e.code == FreshWardenErrorCode.downgradeConfirmationRequired &&
           !confirmV1Downgrade) {
         setState(() => _isSubmitting = false);
@@ -140,6 +188,8 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
           orgName: orgName,
         );
         if (!confirmed || !mounted) return;
+        final postSession = ref.read(sessionProvider);
+        if (!postSession.isUnlocked || !postSession.online) return;
         await _performMove(
           orgId: orgId,
           orgName: orgName,
@@ -175,8 +225,10 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
         selectedOrg.profile == EncryptionProfile.v1;
     final canSubmit = online &&
         widget.item.canEdit &&
+        !widget.item.isTrashed &&
         !_isSubmitting &&
-        _selectedOrgId != null &&
+        selectedOrg != null &&
+        selectedOrg.profile != EncryptionProfile.unknown &&
         _selectedCollectionIds.isNotEmpty;
 
     return AlertDialog(
@@ -227,11 +279,14 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
                           DropdownMenuItem<String>(
                             key: Key('move_org_option_${org.id}'),
                             value: org.id,
+                            enabled: org.profile != EncryptionProfile.unknown,
                             child: Row(
                               children: [
                                 Expanded(
                                   child: Text(
-                                    org.name,
+                                    org.profile == EncryptionProfile.unknown
+                                        ? '${org.name} (Unsupported profile)'
+                                        : org.name,
                                     overflow: TextOverflow.ellipsis,
                                   ),
                                 ),

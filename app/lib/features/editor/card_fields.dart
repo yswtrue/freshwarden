@@ -61,6 +61,8 @@ class _CardFieldsState extends State<CardFields> {
           controller: widget.numberController,
           enabled: widget.enabled,
           obscureText: !_revealNumber,
+          enableSuggestions: false,
+          autocorrect: false,
           style: FreshWardenTheme.monospace(context),
           decoration: InputDecoration(
             labelText: 'Card Number',
@@ -108,6 +110,8 @@ class _CardFieldsState extends State<CardFields> {
                 controller: widget.codeController,
                 enabled: widget.enabled,
                 obscureText: !_revealCode,
+                enableSuggestions: false,
+                autocorrect: false,
                 style: FreshWardenTheme.monospace(context),
                 decoration: InputDecoration(
                   labelText: 'Security Code',

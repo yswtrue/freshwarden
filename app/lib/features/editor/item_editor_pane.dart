@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
 import '../../state/providers.dart';
+import '../../state/vault_notifier.dart';
 import '../../theme/desktop_theme.dart';
 import '../vault/sidebar_nav.dart';
 import 'attachments_section.dart';
@@ -358,6 +359,77 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
 
   bool get _isEditing => widget.editingItem != null;
 
+  VaultItemData _overlayDraftData(
+    VaultItem existing,
+    DesktopEditDraft? draft,
+  ) {
+    if (draft == null || draft.cipherType != existing.cipherType) {
+      return existing.data;
+    }
+    return switch ((existing.data, draft.data)) {
+      (LoginData base, LoginData patch) => LoginData(
+          username: (patch.username != null && patch.username!.trim().isNotEmpty)
+              ? patch.username
+              : base.username,
+          password: (patch.password != null && patch.password!.isNotEmpty)
+              ? patch.password
+              : base.password,
+          totp: (patch.totp != null && patch.totp!.trim().isNotEmpty)
+              ? patch.totp
+              : base.totp,
+          uris: [
+            ...base.uris,
+            for (final u in patch.uris)
+              if (!base.uris.any((existingUri) => existingUri.uri == u.uri)) u,
+          ],
+          fido2Credentials: base.fido2Credentials,
+        ),
+      (CardData base, CardData patch) => CardData(
+          cardholderName: _preferNonBlank(patch.cardholderName, base.cardholderName),
+          brand: _preferNonBlank(patch.brand, base.brand),
+          number: _preferNonBlank(patch.number, base.number),
+          expMonth: _preferNonBlank(patch.expMonth, base.expMonth),
+          expYear: _preferNonBlank(patch.expYear, base.expYear),
+          code: (patch.code != null && patch.code!.isNotEmpty)
+              ? patch.code
+              : base.code,
+        ),
+      (IdentityData base, IdentityData patch) => IdentityData(
+          title: _preferNonBlank(patch.title, base.title),
+          firstName: _preferNonBlank(patch.firstName, base.firstName),
+          middleName: _preferNonBlank(patch.middleName, base.middleName),
+          lastName: _preferNonBlank(patch.lastName, base.lastName),
+          address1: _preferNonBlank(patch.address1, base.address1),
+          address2: _preferNonBlank(patch.address2, base.address2),
+          address3: _preferNonBlank(patch.address3, base.address3),
+          city: _preferNonBlank(patch.city, base.city),
+          state: _preferNonBlank(patch.state, base.state),
+          postalCode: _preferNonBlank(patch.postalCode, base.postalCode),
+          country: _preferNonBlank(patch.country, base.country),
+          company: _preferNonBlank(patch.company, base.company),
+          email: _preferNonBlank(patch.email, base.email),
+          phone: _preferNonBlank(patch.phone, base.phone),
+          ssn: _preferNonBlank(patch.ssn, base.ssn),
+          username: _preferNonBlank(patch.username, base.username),
+          passportNumber: _preferNonBlank(patch.passportNumber, base.passportNumber),
+          licenseNumber: _preferNonBlank(patch.licenseNumber, base.licenseNumber),
+        ),
+      (SshKeyData base, SshKeyData patch) => SshKeyData(
+          publicKey: _preferNonBlank(patch.publicKey, base.publicKey),
+          privateKey: (patch.privateKey != null && patch.privateKey!.isNotEmpty)
+              ? patch.privateKey
+              : base.privateKey,
+          keyFingerprint: _preferNonBlank(patch.keyFingerprint, base.keyFingerprint),
+        ),
+      _ => existing.data,
+    };
+  }
+
+  String? _preferNonBlank(String? patch, String? base) {
+    if (patch != null && patch.trim().isNotEmpty) return patch;
+    return base;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -366,16 +438,24 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
 
     _cipherType = item?.cipherType ?? draft?.cipherType ?? CipherType.login;
     _nameController = TextEditingController(
-      text: item?.name ?? draft?.name ?? '',
+      text: (draft != null && draft.name.trim().isNotEmpty)
+          ? draft.name
+          : (item?.name ?? ''),
     );
     _notesController = TextEditingController(
-      text: item?.notes ?? draft?.notes ?? '',
+      text: (draft != null && draft.notes != null && draft.notes!.isNotEmpty)
+          ? draft.notes!
+          : (item?.notes ?? ''),
     );
-    _folderId = item?.folderId ?? draft?.folderId;
-    _favorite = item?.favorite ?? draft?.favorite ?? false;
+    _folderId = draft?.folderId ?? item?.folderId;
+    _favorite = item != null
+        ? (item.favorite || (draft?.favorite ?? false))
+        : (draft?.favorite ?? false);
     _reprompt = item?.reprompt ?? draft?.reprompt ?? 0;
 
-    final seedData = item?.data ?? draft?.data;
+    final seedData = item != null
+        ? _overlayDraftData(item, draft)
+        : draft?.data;
     final login = seedData is LoginData ? seedData : const LoginData();
     final card = seedData is CardData ? seedData : const CardData();
     final identity =
@@ -503,8 +583,43 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
 
   String? _nullIfEmpty(String value) => value.isEmpty ? null : value;
 
-  bool get _editingBlockedBySafety =>
-      widget.editingItem != null && !widget.editingItem!.canEdit;
+  ({
+    VaultItem? liveItem,
+    bool isInvalidSig,
+    bool isReadOnly,
+    bool isTrashed,
+  }) _resolveLiveSafety(VaultState vault) {
+    final existing = widget.editingItem;
+    if (existing == null) {
+      return (
+        liveItem: null,
+        isInvalidSig: false,
+        isReadOnly: false,
+        isTrashed: false,
+      );
+    }
+    final summary = vault.items.where((i) => i.id == existing.id).firstOrNull;
+    final liveItem =
+        vault.selectedItem?.id == existing.id ? vault.selectedItem! : existing;
+    final isInvalidSig = liveItem.signature == SignatureStatus.invalid ||
+        summary?.signature == SignatureStatus.invalid ||
+        existing.signature == SignatureStatus.invalid;
+    final isReadOnly =
+        liveItem.readOnly || (summary?.readOnly ?? false) || existing.readOnly;
+    final isTrashed =
+        liveItem.isTrashed || (summary?.isTrashed ?? false) || existing.isTrashed;
+    return (
+      liveItem: liveItem,
+      isInvalidSig: isInvalidSig,
+      isReadOnly: isReadOnly,
+      isTrashed: isTrashed,
+    );
+  }
+
+  bool _editingBlockedBySafety(VaultState vault) {
+    final safety = _resolveLiveSafety(vault);
+    return safety.isInvalidSig || safety.isReadOnly || safety.isTrashed;
+  }
 
   Future<void> _generatePassword() async {
     if (_isGeneratingPassword) return;
@@ -626,8 +741,14 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
   }
 
   Future<void> _handleSave() async {
-    final online = ref.read(sessionProvider).online;
-    if (!online || _editingBlockedBySafety || _isSaving) return;
+    final session = ref.read(sessionProvider);
+    final vault = ref.read(vaultProvider);
+    if (!session.isUnlocked ||
+        !session.online ||
+        _editingBlockedBySafety(vault) ||
+        _isSaving) {
+      return;
+    }
 
     final name = _nameController.text.trim();
     if (name.isEmpty) {
@@ -635,7 +756,8 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
       return;
     }
 
-    final existing = widget.editingItem;
+    final safety = _resolveLiveSafety(vault);
+    final existing = safety.liveItem;
     final payload = NewVaultItem(
       name: name,
       notes: _nullIfEmpty(_notesController.text),
@@ -658,23 +780,16 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
       final saved = existing == null
           ? await notifier.createItem(payload)
           : await notifier.updateItem(existing.id, payload);
-      if (!mounted) return;
+      if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
       widget.onSaved(saved);
     } on FreshWardenException catch (e) {
-      if (!mounted) return;
-      setState(() => _isSaving = false);
-      if (e.code == FreshWardenErrorCode.downgradeConfirmationRequired &&
-          existing != null) {
-        final moved = await showDialog<VaultItem>(
-          context: context,
-          builder: (_) => MoveToOrgDialog(item: existing),
-        );
-        if (moved != null && mounted) {
-          widget.onSaved(moved);
-        }
-        return;
-      }
-      setState(() => _error = e.message);
+      if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
+      setState(() {
+        _isSaving = false;
+        _error = e.code == FreshWardenErrorCode.downgradeConfirmationRequired
+            ? 'Encryption downgrade confirmation required (v2 → v1). Your edits were kept — use "Move to Org" separately to confirm a v1 downgrade.'
+            : e.message;
+      });
     }
   }
 
@@ -692,18 +807,15 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
     final vault = ref.watch(vaultProvider);
     final scheme = Theme.of(context).colorScheme;
 
-    final existing = widget.editingItem;
-    final isInvalidSig = existing?.signature == SignatureStatus.invalid;
-    final isReadOnly = existing?.readOnly ?? false;
+    final safety = _resolveLiveSafety(vault);
+    final existing = safety.liveItem;
+    final isInvalidSig = safety.isInvalidSig;
+    final isReadOnly = safety.isReadOnly;
+    final isTrashed = safety.isTrashed;
     final isOffline = !session.online;
-    final canEdit = !isOffline && !isInvalidSig && !isReadOnly && !_isSaving;
-
-    final liveItem = existing == null
-        ? null
-        : vault.items.any((i) => i.id == existing.id) &&
-                vault.selectedItem?.id == existing.id
-            ? vault.selectedItem!
-            : existing;
+    final canEdit =
+        !isOffline && !isInvalidSig && !isReadOnly && !isTrashed && !_isSaving;
+    final liveItem = safety.liveItem;
 
     final validFolderId =
         vault.folders.any((f) => f.id == _folderId) ? _folderId : null;
@@ -1001,7 +1113,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
           if (liveItem != null)
             AttachmentsSection(
               item: liveItem,
-              canUpload: canEdit,
+              canUpload: canEdit && !isTrashed,
               pickAttachmentFile: widget.pickAttachmentFile,
               saveAttachmentFile: widget.saveAttachmentFile,
             )
@@ -1212,6 +1324,9 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                   obscureText:
                       field.fieldType == CustomFieldType.hidden &&
                           !field.revealed,
+                  enableSuggestions:
+                      field.fieldType != CustomFieldType.hidden,
+                  autocorrect: field.fieldType != CustomFieldType.hidden,
                   style: field.fieldType == CustomFieldType.hidden
                       ? FreshWardenTheme.monospace(context)
                       : null,

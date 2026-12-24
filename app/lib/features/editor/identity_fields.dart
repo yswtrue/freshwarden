@@ -215,6 +215,8 @@ class _IdentityFieldsState extends State<IdentityFields> {
           controller: widget.ssnController,
           enabled: widget.enabled,
           obscureText: !_revealSsn,
+          enableSuggestions: false,
+          autocorrect: false,
           style: FreshWardenTheme.monospace(context),
           decoration: InputDecoration(
             labelText: 'SSN / National ID',
@@ -240,6 +242,8 @@ class _IdentityFieldsState extends State<IdentityFields> {
                 controller: widget.passportNumberController,
                 enabled: widget.enabled,
                 obscureText: !_revealPassport,
+                enableSuggestions: false,
+                autocorrect: false,
                 style: FreshWardenTheme.monospace(context),
                 decoration: InputDecoration(
                   labelText: 'Passport Number',
@@ -265,6 +269,8 @@ class _IdentityFieldsState extends State<IdentityFields> {
                 controller: widget.licenseNumberController,
                 enabled: widget.enabled,
                 obscureText: !_revealLicense,
+                enableSuggestions: false,
+                autocorrect: false,
                 style: FreshWardenTheme.monospace(context),
                 decoration: InputDecoration(
                   labelText: 'License Number',

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/services.dart';
@@ -25,6 +26,8 @@ class _SpyBridge implements FreshWardenBridge {
   int mutationCallCount = 0;
   int scanQrCallCount = 0;
   bool throwDowngradeOnce = false;
+  Future<VaultItem> Function(String id)? getItemOverride;
+  FreshWardenException? updateItemError;
 
   @override
   Stream<VaultUiEvent> get events => inner.events;
@@ -88,7 +91,13 @@ class _SpyBridge implements FreshWardenBridge {
   Future<List<VaultItemSummary>> listItems() => inner.listItems();
 
   @override
-  Future<VaultItem> getItem(String id) => inner.getItem(id);
+  Future<VaultItem> getItem(String id) {
+    final override = getItemOverride;
+    if (override != null) {
+      return override(id);
+    }
+    return inner.getItem(id);
+  }
 
   @override
   Future<VaultItem> createItem(NewVaultItem item) {
@@ -99,6 +108,11 @@ class _SpyBridge implements FreshWardenBridge {
   @override
   Future<VaultItem> updateItem(String id, NewVaultItem item) {
     mutationCallCount++;
+    final err = updateItemError;
+    if (err != null) {
+      updateItemError = null;
+      throw err;
+    }
     return inner.updateItem(id, item);
   }
 
@@ -966,6 +980,201 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(ItemEditorPane), findsNothing);
       expect(find.textContaining('signature'), findsOneWidget);
+    });
+
+    test('test_sanitize_attachment_filename_strips_traversal_and_null_bytes', () {
+      expect(sanitizeAttachmentFileName('../../etc/passwd'), 'passwd');
+      expect(sanitizeAttachmentFileName(r'C:\evil\a.txt'), 'a.txt');
+      expect(sanitizeAttachmentFileName('..'), 'attachment');
+      expect(sanitizeAttachmentFileName('.'), 'attachment');
+      expect(sanitizeAttachmentFileName(''), 'attachment');
+      expect(sanitizeAttachmentFileName('   '), 'attachment');
+      expect(sanitizeAttachmentFileName('foo/bar/../../'), 'attachment');
+      expect(sanitizeAttachmentFileName('dir/sec\x00ret.txt'), 'secret.txt');
+    });
+
+    testWidgets(
+        'test_desktop_edit_regressions_lock_mid_fetch_non_notfound_and_overlay',
+        (tester) async {
+      final fake = FakeFreshWardenBridge.seeded(
+        initialAuthState: SessionAuthState.unlocked,
+      );
+      fake.seedItem(
+        const VaultItem(
+          id: 'item-trashed-edit',
+          name: 'Retired Item',
+          deletedDate: '2026-12-01T00:00:00Z',
+          data: LoginData(username: 'old@example.com'),
+        ),
+      );
+      final bridge = _SpyBridge(fake);
+      final container = await pumpDesktopApp(tester, bridge);
+
+      // 1. Trashed item blocks attachment upload in detail pane and blocks DesktopEditRequested.
+      await tapKey(tester, const Key('nav_trash'));
+      await tapKey(tester, const Key('vault_list_item_item-trashed-edit'));
+      expect(
+        tester
+            .widget<ButtonStyleButton>(
+              find.byKey(const Key('attachment_upload_button')),
+            )
+            .onPressed,
+        isNull,
+      );
+      fake.emitEvent(
+        VaultUiEvent.desktopEditRequested(
+          jsonEncode({'id': 'item-trashed-edit', 'name': 'Should Block'}),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(ItemEditorPane), findsNothing);
+      expect(find.textContaining('trashed'), findsOneWidget);
+
+      // 2. Non-NotFound getItem error aborts without opening editor.
+      bridge.getItemOverride = (_) async {
+        throw const FreshWardenException(
+          code: FreshWardenErrorCode.networkRequired,
+          message: 'Agent unreachable during fetch',
+        );
+      };
+      fake.emitEvent(
+        VaultUiEvent.desktopEditRequested(
+          jsonEncode({'id': 'item-unlisted-err', 'name': 'Should Not Open'}),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(ItemEditorPane), findsNothing);
+      expect(find.textContaining('Agent unreachable'), findsOneWidget);
+
+      // 3. Locking mid-getItem prevents opening the editor when getItem resolves.
+      final pendingItem = Completer<VaultItem>();
+      bridge.getItemOverride = (_) => pendingItem.future;
+      fake.emitEvent(
+        VaultUiEvent.desktopEditRequested(
+          jsonEncode({'id': 'item-slow', 'name': 'Slow Draft'}),
+        ),
+      );
+      await tester.pump();
+      await container.read(sessionProvider.notifier).lock();
+      await tester.pumpAndSettle();
+      pendingItem.complete(
+        const VaultItem(
+          id: 'item-slow',
+          name: 'Slow Item',
+          data: LoginData(username: 'u'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(ItemEditorPane), findsNothing);
+
+      // Unlock again for overlay and secret-input assertions.
+      bridge.getItemOverride = null;
+      await container.read(sessionProvider.notifier).unlockWithPassword(
+            accountId: 'acct-1',
+            password: 'correct-horse-battery-staple',
+          );
+      await tester.pumpAndSettle();
+
+      // 4. DesktopEditRequested overlays updated draft password/URI onto existing item
+      // while preserving existing notes, folderId, favorite, custom fields, URIs, and passkeys.
+      fake.emitEvent(
+        VaultUiEvent.desktopEditRequested(
+          jsonEncode({
+            'id': 'item-github',
+            'type': 'login',
+            'password': 'rotated-browser-password',
+            'uri': 'https://github.com/settings/tokens',
+          }),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(ItemEditorPane), findsOneWidget);
+
+      final pwField = tester.widget<TextField>(
+        find.byKey(const Key('editor_login_password_field')),
+      );
+      expect(pwField.controller!.text, 'rotated-browser-password');
+      expect(pwField.enableSuggestions, isFalse);
+      expect(pwField.autocorrect, isFalse);
+
+      final totpField = tester.widget<TextField>(
+        find.byKey(const Key('editor_login_totp_field')),
+      );
+      expect(totpField.enableSuggestions, isFalse);
+      expect(totpField.autocorrect, isFalse);
+
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const Key('editor_name_field')))
+            .controller!
+            .text,
+        'GitHub',
+      );
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const Key('editor_notes_field')))
+            .controller!
+            .text,
+        'Primary engineering GitHub account',
+      );
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const Key('editor_uri_field_0')))
+            .controller!
+            .text,
+        'https://github.com/login',
+      );
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const Key('editor_uri_field_1')))
+            .controller!
+            .text,
+        'https://github.com/settings/tokens',
+      );
+
+      // 5. Reactive DowngradeConfirmationRequired from updateItem keeps unsaved edits intact.
+      bridge.updateItemError = const FreshWardenException(
+        code: FreshWardenErrorCode.downgradeConfirmationRequired,
+        message: 'Downgrade required',
+      );
+      await enterEditorText(
+        tester,
+        const Key('editor_notes_field'),
+        'Unsaved user edits preserved',
+      );
+      ScaffoldMessenger.of(
+        tester.element(find.byType(DesktopShell)),
+      ).hideCurrentSnackBar();
+      await tester.pumpAndSettle();
+      await tapKey(tester, const Key('editor_save_button'));
+      expect(find.byType(MoveToOrgDialog), findsNothing);
+      expect(find.byType(ItemEditorPane), findsOneWidget);
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const Key('editor_notes_field')))
+            .controller!
+            .text,
+        'Unsaved user edits preserved',
+      );
+      expect(
+        find.textContaining('Your edits were kept'),
+        findsOneWidget,
+      );
+
+      await tapKey(tester, const Key('editor_save_button'));
+      final updated = await bridge.getItem('item-github');
+      expect((updated.data as LoginData).password, 'rotated-browser-password');
+      expect((updated.data as LoginData).fido2Credentials, hasLength(1));
+      expect(updated.folderId, 'folder-work');
+      expect(updated.favorite, isTrue);
+      expect(updated.fields, hasLength(1));
+      expect(
+        (updated.data as LoginData).uris.map((u) => u.uri),
+        containsAll([
+          'https://github.com/login',
+          'https://github.com/settings/tokens',
+        ]),
+      );
     });
   });
 }

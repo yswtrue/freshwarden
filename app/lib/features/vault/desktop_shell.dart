@@ -192,17 +192,25 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
       final vault = ref.read(vaultProvider);
       final summary = vault.items.where((i) => i.id == draftId).firstOrNull;
       if (summary != null &&
-          (summary.readOnly || summary.signature == SignatureStatus.invalid)) {
+          (summary.isTrashed ||
+              summary.readOnly ||
+              summary.signature == SignatureStatus.invalid)) {
         _showSnackBar(
-          summary.signature == SignatureStatus.invalid
-              ? 'Cannot edit item: invalid cryptographic signature.'
-              : 'Cannot edit item: collection is read-only.',
+          summary.isTrashed
+              ? 'Cannot edit a trashed item. Restore it first.'
+              : summary.signature == SignatureStatus.invalid
+                  ? 'Cannot edit item: invalid cryptographic signature.'
+                  : 'Cannot edit item: collection is read-only.',
         );
         return;
       }
       try {
         final fetched = await ref.read(bridgeProvider).getItem(draftId);
-        if (!mounted) return;
+        if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
+        if (fetched.isTrashed) {
+          _showSnackBar('Cannot edit a trashed item. Restore it first.');
+          return;
+        }
         if (!fetched.canEdit) {
           _showSnackBar(
             fetched.signature == SignatureStatus.invalid
@@ -212,13 +220,18 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
           return;
         }
         targetItem = fetched;
-      } on FreshWardenException {
-        // Treat unknown/deleted draft ID as a new item pre-fill only if missing.
+      } on FreshWardenException catch (e) {
+        if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
+        if (e.code != FreshWardenErrorCode.notFound) {
+          _showSnackBar(e.message);
+          return;
+        }
+        // Only treat missing/deleted draft ID as a new item pre-fill.
         targetItem = null;
       }
     }
 
-    if (!mounted) return;
+    if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
     setState(() {
       _editorOpen = true;
       _editingItem = targetItem;

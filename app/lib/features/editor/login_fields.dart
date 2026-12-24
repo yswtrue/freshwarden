@@ -94,6 +94,8 @@ class _LoginFieldsState extends State<LoginFields> {
                 controller: widget.passwordController,
                 enabled: widget.enabled,
                 obscureText: !_revealPassword,
+                enableSuggestions: false,
+                autocorrect: false,
                 style: FreshWardenTheme.monospace(context),
                 decoration: InputDecoration(
                   labelText: 'Password',
@@ -138,6 +140,8 @@ class _LoginFieldsState extends State<LoginFields> {
                 controller: widget.totpController,
                 enabled: widget.enabled,
                 obscureText: !_revealTotp,
+                enableSuggestions: false,
+                autocorrect: false,
                 style: FreshWardenTheme.monospace(context),
                 decoration: InputDecoration(
                   labelText: 'Authenticator Key (TOTP / otpauth://)',
