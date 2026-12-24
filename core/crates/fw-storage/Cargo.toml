@@ -3,3 +3,9 @@ name = "fw-storage"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+keyring = { version = "3", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+thiserror = "2"
+zeroize = "1"

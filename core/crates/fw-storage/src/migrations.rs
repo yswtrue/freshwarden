@@ -1,0 +1,77 @@
+use crate::error::StorageError;
+use rusqlite::Connection;
+
+const CURRENT_SCHEMA_VERSION: i32 = 1;
+
+const SCHEMA_V1: &str = "
+CREATE TABLE IF NOT EXISTS accounts (
+    account_id TEXT PRIMARY KEY,
+    server_url TEXT NOT NULL,
+    identity_url TEXT NOT NULL,
+    email TEXT NOT NULL,
+    kdf_json TEXT NOT NULL,
+    encrypted_profile_key TEXT NOT NULL,
+    encrypted_private_key TEXT,
+    user_decryption_options_json TEXT,
+    account_revision TEXT,
+    encryption_profile_hint TEXT NOT NULL,
+    last_sync_utc INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS ciphers (
+    account_id TEXT NOT NULL,
+    cipher_id TEXT NOT NULL,
+    raw_json TEXT NOT NULL,
+    PRIMARY KEY (account_id, cipher_id),
+    FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS folders (
+    account_id TEXT NOT NULL,
+    folder_id TEXT NOT NULL,
+    raw_json TEXT NOT NULL,
+    PRIMARY KEY (account_id, folder_id),
+    FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS collections (
+    account_id TEXT NOT NULL,
+    collection_id TEXT NOT NULL,
+    raw_json TEXT NOT NULL,
+    PRIMARY KEY (account_id, collection_id),
+    FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS organizations (
+    account_id TEXT NOT NULL,
+    organization_id TEXT NOT NULL,
+    raw_json TEXT NOT NULL,
+    PRIMARY KEY (account_id, organization_id),
+    FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS encrypted_attachments (
+    account_id TEXT NOT NULL,
+    cipher_id TEXT NOT NULL,
+    attachment_id TEXT NOT NULL,
+    encrypted_bytes BLOB NOT NULL,
+    PRIMARY KEY (account_id, cipher_id, attachment_id),
+    FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
+);
+";
+
+/// Applies all pending SQLite schema migrations inside a transaction.
+pub fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
+    let version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    if version >= CURRENT_SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    let tx = conn.transaction()?;
+    if version < 1 {
+        tx.execute_batch(SCHEMA_V1)?;
+    }
+    tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(())
+}
