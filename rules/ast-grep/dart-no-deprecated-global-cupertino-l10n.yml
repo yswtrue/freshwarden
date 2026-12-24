@@ -1,0 +1,11 @@
+id: dart-no-deprecated-global-cupertino-l10n
+language: Dart
+severity: error
+message: "Do not reference deprecated GlobalCupertinoLocalizations; use GlobalMaterialLocalizations.delegates from material_ui."
+files:
+  - "app/lib/**/*.dart"
+ignores:
+  - "app/lib/bridge/generated/**"
+rule:
+  kind: identifier
+  regex: "^GlobalCupertinoLocalizations$"

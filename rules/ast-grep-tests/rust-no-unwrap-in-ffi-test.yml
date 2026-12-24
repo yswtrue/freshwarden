@@ -1,0 +1,7 @@
+id: rust-no-unwrap-in-ffi
+valid:
+  - |
+    pub fn parse(x: Option<i32>) -> i32 { x.unwrap_or_default() }
+invalid:
+  - |
+    pub fn parse(x: Option<i32>) -> i32 { x.unwrap() }

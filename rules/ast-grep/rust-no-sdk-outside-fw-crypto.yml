@@ -1,0 +1,13 @@
+id: rust-no-sdk-outside-fw-crypto
+language: Rust
+severity: error
+message: "bitwarden/sdk-internal crates must stay strictly isolated inside fw-crypto."
+files:
+  - "core/crates/*/src/**/*.rs"
+ignores:
+  - "core/crates/fw-crypto/**"
+rule:
+  any:
+    - pattern: use bitwarden_crypto::$$$;
+    - pattern: use bitwarden_crypto_primitives::$$$;
+    - pattern: use bitwarden_api_base::$$$;

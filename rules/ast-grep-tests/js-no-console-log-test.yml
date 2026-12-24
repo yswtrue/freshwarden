@@ -1,0 +1,7 @@
+id: js-no-console-log
+valid:
+  - |
+    console.warn('non-secret warning');
+invalid:
+  - |
+    console.log('debug secret');

@@ -1,0 +1,11 @@
+id: rust-no-sdk-outside-fw-crypto
+valid:
+  - |
+    use fw_crypto::CryptoError;
+invalid:
+  - |
+    use bitwarden_crypto::MasterKey;
+  - |
+    use bitwarden_crypto_primitives::hkdf;
+  - |
+    use bitwarden_api_base::Client;

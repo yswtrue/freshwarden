@@ -1,0 +1,12 @@
+id: dart-no-print
+snapshots:
+  "void logBad() {\n  print('bad');\n}\n":
+    labels:
+    - source: print('bad')
+      style: primary
+      start: 18
+      end: 30
+    - source: print
+      style: secondary
+      start: 18
+      end: 23

@@ -1,0 +1,11 @@
+id: dart-no-print
+valid:
+  - |
+    void logOk() {
+      debugPrint('ok');
+    }
+invalid:
+  - |
+    void logBad() {
+      print('bad');
+    }

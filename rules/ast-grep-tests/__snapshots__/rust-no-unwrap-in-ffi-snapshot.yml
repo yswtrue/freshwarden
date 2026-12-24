@@ -1,0 +1,8 @@
+id: rust-no-unwrap-in-ffi
+snapshots:
+  "pub fn parse(x: Option<i32>) -> i32 { x.unwrap() }\n":
+    labels:
+    - source: x.unwrap()
+      style: primary
+      start: 38
+      end: 48

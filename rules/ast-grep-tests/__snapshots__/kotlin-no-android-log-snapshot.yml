@@ -1,0 +1,20 @@
+id: kotlin-no-android-log
+snapshots:
+  "fun bad() { Log.d(\"FW\", \"secret\") }\n":
+    labels:
+    - source: Log.d("FW", "secret")
+      style: primary
+      start: 12
+      end: 33
+  "fun bad2() { Log.e(\"FW\", \"secret\") }\n":
+    labels:
+    - source: Log.e("FW", "secret")
+      style: primary
+      start: 13
+      end: 34
+  "fun bad3() { println(\"secret\") }\n":
+    labels:
+    - source: println("secret")
+      style: primary
+      start: 13
+      end: 30

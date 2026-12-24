@@ -2,8 +2,8 @@
 
 {
   # Linux desktop native toolchain and system libraries for Flutter + Rust (FRB v2).
-  # Cross-platform CLI tools (flutter, rust, cargo-deny, flutter_rust_bridge_codegen)
-  # are managed by mise.toml.
+  # Cross-platform CLI tools (flutter, ast-grep, cargo-deny, flutter_rust_bridge_codegen)
+  # are managed by mise.toml; the Rust toolchain is pinned by rust-toolchain.toml.
   packages = with pkgs; [
     clang
     cmake

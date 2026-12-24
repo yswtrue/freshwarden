@@ -1,0 +1,17 @@
+id: dart-no-with-opacity
+language: Dart
+severity: error
+message: "Color.withOpacity() is deprecated in Flutter; use withValues(alpha: ...) instead."
+files:
+  - "app/lib/**/*.dart"
+ignores:
+  - "app/lib/bridge/generated/**"
+rule:
+  kind: call_expression
+  has:
+    field: function
+    kind: member_expression
+    has:
+      field: property
+      kind: identifier
+      regex: "^withOpacity$"

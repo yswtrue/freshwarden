@@ -1,0 +1,26 @@
+id: js-no-persistent-storage
+snapshots:
+  "browser.storage.local.set({ k: 'v' });\n":
+    labels:
+    - source: "browser.storage.local.set({ k: 'v' })"
+      style: primary
+      start: 0
+      end: 37
+  "chrome.storage.local.set({ k: 'v' });\n":
+    labels:
+    - source: "chrome.storage.local.set({ k: 'v' })"
+      style: primary
+      start: 0
+      end: 36
+  "localStorage.setItem('k', 'v');\n":
+    labels:
+    - source: localStorage.setItem('k', 'v')
+      style: primary
+      start: 0
+      end: 30
+  "sessionStorage.setItem('k', 'v');\n":
+    labels:
+    - source: sessionStorage.setItem('k', 'v')
+      style: primary
+      start: 0
+      end: 32

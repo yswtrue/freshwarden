@@ -1,0 +1,8 @@
+id: js-no-console-log
+snapshots:
+  "console.log('debug secret');\n":
+    labels:
+    - source: console.log('debug secret')
+      style: primary
+      start: 0
+      end: 27

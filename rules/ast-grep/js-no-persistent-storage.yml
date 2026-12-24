@@ -1,0 +1,13 @@
+id: js-no-persistent-storage
+language: JavaScript
+severity: error
+message: "Browser extension must not persist vault data or secrets in web/extension storage."
+files:
+  - "browser/src/**/*.mjs"
+  - "browser/src/**/*.js"
+rule:
+  any:
+    - pattern: localStorage.$METHOD($$$)
+    - pattern: sessionStorage.$METHOD($$$)
+    - pattern: chrome.storage.local.set($$$)
+    - pattern: browser.storage.local.set($$$)

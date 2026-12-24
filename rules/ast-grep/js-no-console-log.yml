@@ -1,0 +1,9 @@
+id: js-no-console-log
+language: JavaScript
+severity: error
+message: "Do not leave console.log() calls in browser extension source files."
+files:
+  - "browser/src/**/*.mjs"
+  - "browser/src/**/*.js"
+rule:
+  pattern: console.log($$$)

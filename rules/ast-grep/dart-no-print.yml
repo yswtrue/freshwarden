@@ -1,0 +1,14 @@
+id: dart-no-print
+language: Dart
+severity: error
+message: "Do not use print() in app/lib; use structured logging or remove debug output."
+files:
+  - "app/lib/**/*.dart"
+ignores:
+  - "app/lib/bridge/generated/**"
+rule:
+  kind: call_expression
+  has:
+    field: function
+    kind: identifier
+    regex: "^print$"

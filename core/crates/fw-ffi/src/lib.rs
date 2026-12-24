@@ -1091,7 +1091,7 @@ mod tests {
     #[test]
     fn test_string_zeroization_before_free() {
         let mut bytes = CString::new("top-secret-password")
-            .unwrap()
+            .expect("valid CString")
             .into_bytes_with_nul();
         bytes.zeroize();
         assert!(bytes.iter().all(|&b| b == 0));

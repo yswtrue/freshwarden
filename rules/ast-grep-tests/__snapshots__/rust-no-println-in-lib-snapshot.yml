@@ -1,0 +1,14 @@
+id: rust-no-println-in-lib
+snapshots:
+  "pub fn greet() { eprintln!(\"secret\"); }\n":
+    labels:
+    - source: eprintln!("secret")
+      style: primary
+      start: 17
+      end: 36
+  "pub fn greet() { println!(\"secret\"); }\n":
+    labels:
+    - source: println!("secret")
+      style: primary
+      start: 17
+      end: 35

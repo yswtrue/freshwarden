@@ -1,0 +1,14 @@
+id: kotlin-no-android-log
+language: Kotlin
+severity: error
+message: "Do not emit Android Log.* or println() from FreshWarden Kotlin code; sensitive vault data must never be logged."
+files:
+  - "app/android/app/src/main/kotlin/**/*.kt"
+rule:
+  any:
+    - pattern: Log.v($$$)
+    - pattern: Log.d($$$)
+    - pattern: Log.i($$$)
+    - pattern: Log.w($$$)
+    - pattern: Log.e($$$)
+    - pattern: println($$$)

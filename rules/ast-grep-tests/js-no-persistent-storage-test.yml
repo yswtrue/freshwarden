@@ -1,0 +1,14 @@
+id: js-no-persistent-storage
+valid:
+  - |
+    const state = new Map();
+    state.set('k', 'v');
+invalid:
+  - |
+    localStorage.setItem('k', 'v');
+  - |
+    sessionStorage.setItem('k', 'v');
+  - |
+    chrome.storage.local.set({ k: 'v' });
+  - |
+    browser.storage.local.set({ k: 'v' });

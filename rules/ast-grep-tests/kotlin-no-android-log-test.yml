@@ -1,0 +1,11 @@
+id: kotlin-no-android-log
+valid:
+  - |
+    fun safe(): String = "ok"
+invalid:
+  - |
+    fun bad() { Log.d("FW", "secret") }
+  - |
+    fun bad2() { Log.e("FW", "secret") }
+  - |
+    fun bad3() { println("secret") }

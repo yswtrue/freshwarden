@@ -1,0 +1,7 @@
+id: rust-no-dbg
+valid:
+  - |
+    fn f(x: i32) -> i32 { x + 1 }
+invalid:
+  - |
+    fn f(x: i32) -> i32 { dbg!(x) }

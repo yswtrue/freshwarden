@@ -1,0 +1,16 @@
+id: dart-no-with-opacity
+snapshots:
+  "final c = color.withOpacity(0.5);\n":
+    labels:
+    - source: color.withOpacity(0.5)
+      style: primary
+      start: 10
+      end: 32
+    - source: withOpacity
+      style: secondary
+      start: 16
+      end: 27
+    - source: color.withOpacity
+      style: secondary
+      start: 10
+      end: 27

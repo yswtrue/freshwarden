@@ -1,0 +1,8 @@
+id: rust-no-unwrap-in-ffi
+language: Rust
+severity: error
+message: "Do not call .unwrap() in fw-ffi; panicking across the C ABI boundary is undefined behavior."
+files:
+  - "core/crates/fw-ffi/src/**/*.rs"
+rule:
+  pattern: $EXPR.unwrap()

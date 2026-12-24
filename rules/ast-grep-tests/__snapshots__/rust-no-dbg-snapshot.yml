@@ -1,0 +1,8 @@
+id: rust-no-dbg
+snapshots:
+  "fn f(x: i32) -> i32 { dbg!(x) }\n":
+    labels:
+    - source: dbg!(x)
+      style: primary
+      start: 22
+      end: 29

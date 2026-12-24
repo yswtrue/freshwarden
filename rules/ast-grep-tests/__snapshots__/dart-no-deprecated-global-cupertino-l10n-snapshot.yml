@@ -1,0 +1,8 @@
+id: dart-no-deprecated-global-cupertino-l10n
+snapshots:
+  "final d = GlobalCupertinoLocalizations.delegate;\n":
+    labels:
+    - source: GlobalCupertinoLocalizations
+      style: primary
+      start: 10
+      end: 38

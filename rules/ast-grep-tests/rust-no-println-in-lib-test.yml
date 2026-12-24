@@ -1,0 +1,9 @@
+id: rust-no-println-in-lib
+valid:
+  - |
+    pub fn greet() -> &'static str { "ok" }
+invalid:
+  - |
+    pub fn greet() { println!("secret"); }
+  - |
+    pub fn greet() { eprintln!("secret"); }

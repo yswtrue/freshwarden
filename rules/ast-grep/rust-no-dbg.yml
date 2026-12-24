@@ -1,0 +1,8 @@
+id: rust-no-dbg
+language: Rust
+severity: error
+message: "Do not leave dbg!() calls in Rust source files; they can leak secrets or noisy debug output."
+files:
+  - "core/crates/*/src/**/*.rs"
+rule:
+  pattern: dbg!($$$)

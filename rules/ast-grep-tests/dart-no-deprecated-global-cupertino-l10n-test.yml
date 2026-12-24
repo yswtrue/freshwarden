@@ -1,0 +1,7 @@
+id: dart-no-deprecated-global-cupertino-l10n
+valid:
+  - |
+    final delegates = GlobalMaterialLocalizations.delegates;
+invalid:
+  - |
+    final d = GlobalCupertinoLocalizations.delegate;

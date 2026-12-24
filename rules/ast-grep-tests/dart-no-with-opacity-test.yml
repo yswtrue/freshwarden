@@ -1,0 +1,7 @@
+id: dart-no-with-opacity
+valid:
+  - |
+    final c = color.withValues(alpha: 0.5);
+invalid:
+  - |
+    final c = color.withOpacity(0.5);
