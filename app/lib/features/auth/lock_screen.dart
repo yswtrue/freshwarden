@@ -1,0 +1,286 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../bridge/models.dart';
+import '../../state/providers.dart';
+import '../../widgets/offline_banner.dart';
+
+/// Vault lock screen requiring master password or optional platform biometrics to unlock.
+class LockScreen extends ConsumerStatefulWidget {
+  const LockScreen({super.key});
+
+  @override
+  ConsumerState<LockScreen> createState() => _LockScreenState();
+}
+
+class _LockScreenState extends ConsumerState<LockScreen> {
+  final _passwordController = TextEditingController();
+  final _passwordFocusNode = FocusNode();
+  bool _obscurePassword = true;
+  String? _validationError;
+
+  @override
+  void dispose() {
+    _passwordController.dispose();
+    _passwordFocusNode.dispose();
+    super.dispose();
+  }
+
+  Future<void> _unlockWithPassword() async {
+    final session = ref.read(sessionProvider);
+    final accountId = session.accountId;
+    final password = _passwordController.text;
+    // Clear master password controller immediately upon submission.
+    _passwordController.clear();
+
+    if (accountId == null || accountId.isEmpty) {
+      setState(() {
+        _validationError = 'No active account is available to unlock.';
+      });
+      return;
+    }
+
+    if (password.isEmpty) {
+      setState(() {
+        _validationError = 'Please enter your master password.';
+      });
+      return;
+    }
+
+    setState(() {
+      _validationError = null;
+    });
+
+    try {
+      await ref.read(sessionProvider.notifier).unlockWithPassword(
+            accountId: accountId,
+            password: password,
+          );
+    } on FreshWardenException {
+      // Error surfaced via sessionProvider.error.
+      if (mounted) {
+        _passwordFocusNode.requestFocus();
+      }
+    }
+  }
+
+  Future<void> _unlockWithBiometrics() async {
+    final accountId = ref.read(sessionProvider).accountId;
+    if (accountId == null || accountId.isEmpty) {
+      return;
+    }
+    setState(() {
+      _validationError = null;
+    });
+    try {
+      await ref
+          .read(sessionProvider.notifier)
+          .unlockWithBiometrics(accountId: accountId);
+    } on FreshWardenException {
+      // Error surfaced via sessionProvider.error.
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final session = ref.watch(sessionProvider);
+    final scheme = Theme.of(context).colorScheme;
+    final bio = session.biometricCapability;
+    final showBiometrics =
+        bio != null && bio.available && bio.enabledByUser;
+    final showSoftwareGatedNotice =
+        showBiometrics && bio.assurance == BiometricAssurance.softwareGated;
+    final errorMessage = _validationError ?? session.error?.message;
+
+    return Scaffold(
+      body: Column(
+        children: [
+          const OfflineBanner(),
+          Expanded(
+            child: Center(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.all(24),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 420),
+                  child: Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(
+                                Icons.lock_outline,
+                                color: scheme.primary,
+                                size: 28,
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  'FreshWarden — Locked',
+                                  style:
+                                      Theme.of(context).textTheme.headlineSmall,
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            session.email != null
+                                ? 'Locked account: ${session.email}'
+                                : 'Vault locked.',
+                            style: Theme.of(context).textTheme.bodyMedium,
+                          ),
+                          if (session.serverUrl != null) ...[
+                            const SizedBox(height: 2),
+                            Text(
+                              session.serverUrl!,
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                          ],
+                          const SizedBox(height: 20),
+                          TextField(
+                            key: const Key('lock_password_field'),
+                            controller: _passwordController,
+                            focusNode: _passwordFocusNode,
+                            autofocus: true,
+                            enabled: !session.isBusy,
+                            obscureText: _obscurePassword,
+                            enableSuggestions: false,
+                            autocorrect: false,
+                            decoration: InputDecoration(
+                              labelText: 'Master Password',
+                              suffixIcon: IconButton(
+                                tooltip: _obscurePassword
+                                    ? 'Show password'
+                                    : 'Hide password',
+                                onPressed: () {
+                                  setState(() {
+                                    _obscurePassword = !_obscurePassword;
+                                  });
+                                },
+                                icon: Icon(
+                                  _obscurePassword
+                                      ? Icons.visibility_outlined
+                                      : Icons.visibility_off_outlined,
+                                ),
+                              ),
+                            ),
+                            onSubmitted: (_) => _unlockWithPassword(),
+                          ),
+                          if (errorMessage != null) ...[
+                            const SizedBox(height: 12),
+                            Container(
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: scheme.errorContainer,
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    Icons.error_outline,
+                                    size: 18,
+                                    color: scheme.onErrorContainer,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      errorMessage,
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodySmall
+                                          ?.copyWith(
+                                            color: scheme.onErrorContainer,
+                                          ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 16),
+                          FilledButton(
+                            key: const Key('lock_unlock_button'),
+                            onPressed:
+                                session.isBusy ? null : _unlockWithPassword,
+                            child: session.isBusy
+                                ? const SizedBox(
+                                    width: 18,
+                                    height: 18,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Text('Unlock'),
+                          ),
+                          if (showBiometrics) ...[
+                            const SizedBox(height: 10),
+                            OutlinedButton.icon(
+                              key: const Key('biometric_unlock_button'),
+                              onPressed:
+                                  session.isBusy ? null : _unlockWithBiometrics,
+                              icon: const Icon(Icons.fingerprint),
+                              label: const Text('Unlock with Biometrics'),
+                            ),
+                          ],
+                          if (showSoftwareGatedNotice) ...[
+                            const SizedBox(height: 12),
+                            Container(
+                              key: const Key('biometric_software_gated_notice'),
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: scheme.tertiaryContainer,
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Icon(
+                                    Icons.info_outline,
+                                    size: 18,
+                                    color: scheme.onTertiaryContainer,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      'This unlock method is software-gated and provides lower security than hardware-bound biometrics.${bio.notice != null && bio.notice!.isNotEmpty ? ' ${bio.notice}' : ''}',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodySmall
+                                          ?.copyWith(
+                                            color: scheme.onTertiaryContainer,
+                                          ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 16),
+                          const Divider(),
+                          const SizedBox(height: 8),
+                          TextButton(
+                            key: const Key('lock_logout_button'),
+                            onPressed: session.isBusy
+                                ? null
+                                : () => ref
+                                    .read(sessionProvider.notifier)
+                                    .logout(),
+                            child: const Text('Log Out'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
