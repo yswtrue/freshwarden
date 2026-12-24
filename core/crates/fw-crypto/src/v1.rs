@@ -1,0 +1,354 @@
+use std::{
+    io::{self, Cursor},
+    pin::Pin,
+    str::FromStr,
+    sync::{Arc, Mutex},
+    task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+};
+
+use bitwarden_crypto::{
+    BitwardenLegacyKeyBytes, EncString, KeyDecryptable, KeyEncryptable, KeyStore,
+    MasterKey as BwMasterKey, OctetStreamBytes, Pkcs8PrivateKeyBytes, PrivateKey,
+    StreamingAttachmentDecryptor, StreamingAttachmentEncryptor, SymmetricCryptoKey,
+    UnsignedSharedKey, key_slot_ids,
+};
+use bitwarden_crypto_primitives::hmac::{HashAlg, Hmac};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use zeroize::Zeroizing;
+
+use crate::{
+    error::CryptoError,
+    kdf::{self, KdfConfig},
+    types::{EncryptedBlob, MasterKey, OrgKey, UserKey},
+};
+
+const V1_SYMMETRIC_KEY_LEN: usize = 64;
+const V1_ENC_KEY_LEN: usize = 32;
+const V1_ATTACHMENT_DISCRIMINATOR: u8 = 0x02;
+const V1_ATTACHMENT_IV_LEN: usize = 16;
+const V1_ATTACHMENT_MAC_LEN: usize = 32;
+const V1_ATTACHMENT_HEADER_LEN: usize = 1 + V1_ATTACHMENT_IV_LEN + V1_ATTACHMENT_MAC_LEN;
+
+key_slot_ids! {
+    #[symmetric]
+    enum AttachmentSymmSlot {
+        #[local]
+        Local(LocalId),
+    }
+
+    #[private]
+    enum AttachmentPrivateSlot {
+        #[local]
+        Local(LocalId),
+    }
+
+    #[signing]
+    enum AttachmentSigningSlot {
+        #[local]
+        Local(LocalId),
+    }
+
+    AttachmentIds => AttachmentSymmSlot, AttachmentPrivateSlot, AttachmentSigningSlot;
+}
+
+/// Abstract cryptographic engine isolating `fw-core` from `bitwarden-crypto`.
+pub trait CryptoEngine: Send + Sync {
+    fn derive_master_key(
+        &self,
+        email: &str,
+        password: &str,
+        kdf: &KdfConfig,
+    ) -> Result<MasterKey, CryptoError>;
+
+    fn hash_master_password(
+        &self,
+        password: &str,
+        master_key: &MasterKey,
+    ) -> Result<String, CryptoError>;
+
+    fn unwrap_user_key(
+        &self,
+        master_key: &MasterKey,
+        encrypted_key: &EncryptedBlob,
+    ) -> Result<UserKey, CryptoError>;
+
+    fn unwrap_org_key_rsa(
+        &self,
+        private_key_der: &[u8],
+        encrypted_org_key: &EncryptedBlob,
+    ) -> Result<OrgKey, CryptoError>;
+
+    fn encrypt_v1(&self, plaintext: &[u8], key: &[u8]) -> Result<EncryptedBlob, CryptoError>;
+
+    fn decrypt_v1(
+        &self,
+        blob: &EncryptedBlob,
+        key: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, CryptoError>;
+
+    fn encrypt_attachment_v1(&self, data: &[u8], key: &[u8]) -> Result<Vec<u8>, CryptoError>;
+
+    fn decrypt_attachment_v1(
+        &self,
+        data: &[u8],
+        key: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, CryptoError>;
+}
+
+/// Default [`CryptoEngine`] backed by the pinned `bitwarden-crypto` crate.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultCryptoEngine;
+
+fn symmetric_key_from_v1_bytes(key: &[u8]) -> Result<SymmetricCryptoKey, CryptoError> {
+    if key.len() != V1_SYMMETRIC_KEY_LEN {
+        return Err(CryptoError::InvalidKey);
+    }
+    SymmetricCryptoKey::try_from(&BitwardenLegacyKeyBytes::from(key))
+        .map_err(|_| CryptoError::InvalidKey)
+}
+
+fn verify_hmac_sha256(mac_key: &[u8], iv: &[u8], ciphertext: &[u8], expected_mac: &[u8]) -> Result<(), CryptoError> {
+    let mut hmac = Hmac::new(HashAlg::Sha256, mac_key);
+    hmac.update(iv);
+    hmac.update(ciphertext);
+    hmac.verify(expected_mac)
+        .map_err(|_| CryptoError::InvalidMac)
+}
+
+fn noop_waker() -> Waker {
+    fn clone(_: *const ()) -> RawWaker {
+        RawWaker::new(std::ptr::null(), &VTABLE)
+    }
+    fn wake(_: *const ()) {}
+    fn wake_by_ref(_: *const ()) {}
+    fn drop(_: *const ()) {}
+
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop);
+    // SAFETY: The vtable functions are no-ops and do not dereference the null data pointer.
+    unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+}
+
+struct SharedSink(Arc<Mutex<Vec<u8>>>);
+
+impl AsyncWrite for SharedSink {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.0
+            .lock()
+            .expect("attachment sink mutex poisoned")
+            .extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl CryptoEngine for DefaultCryptoEngine {
+    fn derive_master_key(
+        &self,
+        email: &str,
+        password: &str,
+        kdf: &KdfConfig,
+    ) -> Result<MasterKey, CryptoError> {
+        kdf::derive_master_key(email, password, kdf)
+    }
+
+    fn hash_master_password(
+        &self,
+        password: &str,
+        master_key: &MasterKey,
+    ) -> Result<String, CryptoError> {
+        kdf::hash_master_password(password, master_key)
+    }
+
+    fn unwrap_user_key(
+        &self,
+        master_key: &MasterKey,
+        encrypted_key: &EncryptedBlob,
+    ) -> Result<UserKey, CryptoError> {
+        let bw_mk = BwMasterKey::try_from(master_key.as_bytes().to_vec())
+            .map_err(|_| CryptoError::InvalidKey)?;
+
+        let Some((prefix, _)) = encrypted_key.0.split_once('.') else {
+            return Err(CryptoError::DecryptionFailed);
+        };
+        if prefix != "0" && prefix != "2" {
+            return Err(CryptoError::UnsupportedEncryptionVersion(prefix.to_string()));
+        }
+
+        let enc = EncString::parse_strict(&encrypted_key.0)
+            .map_err(|_| CryptoError::DecryptionFailed)?;
+        let sym_key = bw_mk
+            .decrypt_user_key(enc)
+            .map_err(|_| CryptoError::DecryptionFailed)?;
+        Ok(UserKey::new(sym_key.to_encoded().as_ref().to_vec()))
+    }
+
+    fn unwrap_org_key_rsa(
+        &self,
+        private_key_der: &[u8],
+        encrypted_org_key: &EncryptedBlob,
+    ) -> Result<OrgKey, CryptoError> {
+        let private_key = PrivateKey::from_der(&Pkcs8PrivateKeyBytes::from(private_key_der))
+            .map_err(|_| CryptoError::InvalidKey)?;
+
+        let Some((prefix, _)) = encrypted_org_key.0.split_once('.') else {
+            return Err(CryptoError::UnsupportedEncryptionVersion(
+                "unknown".to_string(),
+            ));
+        };
+        if prefix != "3" && prefix != "4" {
+            return Err(CryptoError::UnsupportedEncryptionVersion(prefix.to_string()));
+        }
+
+        let shared_key = UnsignedSharedKey::from_str(&encrypted_org_key.0)
+            .map_err(|_| CryptoError::DecryptionFailed)?;
+        match shared_key {
+            UnsignedSharedKey::Rsa2048_OaepSha256_B64 { .. }
+            | UnsignedSharedKey::Rsa2048_OaepSha1_B64 { .. } => {}
+            _ => {
+                return Err(CryptoError::UnsupportedEncryptionVersion(prefix.to_string()));
+            }
+        }
+
+        #[allow(deprecated)]
+        let sym_key = shared_key
+            .decapsulate_key_unsigned(&private_key)
+            .map_err(|_| CryptoError::DecryptionFailed)?;
+        Ok(OrgKey::new(sym_key.to_encoded().as_ref().to_vec()))
+    }
+
+    fn encrypt_v1(&self, plaintext: &[u8], key: &[u8]) -> Result<EncryptedBlob, CryptoError> {
+        let sym_key = symmetric_key_from_v1_bytes(key)?;
+        let enc = (&OctetStreamBytes::from(plaintext))
+            .encrypt_with_key(&sym_key)
+            .map_err(|_| CryptoError::InvalidKey)?;
+        Ok(EncryptedBlob(enc.to_string()))
+    }
+
+    fn decrypt_v1(
+        &self,
+        blob: &EncryptedBlob,
+        key: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+        let sym_key = symmetric_key_from_v1_bytes(key)?;
+
+        let Some((prefix, _)) = blob.0.split_once('.') else {
+            return Err(CryptoError::DecryptionFailed);
+        };
+        if prefix != "2" {
+            return Err(CryptoError::UnsupportedEncryptionVersion(prefix.to_string()));
+        }
+
+        let enc =
+            EncString::parse_strict(&blob.0).map_err(|_| CryptoError::DecryptionFailed)?;
+        match &enc {
+            EncString::Aes256Cbc_HmacSha256_B64 { iv, mac, data } => {
+                verify_hmac_sha256(&key[V1_ENC_KEY_LEN..], iv, data, mac)?;
+            }
+            _ => return Err(CryptoError::UnsupportedEncryptionVersion(prefix.to_string())),
+        }
+
+        let plaintext: Vec<u8> = enc
+            .decrypt_with_key(&sym_key)
+            .map_err(|_| CryptoError::DecryptionFailed)?;
+        Ok(Zeroizing::new(plaintext))
+    }
+
+    fn encrypt_attachment_v1(&self, data: &[u8], key: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let sym_key = symmetric_key_from_v1_bytes(key)?;
+        let shared = Arc::new(Mutex::new(Vec::new()));
+        let sink = SharedSink(Arc::clone(&shared));
+
+        let key_store: KeyStore<AttachmentIds> = KeyStore::default();
+        let mut ctx = key_store.context_mut();
+        let slot = ctx.add_local_symmetric_key(sym_key);
+        let mut encryptor = StreamingAttachmentEncryptor::new(slot, ctx, sink, data.len())
+            .map_err(|_| CryptoError::InvalidKey)?;
+
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        let mut offset = 0;
+        while offset < data.len() {
+            match Pin::new(&mut encryptor).poll_write(&mut cx, &data[offset..]) {
+                Poll::Ready(Ok(0)) => return Err(CryptoError::InvalidKey),
+                Poll::Ready(Ok(n)) => offset += n,
+                Poll::Ready(Err(_)) | Poll::Pending => return Err(CryptoError::InvalidKey),
+            }
+        }
+
+        match Pin::new(&mut encryptor).poll_shutdown(&mut cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(_)) | Poll::Pending => return Err(CryptoError::InvalidKey),
+        }
+
+        drop(encryptor);
+        let out = Arc::try_unwrap(shared)
+            .expect("encryptor dropped")
+            .into_inner()
+            .expect("attachment sink mutex poisoned");
+        Ok(out)
+    }
+
+    fn decrypt_attachment_v1(
+        &self,
+        data: &[u8],
+        key: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+        let sym_key = symmetric_key_from_v1_bytes(key)?;
+
+        let Some(&discriminator) = data.first() else {
+            return Err(CryptoError::DecryptionFailed);
+        };
+        if discriminator != V1_ATTACHMENT_DISCRIMINATOR {
+            return Err(CryptoError::UnsupportedEncryptionVersion(format!(
+                "0x{discriminator:02x}"
+            )));
+        }
+        if data.len() < V1_ATTACHMENT_HEADER_LEN {
+            return Err(CryptoError::DecryptionFailed);
+        }
+
+        let iv = &data[1..1 + V1_ATTACHMENT_IV_LEN];
+        let mac = &data[1 + V1_ATTACHMENT_IV_LEN..V1_ATTACHMENT_HEADER_LEN];
+        let ciphertext = &data[V1_ATTACHMENT_HEADER_LEN..];
+        verify_hmac_sha256(&key[V1_ENC_KEY_LEN..], iv, ciphertext, mac)?;
+
+        let key_store: KeyStore<AttachmentIds> = KeyStore::default();
+        let mut ctx = key_store.context_mut();
+        let slot = ctx.add_local_symmetric_key(sym_key);
+        let mut decryptor = StreamingAttachmentDecryptor::new(slot, ctx, Cursor::new(data))
+            .map_err(|_| CryptoError::InvalidKey)?;
+
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut out = Zeroizing::new(Vec::new());
+        let mut chunk = Zeroizing::new([0u8; 8192]);
+
+        loop {
+            let mut read_buf = ReadBuf::new(chunk.as_mut_slice());
+            match Pin::new(&mut decryptor).poll_read(&mut cx, &mut read_buf) {
+                Poll::Ready(Ok(())) => {
+                    let filled = read_buf.filled();
+                    if filled.is_empty() {
+                        break;
+                    }
+                    out.extend_from_slice(filled);
+                }
+                Poll::Ready(Err(_)) | Poll::Pending => return Err(CryptoError::DecryptionFailed),
+            }
+        }
+
+        Ok(out)
+    }
+}
