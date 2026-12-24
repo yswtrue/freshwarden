@@ -92,6 +92,24 @@ FwFfiResult fw_ffi_passkey_assert(
 );
 
 /**
+ * Signs a WebAuthn ES256 assertion over a host-provided 32-byte `clientDataHash`
+ * from `req_json` and writes the JSON assertion response into `*out_json`.
+ *
+ * `req_json` accepts strictly `{ rp_id, client_data_hash, credential_id?,
+ * user_verification?, uv_verified? }`, where `client_data_hash` is base64url
+ * (no padding) decoding to exactly 32 bytes. `user_verification` accepts
+ * "required", "preferred", or "discouraged" (optional); if "required" and
+ * `uv_verified` is false/omitted, returns `FW_FFI_INVALID_ARG`.
+ * `client_data_json` in the response is empty because the host owns it.
+ * Free `*out_json` with `fw_ffi_string_free`.
+ */
+FwFfiResult fw_ffi_passkey_assert_client_data_hash(
+    FwFfiHandle* handle,
+    const char* req_json,
+    char** out_json
+);
+
+/**
  * Locks (zeroizing all in-memory keys and decrypted secrets) and frees `handle`.
  * Safe no-op if `handle` is NULL.
  */

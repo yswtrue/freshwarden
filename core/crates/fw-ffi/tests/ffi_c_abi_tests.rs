@@ -14,8 +14,8 @@ use fw_crypto::{
 };
 use fw_ffi::{
     fw_ffi_get_credential, fw_ffi_lock_and_free, fw_ffi_match_domain, fw_ffi_open_readonly,
-    fw_ffi_passkey_assert, fw_ffi_session_status, fw_ffi_string_free,
-    fw_ffi_unlock_with_wrapped_key, FwFfiHandle, FwFfiResult,
+    fw_ffi_passkey_assert, fw_ffi_passkey_assert_client_data_hash, fw_ffi_session_status,
+    fw_ffi_string_free, fw_ffi_unlock_with_wrapped_key, FwFfiHandle, FwFfiResult,
 };
 use fw_storage::{AccountId, StoredAccountProfile, SyncSnapshot, VaultStore};
 use ring::digest;
@@ -995,4 +995,276 @@ fn test_open_read_only_never_creates_or_chmods_file() {
         .mode()
         & 0o777;
     assert_eq!(mode, 0o640, "open_read_only must never chmod the DB file");
+}
+
+#[test]
+fn test_ffi_passkey_assert_client_data_hash_enforces_uv_and_tamper_guard() {
+    use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
+
+    let tmp = TempDir::new("passkey-cdh");
+    let db_path = tmp.path.join("vault-cdh.db");
+    let crypto = DefaultCryptoEngine;
+    let (sk, vk) = generate_signing_keypair();
+    let master_key = MasterKey::new(vec![0x55u8; 32]);
+    let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let wrapped_user_key = wrap_user_key_v2(&master_key, &user_key, Some(&sk)).unwrap();
+
+    let (good_pkcs8_b64, good_pub_sec1) = make_es256_pkcs8_b64();
+    let good_cred_id = URL_SAFE_NO_PAD.encode(b"good-cdh-passkey-cred-0000000001");
+    let (tampered_pkcs8_b64, _tampered_pub_sec1) = make_es256_pkcs8_b64();
+    let tampered_cred_id = URL_SAFE_NO_PAD.encode(b"tampered-cdh-passkey-cred-000002");
+
+    let good_cipher = json!({
+        "id": "cipher-cdh-good",
+        "type": 1,
+        "name": enc_v2(&crypto, ContainerKey::User(&user_key), &sk, "Passkey Good"),
+        "login": {
+            "username": enc_v2(&crypto, ContainerKey::User(&user_key), &sk, "alice@cdh.example"),
+            "password": enc_v2(&crypto, ContainerKey::User(&user_key), &sk, "pw-good"),
+            "uris": [{
+                "uri": enc_v2(&crypto, ContainerKey::User(&user_key), &sk, "https://cdh.example"),
+                "match": 0
+            }],
+            "fido2Credentials": [{
+                "credentialId": good_cred_id,
+                "keyType": "public-key",
+                "keyAlgorithm": "ECDSA",
+                "keyCurve": "P-256",
+                "keyValue": enc_v2(&crypto, ContainerKey::User(&user_key), &sk, &good_pkcs8_b64),
+                "rpId": "cdh.example",
+                "rpName": "CDH Example",
+                "userHandle": URL_SAFE_NO_PAD.encode(b"user-cdh-good"),
+                "userName": enc_v2(&crypto, ContainerKey::User(&user_key), &sk, "alice@cdh.example"),
+                "counter": 0,
+                "discoverable": true,
+                "creationDate": "2026-12-24T10:00:00.000Z"
+            }]
+        }
+    });
+
+    let tampered_name_blob = enc_v2(&crypto, ContainerKey::User(&user_key), &sk, "Passkey Bad");
+    let (tampered_ct, real_sig) = tampered_name_blob.split_once('|').expect("signed blob");
+    let mut bad_sig_bytes = STANDARD.decode(real_sig).expect("decode sig");
+    bad_sig_bytes[0] ^= 0xFF;
+    let bad_sig = STANDARD.encode(bad_sig_bytes);
+
+    let tampered_cipher = json!({
+        "id": "cipher-cdh-tampered",
+        "type": 1,
+        "name": tampered_ct,
+        "fwSignatures": { "name": bad_sig },
+        "login": {
+            "username": enc_v2(&crypto, ContainerKey::User(&user_key), &sk, "mallory@cdh.example"),
+            "fido2Credentials": [{
+                "credentialId": tampered_cred_id,
+                "keyType": "public-key",
+                "keyAlgorithm": "ECDSA",
+                "keyCurve": "P-256",
+                "keyValue": enc_v2(&crypto, ContainerKey::User(&user_key), &sk, &tampered_pkcs8_b64),
+                "rpId": "tampered.example",
+                "rpName": "Tampered Example",
+                "userHandle": URL_SAFE_NO_PAD.encode(b"user-cdh-bad"),
+                "counter": 0,
+                "discoverable": true,
+                "creationDate": "2026-12-24T10:00:00.000Z"
+            }]
+        }
+    });
+
+    let mut store = VaultStore::open(&db_path).expect("open store");
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: AccountId("acct-cdh".to_string()),
+                server_url: "https://vault.example.test".to_string(),
+                identity_url: "https://identity.example.test".to_string(),
+                email: "alice@cdh.example".to_string(),
+                kdf_json: r#"{"kdf":1,"iterations":9999,"memory":65536,"parallelism":64}"#
+                    .to_string(),
+                encrypted_profile_key: wrapped_user_key.0,
+                encrypted_private_key: None,
+                user_decryption_options_json: Some(
+                    json!({ "verifyingKey": STANDARD.encode(vk.as_bytes()) }).to_string(),
+                ),
+                account_revision: Some("rev-cdh".to_string()),
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: Some(1_766_570_000),
+            },
+            organizations: Vec::new(),
+            collections: Vec::new(),
+            folders: Vec::new(),
+            ciphers: vec![
+                ("cipher-cdh-good".to_string(), good_cipher.to_string()),
+                (
+                    "cipher-cdh-tampered".to_string(),
+                    tampered_cipher.to_string(),
+                ),
+            ],
+        })
+        .expect("seed cdh snapshot");
+    drop(store);
+
+    let db_c = CString::new(db_path.to_str().unwrap()).unwrap();
+    let acct_c = CString::new("acct-cdh").unwrap();
+    let hash_32 = [0xABu8; 32];
+    let hash_32_b64 = URL_SAFE_NO_PAD.encode(hash_32);
+    let mut handle: *mut FwFfiHandle = ptr::null_mut();
+    let mut out_json: *mut c_char = ptr::null_mut();
+
+    unsafe {
+        assert_eq!(
+            fw_ffi_open_readonly(db_c.as_ptr(), &mut handle),
+            FwFfiResult::Ok
+        );
+        assert_eq!(
+            fw_ffi_unlock_with_wrapped_key(
+                handle,
+                acct_c.as_ptr(),
+                user_key.as_bytes().as_ptr(),
+                user_key.as_bytes().len()
+            ),
+            FwFfiResult::Ok
+        );
+
+        // 1. Valid 32-byte hash with uv_verified=true verifies ES256 signature over authData || clientDataHash.
+        let req_uv_true = CString::new(
+            json!({
+                "rp_id": "cdh.example",
+                "client_data_hash": hash_32_b64,
+                "credential_id": good_cred_id,
+                "user_verification": "required",
+                "uv_verified": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            fw_ffi_passkey_assert_client_data_hash(handle, req_uv_true.as_ptr(), &mut out_json),
+            FwFfiResult::Ok
+        );
+        let resp = take_and_free_json(out_json);
+        assert_eq!(resp["credential_id"], good_cred_id);
+        assert_eq!(resp["client_data_json"], "");
+        let auth_data = URL_SAFE_NO_PAD
+            .decode(resp["authenticator_data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(auth_data.len(), 37);
+        assert_eq!(auth_data[32], 0x01 | 0x04);
+        let sig = URL_SAFE_NO_PAD
+            .decode(resp["signature"].as_str().unwrap())
+            .unwrap();
+        let ret_pub = URL_SAFE_NO_PAD
+            .decode(resp["public_key_sec1"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(ret_pub, good_pub_sec1);
+        let mut signed = Vec::with_capacity(auth_data.len() + 32);
+        signed.extend_from_slice(&auth_data);
+        signed.extend_from_slice(&hash_32);
+        UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &ret_pub)
+            .verify(&signed, &sig)
+            .expect("ES256 signature over authData || clientDataHash must verify");
+
+        // 2. uv_verified=false clears UV bit when preferred.
+        let req_uv_false = CString::new(
+            json!({
+                "rp_id": "cdh.example",
+                "client_data_hash": hash_32_b64,
+                "credential_id": good_cred_id,
+                "user_verification": "preferred",
+                "uv_verified": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        out_json = ptr::null_mut();
+        assert_eq!(
+            fw_ffi_passkey_assert_client_data_hash(handle, req_uv_false.as_ptr(), &mut out_json),
+            FwFfiResult::Ok
+        );
+        let resp_no_uv = take_and_free_json(out_json);
+        let auth_no_uv = URL_SAFE_NO_PAD
+            .decode(resp_no_uv["authenticator_data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(auth_no_uv[32], 0x01);
+
+        // 3. Wrong lengths (31 and 33 bytes) return FW_FFI_INVALID_ARG.
+        for bad_len in [31usize, 33usize] {
+            let bad_hash = URL_SAFE_NO_PAD.encode(vec![0xCDu8; bad_len]);
+            let req = CString::new(
+                json!({
+                    "rp_id": "cdh.example",
+                    "client_data_hash": bad_hash,
+                    "uv_verified": true
+                })
+                .to_string(),
+            )
+            .unwrap();
+            out_json = ptr::null_mut();
+            assert_eq!(
+                fw_ffi_passkey_assert_client_data_hash(handle, req.as_ptr(), &mut out_json),
+                FwFfiResult::InvalidArg
+            );
+            assert!(out_json.is_null());
+        }
+
+        // 4. Unknown JSON field returns FW_FFI_INVALID_ARG.
+        let req_extra = CString::new(
+            json!({
+                "rp_id": "cdh.example",
+                "client_data_hash": hash_32_b64,
+                "unexpected": 123
+            })
+            .to_string(),
+        )
+        .unwrap();
+        out_json = ptr::null_mut();
+        assert_eq!(
+            fw_ffi_passkey_assert_client_data_hash(handle, req_extra.as_ptr(), &mut out_json),
+            FwFfiResult::InvalidArg
+        );
+        assert!(out_json.is_null());
+
+        // 5. user_verification: "required" with uv_verified: false (or omitted) returns FW_FFI_INVALID_ARG.
+        for req_val in [
+            json!({
+                "rp_id": "cdh.example",
+                "client_data_hash": hash_32_b64,
+                "user_verification": "required",
+                "uv_verified": false
+            }),
+            json!({
+                "rp_id": "cdh.example",
+                "client_data_hash": hash_32_b64,
+                "user_verification": "required"
+            }),
+        ] {
+            let req = CString::new(req_val.to_string()).unwrap();
+            out_json = ptr::null_mut();
+            assert_eq!(
+                fw_ffi_passkey_assert_client_data_hash(handle, req.as_ptr(), &mut out_json),
+                FwFfiResult::InvalidArg
+            );
+            assert!(out_json.is_null());
+        }
+
+        // 6. Tampered-signature item fails closed with FW_FFI_SIGNATURE_INVALID.
+        let req_tampered = CString::new(
+            json!({
+                "rp_id": "tampered.example",
+                "client_data_hash": hash_32_b64,
+                "credential_id": tampered_cred_id,
+                "uv_verified": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        out_json = ptr::null_mut();
+        assert_eq!(
+            fw_ffi_passkey_assert_client_data_hash(handle, req_tampered.as_ptr(), &mut out_json),
+            FwFfiResult::SignatureInvalid
+        );
+        assert!(out_json.is_null());
+
+        fw_ffi_lock_and_free(handle);
+    }
 }

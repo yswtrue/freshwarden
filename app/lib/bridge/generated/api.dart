@@ -15,9 +15,21 @@ import 'platform/biometrics.dart';
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `from`, `from`, `zeroize`, `zeroize`, `zeroize`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `subscribe_events`, `unlock_with_biometrics_gated`
 
-/// Initializes or reconfigures the global [`DesktopAgentClient`] used by FRB calls.
+/// Initializes or reconfigures the global `DesktopAgentClient` used by desktop FRB calls.
 Future<void> initDesktopAgent({String? endpoint}) =>
     RustLib.instance.api.crateApiInitDesktopAgent(endpoint: endpoint);
+
+/// Configures the global [`CoreClient`] slot to run an in-process [`EmbeddedCoreClient`]
+/// directly over `fw-core` (used by Android/iOS mobile builds).
+Future<void> configureEmbeddedClient({
+  required String dbPath,
+  String? serverUrl,
+  required BigInt idleTimeoutSecs,
+}) => RustLib.instance.api.crateApiConfigureEmbeddedClient(
+  dbPath: dbPath,
+  serverUrl: serverUrl,
+  idleTimeoutSecs: idleTimeoutSecs,
+);
 
 Future<SessionStatusDto> getStatus() =>
     RustLib.instance.api.crateApiGetStatus();

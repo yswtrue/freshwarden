@@ -450,6 +450,85 @@ fn test_encrypted_attachments_account_and_cipher_isolation() {
 }
 
 #[test]
+fn test_callback_secret_store_roundtrip_and_error_propagation() {
+    use fw_storage::{CallbackSecretStore, StorageError};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    type CallbackMap = Arc<Mutex<HashMap<(AccountId, String), Vec<u8>>>>;
+
+    let backing: CallbackMap = Arc::new(Mutex::new(HashMap::new()));
+    let g_map = Arc::clone(&backing);
+    let s_map = Arc::clone(&backing);
+    let d_map = Arc::clone(&backing);
+
+    let store = CallbackSecretStore::new(
+        move |acct, key| {
+            Ok(g_map
+                .lock()
+                .unwrap()
+                .get(&(acct.clone(), key.to_string()))
+                .cloned())
+        },
+        move |acct, key, val| {
+            s_map
+                .lock()
+                .unwrap()
+                .insert((acct.clone(), key.to_string()), val.to_vec());
+            Ok(())
+        },
+        move |acct, key| {
+            d_map
+                .lock()
+                .unwrap()
+                .remove(&(acct.clone(), key.to_string()));
+            Ok(())
+        },
+    );
+
+    let acc_a = AccountId("acct-cb-a".to_string());
+    let acc_b = AccountId("acct-cb-b".to_string());
+
+    assert_eq!(store.get_secret(&acc_a, "k").unwrap(), None);
+    store.set_secret(&acc_a, "k", b"secret-a").unwrap();
+    store.set_secret(&acc_b, "k", b"secret-b").unwrap();
+
+    assert_eq!(
+        store.get_secret(&acc_a, "k").unwrap(),
+        Some(b"secret-a".to_vec())
+    );
+    assert_eq!(
+        store.get_secret(&acc_b, "k").unwrap(),
+        Some(b"secret-b".to_vec())
+    );
+
+    store.delete_secret(&acc_a, "k").unwrap();
+    assert_eq!(store.get_secret(&acc_a, "k").unwrap(), None);
+    assert_eq!(
+        store.get_secret(&acc_b, "k").unwrap(),
+        Some(b"secret-b".to_vec())
+    );
+
+    let failing = CallbackSecretStore::new(
+        |_, _| Err(StorageError::SecretStore("get boom".into())),
+        |_, _, _| Err(StorageError::SecretStore("set boom".into())),
+        |_, _| Err(StorageError::SecretStore("delete boom".into())),
+    );
+    assert!(matches!(
+        failing.get_secret(&acc_a, "k"),
+        Err(StorageError::SecretStore(msg)) if msg.contains("get boom")
+    ));
+    assert!(matches!(
+        failing.set_secret(&acc_a, "k", b"v"),
+        Err(StorageError::SecretStore(msg)) if msg.contains("set boom")
+    ));
+    assert!(matches!(
+        failing.delete_secret(&acc_a, "k"),
+        Err(StorageError::SecretStore(msg)) if msg.contains("delete boom")
+    ));
+}
+
+#[test]
 fn test_os_secret_store_handles_missing_backend_gracefully() {
     let os_store = OsSecretStore::new("freshwarden-test");
     let acc = AccountId("acct-os".to_string());

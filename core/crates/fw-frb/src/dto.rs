@@ -1,5 +1,6 @@
 use std::fmt;
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use fw_agent::AgentError;
 use fw_core::CoreError;
 use serde::{Deserialize, Serialize};
@@ -97,6 +98,7 @@ impl FrbError {
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl From<AgentError> for FrbError {
     fn from(err: AgentError) -> Self {
         match err {

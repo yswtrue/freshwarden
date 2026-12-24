@@ -1594,17 +1594,22 @@ pub(crate) fn find_matching_passkey<'a>(
     session: &'a UnlockedSession,
     req: &PasskeyAssertionRequest,
 ) -> Result<(&'a Fido2Credential, Option<&'a VaultItem>), CoreError> {
+    find_matching_passkey_by_rp(session, &req.rp_id, req.credential_id.as_deref())
+}
+
+pub(crate) fn find_matching_passkey_by_rp<'a>(
+    session: &'a UnlockedSession,
+    rp_id: &str,
+    credential_id: Option<&str>,
+) -> Result<(&'a Fido2Credential, Option<&'a VaultItem>), CoreError> {
     for item in session.items.values() {
         if item.deleted_date.is_some() {
             continue;
         }
         if let VaultItemData::Login(login) = &item.data {
             for cred in &login.fido2_credentials {
-                let id_matches = req
-                    .credential_id
-                    .as_deref()
-                    .is_none_or(|wanted| wanted == cred.credential_id);
-                if id_matches && cred.rp_id.eq_ignore_ascii_case(&req.rp_id) {
+                let id_matches = credential_id.is_none_or(|wanted| wanted == cred.credential_id);
+                if id_matches && cred.rp_id.eq_ignore_ascii_case(rp_id) {
                     if matches!(item.signature, fw_crypto::SignatureStatus::Invalid(_)) {
                         return Err(CoreError::SignatureInvalid);
                     }
@@ -1614,11 +1619,8 @@ pub(crate) fn find_matching_passkey<'a>(
         }
     }
     for cred in &session.ephemeral_passkeys {
-        let id_matches = req
-            .credential_id
-            .as_deref()
-            .is_none_or(|wanted| wanted == cred.credential_id);
-        if id_matches && cred.rp_id.eq_ignore_ascii_case(&req.rp_id) {
+        let id_matches = credential_id.is_none_or(|wanted| wanted == cred.credential_id);
+        if id_matches && cred.rp_id.eq_ignore_ascii_case(rp_id) {
             return Ok((cred, None));
         }
     }

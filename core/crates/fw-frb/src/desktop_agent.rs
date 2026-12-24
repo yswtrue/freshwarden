@@ -8,14 +8,12 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use fw_agent::protocol::MAX_ATTACHMENT_BYTES;
 use fw_agent::{AgentClient, AgentError, AgentRequest, AgentResponse, TwoFactorDto};
-use fw_core::WORDLIST;
-use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Value};
 use tokio::process::Command;
 use tokio::sync::{mpsc, Mutex};
 use zeroize::Zeroizing;
 
-use crate::client::CoreClient;
+use crate::client::{generate_passphrase_local, generate_username_local, CoreClient};
 use crate::dto::{
     biometric_status_from_wire, collection_from_wire, folder_from_wire, item_from_wire,
     item_to_wire, new_item_to_wire, organization_from_wire, ssh_agent_status_from_wire,
@@ -29,7 +27,6 @@ use crate::dto::{
 use crate::events::{VaultEventStream, VaultUiEvent};
 
 const EVENT_BUFFER_CAPACITY: usize = 128;
-const MAX_PASSPHRASE_WORDS: usize = 64;
 
 /// Configuration for [`DesktopAgentClient`].
 #[derive(Debug, Clone)]
@@ -282,93 +279,6 @@ fn parse_summary_list(val: Value) -> Result<Vec<VaultItemSummaryDto>, FrbError> 
         message: "expected JSON array of vault item summaries".to_string(),
     })?;
     arr.iter().map(summary_from_wire).collect()
-}
-
-fn random_index(rng: &SystemRandom, upper: usize) -> Result<usize, FrbError> {
-    if upper == 0 {
-        return Err(FrbError::InvalidInput {
-            message: "random upper bound must be > 0".to_string(),
-        });
-    }
-    let upper_u64 = upper as u64;
-    let zone = u64::MAX - (u64::MAX % upper_u64);
-    let mut buf = [0u8; 8];
-    loop {
-        rng.fill(&mut buf)
-            .map_err(|_| FrbError::PlatformUnavailable {
-                message: "OS CSPRNG unavailable".to_string(),
-            })?;
-        let val = u64::from_le_bytes(buf);
-        if val < zone {
-            return Ok((val % upper_u64) as usize);
-        }
-    }
-}
-
-pub(crate) fn generate_passphrase_local(
-    opts: &PassphraseGenOptionsDto,
-) -> Result<String, FrbError> {
-    if opts.num_words > MAX_PASSPHRASE_WORDS {
-        return Err(FrbError::InvalidInput {
-            message: format!("num_words must be <= {MAX_PASSPHRASE_WORDS}"),
-        });
-    }
-    let rng = SystemRandom::new();
-    let count = opts.num_words.max(1);
-    let mut words = Vec::with_capacity(count);
-    for _ in 0..count {
-        let idx = random_index(&rng, WORDLIST.len())?;
-        let word = WORDLIST[idx];
-        if opts.capitalize {
-            let mut chars = word.chars();
-            let mut cap = String::with_capacity(word.len());
-            if let Some(first) = chars.next() {
-                cap.push(first.to_ascii_uppercase());
-                cap.push_str(chars.as_str());
-            }
-            words.push(cap);
-        } else {
-            words.push(word.to_string());
-        }
-    }
-    if opts.include_number {
-        let idx = random_index(&rng, words.len())?;
-        let digit = random_index(&rng, 10)? as u32;
-        words[idx].push(char::from_digit(digit, 10).expect("0..10 is a valid digit"));
-    }
-    Ok(words.join(&opts.separator))
-}
-
-pub(crate) fn generate_username_local(opts: &UsernameGenOptionsDto) -> Result<String, FrbError> {
-    const ALPH: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-    let rng = SystemRandom::new();
-    match opts {
-        UsernameGenOptionsDto::PlusAddressedEmail { base_email } => {
-            let mut tag = String::with_capacity(8);
-            for _ in 0..8 {
-                let idx = random_index(&rng, ALPH.len())?;
-                tag.push(ALPH[idx] as char);
-            }
-            match base_email.trim().split_once('@') {
-                Some((local, domain)) if !local.is_empty() && !domain.is_empty() => {
-                    Ok(format!("{local}+{tag}@{domain}"))
-                }
-                _ => Ok(format!("{tag}@example.com")),
-            }
-        }
-        UsernameGenOptionsDto::CatchAllEmail { domain } => {
-            let word = WORDLIST[random_index(&rng, WORDLIST.len())?];
-            let suffix = random_index(&rng, 10_000)?;
-            Ok(format!("{word}{suffix}@{}", domain.trim()))
-        }
-        UsernameGenOptionsDto::RandomWord { include_number } => {
-            let mut word = WORDLIST[random_index(&rng, WORDLIST.len())?].to_string();
-            if *include_number {
-                word.push_str(&format!("{:04}", random_index(&rng, 10_000)?));
-            }
-            Ok(word)
-        }
-    }
 }
 
 #[async_trait]

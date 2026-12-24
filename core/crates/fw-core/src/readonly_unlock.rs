@@ -16,8 +16,8 @@ use crate::error::CoreError;
 use crate::models::{VaultItem, VaultItemData, VaultItemSummary};
 use crate::passkey::{self, PasskeyAssertionRequest, PasskeyAssertionResponse};
 use crate::session::{
-    build_session_from_snapshot, find_matching_passkey, load_verifying_key_from_options,
-    resolve_user_profile, UnlockedSession,
+    build_session_from_snapshot, find_matching_passkey, find_matching_passkey_by_rp,
+    load_verifying_key_from_options, resolve_user_profile, UnlockedSession,
 };
 use crate::uri_match;
 
@@ -204,6 +204,29 @@ impl ReadOnlyVaultSession {
             }
         }
         passkey::sign_assertion(cred, req)
+    }
+
+    /// Signs a WebAuthn ES256 assertion over a host-provided 32-byte `clientDataHash`.
+    ///
+    /// Preserves `uv_verified` strictly without ever forging `UV=1`, returns an empty
+    /// `client_data_json` (since the native host owns it), and rejects items whose
+    /// signature failed verification.
+    pub fn passkey_assert_client_data_hash(
+        &self,
+        rp_id: &str,
+        client_data_hash: &[u8; 32],
+        credential_id: Option<&str>,
+        uv_verified: bool,
+    ) -> Result<PasskeyAssertionResponse, CoreError> {
+        let rp_id = passkey::validate_rp_id(rp_id)?;
+        let (cred, matched_item) =
+            find_matching_passkey_by_rp(&self.session, &rp_id, credential_id)?;
+        if let Some(item) = matched_item {
+            if matches!(item.signature, SignatureStatus::Invalid(_)) {
+                return Err(CoreError::SignatureInvalid);
+            }
+        }
+        passkey::sign_assertion_with_client_data_hash(cred, &rp_id, client_data_hash, uv_verified)
     }
 }
 

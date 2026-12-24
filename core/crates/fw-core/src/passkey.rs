@@ -176,7 +176,53 @@ pub(crate) fn sign_assertion(
     req: &PasskeyAssertionRequest,
 ) -> Result<PasskeyAssertionResponse, CoreError> {
     let rp_id = validate_rp_and_origin(&req.rp_id, &req.origin)?;
-    if !cred.rp_id.eq_ignore_ascii_case(&rp_id) {
+
+    let client_data_json = serde_json::to_vec(&json!({
+        "type": "webauthn.get",
+        "challenge": URL_SAFE_NO_PAD.encode(&req.challenge),
+        "origin": req.origin,
+        "crossOrigin": false,
+    }))
+    .map_err(|err| CoreError::InvalidInput(format!("clientDataJSON encode failed: {err}")))?;
+
+    let client_data_digest = digest::digest(&digest::SHA256, &client_data_json);
+    let client_data_hash: [u8; 32] = client_data_digest
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 digest is 32 bytes");
+
+    sign_assertion_digest(
+        cred,
+        &rp_id,
+        &client_data_hash,
+        client_data_json,
+        req.uv_verified,
+    )
+}
+
+/// Signs a WebAuthn ES256 assertion over `authenticatorData || clientDataHash`.
+///
+/// Intended for OS credential providers (Android `CredentialProviderService`,
+/// iOS/macOS `ASCredentialProviderViewController`) where the host owns `clientDataJSON`.
+/// Sets `FLAGS_UV` strictly from `uv_verified` and returns an empty `client_data_json`.
+pub fn sign_assertion_with_client_data_hash(
+    cred: &Fido2Credential,
+    rp_id: &str,
+    client_data_hash: &[u8; 32],
+    uv_verified: bool,
+) -> Result<PasskeyAssertionResponse, CoreError> {
+    let rp_id = validate_rp_id(rp_id)?;
+    sign_assertion_digest(cred, &rp_id, client_data_hash, Vec::new(), uv_verified)
+}
+
+fn sign_assertion_digest(
+    cred: &Fido2Credential,
+    rp_id: &str,
+    client_data_hash: &[u8; 32],
+    client_data_json: Vec<u8>,
+    uv_verified: bool,
+) -> Result<PasskeyAssertionResponse, CoreError> {
+    if !cred.rp_id.eq_ignore_ascii_case(rp_id) {
         return Err(CoreError::InvalidInput("passkey rp_id mismatch".into()));
     }
 
@@ -198,26 +244,17 @@ pub(crate) fn sign_assertion(
         .decode(&cred.user_handle)
         .map_err(|_| CoreError::InvalidInput("invalid passkey user handle encoding".into()))?;
 
-    let client_data_json = serde_json::to_vec(&json!({
-        "type": "webauthn.get",
-        "challenge": URL_SAFE_NO_PAD.encode(&req.challenge),
-        "origin": req.origin,
-        "crossOrigin": false,
-    }))
-    .map_err(|err| CoreError::InvalidInput(format!("clientDataJSON encode failed: {err}")))?;
-
     // Synced passkeys whose counter increments are not persisted emit signCount = 0 per WebAuthn.
     let rp_id_hash = digest::digest(&digest::SHA256, rp_id.as_bytes());
     let mut authenticator_data = Vec::with_capacity(37);
     authenticator_data.extend_from_slice(rp_id_hash.as_ref());
-    let flags = FLAGS_UP | if req.uv_verified { FLAGS_UV } else { 0 };
+    let flags = FLAGS_UP | if uv_verified { FLAGS_UV } else { 0 };
     authenticator_data.push(flags);
     authenticator_data.extend_from_slice(&0u32.to_be_bytes());
 
-    let client_data_hash = digest::digest(&digest::SHA256, &client_data_json);
     let mut signed_msg = Vec::with_capacity(authenticator_data.len() + 32);
     signed_msg.extend_from_slice(&authenticator_data);
-    signed_msg.extend_from_slice(client_data_hash.as_ref());
+    signed_msg.extend_from_slice(client_data_hash);
 
     let signature = key_pair
         .sign(&rng, &signed_msg)
@@ -233,10 +270,7 @@ pub(crate) fn sign_assertion(
     })
 }
 
-pub(crate) fn validate_rp_and_origin(
-    raw_rp_id: &str,
-    raw_origin: &str,
-) -> Result<String, CoreError> {
+pub(crate) fn validate_rp_id(raw_rp_id: &str) -> Result<String, CoreError> {
     let rp_id = raw_rp_id.trim().to_ascii_lowercase();
     if rp_id.is_empty()
         || rp_id.starts_with('.')
@@ -256,6 +290,15 @@ pub(crate) fn validate_rp_and_origin(
             "rp_id must not be a bare public suffix".into(),
         ));
     }
+    Ok(rp_id)
+}
+
+pub(crate) fn validate_rp_and_origin(
+    raw_rp_id: &str,
+    raw_origin: &str,
+) -> Result<String, CoreError> {
+    let rp_id = validate_rp_id(raw_rp_id)?;
+    let is_ip = rp_id.parse::<std::net::IpAddr>().is_ok();
 
     let origin = Url::parse(raw_origin.trim())
         .map_err(|err| CoreError::InvalidInput(format!("invalid WebAuthn origin: {err}")))?;

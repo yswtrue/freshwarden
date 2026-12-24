@@ -1,5 +1,6 @@
 use std::fmt;
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use fw_agent::AgentEvent;
 use tokio::sync::mpsc;
 
@@ -72,6 +73,7 @@ impl fmt::Debug for VaultUiEvent {
 
 impl VaultUiEvent {
     /// Converts an [`AgentEvent`] into a [`VaultUiEvent`].
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub(crate) fn from_agent_event(event: AgentEvent) -> Option<Self> {
         match event {
             AgentEvent::Locked => Some(Self::Locked),

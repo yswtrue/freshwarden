@@ -6,7 +6,7 @@ mod error;
 mod generator;
 mod lock_policy;
 mod models;
-mod passkey;
+pub mod passkey;
 pub mod readonly_unlock;
 mod session;
 mod totp;

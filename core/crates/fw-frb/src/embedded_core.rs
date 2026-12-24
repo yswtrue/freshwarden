@@ -1,0 +1,1110 @@
+//! In-process [`CoreClient`] implementation backed directly by [`VaultCore`].
+//!
+//! Designed for Android and iOS mobile hosts where no standalone `fw-agent` daemon runs.
+//! Holds `Arc<Mutex<VaultCore>>`, emits [`VaultUiEvent`] notifications over a broadcast
+//! channel, and runs a background idle-lock watcher that zeroizes in-memory keys and
+//! emits [`VaultUiEvent::Locked`] automatically when the idle timeout expires.
+
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use fw_api::{BitwardenApiClient, ServerEndpoints, TwoFactorProvider, TwoFactorSubmission};
+use fw_core::{
+    AttachmentMeta, CardData, CipherType, Clock, CollectionSummary, CoreError, CustomField,
+    Fido2Credential, FolderItem, IdentityData, LoginData, LoginUri, NewVaultItem,
+    OrganizationSummary, PasskeyAssertionRequest, PasskeyAssertionResponse, PasskeyCreateRequest,
+    PasskeyCreateResponse, PasswordGenOptions, SecureNoteData, SshKeyData, SystemClock, TotpCode,
+    UriMatchType, VaultCore, VaultItem, VaultItemData, VaultItemSummary,
+};
+use fw_crypto::{DefaultCryptoEngine, EncryptionProfile, SignatureStatus};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use fw_storage::OsSecretStore;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use fw_storage::StorageError;
+use fw_storage::{AccountId, SecretStore, VaultStore};
+use tokio::sync::{broadcast, mpsc, watch, Mutex};
+use zeroize::Zeroizing;
+
+use crate::client::{generate_passphrase_local, generate_username_local, CoreClient};
+use crate::dto::{
+    AttachmentMetaDto, BiometricStatusDto, CardDataDto, CipherTypeDto, CollectionDto,
+    CustomFieldDto, DownloadedAttachmentDto, EncryptionProfileDto, Fido2CredentialDto, FolderDto,
+    FrbError, IdentityDataDto, LoginApiKeyRequest, LoginDataDto, LoginPasswordRequest, LoginUriDto,
+    NewVaultItemDto, OrganizationDto, PasskeyAssertionRequestDto, PasskeyAssertionResponseDto,
+    PasskeyCreateRequestDto, PasskeyCreateResponseDto, PassphraseGenOptionsDto,
+    PasswordGenOptionsDto, SecureNoteDataDto, SessionStatusDto, SignatureStatusDto,
+    SshAgentStatusDto, SshKeyDataDto, TotpCodeDto, TwoFactorSubmissionDto, UnlockRequest,
+    UploadAttachmentRequest, UriMatchTypeDto, UsernameGenOptionsDto, VaultItemDataDto,
+    VaultItemDto, VaultItemSummaryDto,
+};
+use crate::events::{VaultEventStream, VaultUiEvent};
+
+const EVENT_BUFFER_CAPACITY: usize = 128;
+const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+const DEFAULT_IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const EMBEDDED_PROTOCOL_VERSION: u32 = 0;
+
+const MOBILE_SSH_UNAVAILABLE_NOTICE: &str = "SSH Agent is not available on mobile platforms.";
+
+static MOBILE_SECRET_STORE: OnceLock<RwLock<Option<Arc<dyn SecretStore>>>> = OnceLock::new();
+
+/// Registers a host-provided [`SecretStore`] (such as `fw_storage::CallbackSecretStore`)
+/// for [`EmbeddedCoreClient::open_default`] on Android and iOS.
+pub fn register_mobile_secret_store(store: Arc<dyn SecretStore>) {
+    let slot = MOBILE_SECRET_STORE.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = slot.write() {
+        *guard = Some(store);
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+struct UnavailableSecretStore;
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+impl SecretStore for UnavailableSecretStore {
+    fn set_secret(
+        &self,
+        _account_id: &AccountId,
+        _key: &str,
+        _value: &[u8],
+    ) -> Result<(), StorageError> {
+        Err(StorageError::SecretStore(
+            "mobile SecretStore callback is not registered".to_string(),
+        ))
+    }
+
+    fn get_secret(
+        &self,
+        _account_id: &AccountId,
+        _key: &str,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        Err(StorageError::SecretStore(
+            "mobile SecretStore callback is not registered".to_string(),
+        ))
+    }
+
+    fn delete_secret(&self, _account_id: &AccountId, _key: &str) -> Result<(), StorageError> {
+        Err(StorageError::SecretStore(
+            "mobile SecretStore callback is not registered".to_string(),
+        ))
+    }
+}
+
+fn default_secret_store() -> Arc<dyn SecretStore> {
+    if let Some(slot) = MOBILE_SECRET_STORE.get() {
+        if let Ok(guard) = slot.read() {
+            if let Some(store) = guard.as_ref() {
+                return Arc::clone(store);
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        Arc::new(OsSecretStore::new("freshwarden"))
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        Arc::new(UnavailableSecretStore)
+    }
+}
+
+/// Configuration for [`EmbeddedCoreClient`].
+#[derive(Debug, Clone)]
+pub struct EmbeddedCoreConfig {
+    pub db_path: PathBuf,
+    pub server_url: Option<String>,
+    pub custom_ca_pem: Option<String>,
+    pub idle_timeout_secs: u64,
+    pub idle_check_interval: Duration,
+    pub device_id: String,
+    pub device_name: String,
+}
+
+impl EmbeddedCoreConfig {
+    /// Creates a config with sensible mobile defaults.
+    pub fn new(db_path: PathBuf, server_url: Option<String>, idle_timeout_secs: u64) -> Self {
+        Self {
+            db_path,
+            server_url,
+            custom_ca_pem: None,
+            idle_timeout_secs,
+            idle_check_interval: DEFAULT_IDLE_CHECK_INTERVAL,
+            device_id: "freshwarden-mobile".to_string(),
+            device_name: "FreshWarden Mobile".to_string(),
+        }
+    }
+}
+
+/// In-process [`CoreClient`] driving [`VaultCore`] directly without an IPC daemon.
+pub struct EmbeddedCoreClient {
+    core: Arc<Mutex<VaultCore>>,
+    events_tx: broadcast::Sender<VaultUiEvent>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl EmbeddedCoreClient {
+    /// Opens an [`EmbeddedCoreClient`] using platform-default [`SecretStore`] and [`SystemClock`].
+    pub fn open_default(
+        db_path: PathBuf,
+        server_url: Option<String>,
+        idle_timeout_secs: u64,
+    ) -> Result<Self, FrbError> {
+        let config = EmbeddedCoreConfig::new(db_path, server_url, idle_timeout_secs);
+        Self::open(config, default_secret_store(), Arc::new(SystemClock))
+    }
+
+    /// Opens an [`EmbeddedCoreClient`] with explicit [`SecretStore`] and [`Clock`] dependencies.
+    pub fn open(
+        config: EmbeddedCoreConfig,
+        secrets: Arc<dyn SecretStore>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, FrbError> {
+        let store = VaultStore::open(&config.db_path).map_err(|err| FrbError::Internal {
+            message: format!("failed to open vault store: {err}"),
+        })?;
+        let api = BitwardenApiClient::new(
+            ServerEndpoints::official_us(),
+            config.device_id,
+            config.device_name,
+        )
+        .map_err(|err| FrbError::Internal {
+            message: format!("failed to initialize API client: {err}"),
+        })?;
+        let mut core = VaultCore::new(
+            Arc::new(DefaultCryptoEngine),
+            store,
+            secrets,
+            api,
+            clock,
+            config.idle_timeout_secs,
+        );
+        if config.server_url.is_some() || config.custom_ca_pem.is_some() {
+            let url = config.server_url.as_deref().unwrap_or("");
+            core.configure_server(url, config.custom_ca_pem.as_deref())
+                .map_err(FrbError::from)?;
+        }
+        Ok(Self::from_core(
+            Arc::new(Mutex::new(core)),
+            config.idle_check_interval,
+        ))
+    }
+
+    /// Wraps an existing `Arc<Mutex<VaultCore>>` and starts the background idle-lock watcher.
+    pub fn from_core(core: Arc<Mutex<VaultCore>>, idle_check_interval: Duration) -> Self {
+        let (events_tx, _) = broadcast::channel(EVENT_BUFFER_CAPACITY);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        spawn_idle_watcher(
+            Arc::clone(&core),
+            events_tx.clone(),
+            idle_check_interval,
+            shutdown_rx,
+        );
+        Self {
+            core,
+            events_tx,
+            shutdown_tx,
+        }
+    }
+
+    fn status_snapshot(guard: &VaultCore) -> SessionStatusDto {
+        SessionStatusDto {
+            unlocked: guard.is_unlocked(),
+            online: guard.is_online(),
+            protocol_version: EMBEDDED_PROTOCOL_VERSION,
+            account_id: guard.active_account_id().map(|id| id.0),
+        }
+    }
+}
+
+impl Drop for EmbeddedCoreClient {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+fn spawn_idle_watcher(
+    core: Arc<Mutex<VaultCore>>,
+    events_tx: broadcast::Sender<VaultUiEvent>,
+    interval: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let interval = interval.max(Duration::from_millis(10));
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                if *shutdown_rx.borrow_and_update() {
+                    break;
+                }
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = ticker.tick() => {
+                        let newly_locked = {
+                            let mut guard = core.lock().await;
+                            guard.check_idle_timeout()
+                        };
+                        if newly_locked {
+                            let _ = events_tx.send(VaultUiEvent::Locked);
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[async_trait]
+impl CoreClient for EmbeddedCoreClient {
+    async fn status(&self) -> Result<SessionStatusDto, FrbError> {
+        let (snapshot, newly_locked) = {
+            let mut guard = self.core.lock().await;
+            let newly_locked = guard.check_idle_timeout();
+            (Self::status_snapshot(&guard), newly_locked)
+        };
+        if newly_locked {
+            let _ = self.events_tx.send(VaultUiEvent::Locked);
+        }
+        Ok(snapshot)
+    }
+
+    async fn login_password(
+        &self,
+        req: LoginPasswordRequest,
+    ) -> Result<SessionStatusDto, FrbError> {
+        let tf = req
+            .two_factor
+            .as_ref()
+            .map(two_factor_from_dto)
+            .transpose()?;
+        let (locked_on_switch, result, snapshot) = {
+            let mut guard = self.core.lock().await;
+            let locked_on_switch = guard
+                .configure_server(&req.server_url, req.custom_ca_pem.as_deref())
+                .map_err(FrbError::from)?;
+            let res = guard
+                .login_password(
+                    &req.email,
+                    req.password.as_str(),
+                    tf,
+                    req.new_device_otp.as_ref().map(|s| s.as_str()),
+                )
+                .await;
+            (locked_on_switch, res, Self::status_snapshot(&guard))
+        };
+        if locked_on_switch {
+            let _ = self.events_tx.send(VaultUiEvent::Locked);
+        }
+        result.map_err(FrbError::from)?;
+        let _ = self.events_tx.send(VaultUiEvent::Unlocked);
+        Ok(snapshot)
+    }
+
+    async fn login_api_key(&self, req: LoginApiKeyRequest) -> Result<SessionStatusDto, FrbError> {
+        let (locked_on_switch, result, snapshot) = {
+            let mut guard = self.core.lock().await;
+            let locked_on_switch = guard
+                .configure_server(&req.server_url, req.custom_ca_pem.as_deref())
+                .map_err(FrbError::from)?;
+            let res = guard
+                .login_api_key(&req.client_id, req.client_secret.as_str())
+                .await;
+            (locked_on_switch, res, Self::status_snapshot(&guard))
+        };
+        if locked_on_switch {
+            let _ = self.events_tx.send(VaultUiEvent::Locked);
+        }
+        result.map_err(FrbError::from)?;
+        let _ = self.events_tx.send(VaultUiEvent::Unlocked);
+        Ok(snapshot)
+    }
+
+    async fn logout(&self) -> Result<(), FrbError> {
+        {
+            let mut guard = self.core.lock().await;
+            guard.logout();
+        }
+        let _ = self.events_tx.send(VaultUiEvent::Locked);
+        Ok(())
+    }
+
+    async fn unlock(&self, req: UnlockRequest) -> Result<SessionStatusDto, FrbError> {
+        let (result, snapshot) = {
+            let mut guard = self.core.lock().await;
+            let res = guard.unlock_with_password(&AccountId(req.account_id), req.password.as_str());
+            (res, Self::status_snapshot(&guard))
+        };
+        result.map_err(FrbError::from)?;
+        let _ = self.events_tx.send(VaultUiEvent::Unlocked);
+        Ok(snapshot)
+    }
+
+    async fn unlock_with_biometrics(&self, account_id: &str) -> Result<SessionStatusDto, FrbError> {
+        let (result, snapshot) = {
+            let mut guard = self.core.lock().await;
+            let res = guard.unlock_with_biometrics(&AccountId(account_id.to_string()));
+            (res, Self::status_snapshot(&guard))
+        };
+        result.map_err(FrbError::from)?;
+        let _ = self.events_tx.send(VaultUiEvent::Unlocked);
+        Ok(snapshot)
+    }
+
+    async fn lock(&self) -> Result<(), FrbError> {
+        {
+            let mut guard = self.core.lock().await;
+            guard.lock();
+        }
+        let _ = self.events_tx.send(VaultUiEvent::Locked);
+        Ok(())
+    }
+
+    async fn sync(&self) -> Result<(), FrbError> {
+        let result = {
+            let mut guard = self.core.lock().await;
+            guard.sync().await
+        };
+        result.map_err(FrbError::from)?;
+        let _ = self.events_tx.send(VaultUiEvent::SyncCompleted);
+        Ok(())
+    }
+
+    async fn list_items(&self) -> Result<Vec<VaultItemSummaryDto>, FrbError> {
+        let guard = self.core.lock().await;
+        let items = guard.list_items().map_err(FrbError::from)?;
+        Ok(items.into_iter().map(summary_to_dto).collect())
+    }
+
+    async fn search_items(&self, query: &str) -> Result<Vec<VaultItemSummaryDto>, FrbError> {
+        let guard = self.core.lock().await;
+        let items = guard.search_items(query).map_err(FrbError::from)?;
+        Ok(items.into_iter().map(summary_to_dto).collect())
+    }
+
+    async fn match_uris(&self, url: &str) -> Result<Vec<VaultItemSummaryDto>, FrbError> {
+        let guard = self.core.lock().await;
+        let items = guard.match_uris(url).map_err(FrbError::from)?;
+        Ok(items.into_iter().map(summary_to_dto).collect())
+    }
+
+    async fn get_item(&self, id: &str) -> Result<VaultItemDto, FrbError> {
+        let guard = self.core.lock().await;
+        let item = guard.get_item(id).map_err(FrbError::from)?;
+        Ok(item_to_dto(item))
+    }
+
+    async fn create_item(&self, item: NewVaultItemDto) -> Result<VaultItemDto, FrbError> {
+        let core_item = new_item_from_dto(&item);
+        let mut guard = self.core.lock().await;
+        let created = guard.create_item(core_item).await.map_err(FrbError::from)?;
+        Ok(item_to_dto(created))
+    }
+
+    async fn update_item(&self, id: &str, item: VaultItemDto) -> Result<VaultItemDto, FrbError> {
+        let core_item = item_from_dto(&item);
+        let mut guard = self.core.lock().await;
+        let updated = guard
+            .update_item(id, core_item)
+            .await
+            .map_err(FrbError::from)?;
+        Ok(item_to_dto(updated))
+    }
+
+    async fn move_item_to_org(
+        &self,
+        id: &str,
+        org_id: &str,
+        collection_ids: Vec<String>,
+        confirm_v1_downgrade: bool,
+    ) -> Result<VaultItemDto, FrbError> {
+        let mut guard = self.core.lock().await;
+        let moved = guard
+            .move_item_to_org(id, org_id, collection_ids, confirm_v1_downgrade)
+            .await
+            .map_err(FrbError::from)?;
+        Ok(item_to_dto(moved))
+    }
+
+    async fn trash_item(&self, id: &str) -> Result<(), FrbError> {
+        let mut guard = self.core.lock().await;
+        guard.trash_item(id).await.map_err(FrbError::from)
+    }
+
+    async fn restore_item(&self, id: &str) -> Result<VaultItemDto, FrbError> {
+        let mut guard = self.core.lock().await;
+        let restored = guard.restore_item(id).await.map_err(FrbError::from)?;
+        Ok(item_to_dto(restored))
+    }
+
+    async fn delete_item(&self, id: &str) -> Result<(), FrbError> {
+        let mut guard = self.core.lock().await;
+        guard.delete_item(id).await.map_err(FrbError::from)
+    }
+
+    async fn list_folders(&self) -> Result<Vec<FolderDto>, FrbError> {
+        let guard = self.core.lock().await;
+        let folders = guard.list_folders().map_err(FrbError::from)?;
+        Ok(folders.into_iter().map(folder_to_dto).collect())
+    }
+
+    async fn create_folder(&self, name: &str) -> Result<FolderDto, FrbError> {
+        let mut guard = self.core.lock().await;
+        let folder = guard.create_folder(name).await.map_err(FrbError::from)?;
+        Ok(folder_to_dto(folder))
+    }
+
+    async fn update_folder(&self, id: &str, name: &str) -> Result<FolderDto, FrbError> {
+        let mut guard = self.core.lock().await;
+        let folder = guard
+            .update_folder(id, name)
+            .await
+            .map_err(FrbError::from)?;
+        Ok(folder_to_dto(folder))
+    }
+
+    async fn delete_folder(&self, id: &str) -> Result<(), FrbError> {
+        let mut guard = self.core.lock().await;
+        guard.delete_folder(id).await.map_err(FrbError::from)
+    }
+
+    async fn list_collections(&self) -> Result<Vec<CollectionDto>, FrbError> {
+        let guard = self.core.lock().await;
+        let cols = guard.list_collections().map_err(FrbError::from)?;
+        Ok(cols.into_iter().map(collection_to_dto).collect())
+    }
+
+    async fn list_organizations(&self) -> Result<Vec<OrganizationDto>, FrbError> {
+        let guard = self.core.lock().await;
+        let orgs = guard.list_organizations().map_err(FrbError::from)?;
+        Ok(orgs.into_iter().map(org_to_dto).collect())
+    }
+
+    async fn upload_attachment(
+        &self,
+        req: UploadAttachmentRequest,
+    ) -> Result<VaultItemDto, FrbError> {
+        if req.bytes.len() > MAX_ATTACHMENT_BYTES {
+            return Err(FrbError::InvalidInput {
+                message: format!(
+                    "attachment exceeds maximum allowed size ({MAX_ATTACHMENT_BYTES} bytes)"
+                ),
+            });
+        }
+        let mut guard = self.core.lock().await;
+        let updated = guard
+            .upload_attachment(&req.cipher_id, &req.file_name, req.bytes.as_slice())
+            .await
+            .map_err(FrbError::from)?;
+        Ok(item_to_dto(updated))
+    }
+
+    async fn download_attachment(
+        &self,
+        cipher_id: &str,
+        attachment_id: &str,
+    ) -> Result<DownloadedAttachmentDto, FrbError> {
+        let mut guard = self.core.lock().await;
+        let bytes = guard
+            .download_attachment(cipher_id, attachment_id)
+            .await
+            .map_err(FrbError::from)?;
+        if bytes.len() > MAX_ATTACHMENT_BYTES {
+            return Err(FrbError::InvalidInput {
+                message: format!(
+                    "attachment exceeds maximum allowed size ({MAX_ATTACHMENT_BYTES} bytes)"
+                ),
+            });
+        }
+        let size = bytes.len();
+        Ok(DownloadedAttachmentDto {
+            cipher_id: cipher_id.to_string(),
+            attachment_id: attachment_id.to_string(),
+            bytes,
+            size,
+        })
+    }
+
+    async fn biometric_status(&self) -> Result<BiometricStatusDto, FrbError> {
+        let guard = self.core.lock().await;
+        let status = guard.biometric_status();
+        Ok(BiometricStatusDto {
+            available: status.available,
+            enabled_by_user: status.enabled_by_user,
+            account_id: status.account_id,
+        })
+    }
+
+    async fn set_biometric_unlock(&self, enabled: bool) -> Result<BiometricStatusDto, FrbError> {
+        let mut guard = self.core.lock().await;
+        let status = guard
+            .set_biometric_unlock(enabled)
+            .map_err(FrbError::from)?;
+        Ok(BiometricStatusDto {
+            available: status.available,
+            enabled_by_user: status.enabled_by_user,
+            account_id: status.account_id,
+        })
+    }
+
+    async fn compute_totp(&self, secret_or_uri: &str) -> Result<TotpCodeDto, FrbError> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let guard = self.core.lock().await;
+        let mut totp: TotpCode = guard
+            .compute_totp(secret_or_uri, now)
+            .map_err(FrbError::from)?;
+        Ok(TotpCodeDto {
+            code: Zeroizing::new(std::mem::take(&mut totp.code)),
+            period: totp.period,
+            remaining_secs: totp.remaining_secs,
+        })
+    }
+
+    async fn generate_password(&self, opts: PasswordGenOptionsDto) -> Result<String, FrbError> {
+        let guard = self.core.lock().await;
+        let core_opts = PasswordGenOptions {
+            length: opts.length,
+            uppercase: opts.uppercase,
+            lowercase: opts.lowercase,
+            numbers: opts.numbers,
+            special: opts.special,
+            min_numbers: opts.min_numbers,
+            min_special: opts.min_special,
+            avoid_ambiguous: opts.avoid_ambiguous,
+        };
+        Ok(guard.generate_password(&core_opts))
+    }
+
+    async fn generate_passphrase(&self, opts: PassphraseGenOptionsDto) -> Result<String, FrbError> {
+        generate_passphrase_local(&opts)
+    }
+
+    async fn generate_username(&self, opts: UsernameGenOptionsDto) -> Result<String, FrbError> {
+        generate_username_local(&opts)
+    }
+
+    async fn passkey_create(
+        &self,
+        req: PasskeyCreateRequestDto,
+    ) -> Result<PasskeyCreateResponseDto, FrbError> {
+        let core_req = PasskeyCreateRequest {
+            rp_id: req.rp_id,
+            rp_name: req.rp_name,
+            user_id: decode_b64url(&req.user_id, "user_id")?,
+            user_name: req.user_name,
+            user_display_name: req.user_display_name,
+            challenge: decode_b64url(&req.challenge, "challenge")?,
+            origin: req.origin,
+            cipher_id: req.cipher_id,
+            uv_verified: false,
+        };
+        let (result, newly_locked) = {
+            let mut guard = self.core.lock().await;
+            let newly_locked = guard.check_idle_timeout();
+            if newly_locked {
+                (Err(CoreError::Locked), true)
+            } else {
+                (guard.passkey_create(core_req), false)
+            }
+        };
+        if newly_locked {
+            let _ = self.events_tx.send(VaultUiEvent::Locked);
+        }
+        let resp = result.map_err(FrbError::from)?;
+        Ok(passkey_create_to_dto(&resp))
+    }
+
+    async fn passkey_assert(
+        &self,
+        req: PasskeyAssertionRequestDto,
+    ) -> Result<PasskeyAssertionResponseDto, FrbError> {
+        let core_req = PasskeyAssertionRequest {
+            rp_id: req.rp_id,
+            challenge: decode_b64url(&req.challenge, "challenge")?,
+            origin: req.origin,
+            credential_id: req.credential_id,
+            uv_verified: false,
+        };
+        let (result, newly_locked) = {
+            let mut guard = self.core.lock().await;
+            let newly_locked = guard.check_idle_timeout();
+            if newly_locked {
+                (Err(CoreError::Locked), true)
+            } else {
+                (guard.passkey_get_assertion(core_req), false)
+            }
+        };
+        if newly_locked {
+            let _ = self.events_tx.send(VaultUiEvent::Locked);
+        }
+        let resp = result.map_err(FrbError::from)?;
+        Ok(passkey_assertion_to_dto(&resp))
+    }
+
+    async fn ssh_agent_status(&self) -> Result<SshAgentStatusDto, FrbError> {
+        Ok(SshAgentStatusDto {
+            running: false,
+            socket_path: None,
+            using_fallback: false,
+            key_count: 0,
+            notice: Some(MOBILE_SSH_UNAVAILABLE_NOTICE.to_string()),
+        })
+    }
+
+    async fn respond_ssh_approval(
+        &self,
+        _request_id: &str,
+        _approved: bool,
+        _grace_seconds: u64,
+    ) -> Result<(), FrbError> {
+        Err(FrbError::PlatformUnavailable {
+            message: MOBILE_SSH_UNAVAILABLE_NOTICE.to_string(),
+        })
+    }
+
+    async fn respond_passkey_uv(
+        &self,
+        _request_id: &str,
+        _approved: bool,
+        _uv_verified: bool,
+    ) -> Result<(), FrbError> {
+        Err(FrbError::PlatformUnavailable {
+            message: "No pending IPC passkey UV request in embedded mode.".to_string(),
+        })
+    }
+
+    async fn subscribe_events(&self) -> Result<VaultEventStream, FrbError> {
+        let mut rx = self.events_tx.subscribe();
+        let (tx, mpsc_rx) = mpsc::channel(EVENT_BUFFER_CAPACITY);
+
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        if tx.send(ev).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        let _ = tx.send(VaultUiEvent::Disconnected).await;
+                        return;
+                    }
+                }
+            }
+        });
+
+        Ok(VaultEventStream::new(mpsc_rx))
+    }
+}
+
+fn decode_b64url(input: &str, field: &str) -> Result<Vec<u8>, FrbError> {
+    URL_SAFE_NO_PAD
+        .decode(input.as_bytes())
+        .map_err(|_| FrbError::InvalidInput {
+            message: format!("invalid base64url in `{field}`"),
+        })
+}
+
+fn two_factor_from_dto(dto: &TwoFactorSubmissionDto) -> Result<TwoFactorSubmission, FrbError> {
+    let provider =
+        TwoFactorProvider::from_u8(dto.provider).ok_or_else(|| FrbError::InvalidInput {
+            message: format!("unsupported two-factor provider code: {}", dto.provider),
+        })?;
+    if dto.token.trim().is_empty() {
+        return Err(FrbError::InvalidInput {
+            message: "two-factor token cannot be empty".to_string(),
+        });
+    }
+    Ok(TwoFactorSubmission {
+        provider,
+        token: dto.token.as_str().to_string(),
+        remember: dto.remember,
+    })
+}
+
+fn profile_to_dto(profile: EncryptionProfile) -> EncryptionProfileDto {
+    match profile {
+        EncryptionProfile::V1 => EncryptionProfileDto::V1,
+        EncryptionProfile::V2 => EncryptionProfileDto::V2,
+        EncryptionProfile::Unknown(tag) => EncryptionProfileDto::Unknown { tag },
+    }
+}
+
+fn profile_from_dto(profile: &EncryptionProfileDto) -> EncryptionProfile {
+    match profile {
+        EncryptionProfileDto::V1 => EncryptionProfile::V1,
+        EncryptionProfileDto::V2 => EncryptionProfile::V2,
+        EncryptionProfileDto::Unknown { tag } => EncryptionProfile::Unknown(tag.clone()),
+    }
+}
+
+fn signature_to_dto(sig: SignatureStatus) -> SignatureStatusDto {
+    match sig {
+        SignatureStatus::Verified => SignatureStatusDto::Verified,
+        SignatureStatus::Missing => SignatureStatusDto::Missing,
+        SignatureStatus::Invalid(reason) => SignatureStatusDto::Invalid { reason },
+    }
+}
+
+fn signature_from_dto(sig: &SignatureStatusDto) -> SignatureStatus {
+    match sig {
+        SignatureStatusDto::Verified => SignatureStatus::Verified,
+        SignatureStatusDto::Missing => SignatureStatus::Missing,
+        SignatureStatusDto::Invalid { reason } => SignatureStatus::Invalid(reason.clone()),
+    }
+}
+
+fn cipher_type_to_dto(kind: CipherType) -> CipherTypeDto {
+    match kind {
+        CipherType::Login => CipherTypeDto::Login,
+        CipherType::SecureNote => CipherTypeDto::SecureNote,
+        CipherType::Card => CipherTypeDto::Card,
+        CipherType::Identity => CipherTypeDto::Identity,
+        CipherType::SshKey => CipherTypeDto::SshKey,
+    }
+}
+
+fn uri_match_to_dto(m: UriMatchType) -> UriMatchTypeDto {
+    match m {
+        UriMatchType::BaseDomain => UriMatchTypeDto::BaseDomain,
+        UriMatchType::Host => UriMatchTypeDto::Host,
+        UriMatchType::StartsWith => UriMatchTypeDto::StartsWith,
+        UriMatchType::Exact => UriMatchTypeDto::Exact,
+        UriMatchType::Regex => UriMatchTypeDto::Regex,
+        UriMatchType::Never => UriMatchTypeDto::Never,
+    }
+}
+
+fn uri_match_from_dto(m: UriMatchTypeDto) -> UriMatchType {
+    match m {
+        UriMatchTypeDto::BaseDomain => UriMatchType::BaseDomain,
+        UriMatchTypeDto::Host => UriMatchType::Host,
+        UriMatchTypeDto::StartsWith => UriMatchType::StartsWith,
+        UriMatchTypeDto::Exact => UriMatchType::Exact,
+        UriMatchTypeDto::Regex => UriMatchType::Regex,
+        UriMatchTypeDto::Never => UriMatchType::Never,
+    }
+}
+
+fn summary_to_dto(s: VaultItemSummary) -> VaultItemSummaryDto {
+    VaultItemSummaryDto {
+        id: s.id,
+        cipher_type: cipher_type_to_dto(s.cipher_type),
+        name: s.name,
+        subtitle: s.subtitle,
+        uris: s.uris,
+        folder_id: s.folder_id,
+        organization_id: s.organization_id,
+        collection_ids: s.collection_ids,
+        favorite: s.favorite,
+        deleted_date: s.deleted_date,
+        has_totp: s.has_totp,
+        has_passkey: s.has_passkey,
+        profile: profile_to_dto(s.profile),
+        signature: signature_to_dto(s.signature),
+    }
+}
+
+fn folder_to_dto(f: FolderItem) -> FolderDto {
+    FolderDto {
+        id: f.id,
+        name: f.name,
+        revision_date: f.revision_date,
+    }
+}
+
+fn collection_to_dto(c: CollectionSummary) -> CollectionDto {
+    CollectionDto {
+        id: c.id,
+        organization_id: c.organization_id,
+        name: c.name,
+        read_only: c.read_only,
+        hide_passwords: c.hide_passwords,
+        manage: c.manage,
+    }
+}
+
+fn org_to_dto(o: OrganizationSummary) -> OrganizationDto {
+    OrganizationDto {
+        id: o.id,
+        name: o.name,
+        profile: profile_to_dto(o.profile),
+        enabled: o.enabled,
+    }
+}
+
+fn custom_field_to_dto(f: &CustomField) -> CustomFieldDto {
+    CustomFieldDto {
+        field_type: f.field_type,
+        name: f.name.clone(),
+        value: f.value.clone(),
+        linked_id: f.linked_id,
+    }
+}
+
+fn custom_field_from_dto(f: &CustomFieldDto) -> CustomField {
+    CustomField {
+        field_type: f.field_type,
+        name: f.name.clone(),
+        value: f.value.clone(),
+        linked_id: f.linked_id,
+    }
+}
+
+fn attachment_to_dto(a: &AttachmentMeta) -> AttachmentMetaDto {
+    AttachmentMetaDto {
+        id: a.id.clone(),
+        file_name: a.file_name.clone(),
+        size: a.size,
+        key: a.key.clone(),
+        profile: profile_to_dto(a.profile.clone()),
+    }
+}
+
+fn attachment_from_dto(a: &AttachmentMetaDto) -> AttachmentMeta {
+    AttachmentMeta {
+        id: a.id.clone(),
+        file_name: a.file_name.clone(),
+        size: a.size,
+        key: a.key.clone(),
+        profile: profile_from_dto(&a.profile),
+    }
+}
+
+fn data_to_dto(data: &VaultItemData) -> VaultItemDataDto {
+    match data {
+        VaultItemData::Login(login) => VaultItemDataDto::Login(LoginDataDto {
+            username: login.username.clone(),
+            password: login.password.clone(),
+            totp: login.totp.clone(),
+            uris: login
+                .uris
+                .iter()
+                .map(|u| LoginUriDto {
+                    uri: u.uri.clone(),
+                    match_type: u.match_type.map(uri_match_to_dto),
+                })
+                .collect(),
+            fido2_credentials: login
+                .fido2_credentials
+                .iter()
+                .map(|c| Fido2CredentialDto {
+                    credential_id: c.credential_id.clone(),
+                    key_type: c.key_type.clone(),
+                    key_algorithm: c.key_algorithm.clone(),
+                    key_curve: c.key_curve.clone(),
+                    key_value: c.key_value.clone(),
+                    rp_id: c.rp_id.clone(),
+                    rp_name: c.rp_name.clone(),
+                    user_handle: c.user_handle.clone(),
+                    user_name: c.user_name.clone(),
+                    user_display_name: c.user_display_name.clone(),
+                    counter: c.counter,
+                    discoverable: c.discoverable,
+                    creation_date: c.creation_date.clone(),
+                })
+                .collect(),
+        }),
+        VaultItemData::SecureNote(note) => VaultItemDataDto::SecureNote(SecureNoteDataDto {
+            note_type: note.note_type,
+        }),
+        VaultItemData::Card(card) => VaultItemDataDto::Card(CardDataDto {
+            cardholder_name: card.cardholder_name.clone(),
+            brand: card.brand.clone(),
+            number: card.number.clone(),
+            exp_month: card.exp_month.clone(),
+            exp_year: card.exp_year.clone(),
+            code: card.code.clone(),
+        }),
+        VaultItemData::Identity(id) => VaultItemDataDto::Identity(IdentityDataDto {
+            title: id.title.clone(),
+            first_name: id.first_name.clone(),
+            middle_name: id.middle_name.clone(),
+            last_name: id.last_name.clone(),
+            address1: id.address1.clone(),
+            address2: id.address2.clone(),
+            address3: id.address3.clone(),
+            city: id.city.clone(),
+            state: id.state.clone(),
+            postal_code: id.postal_code.clone(),
+            country: id.country.clone(),
+            company: id.company.clone(),
+            email: id.email.clone(),
+            phone: id.phone.clone(),
+            ssn: id.ssn.clone(),
+            username: id.username.clone(),
+            passport_number: id.passport_number.clone(),
+            license_number: id.license_number.clone(),
+        }),
+        VaultItemData::SshKey(ssh) => VaultItemDataDto::SshKey(SshKeyDataDto {
+            private_key: ssh.private_key.clone(),
+            public_key: ssh.public_key.clone(),
+            key_fingerprint: ssh.key_fingerprint.clone(),
+        }),
+    }
+}
+
+fn data_from_dto(data: &VaultItemDataDto) -> VaultItemData {
+    match data {
+        VaultItemDataDto::Login(login) => VaultItemData::Login(LoginData {
+            username: login.username.clone(),
+            password: login.password.clone(),
+            totp: login.totp.clone(),
+            uris: login
+                .uris
+                .iter()
+                .map(|u| LoginUri {
+                    uri: u.uri.clone(),
+                    match_type: u.match_type.map(uri_match_from_dto),
+                })
+                .collect(),
+            fido2_credentials: login
+                .fido2_credentials
+                .iter()
+                .map(|c| Fido2Credential {
+                    credential_id: c.credential_id.clone(),
+                    key_type: c.key_type.clone(),
+                    key_algorithm: c.key_algorithm.clone(),
+                    key_curve: c.key_curve.clone(),
+                    key_value: c.key_value.clone(),
+                    rp_id: c.rp_id.clone(),
+                    rp_name: c.rp_name.clone(),
+                    user_handle: c.user_handle.clone(),
+                    user_name: c.user_name.clone(),
+                    user_display_name: c.user_display_name.clone(),
+                    counter: c.counter,
+                    discoverable: c.discoverable,
+                    creation_date: c.creation_date.clone(),
+                })
+                .collect(),
+        }),
+        VaultItemDataDto::SecureNote(note) => VaultItemData::SecureNote(SecureNoteData {
+            note_type: note.note_type,
+        }),
+        VaultItemDataDto::Card(card) => VaultItemData::Card(CardData {
+            cardholder_name: card.cardholder_name.clone(),
+            brand: card.brand.clone(),
+            number: card.number.clone(),
+            exp_month: card.exp_month.clone(),
+            exp_year: card.exp_year.clone(),
+            code: card.code.clone(),
+        }),
+        VaultItemDataDto::Identity(id) => VaultItemData::Identity(Box::new(IdentityData {
+            title: id.title.clone(),
+            first_name: id.first_name.clone(),
+            middle_name: id.middle_name.clone(),
+            last_name: id.last_name.clone(),
+            address1: id.address1.clone(),
+            address2: id.address2.clone(),
+            address3: id.address3.clone(),
+            city: id.city.clone(),
+            state: id.state.clone(),
+            postal_code: id.postal_code.clone(),
+            country: id.country.clone(),
+            company: id.company.clone(),
+            email: id.email.clone(),
+            phone: id.phone.clone(),
+            ssn: id.ssn.clone(),
+            username: id.username.clone(),
+            passport_number: id.passport_number.clone(),
+            license_number: id.license_number.clone(),
+        })),
+        VaultItemDataDto::SshKey(ssh) => VaultItemData::SshKey(SshKeyData {
+            private_key: ssh.private_key.clone(),
+            public_key: ssh.public_key.clone(),
+            key_fingerprint: ssh.key_fingerprint.clone(),
+        }),
+    }
+}
+
+fn item_to_dto(item: VaultItem) -> VaultItemDto {
+    VaultItemDto {
+        id: item.id.clone(),
+        name: item.name.clone(),
+        notes: item.notes.clone(),
+        folder_id: item.folder_id.clone(),
+        organization_id: item.organization_id.clone(),
+        collection_ids: item.collection_ids.clone(),
+        favorite: item.favorite,
+        reprompt: item.reprompt,
+        revision_date: item.revision_date.clone(),
+        deleted_date: item.deleted_date.clone(),
+        fields: item.fields.iter().map(custom_field_to_dto).collect(),
+        attachments: item.attachments.iter().map(attachment_to_dto).collect(),
+        data: data_to_dto(&item.data),
+        profile: profile_to_dto(item.profile.clone()),
+        signature: signature_to_dto(item.signature.clone()),
+    }
+}
+
+fn new_item_from_dto(item: &NewVaultItemDto) -> NewVaultItem {
+    NewVaultItem {
+        name: item.name.clone(),
+        notes: item.notes.clone(),
+        folder_id: item.folder_id.clone(),
+        organization_id: item.organization_id.clone(),
+        collection_ids: item.collection_ids.clone(),
+        favorite: item.favorite,
+        reprompt: item.reprompt,
+        fields: item.fields.iter().map(custom_field_from_dto).collect(),
+        data: data_from_dto(&item.data),
+    }
+}
+
+fn item_from_dto(item: &VaultItemDto) -> VaultItem {
+    VaultItem {
+        id: item.id.clone(),
+        name: item.name.clone(),
+        notes: item.notes.clone(),
+        folder_id: item.folder_id.clone(),
+        organization_id: item.organization_id.clone(),
+        collection_ids: item.collection_ids.clone(),
+        favorite: item.favorite,
+        reprompt: item.reprompt,
+        revision_date: item.revision_date.clone(),
+        deleted_date: item.deleted_date.clone(),
+        fields: item.fields.iter().map(custom_field_from_dto).collect(),
+        attachments: item.attachments.iter().map(attachment_from_dto).collect(),
+        data: data_from_dto(&item.data),
+        profile: profile_from_dto(&item.profile),
+        signature: signature_from_dto(&item.signature),
+    }
+}
+
+fn passkey_create_to_dto(resp: &PasskeyCreateResponse) -> PasskeyCreateResponseDto {
+    // Intentionally omit `credential.key_value` (PKCS#8 private key).
+    PasskeyCreateResponseDto {
+        credential_id: resp.credential_id.clone(),
+        rp_id: resp.credential.rp_id.clone(),
+        rp_name: resp.credential.rp_name.clone(),
+        user_handle: resp.credential.user_handle.clone(),
+        user_name: resp.credential.user_name.clone(),
+        user_display_name: resp.credential.user_display_name.clone(),
+        counter: resp.credential.counter,
+        discoverable: resp.credential.discoverable,
+        creation_date: resp.credential.creation_date.clone(),
+        public_key_sec1: URL_SAFE_NO_PAD.encode(&resp.public_key_sec1),
+        public_key_cose: URL_SAFE_NO_PAD.encode(&resp.public_key_cose),
+        authenticator_data: URL_SAFE_NO_PAD.encode(&resp.authenticator_data),
+        attestation_object: URL_SAFE_NO_PAD.encode(&resp.attestation_object),
+        client_data_json: URL_SAFE_NO_PAD.encode(&resp.client_data_json),
+    }
+}
+
+fn passkey_assertion_to_dto(resp: &PasskeyAssertionResponse) -> PasskeyAssertionResponseDto {
+    PasskeyAssertionResponseDto {
+        credential_id: resp.credential_id.clone(),
+        user_handle: URL_SAFE_NO_PAD.encode(&resp.user_handle),
+        authenticator_data: URL_SAFE_NO_PAD.encode(&resp.authenticator_data),
+        client_data_json: URL_SAFE_NO_PAD.encode(&resp.client_data_json),
+        signature: URL_SAFE_NO_PAD.encode(&resp.signature),
+        public_key_sec1: URL_SAFE_NO_PAD.encode(&resp.public_key_sec1),
+    }
+}

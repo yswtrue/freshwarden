@@ -9,4 +9,6 @@ mod secret_store;
 pub use db::VaultStore;
 pub use error::StorageError;
 pub use models::{AccountId, StoredAccountProfile, SyncSnapshot};
-pub use secret_store::{InMemorySecretStore, OsSecretStore, SecretStore};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub use secret_store::OsSecretStore;
+pub use secret_store::{CallbackSecretStore, InMemorySecretStore, SecretStore};

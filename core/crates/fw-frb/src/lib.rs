@@ -9,14 +9,17 @@ mod frb_generated; /* AUTO INJECTED BY flutter_rust_bridge. This line may not be
 
 pub mod api;
 pub mod client;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod desktop_agent;
 pub mod dto;
+pub mod embedded_core;
 pub mod events;
 pub mod ffi_types;
 pub mod platform;
 pub mod qr;
 
 pub use client::CoreClient;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub use desktop_agent::{
     default_nm_endpoint, default_primary_endpoint, DesktopAgentClient, DesktopAgentConfig,
 };
@@ -31,6 +34,7 @@ pub use dto::{
     UnlockRequest, UploadAttachmentRequest, UriMatchTypeDto, UsernameGenOptionsDto,
     VaultItemDataDto, VaultItemDto, VaultItemSummaryDto,
 };
+pub use embedded_core::{EmbeddedCoreClient, EmbeddedCoreConfig};
 pub use events::{VaultEventStream, VaultUiEvent};
 pub use platform::{
     scan_qr_from_screenshot, AutoTypeError, AutoTypeProvider, AutoTypeStatus, BiometricAssurance,

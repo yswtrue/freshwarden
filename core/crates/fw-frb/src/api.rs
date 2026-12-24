@@ -5,6 +5,7 @@
 //! bindings cleanly without foreign `zeroize::Zeroizing` type mappings.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -12,10 +13,9 @@ use flutter_rust_bridge::frb;
 use tokio::sync::RwLock;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::client::CoreClient;
-use crate::desktop_agent::{
-    generate_passphrase_local, generate_username_local, DesktopAgentClient,
-};
+use crate::client::{generate_passphrase_local, generate_username_local, CoreClient};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use crate::desktop_agent::DesktopAgentClient;
 use crate::dto::{
     BiometricStatusDto, CollectionDto, FolderDto, FrbError, LoginApiKeyRequest,
     LoginPasswordRequest, NewVaultItemDto, OrganizationDto, OtpAlgorithmDto, OtpAuthSpecDto,
@@ -24,6 +24,7 @@ use crate::dto::{
     SshAgentStatusDto, TotpCodeDto, TwoFactorSubmissionDto, UnlockRequest, UploadAttachmentRequest,
     UsernameGenOptionsDto, VaultItemDto, VaultItemSummaryDto,
 };
+use crate::embedded_core::EmbeddedCoreClient;
 use crate::events::VaultEventStream;
 use crate::ffi_types::{NewVaultItemFfi, VaultItemFfi};
 use crate::platform::{
@@ -32,18 +33,18 @@ use crate::platform::{
     SystemScreenshotProvider,
 };
 
-static AGENT_CLIENT: OnceLock<RwLock<Option<Arc<DesktopAgentClient>>>> = OnceLock::new();
+static CORE_CLIENT: OnceLock<RwLock<Option<Arc<dyn CoreClient>>>> = OnceLock::new();
 static CLIPBOARD_GUARD: OnceLock<Arc<ClipboardGuard>> = OnceLock::new();
 
-fn client_slot() -> &'static RwLock<Option<Arc<DesktopAgentClient>>> {
-    AGENT_CLIENT.get_or_init(|| RwLock::new(None))
+fn client_slot() -> &'static RwLock<Option<Arc<dyn CoreClient>>> {
+    CORE_CLIENT.get_or_init(|| RwLock::new(None))
 }
 
 fn clipboard_guard() -> &'static Arc<ClipboardGuard> {
     CLIPBOARD_GUARD.get_or_init(|| Arc::new(ClipboardGuard::new(Arc::new(SystemClipboardProvider))))
 }
 
-async fn get_client() -> Result<Arc<DesktopAgentClient>, FrbError> {
+async fn get_client() -> Result<Arc<dyn CoreClient>, FrbError> {
     {
         let guard = client_slot().read().await;
         if let Some(client) = guard.as_ref() {
@@ -54,9 +55,19 @@ async fn get_client() -> Result<Arc<DesktopAgentClient>, FrbError> {
     if let Some(client) = guard.as_ref() {
         return Ok(Arc::clone(client));
     }
-    let client = Arc::new(DesktopAgentClient::default_local()?);
-    *guard = Some(Arc::clone(&client));
-    Ok(client)
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let client: Arc<dyn CoreClient> = Arc::new(DesktopAgentClient::default_local()?);
+        *guard = Some(Arc::clone(&client));
+        Ok(client)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        Err(FrbError::PlatformUnavailable {
+            message: "embedded client is not configured; call configure_embedded_client first"
+                .to_string(),
+        })
+    }
 }
 
 /// Non-`Drop` FRB v2 wire view for OTP specs with `Zeroize` impl and redacted `Debug`.
@@ -179,14 +190,46 @@ impl fmt::Debug for TwoFactorFfi {
     }
 }
 
-/// Initializes or reconfigures the global [`DesktopAgentClient`] used by FRB calls.
+/// Initializes or reconfigures the global `DesktopAgentClient` used by desktop FRB calls.
 pub async fn init_desktop_agent(endpoint: Option<String>) -> Result<(), FrbError> {
-    let client = match endpoint {
-        Some(path) => DesktopAgentClient::with_endpoint(path),
-        None => DesktopAgentClient::default_local()?,
-    };
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let client: Arc<dyn CoreClient> = match endpoint {
+            Some(path) => Arc::new(DesktopAgentClient::with_endpoint(path)),
+            None => Arc::new(DesktopAgentClient::default_local()?),
+        };
+        let mut guard = client_slot().write().await;
+        *guard = Some(client);
+        Ok(())
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = endpoint;
+        Err(FrbError::PlatformUnavailable {
+            message: "desktop fw-agent IPC is unavailable on mobile platforms".to_string(),
+        })
+    }
+}
+
+/// Configures the global [`CoreClient`] slot to run an in-process [`EmbeddedCoreClient`]
+/// directly over `fw-core` (used by Android/iOS mobile builds).
+pub async fn configure_embedded_client(
+    db_path: String,
+    server_url: Option<String>,
+    idle_timeout_secs: u64,
+) -> Result<(), FrbError> {
+    if db_path.trim().is_empty() {
+        return Err(FrbError::InvalidInput {
+            message: "db_path must not be empty".to_string(),
+        });
+    }
+    let client: Arc<dyn CoreClient> = Arc::new(EmbeddedCoreClient::open_default(
+        PathBuf::from(db_path),
+        server_url,
+        idle_timeout_secs,
+    )?);
     let mut guard = client_slot().write().await;
-    *guard = Some(Arc::new(client));
+    *guard = Some(client);
     Ok(())
 }
 

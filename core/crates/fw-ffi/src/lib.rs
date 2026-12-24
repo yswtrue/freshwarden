@@ -72,6 +72,26 @@ struct PasskeyAssertionRequestDto {
     uv_verified: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasskeyAssertionHashRequestDto {
+    rp_id: String,
+    client_data_hash: String,
+    #[serde(default)]
+    credential_id: Option<String>,
+    #[serde(default)]
+    user_verification: Option<String>,
+    #[serde(default)]
+    uv_verified: bool,
+}
+
+struct ParsedPasskeyAssertionHashRequest {
+    rp_id: String,
+    client_data_hash: [u8; 32],
+    credential_id: Option<String>,
+    uv_verified: bool,
+}
+
 #[derive(Serialize)]
 struct SessionStatusPayload<'a> {
     unlocked: bool,
@@ -705,6 +725,65 @@ pub unsafe extern "C" fn fw_ffi_passkey_assert(
     .unwrap_or(FwFfiResult::InternalError)
 }
 
+/// Signs a WebAuthn ES256 assertion over a host-provided 32-byte `clientDataHash`.
+///
+/// `req_json` accepts strictly `{ rp_id, client_data_hash, credential_id?, user_verification?,
+/// uv_verified? }`, where `client_data_hash` is base64url (no padding) decoding to exactly
+/// 32 bytes. Enforces `uv_verified` accurately: if `user_verification` is `"required"` and
+/// `uv_verified` is `false` (or omitted), returns [`FwFfiResult::InvalidArg`].
+///
+/// # Safety
+/// - `handle` must be a valid live pointer returned by [`fw_ffi_open_readonly`].
+/// - `req_json` must be a valid NUL-terminated UTF-8 C string.
+/// - `out_json` must be a valid writable pointer; free returned strings with
+///   [`fw_ffi_string_free`].
+#[no_mangle]
+pub unsafe extern "C" fn fw_ffi_passkey_assert_client_data_hash(
+    handle: *mut FwFfiHandle,
+    req_json: *const c_char,
+    out_json: *mut *mut c_char,
+) -> FwFfiResult {
+    catch_unwind(AssertUnwindSafe(|| {
+        if out_json.is_null() {
+            return FwFfiResult::InvalidArg;
+        }
+        *out_json = ptr::null_mut();
+
+        let Some(handle_ref) = handle.as_ref() else {
+            return FwFfiResult::InvalidArg;
+        };
+        let raw_req = match parse_non_empty_c_str(req_json) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let state = match handle_ref.inner.lock() {
+            Ok(guard) => guard,
+            Err(_) => return FwFfiResult::InternalError,
+        };
+        let Some(session) = state.session.as_ref() else {
+            return FwFfiResult::Locked;
+        };
+
+        let req = match parse_passkey_assertion_hash_request(raw_req) {
+            Ok(r) => r,
+            Err(code) => return code,
+        };
+
+        let resp = match session.passkey_assert_client_data_hash(
+            &req.rp_id,
+            &req.client_data_hash,
+            req.credential_id.as_deref(),
+            req.uv_verified,
+        ) {
+            Ok(r) => r,
+            Err(err) => return map_core_error(err),
+        };
+        let payload = PasskeyAssertionPayload::from(&resp);
+        write_serialized_out(out_json, &payload, 1024)
+    }))
+    .unwrap_or(FwFfiResult::InternalError)
+}
+
 /// Locks (zeroizing all in-memory keys and decrypted secrets) and frees `handle`.
 ///
 /// Safe no-op when `handle` is NULL.
@@ -766,20 +845,30 @@ unsafe fn parse_non_empty_c_str<'a>(ptr: *const c_char) -> Result<&'a str, FwFfi
     Ok(s)
 }
 
-fn parse_passkey_assertion_request(raw_json: &str) -> Result<PasskeyAssertionRequest, FwFfiResult> {
-    let dto: PasskeyAssertionRequestDto =
-        serde_json::from_str(raw_json).map_err(|_| FwFfiResult::InvalidArg)?;
-    match dto.user_verification.as_deref() {
-        None => {}
+fn validate_user_verification_policy(
+    user_verification: Option<&str>,
+    uv_verified: bool,
+) -> Result<(), FwFfiResult> {
+    match user_verification {
+        None => Ok(()),
         Some(v) if v.eq_ignore_ascii_case("required") => {
-            if !dto.uv_verified {
-                return Err(FwFfiResult::InvalidArg);
+            if uv_verified {
+                Ok(())
+            } else {
+                Err(FwFfiResult::InvalidArg)
             }
         }
         Some(v) if v.eq_ignore_ascii_case("preferred") || v.eq_ignore_ascii_case("discouraged") => {
+            Ok(())
         }
-        Some(_) => return Err(FwFfiResult::InvalidArg),
+        Some(_) => Err(FwFfiResult::InvalidArg),
     }
+}
+
+fn parse_passkey_assertion_request(raw_json: &str) -> Result<PasskeyAssertionRequest, FwFfiResult> {
+    let dto: PasskeyAssertionRequestDto =
+        serde_json::from_str(raw_json).map_err(|_| FwFfiResult::InvalidArg)?;
+    validate_user_verification_policy(dto.user_verification.as_deref(), dto.uv_verified)?;
     let challenge = URL_SAFE_NO_PAD
         .decode(dto.challenge.as_bytes())
         .map_err(|_| FwFfiResult::InvalidArg)?;
@@ -787,6 +876,24 @@ fn parse_passkey_assertion_request(raw_json: &str) -> Result<PasskeyAssertionReq
         rp_id: dto.rp_id,
         challenge,
         origin: dto.origin,
+        credential_id: dto.credential_id,
+        uv_verified: dto.uv_verified,
+    })
+}
+
+fn parse_passkey_assertion_hash_request(
+    raw_json: &str,
+) -> Result<ParsedPasskeyAssertionHashRequest, FwFfiResult> {
+    let dto: PasskeyAssertionHashRequestDto =
+        serde_json::from_str(raw_json).map_err(|_| FwFfiResult::InvalidArg)?;
+    validate_user_verification_policy(dto.user_verification.as_deref(), dto.uv_verified)?;
+    let decoded = URL_SAFE_NO_PAD
+        .decode(dto.client_data_hash.as_bytes())
+        .map_err(|_| FwFfiResult::InvalidArg)?;
+    let client_data_hash: [u8; 32] = decoded.try_into().map_err(|_| FwFfiResult::InvalidArg)?;
+    Ok(ParsedPasskeyAssertionHashRequest {
+        rp_id: dto.rp_id,
+        client_data_hash,
         credential_id: dto.credential_id,
         uv_verified: dto.uv_verified,
     })
