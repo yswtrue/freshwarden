@@ -1,0 +1,11 @@
+[package]
+name = "fw-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bitwarden-crypto = { git = "https://github.com/bitwarden/sdk-internal", rev = "e5d44db24d3a9f49ada86a60b374036a38903b76" }
+
+[dev-dependencies]
+serde_json = "1"

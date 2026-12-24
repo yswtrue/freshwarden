@@ -1,0 +1,1 @@
+//! FreshWarden CLI library.
