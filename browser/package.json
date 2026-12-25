@@ -1,6 +1,6 @@
 {
   "name": "freshwarden-browser-extension",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "private": true,
   "type": "module",
   "description": "Stateless Manifest V3 browser extension for FreshWarden (Chrome/Edge/Firefox).",

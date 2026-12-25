@@ -180,6 +180,7 @@ flowchart LR
 
 | FreshWarden 版本 | 发布日期 / 状态 | 兼容服务端基线 | 主要兼容变更摘要 |
 | --- | --- | --- | --- |
+| `v0.3.2` | `2026-12-25` | Vaultwarden `< 1.38` & `1.38+`、Bitwarden Cloud (US/EU)、Bitwarden Lite | 与 `v0.3.0` / `v0.3.1` 协议兼容基线一致；集成全平台可选系统鉴权解锁（Linux Polkit `pkcheck` + `com.freshwarden.unlock`、macOS `LAContext`、Windows Hello、Android `BiometricPrompt` 锁屏凭据回退、iOS `LAContext`）及锁屏自动弹窗子开关；修复锁定态触发 `ssh-agent` 自动拉起解锁与 Linux 通知自动消失；发布工作流支持 `skip_apple` 与 Apple 产物回填；Nix 缓存工作流改为 CI 全部通过后触发。 |
 | `v0.3.1` | `2026-12-25` | Vaultwarden `< 1.38` & `1.38+`、Bitwarden Cloud (US/EU)、Bitwarden Lite | 与 `v0.3.0` 协议兼容基线一致；补齐 Nix 包与 `.deb` 的 Linux 剪贴板（`wl-clipboard` / `xclip`）、TOTP 二维码截图（`grim` / `slurp` / `maim`）与 Auto-Type 运行时依赖，补齐 Flatpak 256px 图标，修复 Android Release 工作流重复编译问题并启用 AppImage 构建。 |
 | `v0.3.0` | `2026-12-25` | Vaultwarden `< 1.38` & `1.38+`、Bitwarden Cloud (US/EU)、Bitwarden Lite | 新增 `SealedCipherBlob` (`format_version: 1`) 读写/移组织/附件支持；全栈支持全部 8 类 `CipherType` (`Login` / `SecureNote` / `Card` / `Identity` / `SshKey` / `BankAccount` / `DriversLicense` / `Passport`)；支持 `profile.organizations` 同步；修复 `SecureNote` 重复卡片与未命名/关联字段显示；对 `partialData`、`0.` 条目字段、`5.`/`6.` 组织密钥及未知 `format_version`/内部版本强制 fail-closed；引入 `core/bitwarden-protocol.json`、编译期 CalVer `Bitwarden-Client-Version` 自动推导与 16 类 SDK 协议自动扫描/同步工具。 |
 | `v0.2.0` | `2026-12-25` | Vaultwarden `< 1.38`（Legacy）、Bitwarden Cloud (US/EU) | 独立 Quick Access 窗口、原生通知、依赖升级与 CI 缓存；Legacy 5 类条目与 V1/V2 加密基线。 |
