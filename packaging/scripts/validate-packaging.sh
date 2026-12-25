@@ -491,6 +491,9 @@ for wf_name in ("ci.yml", "release.yml"):
             "build-dmg.sh",
             "build-msi.ps1",
             "build-android",
+            "build-apple",
+            "publish-apple",
+            "aarch64-apple-darwin",
             "build-ios",
             "APPLE_CODESIGN_IDENTITY",
             "APPLE_NOTARY_KEYCHAIN_PROFILE",
@@ -498,6 +501,7 @@ for wf_name in ("ci.yml", "release.yml"):
             "APPIMAGETOOL_SHA256",
             "sha256sum -c",
             "softprops/action-gh-release",
+            "gh release upload",
             "SHA256SUMS",
         )
         missing = [t for t in req_rel if t not in text]

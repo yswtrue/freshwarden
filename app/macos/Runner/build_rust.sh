@@ -50,15 +50,29 @@ SKIP_CARGO="${FW_SKIP_CARGO_BUILD:-0}"
 
 if [[ "${#REQUESTED_ARCHS[@]}" -eq 1 ]]; then
   REQ_NORM="$(normalize_arch "${REQUESTED_ARCHS[0]}")"
-  if [[ "${REQ_NORM}" == "${HOST_NORM}" ]]; then
+  TRIPLE="$(map_arch_to_triple "${REQ_NORM}")"
+  if [[ -n "${FW_CARGO_TARGET:-}" ]]; then
+    USE_TRIPLE="${FW_CARGO_TARGET}"
     if [[ "${SKIP_CARGO}" != "1" ]]; then
-      cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" -p fw-frb -p fw-agent -p fw-cli ${CARGO_PROFILE_FLAGS[@]+"${CARGO_PROFILE_FLAGS[@]}"}
+      cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --target "${USE_TRIPLE}" -p fw-frb -p fw-agent -p fw-cli ${CARGO_PROFILE_FLAGS[@]+"${CARGO_PROFILE_FLAGS[@]}"}
     fi
-    FRB_SRC="${CARGO_TARGET_ROOT}/${PROFILE_DIR}/libfw_frb.dylib"
-    AGENT_SRC="${CARGO_TARGET_ROOT}/${PROFILE_DIR}/fw-agent"
-    CLI_SRC="${CARGO_TARGET_ROOT}/${PROFILE_DIR}/fw"
+    FRB_SRC="${CARGO_TARGET_ROOT}/${USE_TRIPLE}/${PROFILE_DIR}/libfw_frb.dylib"
+    AGENT_SRC="${CARGO_TARGET_ROOT}/${USE_TRIPLE}/${PROFILE_DIR}/fw-agent"
+    CLI_SRC="${CARGO_TARGET_ROOT}/${USE_TRIPLE}/${PROFILE_DIR}/fw"
+  elif [[ "${REQ_NORM}" == "${HOST_NORM}" ]]; then
+    if [[ "${SKIP_CARGO}" == "1" && -f "${CARGO_TARGET_ROOT}/${TRIPLE}/${PROFILE_DIR}/libfw_frb.dylib" && ! -f "${CARGO_TARGET_ROOT}/${PROFILE_DIR}/libfw_frb.dylib" ]]; then
+      FRB_SRC="${CARGO_TARGET_ROOT}/${TRIPLE}/${PROFILE_DIR}/libfw_frb.dylib"
+      AGENT_SRC="${CARGO_TARGET_ROOT}/${TRIPLE}/${PROFILE_DIR}/fw-agent"
+      CLI_SRC="${CARGO_TARGET_ROOT}/${TRIPLE}/${PROFILE_DIR}/fw"
+    else
+      if [[ "${SKIP_CARGO}" != "1" ]]; then
+        cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" -p fw-frb -p fw-agent -p fw-cli ${CARGO_PROFILE_FLAGS[@]+"${CARGO_PROFILE_FLAGS[@]}"}
+      fi
+      FRB_SRC="${CARGO_TARGET_ROOT}/${PROFILE_DIR}/libfw_frb.dylib"
+      AGENT_SRC="${CARGO_TARGET_ROOT}/${PROFILE_DIR}/fw-agent"
+      CLI_SRC="${CARGO_TARGET_ROOT}/${PROFILE_DIR}/fw"
+    fi
   else
-    TRIPLE="$(map_arch_to_triple "${REQ_NORM}")"
     if [[ "${SKIP_CARGO}" != "1" ]]; then
       cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --target "${TRIPLE}" -p fw-frb -p fw-agent -p fw-cli ${CARGO_PROFILE_FLAGS[@]+"${CARGO_PROFILE_FLAGS[@]}"}
     fi

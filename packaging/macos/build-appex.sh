@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builds the universal macOS static library `libfw_ffi.a` (arm64 + x86_64) for the
+# Builds the macOS static library `libfw_ffi.a` (defaults to arm64
+# `aarch64-apple-darwin`; override `FW_FFI_MACOS_TARGETS` for multi-arch/universal) for the
 # FreshWarden AutoFill & Passkey `.appex` extension and optionally embeds/signs an
 # Xcode-built `.appex` bundle inside `FreshWarden.app/Contents/PlugIns/`.
 #
@@ -33,7 +34,7 @@ RUNNER_ENTITLEMENTS="${REPO_ROOT}/app/macos/Runner/Release.entitlements"
 CARGO_TARGET_ROOT="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 PROFILE="${CARGO_PROFILE:-release}"
 OUT_DIR="${CARGO_TARGET_ROOT}/macos-appex"
-TARGETS_RAW="${FW_FFI_MACOS_TARGETS:-aarch64-apple-darwin x86_64-apple-darwin}"
+TARGETS_RAW="${FW_FFI_MACOS_TARGETS:-aarch64-apple-darwin}"
 APP_BUNDLE=""
 APPEX_BUNDLE=""
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
@@ -178,10 +179,15 @@ if [[ "${PROFILE}" == "release" ]]; then
   PROFILE_DIR="release"
 fi
 
+SKIP_CARGO="${FW_SKIP_CARGO_BUILD:-0}"
 BUILT_LIBS=()
 for target in "${TARGETS[@]}"; do
-  echo "==> Building fw-ffi (${PROFILE}) for ${target}"
-  cargo build "${CARGO_FLAGS[@]}" --target "${target}"
+  if [[ "${SKIP_CARGO}" == "1" ]]; then
+    echo "==> Reusing prebuilt fw-ffi (${PROFILE}) for ${target} (FW_SKIP_CARGO_BUILD=1)"
+  else
+    echo "==> Building fw-ffi (${PROFILE}) for ${target}"
+    cargo build "${CARGO_FLAGS[@]}" --target "${target}"
+  fi
   lib_path="${CARGO_TARGET_ROOT}/${target}/${PROFILE_DIR}/libfw_ffi.a"
   if [[ ! -f "${lib_path}" ]]; then
     echo "Expected static library missing: ${lib_path}" >&2

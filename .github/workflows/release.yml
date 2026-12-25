@@ -10,9 +10,21 @@ on:
         description: Build unsigned artifacts without publishing a GitHub Release
         type: boolean
         default: true
+      skip_apple:
+        description: Skip macOS/iOS build (still publishes Linux/Windows/Android/Browser)
+        type: boolean
+        default: false
+      backfill_tag:
+        description: Existing release tag (e.g. v0.3.1) or latest-missing to backfill only macOS/iOS artifacts
+        type: string
+        default: ""
 
 permissions:
   contents: read
+
+concurrency:
+  group: release-${{ inputs.backfill_tag || github.ref }}-${{ inputs.dry_run == true && 'dry' || 'live' }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == true }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -23,6 +35,9 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.ver.outputs.version }}
+      is_backfill: ${{ steps.ver.outputs.is_backfill }}
+      backfill_needed: ${{ steps.ver.outputs.backfill_needed }}
+      target_tag: ${{ steps.ver.outputs.target_tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -32,25 +47,113 @@ jobs:
           bash packaging/scripts/validate-packaging.sh
           bash packaging/scripts/validate-mobile.sh
 
-      - name: Resolve release version
+      - name: Resolve release version and backfill target
         id: ver
+        env:
+          INPUT_BACKFILL_TAG: ${{ inputs.backfill_tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-          else
-            VERSION="$(python3 -c 'import pathlib, re; t = pathlib.Path("Cargo.toml").read_text(); print(re.search(r"(?ms)^\[workspace\.package\].*?^version\s*=\s*\"([^\"]+)\"", t).group(1))')"
-          fi
-          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid SemVer release version: '${VERSION}'" >&2
-            exit 1
-          fi
-          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
-          echo "Resolved release version: ${VERSION}"
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          def emit(key: str, value: str) -> None:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"{key}={value}\n")
+
+          def read_cargo_version() -> str:
+              text = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+              match = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', text)
+              if not match:
+                  raise SystemExit("Unable to read workspace.package.version from Cargo.toml")
+              return match.group(1)
+
+          def valid_semver(ver: str) -> bool:
+              return bool(re.match(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$", ver))
+
+          backfill_raw = (os.environ.get("INPUT_BACKFILL_TAG") or "").strip()
+          dry_run = (os.environ.get("INPUT_DRY_RUN") or "").lower() == "true"
+          github_ref = os.environ.get("GITHUB_REF") or ""
+          github_ref_name = os.environ.get("GITHUB_REF_NAME") or ""
+          repo = os.environ.get("GITHUB_REPOSITORY") or ""
+
+          if not backfill_raw:
+              if github_ref.startswith("refs/tags/v"):
+                  version = github_ref_name[1:]
+              else:
+                  version = read_cargo_version()
+              if not valid_semver(version):
+                  raise SystemExit(f"Invalid SemVer release version: {version!r}")
+              emit("version", version)
+              emit("is_backfill", "false")
+              emit("backfill_needed", "false")
+              emit("target_tag", "")
+              print(f"Resolved release version: {version} (normal mode)")
+              sys.exit(0)
+
+          if backfill_raw == "latest-missing":
+              if not repo:
+                  raise SystemExit("GITHUB_REPOSITORY is required for backfill_tag=latest-missing")
+              proc = subprocess.run(
+                  ["gh", "api", f"repos/{repo}/releases?per_page=15"],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              )
+              releases = json.loads(proc.stdout)
+              target_tag = ""
+              for rel in releases:
+                  if rel.get("draft"):
+                      continue
+                  assets = rel.get("assets") or []
+                  has_dmg = any(
+                      re.match(r"^FreshWarden-.*-macos.*\.dmg$", a.get("name", ""))
+                      for a in assets
+                  )
+                  if not has_dmg:
+                      target_tag = rel.get("tag_name") or ""
+                      break
+              if not target_tag:
+                  version = read_cargo_version()
+                  emit("version", version)
+                  emit("is_backfill", "true")
+                  emit("backfill_needed", "false")
+                  emit("target_tag", "")
+                  print("::notice::No published release is missing a macOS DMG; skipping Apple backfill.")
+                  sys.exit(0)
+          else:
+              if not re.match(r"^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$", backfill_raw):
+                  raise SystemExit(
+                      f"Invalid backfill_tag {backfill_raw!r}: expected 'latest-missing' or vX.Y.Z[-prerelease]"
+                  )
+              target_tag = backfill_raw
+              if not dry_run:
+                  subprocess.run(
+                      ["gh", "release", "view", target_tag, "--repo", repo],
+                      check=True,
+                      stdout=subprocess.DEVNULL,
+                  )
+
+          version = target_tag[1:]
+          if not valid_semver(version):
+              raise SystemExit(f"Derived invalid SemVer from backfill tag {target_tag!r}: {version!r}")
+          emit("version", version)
+          emit("is_backfill", "true")
+          emit("backfill_needed", "true")
+          emit("target_tag", target_tag)
+          print(f"Resolved Apple backfill target: {target_tag} (version {version})")
+          PY
 
   build-browser:
     name: Build Browser Extensions (Chrome / Firefox)
     runs-on: ubuntu-latest
     needs: validate
+    if: needs.validate.outputs.is_backfill != 'true'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -87,6 +190,7 @@ jobs:
     name: Build Linux Packages (.deb & AppImage)
     runs-on: ubuntu-latest
     needs: [validate, build-browser]
+    if: needs.validate.outputs.is_backfill != 'true'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -190,10 +294,17 @@ jobs:
           name: freshwarden-linux
           path: dist/linux/*
 
-  build-macos:
-    name: Build macOS Package (.dmg)
-    runs-on: macos-latest
+  build-apple:
+    name: Build Apple Packages (macOS arm64 DMG & iOS checks/bundle)
+    runs-on: ${{ vars.APPLE_RUNNER || 'macos-15' }}
+    timeout-minutes: 45
     needs: validate
+    if: >-
+      inputs.skip_apple != true &&
+      (
+        needs.validate.outputs.is_backfill != 'true' ||
+        needs.validate.outputs.backfill_needed == 'true'
+      )
     env:
       APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -202,27 +313,35 @@ jobs:
       APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
       APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
       APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      FW_FFI_MACOS_TARGETS: aarch64-apple-darwin
+      FW_CARGO_TARGET: aarch64-apple-darwin
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.validate.outputs.target_tag }}
 
-      - name: Install Rust toolchain and macOS targets
+      - name: Install Rust toolchain and Apple Silicon / iOS targets
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: aarch64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-macos
+          key: release-apple-arm64
+          cache-on-failure: true
 
-      - name: Cache CocoaPods
+      - name: Cache Flutter Pub & CocoaPods
         uses: actions/cache@v4
         with:
-          path: ~/Library/Caches/CocoaPods
-          key: ${{ runner.os }}-cocoapods-${{ hashFiles('app/pubspec.lock', 'app/macos/Podfile*') }}
-          restore-keys: ${{ runner.os }}-cocoapods-
+          path: |
+            ~/.pub-cache
+            ~/Library/Caches/CocoaPods
+            app/macos/Pods
+          key: ${{ runner.os }}-${{ runner.arch }}-flutter-pods-${{ hashFiles('app/pubspec.lock', 'app/macos/Podfile*') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-flutter-pods-
 
       - name: Setup Flutter 3.50.4
         uses: subosito/flutter-action@v2
@@ -231,11 +350,22 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Build universal libfw_ffi.a for AutoFillExtension
-        run: bash packaging/macos/build-appex.sh --profile release --out-dir target/macos-appex
+      - name: Build macOS arm64 Rust crates in a single invocation
+        run: |
+          cargo build --release --target aarch64-apple-darwin -p fw-ffi -p fw-frb -p fw-agent -p fw-cli
 
-      - name: Build Flutter macOS release bundle
+      - name: Stage arm64 libfw_ffi.a for AutoFillExtension
+        env:
+          FW_SKIP_CARGO_BUILD: "1"
+          FW_FFI_MACOS_TARGETS: aarch64-apple-darwin
+        run: |
+          bash packaging/macos/build-appex.sh --profile release --out-dir target/macos-appex
+
+      - name: Build Flutter macOS arm64 release bundle
         working-directory: app
+        env:
+          FW_SKIP_CARGO_BUILD: "1"
+          FW_CARGO_TARGET: aarch64-apple-darwin
         run: |
           flutter pub get
           flutter build macos --release
@@ -259,10 +389,11 @@ jobs:
           security list-keychains -d user -s "${KEYCHAIN_PATH}" ${EXISTING_KEYCHAINS[@]+"${EXISTING_KEYCHAINS[@]}"}
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PW}" "${KEYCHAIN_PATH}"
 
-      - name: Build macOS DMG (signed & notarized when secrets present)
+      - name: Build macOS arm64 DMG (signed & notarized when secrets present)
         env:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
+          rm -rf dist/macos
           DMG_ARGS=(--version "${RELEASE_VERSION}" --out-dir dist/macos)
           if [[ -n "${APPLE_CODESIGN_IDENTITY}" && -n "${APPLE_TEAM_ID}" ]]; then
             DMG_ARGS+=(--codesign-identity "${APPLE_CODESIGN_IDENTITY}" --team-id "${APPLE_TEAM_ID}" --notarize)
@@ -279,16 +410,89 @@ jobs:
             security delete-keychain "${KEYCHAIN_PATH}" || true
           fi
 
+      - name: Verify iOS build script dry-run and entitlements expansion
+        run: |
+          bash packaging/ios/build-ios.sh --dry-run --team-id ABCDE12345
+          OUT_DIR="$(mktemp -d)"
+          trap 'rm -rf "${OUT_DIR}"' EXIT
+          bash packaging/ios/build-ios.sh --expand-entitlements "${OUT_DIR}" --team-id ABCDE12345
+          plutil -lint "${OUT_DIR}/Runner.entitlements"
+          plutil -lint "${OUT_DIR}/AutoFillExtension.entitlements"
+
+      - name: Typecheck iOS AutoFillExtension Swift sources against freshwarden_ffi.h
+        run: |
+          ARCH="$(uname -m)"
+          IOS_SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+          swiftc \
+            -sdk "${IOS_SDK}" \
+            -target "${ARCH}-apple-ios17.0-simulator" \
+            -typecheck \
+            -import-objc-header app/ios/AutoFillExtension/AutoFillExtension-Bridging-Header.h \
+            -I core/crates/fw-ffi/include \
+            app/ios/AutoFillExtension/KeychainGroupStore.swift \
+            app/ios/AutoFillExtension/FwFfiBridge.swift \
+            app/ios/AutoFillExtension/CredentialProviderViewController.swift
+
+      - name: Typecheck macOS AutoFillExtension Swift sources against freshwarden_ffi.h
+        run: |
+          ARCH="$(uname -m)"
+          MACOS_SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          swiftc \
+            -sdk "${MACOS_SDK}" \
+            -target "${ARCH}-apple-macosx14.0" \
+            -typecheck \
+            -import-objc-header app/macos/AutoFillExtension/AutoFillExtension-Bridging-Header.h \
+            -I core/crates/fw-ffi/include \
+            -framework AuthenticationServices \
+            -framework LocalAuthentication \
+            -framework Security \
+            -framework Cocoa \
+            app/macos/AutoFillExtension/KeychainGroupStore.swift \
+            app/macos/AutoFillExtension/FwFfiBridge.swift \
+            app/macos/AutoFillExtension/CredentialProviderViewController.swift
+
+      - name: Check Rust iOS crates (fw-frb, fw-ffi)
+        run: cargo check --target aarch64-apple-ios -p fw-frb -p fw-ffi
+
+      - name: Build unsigned Flutter iOS release bundle (when Xcode project exists)
+        working-directory: app
+        run: |
+          if [ -d ios/Runner.xcodeproj ]; then
+            flutter pub get
+            flutter build ios --release --no-codesign
+          else
+            echo "::notice::app/ios/Runner.xcodeproj not generated yet; skipping flutter build ios --release --no-codesign."
+          fi
+
+      - name: Package unsigned iOS bundle and checksum
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          rm -rf dist/ios
+          if [ -d app/build/ios/iphoneos/Runner.app ]; then
+            mkdir -p dist/ios
+            (cd app/build/ios/iphoneos && zip -r "../../../../dist/ios/freshwarden-${RELEASE_VERSION}-ios-unsigned.zip" Runner.app)
+            (cd dist/ios && sha256sum *.zip > ios-SHA256SUMS.txt)
+          fi
+
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v5
         with:
           name: freshwarden-macos
           path: dist/macos/*
 
+      - name: Upload iOS artifacts
+        uses: actions/upload-artifact@v5
+        with:
+          name: freshwarden-ios
+          path: dist/ios/*
+          if-no-files-found: ignore
+
   build-windows:
     name: Build Windows Package (MSI)
     runs-on: windows-latest
     needs: [validate, build-browser]
+    if: needs.validate.outputs.is_backfill != 'true'
     env:
       WINDOWS_SIGN_CERT_BASE64: ${{ secrets.WINDOWS_SIGN_CERT_BASE64 }}
       WINDOWS_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
@@ -383,6 +587,7 @@ jobs:
     name: Build Android Package (APK arm64-v8a)
     runs-on: ubuntu-latest
     needs: validate
+    if: needs.validate.outputs.is_backfill != 'true'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -489,112 +694,15 @@ jobs:
           name: freshwarden-android
           path: dist/android/*
 
-  build-ios:
-    name: Build iOS Bundle (unsigned) & Swift FFI Typecheck
-    runs-on: macos-latest
-    needs: validate
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Install Rust iOS targets
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.1"
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: release-ios
-
-      - name: Setup Flutter 3.50.4
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version: "3.50.4"
-          channel: stable
-          cache: false
-
-      - name: Verify iOS build script dry-run and entitlements expansion
-        run: |
-          bash packaging/ios/build-ios.sh --dry-run --team-id ABCDE12345
-          OUT_DIR="$(mktemp -d)"
-          trap 'rm -rf "${OUT_DIR}"' EXIT
-          bash packaging/ios/build-ios.sh --expand-entitlements "${OUT_DIR}" --team-id ABCDE12345
-          plutil -lint "${OUT_DIR}/Runner.entitlements"
-          plutil -lint "${OUT_DIR}/AutoFillExtension.entitlements"
-
-      - name: Typecheck iOS AutoFillExtension Swift sources against freshwarden_ffi.h
-        run: |
-          ARCH="$(uname -m)"
-          IOS_SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"
-          swiftc \
-            -sdk "${IOS_SDK}" \
-            -target "${ARCH}-apple-ios17.0-simulator" \
-            -typecheck \
-            -import-objc-header app/ios/AutoFillExtension/AutoFillExtension-Bridging-Header.h \
-            -I core/crates/fw-ffi/include \
-            app/ios/AutoFillExtension/KeychainGroupStore.swift \
-            app/ios/AutoFillExtension/FwFfiBridge.swift \
-            app/ios/AutoFillExtension/CredentialProviderViewController.swift
-
-      - name: Typecheck macOS AutoFillExtension Swift sources against freshwarden_ffi.h
-        run: |
-          ARCH="$(uname -m)"
-          MACOS_SDK="$(xcrun --sdk macosx --show-sdk-path)"
-          swiftc \
-            -sdk "${MACOS_SDK}" \
-            -target "${ARCH}-apple-macosx14.0" \
-            -typecheck \
-            -import-objc-header app/macos/AutoFillExtension/AutoFillExtension-Bridging-Header.h \
-            -I core/crates/fw-ffi/include \
-            -framework AuthenticationServices \
-            -framework LocalAuthentication \
-            -framework Security \
-            -framework Cocoa \
-            app/macos/AutoFillExtension/KeychainGroupStore.swift \
-            app/macos/AutoFillExtension/FwFfiBridge.swift \
-            app/macos/AutoFillExtension/CredentialProviderViewController.swift
-
-      - name: Check Rust iOS crates (fw-frb, fw-ffi)
-        run: cargo check --target aarch64-apple-ios -p fw-frb -p fw-ffi
-
-      - name: Build unsigned Flutter iOS release bundle (when Xcode project exists)
-        working-directory: app
-        run: |
-          if [ -d ios/Runner.xcodeproj ]; then
-            flutter pub get
-            flutter build ios --release --no-codesign
-          else
-            echo "::notice::app/ios/Runner.xcodeproj not generated yet; skipping flutter build ios --release --no-codesign."
-          fi
-
-      - name: Package unsigned iOS bundle and checksum
-        env:
-          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-        run: |
-          if [ -d app/build/ios/iphoneos/Runner.app ]; then
-            mkdir -p dist/ios
-            (cd app/build/ios/iphoneos && zip -r "../../../../dist/ios/freshwarden-${RELEASE_VERSION}-ios-unsigned.zip" Runner.app)
-            (cd dist/ios && sha256sum *.zip > ios-SHA256SUMS.txt)
-          fi
-
-      - name: Upload iOS artifacts
-        uses: actions/upload-artifact@v5
-        with:
-          name: freshwarden-ios
-          path: dist/ios/*
-          if-no-files-found: ignore
-
   publish-release:
-    name: Publish GitHub Release
+    name: Publish GitHub Release (Core Platforms)
     runs-on: ubuntu-latest
-    needs: [validate, build-browser, build-linux, build-macos, build-windows, build-android, build-ios]
-    if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
+    needs: [validate, build-browser, build-linux, build-windows, build-android]
+    if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true && needs.validate.outputs.is_backfill != 'true'
     permissions:
       contents: write
     steps:
-      - name: Download all release artifacts
+      - name: Download non-Apple release artifacts
         uses: actions/download-artifact@v5
         with:
           path: release-assets
@@ -605,11 +713,10 @@ jobs:
           find release-assets -type f \( \
             -name '*.deb' -o \
             -name '*.AppImage' -o \
-            -name '*.dmg' -o \
             -name '*.msi' -o \
             -name '*.msix' -o \
             -name '*.apk' -o \
-            -name '*.zip' \
+            -name 'freshwarden-browser-*.zip' \
           \) -exec cp {} publish/ \;
           (cd publish && sha256sum * > SHA256SUMS.txt)
           ls -la publish
@@ -620,3 +727,98 @@ jobs:
           files: publish/*
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
+
+      - name: Summarize non-blocking Apple publishing and backfill command
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          {
+            echo "### Core release published for \`${RELEASE_TAG}\`"
+            echo ""
+            echo "Linux, Windows, Android, and Browser artifacts have been published without waiting for GitHub's macOS runner queue."
+            echo "If \`build-apple\` succeeds in this run, \`publish-apple\` will attach macOS/iOS artifacts and update \`SHA256SUMS.txt\` automatically."
+            echo "If GitHub macOS is unavailable or fails, backfill manually from **Actions → Release → Run workflow** (\`dry_run: false\`, \`backfill_tag: ${RELEASE_TAG}\` or \`latest-missing\`) or run:"
+            echo ""
+            echo "\`\`\`bash"
+            echo "gh workflow run release.yml -f dry_run=false -f backfill_tag=${RELEASE_TAG}"
+            echo "\`\`\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  publish-apple:
+    name: Attach Apple Artifacts & Update SHA256SUMS
+    runs-on: ubuntu-latest
+    needs: [validate, publish-release, build-apple]
+    if: >-
+      always() &&
+      needs.validate.result == 'success' &&
+      inputs.dry_run != true &&
+      needs.build-apple.result == 'success' &&
+      (
+        (
+          needs.validate.outputs.is_backfill != 'true' &&
+          startsWith(github.ref, 'refs/tags/v') &&
+          needs.publish-release.result == 'success'
+        ) || (
+          needs.validate.outputs.is_backfill == 'true' &&
+          needs.validate.outputs.backfill_needed == 'true'
+        )
+      )
+    permissions:
+      contents: write
+    steps:
+      - name: Download Apple artifacts
+        uses: actions/download-artifact@v5
+        with:
+          path: release-assets
+
+      - name: Merge and upload Apple assets to GitHub Release
+        env:
+          TARGET_TAG: ${{ needs.validate.outputs.target_tag || github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p backfill existing
+          find release-assets -type f \( \
+            -name '*.dmg' -o \
+            -name '*.dmg.sha256' -o \
+            -name 'freshwarden-*-ios-*.zip' -o \
+            -name 'ios-SHA256SUMS.txt' \
+          \) -exec cp {} backfill/ \;
+
+          if ! find backfill -type f \( -name '*.dmg' -o -name 'freshwarden-*-ios-*.zip' \) | grep -q .; then
+            echo "No Apple artifacts found in release-assets." >&2
+            exit 1
+          fi
+
+          gh release download "${TARGET_TAG}" -p SHA256SUMS.txt -D existing || true
+
+          python3 - <<'PY'
+          import hashlib
+          import pathlib
+
+          backfill_dir = pathlib.Path("backfill")
+          existing_sums = pathlib.Path("existing/SHA256SUMS.txt")
+          entries: dict[str, str] = {}
+
+          if existing_sums.is_file():
+              for line in existing_sums.read_text(encoding="utf-8").splitlines():
+                  parts = line.strip().split(None, 1)
+                  if len(parts) == 2:
+                      digest, name = parts[0], parts[1].lstrip("*")
+                      entries[name] = digest
+
+          for artifact in sorted(backfill_dir.iterdir()):
+              if not artifact.is_file():
+                  continue
+              if artifact.suffix in (".dmg", ".zip"):
+                  h = hashlib.sha256()
+                  with artifact.open("rb") as fh:
+                      for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                          h.update(chunk)
+                  entries[artifact.name] = h.hexdigest()
+
+          out_lines = [f"{entries[name]}  {name}" for name in sorted(entries)]
+          (backfill_dir / "SHA256SUMS.txt").write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+          PY
+
+          ls -la backfill
+          gh release upload "${TARGET_TAG}" backfill/* --clobber

@@ -131,7 +131,7 @@ if [[ -z "${VERSION}" ]]; then
   VERSION="$(read_workspace_version)"
 fi
 
-DMG_NAME="FreshWarden-${VERSION}-macos.dmg"
+DMG_NAME="FreshWarden-${VERSION}-macos-arm64.dmg"
 DMG_PATH="${OUT_DIR}/${DMG_NAME}"
 
 NOTARY_KEYCHAIN_PROFILE="${APPLE_NOTARY_KEYCHAIN_PROFILE:-${APPLE_KEYCHAIN_PROFILE:-}}"

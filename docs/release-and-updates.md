@@ -37,16 +37,16 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 
 Release signing with Sigstore `cosign` / detached GPG signatures is planned once release signing keys are provisioned.
 
-### macOS (`.dmg` and `.app`)
+### macOS (`.dmg` and `.app`, Apple Silicon `arm64`)
 
 ```bash
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 codesign --verify --deep --strict --verbose=2 /Applications/freshwarden_app.app
 spctl --assess --type exec --verbose=4 /Applications/freshwarden_app.app
-xcrun stapler validate FreshWarden-*.dmg
+xcrun stapler validate FreshWarden-*-macos-arm64.dmg
 ```
 
-> Builds produced without Developer ID secrets in CI are clearly warned as ad-hoc / unsigned and un-notarized. Do not distribute ad-hoc builds to end users.
+> Release CI builds macOS for Apple Silicon (`arm64` / `aarch64-apple-darwin`) only (`FreshWarden-*-macos-arm64.dmg`). Builds produced without Developer ID secrets in CI are clearly warned as ad-hoc / unsigned and un-notarized. Do not distribute ad-hoc builds to end users.
 
 ### Windows (`.msi`, `.msix`)
 
@@ -102,6 +102,7 @@ All signing and notarization steps in `.github/workflows/release.yml` and `packa
 | `WINDOWS_SIGN_CERT_BASE64` | Base64-encoded Authenticode `.pfx` certificate |
 | `WINDOWS_SIGN_CERT_PASSWORD` | Password for the `.pfx` certificate |
 | `APPIMAGETOOL_URL` / `APPIMAGETOOL_SHA256` (repo vars) | Optional pinned `appimagetool` release URL and required SHA-256 digest when `appimagetool` is not preinstalled |
+| `APPLE_RUNNER` (repo var) | Optional GitHub-hosted macOS runner label for `build-apple` (default: `macos-15`) |
 | `CACHIX_AUTH_TOKEN` | Optional Cachix write token used by `.github/workflows/nix-cache.yml` to push built Nix store paths (read-only when unset) |
 
 ### Configuring `APPIMAGETOOL_URL` and `APPIMAGETOOL_SHA256`
@@ -117,3 +118,18 @@ Or configure them via the GitHub CLI:
 gh variable set APPIMAGETOOL_URL --body "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
 gh variable set APPIMAGETOOL_SHA256 --body "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
 ```
+
+## 6. Non-Blocking Apple Builds & Manual Backfill
+
+`.github/workflows/release.yml` uses GitHub-hosted runners only and decouples release publication from GitHub's macOS queue:
+
+1. **`build-apple` (`macos-15` by default, override via `APPLE_RUNNER`)**: Merges macOS (`arm64` only, producing `FreshWarden-*-macos-arm64.dmg`) and iOS checks/bundling into a single job with `Swatinem/rust-cache@v2`, `actions/cache@v4` (Pub + CocoaPods), and Flutter SDK caching, plus a single unified `cargo build --release --target aarch64-apple-darwin` invocation.
+2. **Non-blocking `publish-release`**: Publishes Linux, Windows, Android, and Browser artifacts immediately without waiting on `build-apple`.
+3. **Automatic attach (`publish-apple`)**: If `build-apple` finishes successfully during the release run, `publish-apple` automatically merges its SHA-256 entries into `SHA256SUMS.txt` and uploads the Apple assets to the existing GitHub Release via `gh release upload --clobber`.
+4. **Manual backfill when GitHub macOS is unavailable**: If `build-apple` times out, fails, or is skipped (`skip_apple: true`), trigger a backfill anytime:
+   - **GitHub UI**: **Actions → Release → Run workflow**, set `dry_run: false` and `backfill_tag: latest-missing` (or an explicit tag such as `v0.3.1`).
+   - **GitHub CLI**:
+     ```bash
+     gh workflow run release.yml -f dry_run=false -f backfill_tag=latest-missing
+     ```
+   In backfill mode, non-Apple jobs are skipped and only `build-apple` + `publish-apple` run.

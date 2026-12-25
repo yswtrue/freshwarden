@@ -679,6 +679,7 @@ if rel_wf.is_file() and check_yaml_structure(rel_wf):
         "aarch64-linux-android",
         "build-android.sh --abi arm64-v8a",
         "fw_ffi_jni.c",
+        "build-apple",
         "build-ios",
         "aarch64-apple-ios",
         "aarch64-apple-ios-sim",
