@@ -19,10 +19,10 @@ pub use export::ExportFormat;
 pub use generator::{PassphraseGenOptions, PasswordGenOptions, UsernameGenOptions, WORDLIST};
 pub use lock_policy::LockPolicy;
 pub use models::{
-    AttachmentMeta, BiometricStatus, CardData, CipherType, CollectionSummary, CustomField,
-    Fido2Credential, FolderItem, IdentityData, LoginData, LoginUri, NewVaultItem,
-    OrganizationSummary, SecureNoteData, SshKeyData, UriMatchType, VaultItem, VaultItemData,
-    VaultItemSummary,
+    AttachmentMeta, BankAccountData, BiometricStatus, CardData, CipherType, CollectionSummary,
+    CustomField, DriversLicenseData, Fido2Credential, FolderItem, IdentityData, LoginData,
+    LoginUri, NewVaultItem, OrganizationSummary, PassportData, SecureNoteData, SshKeyData,
+    UriMatchType, VaultItem, VaultItemData, VaultItemSummary,
 };
 pub use passkey::{
     PasskeyAssertionRequest, PasskeyAssertionResponse, PasskeyCreateRequest, PasskeyCreateResponse,

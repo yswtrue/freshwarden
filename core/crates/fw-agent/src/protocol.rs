@@ -4,11 +4,12 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use fw_api::{ApiError, TwoFactorProvider, TwoFactorSubmission};
 use fw_core::{
-    AttachmentMeta, BiometricStatus, CardData, CipherType, CollectionSummary, CoreError,
-    CustomField, Fido2Credential, FolderItem, IdentityData, LoginData, LoginUri, NewVaultItem,
-    OrganizationSummary, PasskeyAssertionRequest, PasskeyAssertionResponse, PasskeyCreateRequest,
-    PasskeyCreateResponse, PasswordGenOptions, SecureNoteData, SshKeyData, TotpCode, UriMatchType,
-    VaultItem, VaultItemData, VaultItemSummary,
+    AttachmentMeta, BankAccountData, BiometricStatus, CardData, CipherType, CollectionSummary,
+    CoreError, CustomField, DriversLicenseData, Fido2Credential, FolderItem, IdentityData,
+    LoginData, LoginUri, NewVaultItem, OrganizationSummary, PasskeyAssertionRequest,
+    PasskeyAssertionResponse, PasskeyCreateRequest, PasskeyCreateResponse, PassportData,
+    PasswordGenOptions, SecureNoteData, SshKeyData, TotpCode, UriMatchType, VaultItem,
+    VaultItemData, VaultItemSummary,
 };
 use fw_crypto::{EncryptionProfile, SignatureStatus};
 use serde::de::DeserializeOwned;
@@ -996,6 +997,49 @@ pub(crate) fn vault_item_to_json(item: &VaultItem) -> Value {
             "public_key": ssh.public_key,
             "key_fingerprint": ssh.key_fingerprint,
         }),
+        VaultItemData::BankAccount(bank) => json!({
+            "type": "bank_account",
+            "bank_name": bank.bank_name,
+            "name_on_account": bank.name_on_account,
+            "account_type": bank.account_type,
+            "account_number": bank.account_number,
+            "routing_number": bank.routing_number,
+            "branch_number": bank.branch_number,
+            "pin": bank.pin,
+            "swift_code": bank.swift_code,
+            "iban": bank.iban,
+            "bank_contact_phone": bank.bank_contact_phone,
+        }),
+        VaultItemData::DriversLicense(dl) => json!({
+            "type": "drivers_license",
+            "first_name": dl.first_name,
+            "middle_name": dl.middle_name,
+            "last_name": dl.last_name,
+            "date_of_birth": dl.date_of_birth,
+            "license_number": dl.license_number,
+            "issuing_country": dl.issuing_country,
+            "issuing_state": dl.issuing_state,
+            "issue_date": dl.issue_date,
+            "expiration_date": dl.expiration_date,
+            "issuing_authority": dl.issuing_authority,
+            "license_class": dl.license_class,
+        }),
+        VaultItemData::Passport(passport) => json!({
+            "type": "passport",
+            "surname": passport.surname,
+            "given_name": passport.given_name,
+            "date_of_birth": passport.date_of_birth,
+            "sex": passport.sex,
+            "birth_place": passport.birth_place,
+            "nationality": passport.nationality,
+            "issuing_country": passport.issuing_country,
+            "passport_number": passport.passport_number,
+            "passport_type": passport.passport_type,
+            "national_identification_number": passport.national_identification_number,
+            "issuing_authority": passport.issuing_authority,
+            "issue_date": passport.issue_date,
+            "expiration_date": passport.expiration_date,
+        }),
     };
 
     json!({
@@ -1204,6 +1248,80 @@ enum VaultItemDataDto {
         #[serde(default)]
         key_fingerprint: Option<String>,
     },
+    BankAccount {
+        #[serde(default)]
+        bank_name: Option<String>,
+        #[serde(default)]
+        name_on_account: Option<String>,
+        #[serde(default)]
+        account_type: Option<String>,
+        #[serde(default)]
+        account_number: Option<String>,
+        #[serde(default)]
+        routing_number: Option<String>,
+        #[serde(default)]
+        branch_number: Option<String>,
+        #[serde(default)]
+        pin: Option<String>,
+        #[serde(default)]
+        swift_code: Option<String>,
+        #[serde(default)]
+        iban: Option<String>,
+        #[serde(default)]
+        bank_contact_phone: Option<String>,
+    },
+    DriversLicense {
+        #[serde(default)]
+        first_name: Option<String>,
+        #[serde(default)]
+        middle_name: Option<String>,
+        #[serde(default)]
+        last_name: Option<String>,
+        #[serde(default)]
+        date_of_birth: Option<String>,
+        #[serde(default)]
+        license_number: Option<String>,
+        #[serde(default)]
+        issuing_country: Option<String>,
+        #[serde(default)]
+        issuing_state: Option<String>,
+        #[serde(default)]
+        issue_date: Option<String>,
+        #[serde(default)]
+        expiration_date: Option<String>,
+        #[serde(default)]
+        issuing_authority: Option<String>,
+        #[serde(default)]
+        license_class: Option<String>,
+    },
+    Passport {
+        #[serde(default)]
+        surname: Option<String>,
+        #[serde(default)]
+        given_name: Option<String>,
+        #[serde(default)]
+        date_of_birth: Option<String>,
+        #[serde(default)]
+        sex: Option<String>,
+        #[serde(default)]
+        birth_place: Option<String>,
+        #[serde(default)]
+        nationality: Option<String>,
+        #[serde(default)]
+        issuing_country: Option<String>,
+        #[serde(default)]
+        passport_number: Option<String>,
+        #[serde(default)]
+        passport_type: Option<String>,
+        #[serde(default)]
+        national_identification_number: Option<String>,
+        #[serde(default)]
+        issuing_authority: Option<String>,
+        #[serde(default)]
+        issue_date: Option<String>,
+        #[serde(default)]
+        expiration_date: Option<String>,
+    },
 }
 
 impl From<VaultItemDataDto> for VaultItemData {
@@ -1292,6 +1410,83 @@ impl From<VaultItemDataDto> for VaultItemData {
                 public_key,
                 key_fingerprint,
             }),
+            VaultItemDataDto::BankAccount {
+                bank_name,
+                name_on_account,
+                account_type,
+                account_number,
+                routing_number,
+                branch_number,
+                pin,
+                swift_code,
+                iban,
+                bank_contact_phone,
+            } => VaultItemData::BankAccount(Box::new(BankAccountData {
+                bank_name,
+                name_on_account,
+                account_type,
+                account_number,
+                routing_number,
+                branch_number,
+                pin,
+                swift_code,
+                iban,
+                bank_contact_phone,
+            })),
+            VaultItemDataDto::DriversLicense {
+                first_name,
+                middle_name,
+                last_name,
+                date_of_birth,
+                license_number,
+                issuing_country,
+                issuing_state,
+                issue_date,
+                expiration_date,
+                issuing_authority,
+                license_class,
+            } => VaultItemData::DriversLicense(Box::new(DriversLicenseData {
+                first_name,
+                middle_name,
+                last_name,
+                date_of_birth,
+                license_number,
+                issuing_country,
+                issuing_state,
+                issue_date,
+                expiration_date,
+                issuing_authority,
+                license_class,
+            })),
+            VaultItemDataDto::Passport {
+                surname,
+                given_name,
+                date_of_birth,
+                sex,
+                birth_place,
+                nationality,
+                issuing_country,
+                passport_number,
+                passport_type,
+                national_identification_number,
+                issuing_authority,
+                issue_date,
+                expiration_date,
+            } => VaultItemData::Passport(Box::new(PassportData {
+                surname,
+                given_name,
+                date_of_birth,
+                sex,
+                birth_place,
+                nationality,
+                issuing_country,
+                passport_number,
+                passport_type,
+                national_identification_number,
+                issuing_authority,
+                issue_date,
+                expiration_date,
+            })),
         }
     }
 }

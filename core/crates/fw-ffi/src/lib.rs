@@ -316,6 +316,46 @@ enum CredentialDataPayload<'a> {
         public_key: Option<&'a str>,
         key_fingerprint: Option<&'a str>,
     },
+    BankAccount {
+        bank_name: Option<&'a str>,
+        name_on_account: Option<&'a str>,
+        account_type: Option<&'a str>,
+        account_number: Option<&'a str>,
+        routing_number: Option<&'a str>,
+        branch_number: Option<&'a str>,
+        pin: Option<&'a str>,
+        swift_code: Option<&'a str>,
+        iban: Option<&'a str>,
+        bank_contact_phone: Option<&'a str>,
+    },
+    DriversLicense {
+        first_name: Option<&'a str>,
+        middle_name: Option<&'a str>,
+        last_name: Option<&'a str>,
+        date_of_birth: Option<&'a str>,
+        license_number: Option<&'a str>,
+        issuing_country: Option<&'a str>,
+        issuing_state: Option<&'a str>,
+        issue_date: Option<&'a str>,
+        expiration_date: Option<&'a str>,
+        issuing_authority: Option<&'a str>,
+        license_class: Option<&'a str>,
+    },
+    Passport {
+        surname: Option<&'a str>,
+        given_name: Option<&'a str>,
+        date_of_birth: Option<&'a str>,
+        sex: Option<&'a str>,
+        birth_place: Option<&'a str>,
+        nationality: Option<&'a str>,
+        issuing_country: Option<&'a str>,
+        passport_number: Option<&'a str>,
+        passport_type: Option<&'a str>,
+        national_identification_number: Option<&'a str>,
+        issuing_authority: Option<&'a str>,
+        issue_date: Option<&'a str>,
+        expiration_date: Option<&'a str>,
+    },
 }
 
 #[derive(Serialize)]
@@ -387,6 +427,46 @@ impl<'a> From<&'a VaultItem> for CredentialPayload<'a> {
             VaultItemData::SshKey(ssh) => CredentialDataPayload::SshKey {
                 public_key: ssh.public_key.as_deref(),
                 key_fingerprint: ssh.key_fingerprint.as_deref(),
+            },
+            VaultItemData::BankAccount(bank) => CredentialDataPayload::BankAccount {
+                bank_name: bank.bank_name.as_deref(),
+                name_on_account: bank.name_on_account.as_deref(),
+                account_type: bank.account_type.as_deref(),
+                account_number: bank.account_number.as_deref(),
+                routing_number: bank.routing_number.as_deref(),
+                branch_number: bank.branch_number.as_deref(),
+                pin: bank.pin.as_deref(),
+                swift_code: bank.swift_code.as_deref(),
+                iban: bank.iban.as_deref(),
+                bank_contact_phone: bank.bank_contact_phone.as_deref(),
+            },
+            VaultItemData::DriversLicense(dl) => CredentialDataPayload::DriversLicense {
+                first_name: dl.first_name.as_deref(),
+                middle_name: dl.middle_name.as_deref(),
+                last_name: dl.last_name.as_deref(),
+                date_of_birth: dl.date_of_birth.as_deref(),
+                license_number: dl.license_number.as_deref(),
+                issuing_country: dl.issuing_country.as_deref(),
+                issuing_state: dl.issuing_state.as_deref(),
+                issue_date: dl.issue_date.as_deref(),
+                expiration_date: dl.expiration_date.as_deref(),
+                issuing_authority: dl.issuing_authority.as_deref(),
+                license_class: dl.license_class.as_deref(),
+            },
+            VaultItemData::Passport(passport) => CredentialDataPayload::Passport {
+                surname: passport.surname.as_deref(),
+                given_name: passport.given_name.as_deref(),
+                date_of_birth: passport.date_of_birth.as_deref(),
+                sex: passport.sex.as_deref(),
+                birth_place: passport.birth_place.as_deref(),
+                nationality: passport.nationality.as_deref(),
+                issuing_country: passport.issuing_country.as_deref(),
+                passport_number: passport.passport_number.as_deref(),
+                passport_type: passport.passport_type.as_deref(),
+                national_identification_number: passport.national_identification_number.as_deref(),
+                issuing_authority: passport.issuing_authority.as_deref(),
+                issue_date: passport.issue_date.as_deref(),
+                expiration_date: passport.expiration_date.as_deref(),
             },
         };
 
@@ -976,6 +1056,28 @@ fn estimate_item_json_capacity(item: &VaultItem) -> usize {
             approx = approx
                 .saturating_add(opt_len(&ssh.public_key).saturating_mul(2))
                 .saturating_add(opt_len(&ssh.key_fingerprint));
+        }
+        VaultItemData::BankAccount(bank) => {
+            approx = approx
+                .saturating_add(opt_len(&bank.bank_name).saturating_mul(2))
+                .saturating_add(opt_len(&bank.account_number).saturating_mul(2))
+                .saturating_add(opt_len(&bank.iban).saturating_mul(2))
+                .saturating_add(256);
+        }
+        VaultItemData::DriversLicense(dl) => {
+            approx = approx
+                .saturating_add(opt_len(&dl.first_name).saturating_mul(2))
+                .saturating_add(opt_len(&dl.last_name).saturating_mul(2))
+                .saturating_add(opt_len(&dl.license_number).saturating_mul(2))
+                .saturating_add(256);
+        }
+        VaultItemData::Passport(passport) => {
+            approx = approx
+                .saturating_add(opt_len(&passport.surname).saturating_mul(2))
+                .saturating_add(opt_len(&passport.given_name).saturating_mul(2))
+                .saturating_add(opt_len(&passport.passport_number).saturating_mul(2))
+                .saturating_add(opt_len(&passport.national_identification_number).saturating_mul(2))
+                .saturating_add(256);
         }
         VaultItemData::SecureNote(_) => {}
     }

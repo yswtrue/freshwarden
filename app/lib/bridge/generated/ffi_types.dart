@@ -45,6 +45,62 @@ class AttachmentMetaFfi {
           profile == other.profile;
 }
 
+/// Wire representation of [`BankAccountDataDto`] without `Drop`.
+class BankAccountDataFfi {
+  final String? bankName;
+  final String? nameOnAccount;
+  final String? accountType;
+  final String? accountNumber;
+  final String? routingNumber;
+  final String? branchNumber;
+  final String? pin;
+  final String? swiftCode;
+  final String? iban;
+  final String? bankContactPhone;
+
+  const BankAccountDataFfi({
+    this.bankName,
+    this.nameOnAccount,
+    this.accountType,
+    this.accountNumber,
+    this.routingNumber,
+    this.branchNumber,
+    this.pin,
+    this.swiftCode,
+    this.iban,
+    this.bankContactPhone,
+  });
+
+  @override
+  int get hashCode =>
+      bankName.hashCode ^
+      nameOnAccount.hashCode ^
+      accountType.hashCode ^
+      accountNumber.hashCode ^
+      routingNumber.hashCode ^
+      branchNumber.hashCode ^
+      pin.hashCode ^
+      swiftCode.hashCode ^
+      iban.hashCode ^
+      bankContactPhone.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BankAccountDataFfi &&
+          runtimeType == other.runtimeType &&
+          bankName == other.bankName &&
+          nameOnAccount == other.nameOnAccount &&
+          accountType == other.accountType &&
+          accountNumber == other.accountNumber &&
+          routingNumber == other.routingNumber &&
+          branchNumber == other.branchNumber &&
+          pin == other.pin &&
+          swiftCode == other.swiftCode &&
+          iban == other.iban &&
+          bankContactPhone == other.bankContactPhone;
+}
+
 /// Wire representation of [`CardDataDto`] without `Drop`.
 class CardDataFfi {
   final String? cardholderName;
@@ -112,6 +168,66 @@ class CustomFieldFfi {
           name == other.name &&
           value == other.value &&
           linkedId == other.linkedId;
+}
+
+/// Wire representation of [`DriversLicenseDataDto`] without `Drop`.
+class DriversLicenseDataFfi {
+  final String? firstName;
+  final String? middleName;
+  final String? lastName;
+  final String? dateOfBirth;
+  final String? licenseNumber;
+  final String? issuingCountry;
+  final String? issuingState;
+  final String? issueDate;
+  final String? expirationDate;
+  final String? issuingAuthority;
+  final String? licenseClass;
+
+  const DriversLicenseDataFfi({
+    this.firstName,
+    this.middleName,
+    this.lastName,
+    this.dateOfBirth,
+    this.licenseNumber,
+    this.issuingCountry,
+    this.issuingState,
+    this.issueDate,
+    this.expirationDate,
+    this.issuingAuthority,
+    this.licenseClass,
+  });
+
+  @override
+  int get hashCode =>
+      firstName.hashCode ^
+      middleName.hashCode ^
+      lastName.hashCode ^
+      dateOfBirth.hashCode ^
+      licenseNumber.hashCode ^
+      issuingCountry.hashCode ^
+      issuingState.hashCode ^
+      issueDate.hashCode ^
+      expirationDate.hashCode ^
+      issuingAuthority.hashCode ^
+      licenseClass.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DriversLicenseDataFfi &&
+          runtimeType == other.runtimeType &&
+          firstName == other.firstName &&
+          middleName == other.middleName &&
+          lastName == other.lastName &&
+          dateOfBirth == other.dateOfBirth &&
+          licenseNumber == other.licenseNumber &&
+          issuingCountry == other.issuingCountry &&
+          issuingState == other.issuingState &&
+          issueDate == other.issueDate &&
+          expirationDate == other.expirationDate &&
+          issuingAuthority == other.issuingAuthority &&
+          licenseClass == other.licenseClass;
 }
 
 /// Wire representation of [`Fido2CredentialDto`] without `Drop`.
@@ -358,6 +474,74 @@ class NewVaultItemFfi {
           data == other.data;
 }
 
+/// Wire representation of [`PassportDataDto`] without `Drop`.
+class PassportDataFfi {
+  final String? surname;
+  final String? givenName;
+  final String? dateOfBirth;
+  final String? sex;
+  final String? birthPlace;
+  final String? nationality;
+  final String? issuingCountry;
+  final String? passportNumber;
+  final String? passportType;
+  final String? nationalIdentificationNumber;
+  final String? issuingAuthority;
+  final String? issueDate;
+  final String? expirationDate;
+
+  const PassportDataFfi({
+    this.surname,
+    this.givenName,
+    this.dateOfBirth,
+    this.sex,
+    this.birthPlace,
+    this.nationality,
+    this.issuingCountry,
+    this.passportNumber,
+    this.passportType,
+    this.nationalIdentificationNumber,
+    this.issuingAuthority,
+    this.issueDate,
+    this.expirationDate,
+  });
+
+  @override
+  int get hashCode =>
+      surname.hashCode ^
+      givenName.hashCode ^
+      dateOfBirth.hashCode ^
+      sex.hashCode ^
+      birthPlace.hashCode ^
+      nationality.hashCode ^
+      issuingCountry.hashCode ^
+      passportNumber.hashCode ^
+      passportType.hashCode ^
+      nationalIdentificationNumber.hashCode ^
+      issuingAuthority.hashCode ^
+      issueDate.hashCode ^
+      expirationDate.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PassportDataFfi &&
+          runtimeType == other.runtimeType &&
+          surname == other.surname &&
+          givenName == other.givenName &&
+          dateOfBirth == other.dateOfBirth &&
+          sex == other.sex &&
+          birthPlace == other.birthPlace &&
+          nationality == other.nationality &&
+          issuingCountry == other.issuingCountry &&
+          passportNumber == other.passportNumber &&
+          passportType == other.passportType &&
+          nationalIdentificationNumber == other.nationalIdentificationNumber &&
+          issuingAuthority == other.issuingAuthority &&
+          issueDate == other.issueDate &&
+          expirationDate == other.expirationDate;
+}
+
 /// Wire representation of [`SshKeyDataDto`] without `Drop`.
 class SshKeyDataFfi {
   final String? privateKey;
@@ -394,6 +578,12 @@ sealed class VaultItemDataFfi with _$VaultItemDataFfi {
       VaultItemDataFfi_Identity;
   const factory VaultItemDataFfi.sshKey(SshKeyDataFfi field0) =
       VaultItemDataFfi_SshKey;
+  const factory VaultItemDataFfi.bankAccount(BankAccountDataFfi field0) =
+      VaultItemDataFfi_BankAccount;
+  const factory VaultItemDataFfi.driversLicense(DriversLicenseDataFfi field0) =
+      VaultItemDataFfi_DriversLicense;
+  const factory VaultItemDataFfi.passport(PassportDataFfi field0) =
+      VaultItemDataFfi_Passport;
 }
 
 /// Wire representation of [`VaultItemDto`] without `Drop`.

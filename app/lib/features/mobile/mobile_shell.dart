@@ -306,6 +306,27 @@ class _MobileVaultTab extends ConsumerWidget {
                     notifier.setCipherTypeFilter(CipherType.sshKey),
               ),
               _FilterChip(
+                label: l10n.filterBankAccounts,
+                selected:
+                    filter.cipherType == CipherType.bankAccount && !filter.inTrash,
+                onSelected: () =>
+                    notifier.setCipherTypeFilter(CipherType.bankAccount),
+              ),
+              _FilterChip(
+                label: l10n.filterDriversLicenses,
+                selected: filter.cipherType == CipherType.driversLicense &&
+                    !filter.inTrash,
+                onSelected: () =>
+                    notifier.setCipherTypeFilter(CipherType.driversLicense),
+              ),
+              _FilterChip(
+                label: l10n.filterPassports,
+                selected:
+                    filter.cipherType == CipherType.passport && !filter.inTrash,
+                onSelected: () =>
+                    notifier.setCipherTypeFilter(CipherType.passport),
+              ),
+              _FilterChip(
                 label: l10n.filterTrash,
                 selected: filter.inTrash,
                 onSelected: () => notifier.setInTrash(true),

@@ -1185,6 +1185,54 @@ impl VaultCore {
                         .key_fingerprint
                         .as_deref()
                         .is_some_and(|fp| fp.to_ascii_lowercase().contains(&needle)),
+                    VaultItemData::BankAccount(bank) => {
+                        bank.bank_name
+                            .as_deref()
+                            .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                            || bank
+                                .name_on_account
+                                .as_deref()
+                                .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                            || bank
+                                .account_type
+                                .as_deref()
+                                .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                    }
+                    VaultItemData::DriversLicense(dl) => {
+                        dl.first_name
+                            .as_deref()
+                            .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                            || dl
+                                .last_name
+                                .as_deref()
+                                .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                            || dl
+                                .issuing_state
+                                .as_deref()
+                                .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                            || dl
+                                .issuing_country
+                                .as_deref()
+                                .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                    }
+                    VaultItemData::Passport(passport) => {
+                        passport
+                            .given_name
+                            .as_deref()
+                            .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                            || passport
+                                .surname
+                                .as_deref()
+                                .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                            || passport
+                                .nationality
+                                .as_deref()
+                                .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                            || passport
+                                .issuing_country
+                                .as_deref()
+                                .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                    }
                     VaultItemData::SecureNote(_) => false,
                 }
             })
@@ -1770,7 +1818,20 @@ impl VaultCore {
 
         let folders = index_json_objects(&sync.folders, &["id", "Id"]);
         let collections = index_json_objects(&sync.collections, &["id", "Id"]);
-        let organizations = index_json_objects(&sync.organizations, &["id", "Id"]);
+        let profile_orgs = profile_obj
+            .and_then(|o| o.get("organizations").or_else(|| o.get("Organizations")))
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut seen_org_ids = std::collections::HashSet::new();
+        let mut organizations = Vec::new();
+        for org in sync.organizations.iter().chain(profile_orgs.iter()) {
+            if let Some(id) = get_json_str(org.as_object(), &["id", "Id"]) {
+                if seen_org_ids.insert(id.clone()) {
+                    organizations.push((id, org.to_string()));
+                }
+            }
+        }
 
         Ok(SyncSnapshot {
             profile: StoredAccountProfile {

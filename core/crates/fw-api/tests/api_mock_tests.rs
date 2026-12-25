@@ -746,11 +746,31 @@ async fn test_realtime_falls_back_when_websockets_transport_not_advertised() {
 #[tokio::test]
 async fn test_default_bitwarden_client_headers_sent() {
     let server = MockServer::start().await;
+    let ver_parts: Vec<&str> = fw_api::DEFAULT_BITWARDEN_CLIENT_VERSION
+        .split('.')
+        .collect();
+    assert_eq!(ver_parts.len(), 3, "client version must be CalVer YYYY.M.P");
+    assert!(
+        ver_parts[0].parse::<u32>().unwrap() >= 2024,
+        "client version year must be >= 2024"
+    );
+    assert!(
+        !fw_api::PINNED_BITWARDEN_SDK_VERSION.is_empty(),
+        "pinned SDK crate version must be non-empty"
+    );
+    assert_eq!(
+        fw_api::PINNED_BITWARDEN_SDK_REV.len(),
+        40,
+        "pinned SDK rev must be a 40-char git SHA"
+    );
 
     Mock::given(method("POST"))
         .and(path("/identity/accounts/prelogin"))
         .and(header("Bitwarden-Client-Name", "desktop"))
-        .and(header("Bitwarden-Client-Version", "2026.12.0"))
+        .and(header(
+            "Bitwarden-Client-Version",
+            fw_api::DEFAULT_BITWARDEN_CLIENT_VERSION,
+        ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "kdf": 0,
             "kdfIterations": 600000

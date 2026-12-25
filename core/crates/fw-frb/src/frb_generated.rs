@@ -2235,6 +2235,34 @@ impl SseDecode for crate::platform::autotype::AutoTypeStatus {
     }
 }
 
+impl SseDecode for crate::ffi_types::BankAccountDataFfi {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_bankName = <Option<String>>::sse_decode(deserializer);
+        let mut var_nameOnAccount = <Option<String>>::sse_decode(deserializer);
+        let mut var_accountType = <Option<String>>::sse_decode(deserializer);
+        let mut var_accountNumber = <Option<String>>::sse_decode(deserializer);
+        let mut var_routingNumber = <Option<String>>::sse_decode(deserializer);
+        let mut var_branchNumber = <Option<String>>::sse_decode(deserializer);
+        let mut var_pin = <Option<String>>::sse_decode(deserializer);
+        let mut var_swiftCode = <Option<String>>::sse_decode(deserializer);
+        let mut var_iban = <Option<String>>::sse_decode(deserializer);
+        let mut var_bankContactPhone = <Option<String>>::sse_decode(deserializer);
+        return crate::ffi_types::BankAccountDataFfi {
+            bank_name: var_bankName,
+            name_on_account: var_nameOnAccount,
+            account_type: var_accountType,
+            account_number: var_accountNumber,
+            routing_number: var_routingNumber,
+            branch_number: var_branchNumber,
+            pin: var_pin,
+            swift_code: var_swiftCode,
+            iban: var_iban,
+            bank_contact_phone: var_bankContactPhone,
+        };
+    }
+}
+
 impl SseDecode for crate::platform::biometrics::BiometricAssurance {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2316,6 +2344,9 @@ impl SseDecode for crate::dto::CipherTypeDto {
             2 => crate::dto::CipherTypeDto::Card,
             3 => crate::dto::CipherTypeDto::Identity,
             4 => crate::dto::CipherTypeDto::SshKey,
+            5 => crate::dto::CipherTypeDto::BankAccount,
+            6 => crate::dto::CipherTypeDto::DriversLicense,
+            7 => crate::dto::CipherTypeDto::Passport,
             _ => unreachable!("Invalid variant for CipherTypeDto: {}", inner),
         };
     }
@@ -2367,6 +2398,36 @@ impl SseDecode for crate::dto::DebugLogsDto {
             debug_mode: var_debugMode,
             log_file_path: var_logFilePath,
             entries: var_entries,
+        };
+    }
+}
+
+impl SseDecode for crate::ffi_types::DriversLicenseDataFfi {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_firstName = <Option<String>>::sse_decode(deserializer);
+        let mut var_middleName = <Option<String>>::sse_decode(deserializer);
+        let mut var_lastName = <Option<String>>::sse_decode(deserializer);
+        let mut var_dateOfBirth = <Option<String>>::sse_decode(deserializer);
+        let mut var_licenseNumber = <Option<String>>::sse_decode(deserializer);
+        let mut var_issuingCountry = <Option<String>>::sse_decode(deserializer);
+        let mut var_issuingState = <Option<String>>::sse_decode(deserializer);
+        let mut var_issueDate = <Option<String>>::sse_decode(deserializer);
+        let mut var_expirationDate = <Option<String>>::sse_decode(deserializer);
+        let mut var_issuingAuthority = <Option<String>>::sse_decode(deserializer);
+        let mut var_licenseClass = <Option<String>>::sse_decode(deserializer);
+        return crate::ffi_types::DriversLicenseDataFfi {
+            first_name: var_firstName,
+            middle_name: var_middleName,
+            last_name: var_lastName,
+            date_of_birth: var_dateOfBirth,
+            license_number: var_licenseNumber,
+            issuing_country: var_issuingCountry,
+            issuing_state: var_issuingState,
+            issue_date: var_issueDate,
+            expiration_date: var_expirationDate,
+            issuing_authority: var_issuingAuthority,
+            license_class: var_licenseClass,
         };
     }
 }
@@ -3051,6 +3112,40 @@ impl SseDecode for crate::dto::PassphraseGenOptionsDto {
     }
 }
 
+impl SseDecode for crate::ffi_types::PassportDataFfi {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_surname = <Option<String>>::sse_decode(deserializer);
+        let mut var_givenName = <Option<String>>::sse_decode(deserializer);
+        let mut var_dateOfBirth = <Option<String>>::sse_decode(deserializer);
+        let mut var_sex = <Option<String>>::sse_decode(deserializer);
+        let mut var_birthPlace = <Option<String>>::sse_decode(deserializer);
+        let mut var_nationality = <Option<String>>::sse_decode(deserializer);
+        let mut var_issuingCountry = <Option<String>>::sse_decode(deserializer);
+        let mut var_passportNumber = <Option<String>>::sse_decode(deserializer);
+        let mut var_passportType = <Option<String>>::sse_decode(deserializer);
+        let mut var_nationalIdentificationNumber = <Option<String>>::sse_decode(deserializer);
+        let mut var_issuingAuthority = <Option<String>>::sse_decode(deserializer);
+        let mut var_issueDate = <Option<String>>::sse_decode(deserializer);
+        let mut var_expirationDate = <Option<String>>::sse_decode(deserializer);
+        return crate::ffi_types::PassportDataFfi {
+            surname: var_surname,
+            given_name: var_givenName,
+            date_of_birth: var_dateOfBirth,
+            sex: var_sex,
+            birth_place: var_birthPlace,
+            nationality: var_nationality,
+            issuing_country: var_issuingCountry,
+            passport_number: var_passportNumber,
+            passport_type: var_passportType,
+            national_identification_number: var_nationalIdentificationNumber,
+            issuing_authority: var_issuingAuthority,
+            issue_date: var_issueDate,
+            expiration_date: var_expirationDate,
+        };
+    }
+}
+
 impl SseDecode for crate::dto::PasswordGenOptionsDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -3288,6 +3383,20 @@ impl SseDecode for crate::ffi_types::VaultItemDataFfi {
             4 => {
                 let mut var_field0 = <crate::ffi_types::SshKeyDataFfi>::sse_decode(deserializer);
                 return crate::ffi_types::VaultItemDataFfi::SshKey(var_field0);
+            }
+            5 => {
+                let mut var_field0 =
+                    <crate::ffi_types::BankAccountDataFfi>::sse_decode(deserializer);
+                return crate::ffi_types::VaultItemDataFfi::BankAccount(var_field0);
+            }
+            6 => {
+                let mut var_field0 =
+                    <crate::ffi_types::DriversLicenseDataFfi>::sse_decode(deserializer);
+                return crate::ffi_types::VaultItemDataFfi::DriversLicense(var_field0);
+            }
+            7 => {
+                let mut var_field0 = <crate::ffi_types::PassportDataFfi>::sse_decode(deserializer);
+                return crate::ffi_types::VaultItemDataFfi::Passport(var_field0);
             }
             _ => {
                 unimplemented!("");
@@ -3579,6 +3688,35 @@ impl flutter_rust_bridge::IntoIntoDart<crate::platform::autotype::AutoTypeStatus
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::ffi_types::BankAccountDataFfi {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.bank_name.into_into_dart().into_dart(),
+            self.name_on_account.into_into_dart().into_dart(),
+            self.account_type.into_into_dart().into_dart(),
+            self.account_number.into_into_dart().into_dart(),
+            self.routing_number.into_into_dart().into_dart(),
+            self.branch_number.into_into_dart().into_dart(),
+            self.pin.into_into_dart().into_dart(),
+            self.swift_code.into_into_dart().into_dart(),
+            self.iban.into_into_dart().into_dart(),
+            self.bank_contact_phone.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::ffi_types::BankAccountDataFfi
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::ffi_types::BankAccountDataFfi>
+    for crate::ffi_types::BankAccountDataFfi
+{
+    fn into_into_dart(self) -> crate::ffi_types::BankAccountDataFfi {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::platform::biometrics::BiometricAssurance {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         match self {
@@ -3676,6 +3814,9 @@ impl flutter_rust_bridge::IntoDart for crate::dto::CipherTypeDto {
             Self::Card => 2.into_dart(),
             Self::Identity => 3.into_dart(),
             Self::SshKey => 4.into_dart(),
+            Self::BankAccount => 5.into_dart(),
+            Self::DriversLicense => 6.into_dart(),
+            Self::Passport => 7.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -3743,6 +3884,36 @@ impl flutter_rust_bridge::IntoDart for crate::dto::DebugLogsDto {
 impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::dto::DebugLogsDto {}
 impl flutter_rust_bridge::IntoIntoDart<crate::dto::DebugLogsDto> for crate::dto::DebugLogsDto {
     fn into_into_dart(self) -> crate::dto::DebugLogsDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::ffi_types::DriversLicenseDataFfi {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.first_name.into_into_dart().into_dart(),
+            self.middle_name.into_into_dart().into_dart(),
+            self.last_name.into_into_dart().into_dart(),
+            self.date_of_birth.into_into_dart().into_dart(),
+            self.license_number.into_into_dart().into_dart(),
+            self.issuing_country.into_into_dart().into_dart(),
+            self.issuing_state.into_into_dart().into_dart(),
+            self.issue_date.into_into_dart().into_dart(),
+            self.expiration_date.into_into_dart().into_dart(),
+            self.issuing_authority.into_into_dart().into_dart(),
+            self.license_class.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::ffi_types::DriversLicenseDataFfi
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::ffi_types::DriversLicenseDataFfi>
+    for crate::ffi_types::DriversLicenseDataFfi
+{
+    fn into_into_dart(self) -> crate::ffi_types::DriversLicenseDataFfi {
         self
     }
 }
@@ -4258,6 +4429,40 @@ impl flutter_rust_bridge::IntoIntoDart<crate::dto::PassphraseGenOptionsDto>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::ffi_types::PassportDataFfi {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.surname.into_into_dart().into_dart(),
+            self.given_name.into_into_dart().into_dart(),
+            self.date_of_birth.into_into_dart().into_dart(),
+            self.sex.into_into_dart().into_dart(),
+            self.birth_place.into_into_dart().into_dart(),
+            self.nationality.into_into_dart().into_dart(),
+            self.issuing_country.into_into_dart().into_dart(),
+            self.passport_number.into_into_dart().into_dart(),
+            self.passport_type.into_into_dart().into_dart(),
+            self.national_identification_number
+                .into_into_dart()
+                .into_dart(),
+            self.issuing_authority.into_into_dart().into_dart(),
+            self.issue_date.into_into_dart().into_dart(),
+            self.expiration_date.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::ffi_types::PassportDataFfi
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::ffi_types::PassportDataFfi>
+    for crate::ffi_types::PassportDataFfi
+{
+    fn into_into_dart(self) -> crate::ffi_types::PassportDataFfi {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::dto::PasswordGenOptionsDto {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -4494,6 +4699,15 @@ impl flutter_rust_bridge::IntoDart for crate::ffi_types::VaultItemDataFfi {
             crate::ffi_types::VaultItemDataFfi::SshKey(field0) => {
                 [4.into_dart(), field0.into_into_dart().into_dart()].into_dart()
             }
+            crate::ffi_types::VaultItemDataFfi::BankAccount(field0) => {
+                [5.into_dart(), field0.into_into_dart().into_dart()].into_dart()
+            }
+            crate::ffi_types::VaultItemDataFfi::DriversLicense(field0) => {
+                [6.into_dart(), field0.into_into_dart().into_dart()].into_dart()
+            }
+            crate::ffi_types::VaultItemDataFfi::Passport(field0) => {
+                [7.into_dart(), field0.into_into_dart().into_dart()].into_dart()
+            }
             _ => {
                 unimplemented!("");
             }
@@ -4674,6 +4888,22 @@ impl SseEncode for crate::platform::autotype::AutoTypeStatus {
     }
 }
 
+impl SseEncode for crate::ffi_types::BankAccountDataFfi {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <Option<String>>::sse_encode(self.bank_name, serializer);
+        <Option<String>>::sse_encode(self.name_on_account, serializer);
+        <Option<String>>::sse_encode(self.account_type, serializer);
+        <Option<String>>::sse_encode(self.account_number, serializer);
+        <Option<String>>::sse_encode(self.routing_number, serializer);
+        <Option<String>>::sse_encode(self.branch_number, serializer);
+        <Option<String>>::sse_encode(self.pin, serializer);
+        <Option<String>>::sse_encode(self.swift_code, serializer);
+        <Option<String>>::sse_encode(self.iban, serializer);
+        <Option<String>>::sse_encode(self.bank_contact_phone, serializer);
+    }
+}
+
 impl SseEncode for crate::platform::biometrics::BiometricAssurance {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -4739,6 +4969,9 @@ impl SseEncode for crate::dto::CipherTypeDto {
                 crate::dto::CipherTypeDto::Card => 2,
                 crate::dto::CipherTypeDto::Identity => 3,
                 crate::dto::CipherTypeDto::SshKey => 4,
+                crate::dto::CipherTypeDto::BankAccount => 5,
+                crate::dto::CipherTypeDto::DriversLicense => 6,
+                crate::dto::CipherTypeDto::Passport => 7,
                 _ => {
                     unimplemented!("");
                 }
@@ -4776,6 +5009,23 @@ impl SseEncode for crate::dto::DebugLogsDto {
         <bool>::sse_encode(self.debug_mode, serializer);
         <Option<String>>::sse_encode(self.log_file_path, serializer);
         <Vec<String>>::sse_encode(self.entries, serializer);
+    }
+}
+
+impl SseEncode for crate::ffi_types::DriversLicenseDataFfi {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <Option<String>>::sse_encode(self.first_name, serializer);
+        <Option<String>>::sse_encode(self.middle_name, serializer);
+        <Option<String>>::sse_encode(self.last_name, serializer);
+        <Option<String>>::sse_encode(self.date_of_birth, serializer);
+        <Option<String>>::sse_encode(self.license_number, serializer);
+        <Option<String>>::sse_encode(self.issuing_country, serializer);
+        <Option<String>>::sse_encode(self.issuing_state, serializer);
+        <Option<String>>::sse_encode(self.issue_date, serializer);
+        <Option<String>>::sse_encode(self.expiration_date, serializer);
+        <Option<String>>::sse_encode(self.issuing_authority, serializer);
+        <Option<String>>::sse_encode(self.license_class, serializer);
     }
 }
 
@@ -5265,6 +5515,25 @@ impl SseEncode for crate::dto::PassphraseGenOptionsDto {
     }
 }
 
+impl SseEncode for crate::ffi_types::PassportDataFfi {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <Option<String>>::sse_encode(self.surname, serializer);
+        <Option<String>>::sse_encode(self.given_name, serializer);
+        <Option<String>>::sse_encode(self.date_of_birth, serializer);
+        <Option<String>>::sse_encode(self.sex, serializer);
+        <Option<String>>::sse_encode(self.birth_place, serializer);
+        <Option<String>>::sse_encode(self.nationality, serializer);
+        <Option<String>>::sse_encode(self.issuing_country, serializer);
+        <Option<String>>::sse_encode(self.passport_number, serializer);
+        <Option<String>>::sse_encode(self.passport_type, serializer);
+        <Option<String>>::sse_encode(self.national_identification_number, serializer);
+        <Option<String>>::sse_encode(self.issuing_authority, serializer);
+        <Option<String>>::sse_encode(self.issue_date, serializer);
+        <Option<String>>::sse_encode(self.expiration_date, serializer);
+    }
+}
+
 impl SseEncode for crate::dto::PasswordGenOptionsDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -5459,6 +5728,18 @@ impl SseEncode for crate::ffi_types::VaultItemDataFfi {
             crate::ffi_types::VaultItemDataFfi::SshKey(field0) => {
                 <i32>::sse_encode(4, serializer);
                 <crate::ffi_types::SshKeyDataFfi>::sse_encode(field0, serializer);
+            }
+            crate::ffi_types::VaultItemDataFfi::BankAccount(field0) => {
+                <i32>::sse_encode(5, serializer);
+                <crate::ffi_types::BankAccountDataFfi>::sse_encode(field0, serializer);
+            }
+            crate::ffi_types::VaultItemDataFfi::DriversLicense(field0) => {
+                <i32>::sse_encode(6, serializer);
+                <crate::ffi_types::DriversLicenseDataFfi>::sse_encode(field0, serializer);
+            }
+            crate::ffi_types::VaultItemDataFfi::Passport(field0) => {
+                <i32>::sse_encode(7, serializer);
+                <crate::ffi_types::PassportDataFfi>::sse_encode(field0, serializer);
             }
             _ => {
                 unimplemented!("");

@@ -15,6 +15,9 @@ IconData cipherTypeIcon(CipherType type) => switch (type) {
       CipherType.identity => Icons.person_outline,
       CipherType.secureNote => Icons.note_outlined,
       CipherType.sshKey => Icons.terminal_outlined,
+      CipherType.bankAccount => Icons.account_balance_outlined,
+      CipherType.driversLicense => Icons.badge_outlined,
+      CipherType.passport => Icons.menu_book_outlined,
     };
 
 /// Human-readable label for each [CipherType].
@@ -24,6 +27,9 @@ String cipherTypeLabel(CipherType type) => switch (type) {
       CipherType.identity => 'Identity',
       CipherType.secureNote => 'Secure Note',
       CipherType.sshKey => 'SSH Key',
+      CipherType.bankAccount => 'Bank Account',
+      CipherType.driversLicense => "Driver's License",
+      CipherType.passport => 'Passport',
     };
 
 /// Compact badge indicating `v1` or `v2` encryption profile.

@@ -1071,3 +1071,150 @@ async fn test_official_bitwarden_v2_personal_org_per_cipher_key_roundtrip() {
         panic!("Official Bitwarden v2 live interop failed: {err}");
     }
 }
+
+#[tokio::test]
+#[ignore = "requires live Vaultwarden 1.38+ server credentials via FW_TEST_VW_* env vars"]
+async fn test_vaultwarden_blob_cipher_roundtrip() {
+    use fw_crypto::{ContainerKey, CryptoEngine as _, EncryptContext};
+    use serde_json::json;
+
+    let vw_url = required_env("FW_TEST_VW_URL");
+    let email = required_env("FW_TEST_VW_EMAIL");
+    let password = required_env("FW_TEST_VW_PASSWORD");
+
+    let endpoints = resolve_endpoints(&vw_url).expect("valid FW_TEST_VW_URL");
+    let temp_db = TempSqliteDb::new("vw_blob");
+    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+    let mut core = build_core(endpoints.clone(), temp_db.path(), Arc::clone(&secrets))
+        .expect("construct VaultCore");
+    let account_id = core
+        .login_password(&email, &password, None, None)
+        .await
+        .expect("Vaultwarden login failed");
+
+    let api = BitwardenApiClient::new(endpoints, "fw-interop-blob".into(), "FreshWarden".into())
+        .expect("api");
+    let access_bytes = secrets
+        .get_secret(&account_id, "access_token")
+        .expect("get access_token")
+        .expect("access_token present");
+    let access_token = String::from_utf8(access_bytes.to_vec()).expect("utf8 token");
+
+    let engine = DefaultCryptoEngine;
+    let store = VaultStore::open(temp_db.path()).expect("reopen store");
+    let profile = store
+        .get_account_profile(&account_id)
+        .expect("get profile")
+        .expect("profile exists");
+    let kdf_val: Value = serde_json::from_str(&profile.kdf_json).expect("kdf json");
+    let kdf = match kdf_val.get("kdf").and_then(Value::as_u64).unwrap_or(0) {
+        1 => fw_crypto::KdfConfig::Argon2id {
+            iterations: kdf_val
+                .get("kdfIterations")
+                .or_else(|| kdf_val.get("iterations"))
+                .and_then(Value::as_u64)
+                .unwrap_or(3) as u32,
+            memory_mb: kdf_val
+                .get("kdfMemory")
+                .or_else(|| kdf_val.get("memory"))
+                .and_then(Value::as_u64)
+                .unwrap_or(64) as u32,
+            parallelism: kdf_val
+                .get("kdfParallelism")
+                .or_else(|| kdf_val.get("parallelism"))
+                .and_then(Value::as_u64)
+                .unwrap_or(4) as u32,
+        },
+        _ => fw_crypto::KdfConfig::Pbkdf2Sha256 {
+            iterations: kdf_val
+                .get("kdfIterations")
+                .or_else(|| kdf_val.get("iterations"))
+                .and_then(Value::as_u64)
+                .unwrap_or(600_000) as u32,
+        },
+    };
+    let mk = engine
+        .derive_master_key(&email, &password, &kdf)
+        .expect("derive mk");
+    let user_key = engine
+        .unwrap_user_key(
+            &mk,
+            &fw_crypto::EncryptedBlob(profile.encrypted_profile_key.clone()),
+        )
+        .expect("unwrap user key");
+    let ck = engine
+        .generate_cipher_key(&EncryptionProfile::V1)
+        .expect("generate ck");
+    let enc_ck = engine
+        .encrypt_v1(ck.as_bytes(), user_key.as_bytes())
+        .expect("wrap ck");
+    let tag = Uuid::new_v4().to_string();
+    let sealed = engine
+        .seal_cipher_blob(
+            &serde_json::to_vec(&json!({
+                "name": format!("fw-blob-{tag}"),
+                "notes": "blob interop note",
+                "typeData": {
+                    "type": "login",
+                    "username": "blob-user",
+                    "password": "blob-initial-password!"
+                }
+            }))
+            .expect("serialize blob"),
+            &EncryptContext {
+                container_profile: EncryptionProfile::V1,
+                container_key: ContainerKey::User(&user_key),
+                existing_item_profile: None,
+                cipher_key: Some(&ck),
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .expect("seal blob");
+
+    let mut raw = RawCipherJson {
+        cipher_type: 1,
+        key: Some(enc_ck.0),
+        reprompt: Some(0),
+        ..Default::default()
+    };
+    raw.extra.insert("data".to_string(), Value::String(sealed));
+    let created = api
+        .create_cipher(&access_token, &raw)
+        .await
+        .expect("POST blob cipher to Vaultwarden");
+    let cipher_id = created.id.clone().expect("created id");
+
+    core.sync().await.expect("sync blob cipher");
+    let mut item = core.get_item(&cipher_id).expect("decrypt blob cipher");
+    assert_eq!(item.name, format!("fw-blob-{tag}"));
+    item.name = format!("fw-blob-updated-{tag}");
+    if let VaultItemData::Login(ref mut l) = item.data {
+        l.password = Some("blob-rotated-password!".to_string());
+    }
+    let updated = core
+        .update_item(&cipher_id, item)
+        .await
+        .expect("update blob cipher");
+    assert_eq!(updated.name, format!("fw-blob-updated-{tag}"));
+
+    core.sync().await.expect("re-sync updated blob cipher");
+    let refetched = core.get_item(&cipher_id).expect("refetched blob cipher");
+    assert_eq!(refetched.name, format!("fw-blob-updated-{tag}"));
+    match &refetched.data {
+        VaultItemData::Login(l) => {
+            assert_eq!(l.password.as_deref(), Some("blob-rotated-password!"))
+        }
+        other => panic!("expected Login, got {other:?}"),
+    }
+    let stored_raw = find_raw_cipher(&store, &account_id, &cipher_id).expect("stored raw");
+    assert!(stored_raw
+        .extra
+        .get("data")
+        .and_then(Value::as_str)
+        .is_some_and(fw_crypto::is_cipher_blob));
+
+    core.delete_item(&cipher_id)
+        .await
+        .expect("delete blob cipher");
+}

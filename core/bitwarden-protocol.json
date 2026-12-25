@@ -1,0 +1,147 @@
+{
+  "schema_version": 1,
+  "sdk_repo": "https://github.com/bitwarden/sdk-internal",
+  "sdk_rev": "e5d44db24d3a9f49ada86a60b374036a38903b76",
+  "sdk_crate_version": "4.0.0",
+  "sdk_commit_date": "2026-12-23",
+  "clients_repo": "https://github.com/bitwarden/clients",
+  "desktop_release_tag": "desktop-v2026.11.2",
+  "client_version": "2026.12.0",
+  "client_version_rule": "Bitwarden/Vaultwarden servers expect CalVer YYYY.M.P (not SDK crate SemVer 4.0.0); derived as max(CalVer(sdk_commit_date) -> YYYY.M.0, CalVer(desktop_release_tag)).",
+  "protocols": {
+    "CipherType": {
+      "Login": { "status": "supported", "notes": "Legacy + SealedCipherBlob v1 full stack" },
+      "SecureNote": { "status": "supported", "notes": "Legacy + SealedCipherBlob v1 full stack (single-card UI)" },
+      "Card": { "status": "supported", "notes": "Legacy + SealedCipherBlob v1 full stack" },
+      "Identity": { "status": "supported", "notes": "Legacy + SealedCipherBlob v1 full stack" },
+      "SshKey": { "status": "supported", "notes": "Legacy + SealedCipherBlob v1 full stack" },
+      "BankAccount": { "status": "supported", "notes": "Legacy + SealedCipherBlob v1 full stack" },
+      "DriversLicense": { "status": "supported", "notes": "Legacy + SealedCipherBlob v1 full stack" },
+      "Passport": { "status": "supported", "notes": "Legacy + SealedCipherBlob v1 full stack" }
+    },
+    "CipherBlobFormatVersion": {
+      "1": { "status": "supported", "notes": "SealedCipherBlob format_version = 1; unknown versions fail closed" }
+    },
+    "CipherBlobSchemaVersion": {
+      "CipherBlobV1=>1": { "status": "supported", "notes": "Inner DataEnvelope JSON version = \"1\"; unknown versions fail closed" }
+    },
+    "CipherTypeDataV1": {
+      "Login": { "status": "supported", "notes": "CBOR CipherTypeDataV1::Login" },
+      "Card": { "status": "supported", "notes": "CBOR CipherTypeDataV1::Card" },
+      "Identity": { "status": "supported", "notes": "CBOR CipherTypeDataV1::Identity" },
+      "SecureNote": { "status": "supported", "notes": "CBOR CipherTypeDataV1::SecureNote" },
+      "SshKey": { "status": "supported", "notes": "CBOR CipherTypeDataV1::SshKey" },
+      "BankAccount": { "status": "supported", "notes": "CBOR CipherTypeDataV1::BankAccount" },
+      "Passport": { "status": "supported", "notes": "CBOR CipherTypeDataV1::Passport" },
+      "DriversLicense": { "status": "supported", "notes": "CBOR CipherTypeDataV1::DriversLicense" }
+    },
+    "CipherResponseModelFields": {
+      "object": { "status": "internal_metadata", "notes": "API object type discriminator (\"cipher\")" },
+      "type": { "status": "supported", "notes": "CipherType discriminator (r#type in API model)" },
+      "id": { "status": "supported", "notes": "Cipher UUID" },
+      "organization_id": { "status": "supported", "notes": "Owning organization UUID" },
+      "data": { "status": "supported", "notes": "SealedCipherBlob v1 opaque payload or legacy snapshot stripped on update" },
+      "partial_data": { "status": "fail_closed", "notes": "Bitwarden commercial PAM restricted view; fails closed with UnsupportedEncryptionVersion(\"partial-data\")" },
+      "name": { "status": "supported", "notes": "Legacy encrypted name" },
+      "notes": { "status": "supported", "notes": "Legacy encrypted notes" },
+      "login": { "status": "supported", "notes": "Legacy Login payload" },
+      "card": { "status": "supported", "notes": "Legacy Card payload" },
+      "identity": { "status": "supported", "notes": "Legacy Identity payload" },
+      "secure_note": { "status": "supported", "notes": "Legacy SecureNote payload" },
+      "ssh_key": { "status": "supported", "notes": "Legacy SshKey payload" },
+      "bank_account": { "status": "supported", "notes": "Legacy BankAccount payload" },
+      "drivers_license": { "status": "supported", "notes": "Legacy DriversLicense payload" },
+      "passport": { "status": "supported", "notes": "Legacy Passport payload" },
+      "fields": { "status": "supported", "notes": "Custom fields (named, unnamed, linked)" },
+      "password_history": { "status": "supported", "notes": "Preserved as unknown JSON / blob field on update" },
+      "attachments": { "status": "supported", "notes": "V1 (0x02) and V2 (0x07) encrypted attachments" },
+      "organization_use_totp": { "status": "internal_metadata", "notes": "Preserved in raw JSON extra" },
+      "revision_date": { "status": "supported", "notes": "Optimistic concurrency revision timestamp" },
+      "creation_date": { "status": "internal_metadata", "notes": "Preserved in raw JSON extra" },
+      "deleted_date": { "status": "supported", "notes": "Trash soft-delete timestamp" },
+      "reprompt": { "status": "supported", "notes": "Master password reprompt flag" },
+      "key": { "status": "supported", "notes": "Per-cipher wrapped key (V1/V2)" },
+      "folder_id": { "status": "supported", "notes": "Personal folder UUID" },
+      "favorite": { "status": "supported", "notes": "Favorite flag" },
+      "edit": { "status": "internal_metadata", "notes": "Server edit hint; collection writability enforced fail-closed" },
+      "view_password": { "status": "internal_metadata", "notes": "Server password visibility hint; preserved in raw JSON extra" },
+      "archived_date": { "status": "internal_metadata", "notes": "Preserved in raw JSON extra" },
+      "permissions": { "status": "internal_metadata", "notes": "Preserved in raw JSON extra" }
+    },
+    "EncString": {
+      "Aes256Cbc_B64": { "status": "partial", "notes": "Type 0 unauthenticated AES-256-CBC: allowed for legacy UserKey unwrap only; cipher fields fail closed" },
+      "Aes256Cbc_HmacSha256_B64": { "status": "supported", "notes": "Type 2 V1 AES-256-CBC + HMAC-SHA256" },
+      "Cose_Encrypt0_B64": { "status": "supported", "notes": "Type 7 V2 COSE_Encrypt0 (XAES-256-GCM / XChaCha20-Poly1305 / AES-CBC-HMAC)" },
+      "Unparseable": { "status": "fail_closed", "notes": "Rejected with UnsupportedEncryptionVersion / DecryptionFailed" }
+    },
+    "UnsignedSharedKey": {
+      "Rsa2048_OaepSha256_B64": { "status": "supported", "notes": "Type 3 V1 org key unwrap" },
+      "Rsa2048_OaepSha1_B64": { "status": "supported", "notes": "Type 4 V1 org key unwrap" },
+      "Rsa2048_OaepSha256_HmacSha256_B64": { "status": "fail_closed", "notes": "Type 5 deprecated RSA+HMAC rejected" },
+      "Rsa2048_OaepSha1_HmacSha256_B64": { "status": "fail_closed", "notes": "Type 6 deprecated RSA+HMAC rejected" },
+      "CoseEncrypt": { "status": "supported", "notes": "Unprefixed V2 composite ML-KEM-1024 + ECDH-P384 org key" }
+    },
+    "SymmetricKeyAlgorithm": {
+      "Aes256CbcHmac": { "status": "supported", "notes": "V1 symmetric key" },
+      "XChaCha20Poly1305": { "status": "supported", "notes": "V2 COSE symmetric key" },
+      "Aes256Gcm": { "status": "supported", "notes": "DataEnvelope CEK algorithm" },
+      "XAes256Gcm": { "status": "supported", "notes": "V2 COSE user/org/cipher key algorithm" }
+    },
+    "DataEnvelopeNamespace": {
+      "VaultItem": { "status": "supported", "notes": "Namespace 1 used by SealedCipherBlob v1" },
+      "OrganizationInvite": { "status": "unsupported", "notes": "Organization invite envelope flow not implemented" },
+      "RegistrationOpenOrgInviteData": { "status": "unsupported", "notes": "Open org invite registration envelope not implemented" },
+      "PamTargetSystem": { "status": "unsupported", "notes": "Commercial PAM feature" },
+      "PamRotationConfig": { "status": "unsupported", "notes": "Commercial PAM feature" }
+    },
+    "ContentFormat": {
+      "Utf8": { "status": "supported", "notes": "Standard UTF-8 text EncString payload" },
+      "Pkcs8PrivateKey": { "status": "supported", "notes": "User RSA PKCS#8 private key" },
+      "SPKIPublicKeyDer": { "status": "supported", "notes": "User/org SPKI public key" },
+      "CoseKey": { "status": "supported", "notes": "COSE serialized symmetric key (wrapped_cek / cipher key)" },
+      "CoseSign1": { "status": "supported", "notes": "V2 detached signature envelope" },
+      "CoseEncrypt0": { "status": "supported", "notes": "V2 COSE_Encrypt0 payload" },
+      "BitwardenLegacyKey": { "status": "supported", "notes": "Legacy 64-byte / padded symmetric key" },
+      "OctetStream": { "status": "supported", "notes": "Raw byte stream (attachments / wrapped keys)" },
+      "Cbor": { "status": "supported", "notes": "CBOR payload inside DataEnvelope" }
+    },
+    "FieldType": {
+      "Text": { "status": "supported", "notes": "Custom text field" },
+      "Hidden": { "status": "supported", "notes": "Custom masked/hidden field" },
+      "Boolean": { "status": "supported", "notes": "Custom boolean field" },
+      "Linked": { "status": "supported", "notes": "Custom linked field displayed with Linked (#ID)" }
+    },
+    "UriMatchType": {
+      "Domain": { "status": "supported", "notes": "Mapped to UriMatchType::BaseDomain" },
+      "Host": { "status": "supported", "notes": "Exact host match" },
+      "StartsWith": { "status": "supported", "notes": "Prefix match" },
+      "Exact": { "status": "supported", "notes": "Exact URI match" },
+      "RegularExpression": { "status": "supported", "notes": "Mapped to UriMatchType::Regex" },
+      "Never": { "status": "supported", "notes": "Never match" }
+    },
+    "SecureNoteType": {
+      "Generic": { "status": "supported", "notes": "Generic secure note (0)" }
+    },
+    "CipherRepromptType": {
+      "None": { "status": "supported", "notes": "No reprompt (0)" },
+      "Password": { "status": "supported", "notes": "Master password reprompt (1)" }
+    },
+    "KdfType": {
+      "PBKDF2_SHA256": { "status": "supported", "notes": "KDF type 0" },
+      "Argon2id": { "status": "supported", "notes": "KDF type 1" },
+      "__Unknown": { "status": "fail_closed", "notes": "OpenAPI unknown KDF catch-all variant rejected" }
+    },
+    "TwoFactorProviderType": {
+      "Authenticator": { "status": "supported", "notes": "TOTP authenticator (0)" },
+      "Email": { "status": "supported", "notes": "Email OTP (1)" },
+      "Duo": { "status": "supported", "notes": "Duo 2FA (2)" },
+      "YubiKey": { "status": "supported", "notes": "YubiKey OTP (3)" },
+      "U2f": { "status": "unsupported", "notes": "Deprecated FIDO U2F (4)" },
+      "Remember": { "status": "internal_metadata", "notes": "Remember token (5)" },
+      "OrganizationDuo": { "status": "supported", "notes": "Organization Duo (6)" },
+      "WebAuthn": { "status": "unsupported", "notes": "Interactive FIDO2/WebAuthn login prompt not yet implemented (7)" },
+      "RecoveryCode": { "status": "unsupported", "notes": "Account recovery code flow not implemented (8)" },
+      "__Unknown": { "status": "fail_closed", "notes": "OpenAPI unknown 2FA provider catch-all variant rejected" }
+    }
+  }
+}

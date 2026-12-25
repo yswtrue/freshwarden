@@ -4,11 +4,12 @@ use bitwarden_crypto::UnsignedSharedKey;
 use zeroize::Zeroizing;
 
 use crate::{
+    blob,
     error::CryptoError,
     signing::{sign_detached_payload, split_signed_blob, verify_detached_payload, DOMAIN_ENC_DATA},
     types::{
-        DecryptContext, DecryptedPayload, EncryptContext, EncryptedBlob, EncryptionProfile,
-        SignatureStatus,
+        CipherKey, DecryptContext, DecryptedPayload, EncryptContext, EncryptedBlob,
+        EncryptionProfile, SignatureStatus,
     },
     v1::CryptoEngine,
     v2,
@@ -154,6 +155,35 @@ pub(crate) fn encrypt_attachment_auto<E: CryptoEngine>(
             Err(CryptoError::UnsupportedEncryptionVersion(tag.clone()))
         }
     }
+}
+
+pub(crate) fn unwrap_cipher_key_auto<E: CryptoEngine>(
+    engine: &E,
+    blob: &EncryptedBlob,
+    ctx: &DecryptContext<'_>,
+) -> Result<(CipherKey, SignatureStatus), CryptoError> {
+    if let Some(res) = blob::try_unwrap_cipher_key(blob, ctx)? {
+        return Ok(res);
+    }
+    let dec = decrypt_auto(engine, blob, ctx)?;
+    Ok((CipherKey::new(dec.plaintext.to_vec()), dec.signature))
+}
+
+pub(crate) fn unseal_cipher_blob_auto(
+    opaque_blob: &str,
+    ctx: &DecryptContext<'_>,
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    let key = select_decrypt_key(ctx);
+    blob::unseal_cipher_blob(opaque_blob, key)
+}
+
+pub(crate) fn seal_cipher_blob_auto(
+    content_json: &[u8],
+    ctx: &EncryptContext<'_>,
+) -> Result<String, CryptoError> {
+    check_encrypt_guards(ctx)?;
+    let key = select_encrypt_key(ctx);
+    blob::seal_cipher_blob(content_json, key)
 }
 
 pub(crate) fn decrypt_attachment_auto<E: CryptoEngine>(

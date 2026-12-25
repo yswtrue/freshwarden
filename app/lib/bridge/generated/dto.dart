@@ -35,7 +35,16 @@ class BiometricStatusDto {
 }
 
 /// Bitwarden cipher type discriminator.
-enum CipherTypeDto { login, secureNote, card, identity, sshKey }
+enum CipherTypeDto {
+  login,
+  secureNote,
+  card,
+  identity,
+  sshKey,
+  bankAccount,
+  driversLicense,
+  passport,
+}
 
 /// Organization collection metadata.
 class CollectionDto {

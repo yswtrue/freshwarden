@@ -1,5 +1,6 @@
 //! Cryptographic primitives and isolated `bitwarden-crypto` adapter.
 
+mod blob;
 mod error;
 mod export;
 mod kdf;
@@ -9,6 +10,7 @@ mod types;
 mod v1;
 mod v2;
 
+pub use blob::{extract_blob_wrapped_cek_profile, is_cipher_blob};
 pub use error::CryptoError;
 pub use export::{
     decrypt_password_protected_export, encrypt_password_protected_export,

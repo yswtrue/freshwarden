@@ -11,8 +11,14 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_USER_AGENT: &str = "FreshWarden/0.1";
 const DEFAULT_CLIENT_NAME: &str = "desktop";
-/// Advertised Bitwarden API client compatibility version required by Vaultwarden 2026+ and Bitwarden cloud.
-const DEFAULT_CLIENT_VERSION: &str = "2026.12.0";
+/// Default `Bitwarden-Client-Version` derived from `core/bitwarden-protocol.json`
+/// (computed from the pinned Bitwarden SDK commit date and latest desktop release tag).
+pub const DEFAULT_BITWARDEN_CLIENT_VERSION: &str = env!("FW_DEFAULT_BITWARDEN_CLIENT_VERSION");
+/// Pinned `bitwarden/sdk-internal` workspace crate SemVer (`Cargo.toml`).
+pub const PINNED_BITWARDEN_SDK_VERSION: &str = env!("FW_BITWARDEN_SDK_VERSION");
+/// Pinned `bitwarden/sdk-internal` git commit SHA (40 hex chars).
+pub const PINNED_BITWARDEN_SDK_REV: &str = env!("FW_BITWARDEN_SDK_REV");
+const DEFAULT_CLIENT_VERSION: &str = DEFAULT_BITWARDEN_CLIENT_VERSION;
 
 /// Returns the effective `Bitwarden-Client-Version` string (honoring a valid
 /// `FW_BITWARDEN_CLIENT_VERSION` override when set).

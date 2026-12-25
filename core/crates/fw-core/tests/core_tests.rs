@@ -7,10 +7,11 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use data_encoding::BASE32_NOPAD;
 use fw_api::{BitwardenApiClient, ServerEndpoints};
 use fw_core::{
-    uris_match, CardData, CipherType, CoreError, CustomField, ExportFormat, Fido2Credential,
-    IdentityData, LoginData, LoginUri, MockClock, NewVaultItem, PasskeyAssertionRequest,
-    PasskeyCreateRequest, PassphraseGenOptions, PasswordGenOptions, SecureNoteData, SshKeyData,
-    TotpCode, UriMatchType, UsernameGenOptions, VaultCore, VaultItem, VaultItemData, WORDLIST,
+    uris_match, BankAccountData, CardData, CipherType, CoreError, CustomField, DriversLicenseData,
+    ExportFormat, Fido2Credential, IdentityData, LoginData, LoginUri, MockClock, NewVaultItem,
+    PasskeyAssertionRequest, PasskeyCreateRequest, PassphraseGenOptions, PassportData,
+    PasswordGenOptions, ReadOnlyVaultSession, SecureNoteData, SshKeyData, TotpCode, UriMatchType,
+    UsernameGenOptions, VaultCore, VaultItem, VaultItemData, WORDLIST,
 };
 use fw_crypto::{
     decrypt_password_protected_export, generate_signing_keypair, generate_xaes256_gcm_key,
@@ -1385,6 +1386,27 @@ async fn test_mixed_v2_v1_cipher_update_stays_v2() {
         ) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
             self.0.decrypt_attachment_auto(d, p, ctx)
         }
+        fn unwrap_cipher_key(
+            &self,
+            b: &EncryptedBlob,
+            ctx: &fw_crypto::DecryptContext<'_>,
+        ) -> Result<(fw_crypto::CipherKey, SignatureStatus), CryptoError> {
+            self.0.unwrap_cipher_key(b, ctx)
+        }
+        fn unseal_cipher_blob(
+            &self,
+            opaque_blob: &str,
+            ctx: &fw_crypto::DecryptContext<'_>,
+        ) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
+            self.0.unseal_cipher_blob(opaque_blob, ctx)
+        }
+        fn seal_cipher_blob(
+            &self,
+            content_json: &[u8],
+            ctx: &EncryptContext<'_>,
+        ) -> Result<String, CryptoError> {
+            self.0.seal_cipher_blob(content_json, ctx)
+        }
     }
 
     let sync_body = json!({
@@ -1785,6 +1807,9 @@ fn test_zeroize_on_drop_types_implemented() {
     assert_zod::<CardData>();
     assert_zod::<IdentityData>();
     assert_zod::<SshKeyData>();
+    assert_zod::<BankAccountData>();
+    assert_zod::<DriversLicenseData>();
+    assert_zod::<PassportData>();
     assert_zod::<Fido2Credential>();
     assert_zod::<CustomField>();
     assert_zod::<TotpCode>();
@@ -2868,6 +2893,30 @@ impl CryptoEngine for OuterV1EnvelopeCrypto {
     ) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
         self.inner.decrypt_attachment_auto(data, profile, ctx)
     }
+
+    fn unwrap_cipher_key(
+        &self,
+        blob: &EncryptedBlob,
+        ctx: &fw_crypto::DecryptContext<'_>,
+    ) -> Result<(fw_crypto::CipherKey, fw_crypto::SignatureStatus), CryptoError> {
+        self.inner.unwrap_cipher_key(blob, ctx)
+    }
+
+    fn unseal_cipher_blob(
+        &self,
+        opaque_blob: &str,
+        ctx: &fw_crypto::DecryptContext<'_>,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
+        self.inner.unseal_cipher_blob(opaque_blob, ctx)
+    }
+
+    fn seal_cipher_blob(
+        &self,
+        content_json: &[u8],
+        ctx: &EncryptContext<'_>,
+    ) -> Result<String, CryptoError> {
+        self.inner.seal_cipher_blob(content_json, ctx)
+    }
 }
 
 #[tokio::test]
@@ -3502,5 +3551,1958 @@ async fn test_unlock_reconnects_online_and_logout_purges_local_account() {
     assert!(!restarted.is_unlocked());
     assert!(restarted.active_account_id().is_none());
     assert!(restarted.active_account_profile_summary().is_none());
+    let _ = std::fs::remove_file(&temp_db);
+}
+
+#[tokio::test]
+async fn test_blob_encrypted_ciphers_decrypt_all_types_and_readonly_unlock() {
+    let server = MockServer::start().await;
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let mk = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .unwrap();
+    let user_key = UserKey::new(vec![0x33u8; 64]);
+    let wrapped_user_key = engine.wrap_user_key(&mk, &user_key).unwrap();
+    let account_id = AccountId("acct-blob-all-types".to_string());
+
+    let make_blob_cipher = |id: &str, cipher_type: u8, content: Value| -> Value {
+        let ck = engine.generate_cipher_key(&EncryptionProfile::V1).unwrap();
+        let enc_key = engine
+            .encrypt_v1(ck.as_bytes(), user_key.as_bytes())
+            .unwrap();
+        let enc_ctx = EncryptContext {
+            container_profile: EncryptionProfile::V1,
+            container_key: ContainerKey::User(&user_key),
+            existing_item_profile: None,
+            cipher_key: Some(&ck),
+            signing_key: None,
+            allow_explicit_org_v1_downgrade: false,
+        };
+        let sealed = engine
+            .seal_cipher_blob(&serde_json::to_vec(&content).unwrap(), &enc_ctx)
+            .unwrap();
+        json!({
+            "object": "cipherDetails",
+            "id": id,
+            "type": cipher_type,
+            "key": enc_key.0,
+            "name": Value::Null,
+            "notes": Value::Null,
+            "fields": Value::Null,
+            "login": Value::Null,
+            "card": Value::Null,
+            "identity": Value::Null,
+            "secureNote": Value::Null,
+            "sshKey": Value::Null,
+            "passwordHistory": Value::Null,
+            "data": sealed,
+            "favorite": false,
+            "reprompt": 0,
+            "collectionIds": [],
+            "revisionDate": "2026-12-25T00:00:00.000Z"
+        })
+    };
+
+    let login_cipher = make_blob_cipher(
+        "b-login",
+        1,
+        json!({
+            "name": "Example Login",
+            "notes": "blob login notes",
+            "fields": [{ "type": 1, "name": "PIN", "value": "9876", "linkedId": 100 }],
+            "passwordHistory": [{ "password": "old-password", "lastUsedDate": "2025-01-01T00:00:00Z" }],
+            "typeData": {
+                "type": "login",
+                "username": "alice@example.com",
+                "password": "blob-password-123!",
+                "totp": "JBSWY3DPEHPK3PXP",
+                "uris": [{ "uri": "https://app.example.com/login", "match": 0 }],
+                "fido2Credentials": [{
+                    "credentialId": "cred-blob-1",
+                    "keyType": "public-key",
+                    "keyAlgorithm": "ECDSA",
+                    "keyCurve": "P-256",
+                    "keyValue": "pk-val",
+                    "rpId": "example.com",
+                    "rpName": "Example",
+                    "userHandle": "uh-1",
+                    "userName": "alice",
+                    "userDisplayName": "Alice",
+                    "counter": 7,
+                    "discoverable": true,
+                    "creationDate": "2026-01-01T00:00:00Z"
+                }]
+            }
+        }),
+    );
+    let note_cipher = make_blob_cipher(
+        "b-note",
+        2,
+        json!({
+            "name": "Example Note",
+            "notes": "secret note text",
+            "typeData": { "type": "secureNote", "secureNoteType": 0 }
+        }),
+    );
+    let card_cipher = make_blob_cipher(
+        "b-card",
+        3,
+        json!({
+            "name": "Example Card",
+            "notes": "card notes",
+            "typeData": {
+                "type": "card",
+                "cardholderName": "Alice Example",
+                "brand": "Visa",
+                "number": "4111111111111111",
+                "expMonth": "12",
+                "expYear": "2030",
+                "code": "123"
+            }
+        }),
+    );
+    let identity_cipher = make_blob_cipher(
+        "b-identity",
+        4,
+        json!({
+            "name": "Example Identity",
+            "notes": Value::Null,
+            "typeData": {
+                "type": "identity",
+                "firstName": "Alice",
+                "lastName": "Example",
+                "email": "alice@example.com"
+            }
+        }),
+    );
+    let ssh_cipher = make_blob_cipher(
+        "b-ssh",
+        5,
+        json!({
+            "name": "Example SSH",
+            "notes": Value::Null,
+            "typeData": {
+                "type": "sshKey",
+                "privateKey": "priv-key",
+                "publicKey": "pub-key",
+                "fingerprint": "SHA256:blobfp"
+            }
+        }),
+    );
+    let bank_cipher = make_blob_cipher(
+        "b-bank",
+        6,
+        json!({
+            "name": "Example Bank",
+            "notes": "checking",
+            "typeData": {
+                "type": "bankAccount",
+                "bankName": "Acme Bank",
+                "nameOnAccount": "Alice Example",
+                "accountType": "Checking",
+                "accountNumber": "1234567890",
+                "routingNumber": "021000021",
+                "branchNumber": "001",
+                "pin": "4321",
+                "swiftCode": "ACMEUS33",
+                "iban": "US1234567890",
+                "bankContactPhone": "555-0100"
+            }
+        }),
+    );
+    let dl_cipher = make_blob_cipher(
+        "b-dl",
+        7,
+        json!({
+            "name": "Example License",
+            "notes": Value::Null,
+            "typeData": {
+                "type": "driversLicense",
+                "firstName": "Alice",
+                "middleName": "M",
+                "lastName": "Example",
+                "dateOfBirth": "1990-01-01",
+                "licenseNumber": "DL-123456",
+                "issuingCountry": "US",
+                "issuingState": "NY",
+                "issueDate": "2020-01-01",
+                "expirationDate": "2030-01-01",
+                "issuingAuthority": "NY DMV",
+                "licenseClass": "D"
+            }
+        }),
+    );
+    let passport_cipher = make_blob_cipher(
+        "b-passport",
+        8,
+        json!({
+            "name": "Example Passport",
+            "notes": Value::Null,
+            "typeData": {
+                "type": "passport",
+                "surname": "Example",
+                "givenName": "Alice",
+                "dateOfBirth": "1990-01-01",
+                "sex": "F",
+                "birthPlace": "NYC",
+                "nationality": "US",
+                "issuingCountry": "US",
+                "passportNumber": "P998877",
+                "passportType": "P",
+                "nationalIdentificationNumber": "ID-5566",
+                "issuingAuthority": "State Dept",
+                "issueDate": "2021-01-01",
+                "expirationDate": "2031-01-01"
+            }
+        }),
+    );
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0, "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-blob",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "Key": wrapped_user_key.0
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": account_id.0,
+                "email": TEST_EMAIL,
+                "key": wrapped_user_key.0
+            },
+            "folders": [],
+            "collections": [],
+            "organizations": [],
+            "ciphers": [
+                login_cipher,
+                note_cipher,
+                card_cipher,
+                identity_cipher,
+                ssh_cipher,
+                bank_cipher,
+                dl_cipher,
+                passport_cipher
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let temp_db =
+        std::env::temp_dir().join(format!("fw-core-blob-all-{}.db", uuid::Uuid::new_v4()));
+    let api = BitwardenApiClient::new(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        "dev-blob-all".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .unwrap();
+    let mut core = VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        VaultStore::open(&temp_db).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        api,
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+
+    assert_eq!(core.list_items().unwrap().len(), 8);
+    assert!(core
+        .search_items("alice@example.com")
+        .unwrap()
+        .iter()
+        .any(|s| s.id == "b-login"));
+    assert!(core
+        .match_uris("https://app.example.com/settings")
+        .unwrap()
+        .iter()
+        .any(|s| s.id == "b-login"));
+
+    let login = core.get_item("b-login").unwrap();
+    assert_eq!(login.name, "Example Login");
+    assert_eq!(login.notes.as_deref(), Some("blob login notes"));
+    assert_eq!(login.fields.len(), 1);
+    assert_eq!(login.fields[0].name.as_deref(), Some("PIN"));
+    assert_eq!(login.fields[0].value.as_deref(), Some("9876"));
+    assert_eq!(login.fields[0].linked_id, Some(100));
+    match &login.data {
+        VaultItemData::Login(l) => {
+            assert_eq!(l.username.as_deref(), Some("alice@example.com"));
+            assert_eq!(l.password.as_deref(), Some("blob-password-123!"));
+            assert_eq!(l.totp.as_deref(), Some("JBSWY3DPEHPK3PXP"));
+            assert_eq!(l.uris.len(), 1);
+            assert_eq!(l.uris[0].uri, "https://app.example.com/login");
+            assert_eq!(l.fido2_credentials.len(), 1);
+            assert_eq!(l.fido2_credentials[0].credential_id, "cred-blob-1");
+            assert_eq!(l.fido2_credentials[0].counter, 7);
+        }
+        other => panic!("expected Login, got {other:?}"),
+    }
+
+    let note = core.get_item("b-note").unwrap();
+    assert_eq!(note.name, "Example Note");
+    assert_eq!(note.notes.as_deref(), Some("secret note text"));
+    assert!(matches!(note.data, VaultItemData::SecureNote(ref s) if s.note_type == 0));
+
+    let card = core.get_item("b-card").unwrap();
+    assert_eq!(card.name, "Example Card");
+    match &card.data {
+        VaultItemData::Card(c) => {
+            assert_eq!(c.cardholder_name.as_deref(), Some("Alice Example"));
+            assert_eq!(c.brand.as_deref(), Some("Visa"));
+            assert_eq!(c.number.as_deref(), Some("4111111111111111"));
+            assert_eq!(c.exp_month.as_deref(), Some("12"));
+            assert_eq!(c.exp_year.as_deref(), Some("2030"));
+            assert_eq!(c.code.as_deref(), Some("123"));
+        }
+        other => panic!("expected Card, got {other:?}"),
+    }
+
+    let id = core.get_item("b-identity").unwrap();
+    assert_eq!(id.name, "Example Identity");
+    match &id.data {
+        VaultItemData::Identity(i) => {
+            assert_eq!(i.first_name.as_deref(), Some("Alice"));
+            assert_eq!(i.last_name.as_deref(), Some("Example"));
+            assert_eq!(i.email.as_deref(), Some("alice@example.com"));
+        }
+        other => panic!("expected Identity, got {other:?}"),
+    }
+
+    let ssh = core.get_item("b-ssh").unwrap();
+    assert_eq!(ssh.name, "Example SSH");
+    match &ssh.data {
+        VaultItemData::SshKey(s) => {
+            assert_eq!(s.private_key.as_deref(), Some("priv-key"));
+            assert_eq!(s.public_key.as_deref(), Some("pub-key"));
+            assert_eq!(s.key_fingerprint.as_deref(), Some("SHA256:blobfp"));
+        }
+        other => panic!("expected SshKey, got {other:?}"),
+    }
+
+    let bank = core.get_item("b-bank").unwrap();
+    assert_eq!(bank.name, "Example Bank");
+    match &bank.data {
+        VaultItemData::BankAccount(b) => {
+            assert_eq!(b.bank_name.as_deref(), Some("Acme Bank"));
+            assert_eq!(b.account_number.as_deref(), Some("1234567890"));
+            assert_eq!(b.pin.as_deref(), Some("4321"));
+            assert_eq!(b.iban.as_deref(), Some("US1234567890"));
+        }
+        other => panic!("expected BankAccount, got {other:?}"),
+    }
+
+    let dl = core.get_item("b-dl").unwrap();
+    assert_eq!(dl.name, "Example License");
+    match &dl.data {
+        VaultItemData::DriversLicense(d) => {
+            assert_eq!(d.first_name.as_deref(), Some("Alice"));
+            assert_eq!(d.license_number.as_deref(), Some("DL-123456"));
+            assert_eq!(d.license_class.as_deref(), Some("D"));
+        }
+        other => panic!("expected DriversLicense, got {other:?}"),
+    }
+
+    let passport = core.get_item("b-passport").unwrap();
+    assert_eq!(passport.name, "Example Passport");
+    match &passport.data {
+        VaultItemData::Passport(p) => {
+            assert_eq!(p.surname.as_deref(), Some("Example"));
+            assert_eq!(p.given_name.as_deref(), Some("Alice"));
+            assert_eq!(p.passport_number.as_deref(), Some("P998877"));
+            assert_eq!(p.national_identification_number.as_deref(), Some("ID-5566"));
+        }
+        other => panic!("expected Passport, got {other:?}"),
+    }
+
+    // ReadOnlyVaultSession must decrypt blob ciphers identically.
+    let ro_store = VaultStore::open(&temp_db).unwrap();
+    let ro = ReadOnlyVaultSession::unlock_with_user_key(
+        &DefaultCryptoEngine,
+        &ro_store,
+        &account_id,
+        UserKey::new(user_key.as_bytes().to_vec()),
+    )
+    .expect("readonly unlock with blob ciphers");
+    assert_eq!(ro.item_count(), 8);
+    let ro_login = ro.get_credential("b-login").unwrap();
+    assert_eq!(ro_login.name, "Example Login");
+    match &ro_login.data {
+        VaultItemData::Login(l) => assert_eq!(l.password.as_deref(), Some("blob-password-123!")),
+        other => panic!("expected Login, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_file(&temp_db);
+}
+
+#[tokio::test]
+async fn test_blob_encrypted_cipher_update_preserves_blob_format_and_unknown_fields() {
+    let server = MockServer::start().await;
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let mk = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .unwrap();
+    let user_key = UserKey::new(vec![0x44u8; 64]);
+    let wrapped_user_key = engine.wrap_user_key(&mk, &user_key).unwrap();
+    let ck = engine.generate_cipher_key(&EncryptionProfile::V1).unwrap();
+    let enc_ck = engine
+        .encrypt_v1(ck.as_bytes(), user_key.as_bytes())
+        .unwrap();
+    let enc_ctx = EncryptContext {
+        container_profile: EncryptionProfile::V1,
+        container_key: ContainerKey::User(&user_key),
+        existing_item_profile: None,
+        cipher_key: Some(&ck),
+        signing_key: None,
+        allow_explicit_org_v1_downgrade: false,
+    };
+    let initial_content = json!({
+        "name": "Original Blob Login",
+        "notes": "orig notes",
+        "passwordHistory": [{ "password": "ancient-password", "lastUsedDate": "2024-01-01T00:00:00Z" }],
+        "typeData": {
+            "type": "login",
+            "username": "bob@example.com",
+            "password": "old-password!",
+            "passwordRevisionDate": "2025-06-01T00:00:00Z",
+            "autofillOnPageLoad": true,
+            "httpAuthenticationEnabled": true,
+            "uris": [{ "uri": "https://example.org", "match": 0 }]
+        }
+    });
+    let sealed_initial = engine
+        .seal_cipher_blob(&serde_json::to_vec(&initial_content).unwrap(), &enc_ctx)
+        .unwrap();
+
+    let captured_put: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let captured_clone = Arc::clone(&captured_put);
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0, "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-blob-upd",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "Key": wrapped_user_key.0
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": "acct-blob-upd",
+                "email": TEST_EMAIL,
+                "key": wrapped_user_key.0
+            },
+            "folders": [],
+            "collections": [],
+            "organizations": [],
+            "ciphers": [{
+                "id": "b-upd-1",
+                "type": 1,
+                "key": enc_ck.0,
+                "name": Value::Null,
+                "notes": Value::Null,
+                "login": Value::Null,
+                "data": sealed_initial,
+                "favorite": false,
+                "reprompt": 0,
+                "collectionIds": [],
+                "revisionDate": "2026-12-25T00:00:00.000Z"
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/b-upd-1"))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            *captured_clone.lock().unwrap() = Some(body.clone());
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_db =
+        std::env::temp_dir().join(format!("fw-core-blob-upd-{}.db", uuid::Uuid::new_v4()));
+    let api = BitwardenApiClient::new(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        "dev-blob-upd".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .unwrap();
+    let mut core = VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        VaultStore::open(&temp_db).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        api,
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+
+    let mut item = core.get_item("b-upd-1").unwrap();
+    item.name = "Updated Blob Login".to_string();
+    if let VaultItemData::Login(ref mut l) = item.data {
+        l.password = Some("new-password-456!".to_string());
+    }
+    let updated = core.update_item("b-upd-1", item).await.unwrap();
+    assert_eq!(updated.name, "Updated Blob Login");
+    match &updated.data {
+        VaultItemData::Login(l) => assert_eq!(l.password.as_deref(), Some("new-password-456!")),
+        other => panic!("expected Login, got {other:?}"),
+    }
+
+    let sent = captured_put.lock().unwrap().clone().expect("PUT captured");
+    assert!(sent.get("name").is_none() || sent["name"].is_null());
+    assert!(sent.get("login").is_none() || sent["login"].is_null());
+    let sent_data = sent["data"].as_str().expect("sent data blob string");
+    assert!(fw_crypto::is_cipher_blob(sent_data));
+
+    let dec_ctx = fw_crypto::DecryptContext {
+        container_key: ContainerKey::User(&user_key),
+        cipher_key: Some(&ck),
+        verifying_key: None,
+        require_signature_if_present: false,
+    };
+    let unsealed = engine.unseal_cipher_blob(sent_data, &dec_ctx).unwrap();
+    let parsed: Value = serde_json::from_slice(&unsealed).unwrap();
+    assert_eq!(parsed["name"], json!("Updated Blob Login"));
+    assert_eq!(parsed["typeData"]["password"], json!("new-password-456!"));
+    assert_eq!(
+        parsed["passwordHistory"],
+        json!([{ "password": "ancient-password", "lastUsedDate": "2024-01-01T00:00:00Z" }])
+    );
+    assert_eq!(
+        parsed["typeData"]["passwordRevisionDate"],
+        json!("2025-06-01T00:00:00Z")
+    );
+    assert_eq!(parsed["typeData"]["autofillOnPageLoad"], json!(true));
+    assert_eq!(parsed["typeData"]["httpAuthenticationEnabled"], json!(true));
+
+    let _ = std::fs::remove_file(&temp_db);
+}
+
+#[tokio::test]
+async fn test_blob_encrypted_cipher_move_to_org_reseals_under_org_key() {
+    let server = MockServer::start().await;
+    let engine = DefaultCryptoEngine;
+    let fixtures = V2TestFixtures::new();
+    let (sk, vk) = generate_signing_keypair();
+    let org_key = OrgKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let enc_org_key = wrap_org_key_v2(&fixtures.user_key, &org_key, Some(&sk)).unwrap();
+    let personal_ck = engine.generate_cipher_key(&EncryptionProfile::V2).unwrap();
+    let enc_personal_ck = engine
+        .encrypt_for_container(
+            personal_ck.as_bytes(),
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::User(&fixtures.user_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap();
+    let initial_content = json!({
+        "name": "Personal Blob To Move",
+        "notes": "move me",
+        "passwordHistory": [{ "password": "hist-1", "lastUsedDate": "2024-02-02T00:00:00Z" }],
+        "typeData": {
+            "type": "login",
+            "username": "move@example.com",
+            "password": "move-secret!"
+        }
+    });
+    let sealed_initial = engine
+        .seal_cipher_blob(
+            &serde_json::to_vec(&initial_content).unwrap(),
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::User(&fixtures.user_key),
+                existing_item_profile: None,
+                cipher_key: Some(&personal_ck),
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap();
+
+    let captured_put: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let captured_clone = Arc::clone(&captured_put);
+
+    let sync_body = json!({
+        "profile": {
+            "id": "acct-blob-move",
+            "email": TEST_EMAIL,
+            "key": fixtures.enc_user_key,
+            "privateKey": fixtures.enc_private_key,
+            "encryptionProfileHint": "v2",
+            "userDecryptionOptions": {
+                "verifyingKey": STANDARD.encode(vk.as_bytes())
+            }
+        },
+        "organizations": [{
+            "id": "org-blob-v2",
+            "name": "Blob Org",
+            "enabled": true,
+            "encryptionProfile": "v2",
+            "key": enc_org_key.0
+        }],
+        "collections": [{
+            "id": "col-blob-rw",
+            "organizationId": "org-blob-v2",
+            "readOnly": false
+        }],
+        "folders": [],
+        "ciphers": [{
+            "id": "b-move-1",
+            "type": 1,
+            "key": enc_personal_ck.0,
+            "name": Value::Null,
+            "notes": Value::Null,
+            "login": Value::Null,
+            "data": sealed_initial,
+            "favorite": false,
+            "reprompt": 0,
+            "collectionIds": [],
+            "revisionDate": "2026-12-25T00:00:00.000Z"
+        }]
+    });
+    mount_auth_and_sync(&server, &fixtures, sync_body).await;
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/b-move-1"))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            *captured_clone.lock().unwrap() = Some(body.clone());
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_db =
+        std::env::temp_dir().join(format!("fw-core-blob-move-{}.db", uuid::Uuid::new_v4()));
+    let api = BitwardenApiClient::new(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        "dev-blob-move".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .unwrap();
+    let mut core = VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        VaultStore::open(&temp_db).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        api,
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+
+    let moved = core
+        .move_item_to_org(
+            "b-move-1",
+            "org-blob-v2",
+            vec!["col-blob-rw".to_string()],
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved.organization_id.as_deref(), Some("org-blob-v2"));
+    assert_eq!(moved.name, "Personal Blob To Move");
+
+    let sent = captured_put.lock().unwrap().clone().expect("PUT captured");
+    assert!(sent.get("name").is_none() || sent["name"].is_null());
+    assert!(sent.get("login").is_none() || sent["login"].is_null());
+    let sent_key = sent["key"].as_str().expect("re-wrapped key");
+    let sent_data = sent["data"].as_str().expect("re-sealed data");
+    assert!(fw_crypto::is_cipher_blob(sent_data));
+
+    let (org_ck, _) = engine
+        .unwrap_cipher_key(
+            &EncryptedBlob(sent_key.to_string()),
+            &fw_crypto::DecryptContext {
+                container_key: ContainerKey::Org(&org_key),
+                cipher_key: None,
+                verifying_key: None,
+                require_signature_if_present: false,
+            },
+        )
+        .expect("unwrap re-wrapped key under org key");
+    assert_ne!(org_ck.as_bytes(), personal_ck.as_bytes());
+    let unsealed = engine
+        .unseal_cipher_blob(
+            sent_data,
+            &fw_crypto::DecryptContext {
+                container_key: ContainerKey::Org(&org_key),
+                cipher_key: Some(&org_ck),
+                verifying_key: None,
+                require_signature_if_present: false,
+            },
+        )
+        .expect("unseal under org cipher key");
+    let parsed: Value = serde_json::from_slice(&unsealed).unwrap();
+    assert_eq!(parsed["name"], json!("Personal Blob To Move"));
+    assert_eq!(parsed["typeData"]["password"], json!("move-secret!"));
+    assert_eq!(
+        parsed["passwordHistory"],
+        json!([{ "password": "hist-1", "lastUsedDate": "2024-02-02T00:00:00Z" }])
+    );
+
+    let _ = std::fs::remove_file(&temp_db);
+}
+
+#[tokio::test]
+async fn test_blob_encrypted_cipher_unsupported_format_version_fails_closed() {
+    let server = MockServer::start().await;
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let mk = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .unwrap();
+    let user_key = UserKey::new(vec![0x55u8; 64]);
+    let wrapped_user_key = engine.wrap_user_key(&mk, &user_key).unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0, "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-blob-v99",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "Key": wrapped_user_key.0
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": "acct-blob-v99",
+                "email": TEST_EMAIL,
+                "key": wrapped_user_key.0
+            },
+            "folders": [],
+            "collections": [],
+            "organizations": [],
+            "ciphers": [{
+                "id": "b-v99",
+                "type": 1,
+                "name": Value::Null,
+                "data": r#"{"format_version":99,"wrapped_cek":"2.a|b|c","envelope":"AAAA"}"#,
+                "favorite": false,
+                "reprompt": 0,
+                "collectionIds": []
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let temp_db =
+        std::env::temp_dir().join(format!("fw-core-blob-v99-{}.db", uuid::Uuid::new_v4()));
+    let api = BitwardenApiClient::new(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        "dev-blob-v99".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .unwrap();
+    let mut core = VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        VaultStore::open(&temp_db).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        api,
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    let err = core
+        .login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .expect_err("unsupported blob format_version must fail closed");
+    assert!(
+        matches!(
+            err,
+            CoreError::Crypto(CryptoError::UnsupportedEncryptionVersion(_))
+        ),
+        "expected UnsupportedEncryptionVersion, got {err:?}"
+    );
+    let _ = std::fs::remove_file(&temp_db);
+}
+
+#[tokio::test]
+async fn test_legacy_bank_account_drivers_license_passport_crud_and_export() {
+    let server = MockServer::start().await;
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let mk = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .unwrap();
+    let user_key = UserKey::new(vec![0x61u8; 64]);
+    let wrapped_user_key = engine.wrap_user_key(&mk, &user_key).unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0, "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-types-678",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "Key": wrapped_user_key.0
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": "acct-types-678",
+                "email": TEST_EMAIL,
+                "key": wrapped_user_key.0
+            },
+            "folders": [],
+            "collections": [],
+            "organizations": [],
+            "ciphers": []
+        })))
+        .mount(&server)
+        .await;
+    let counter = Arc::new(Mutex::new(0u32));
+    let counter_clone = Arc::clone(&counter);
+    Mock::given(method("POST"))
+        .and(path("/api/ciphers"))
+        .respond_with(move |req: &Request| {
+            let mut body: Value = serde_json::from_slice(&req.body).unwrap();
+            let mut c = counter_clone.lock().unwrap();
+            *c += 1;
+            body["id"] = json!(format!("id-{c}"));
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .mount(&server)
+        .await;
+
+    let temp_db =
+        std::env::temp_dir().join(format!("fw-core-types678-{}.db", uuid::Uuid::new_v4()));
+    let api = BitwardenApiClient::new(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        "dev-types678".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .unwrap();
+    let mut core = VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        VaultStore::open(&temp_db).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        api,
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+
+    let bank = {
+        let mut d = BankAccountData::default();
+        d.bank_name = Some("First Bank".to_string());
+        d.account_number = Some("999000111".to_string());
+        d.iban = Some("DE89370400440532013000".to_string());
+        core.create_item(NewVaultItem {
+            name: "Main Checking".to_string(),
+            notes: None,
+            folder_id: None,
+            organization_id: None,
+            collection_ids: vec![],
+            favorite: false,
+            reprompt: 0,
+            fields: vec![],
+            data: VaultItemData::BankAccount(Box::new(d)),
+        })
+        .await
+        .unwrap()
+    };
+    let dl = {
+        let mut d = DriversLicenseData::default();
+        d.first_name = Some("Bob".to_string());
+        d.last_name = Some("Smith".to_string());
+        d.license_number = Some("CA-777".to_string());
+        d.issuing_state = Some("CA".to_string());
+        core.create_item(NewVaultItem {
+            name: "State License".to_string(),
+            notes: None,
+            folder_id: None,
+            organization_id: None,
+            collection_ids: vec![],
+            favorite: false,
+            reprompt: 0,
+            fields: vec![],
+            data: VaultItemData::DriversLicense(Box::new(d)),
+        })
+        .await
+        .unwrap()
+    };
+    let passport = {
+        let mut d = PassportData::default();
+        d.given_name = Some("Bob".to_string());
+        d.surname = Some("Smith".to_string());
+        d.passport_number = Some("X12345".to_string());
+        d.nationality = Some("US".to_string());
+        core.create_item(NewVaultItem {
+            name: "Travel Passport".to_string(),
+            notes: None,
+            folder_id: None,
+            organization_id: None,
+            collection_ids: vec![],
+            favorite: false,
+            reprompt: 0,
+            fields: vec![],
+            data: VaultItemData::Passport(Box::new(d)),
+        })
+        .await
+        .unwrap()
+    };
+
+    assert_eq!(bank.data.cipher_type(), CipherType::BankAccount);
+    assert_eq!(dl.data.cipher_type(), CipherType::DriversLicense);
+    assert_eq!(passport.data.cipher_type(), CipherType::Passport);
+    assert_eq!(core.search_items("First Bank").unwrap().len(), 1);
+    assert_eq!(core.search_items("CA").unwrap().len(), 1);
+
+    let json_export = core
+        .export_vault(TEST_PASSWORD, ExportFormat::Json, None)
+        .unwrap();
+    assert!(json_export.contains("bankAccount"));
+    assert!(json_export.contains("driversLicense"));
+    assert!(json_export.contains("passport"));
+    let csv_export = core
+        .export_vault(TEST_PASSWORD, ExportFormat::Csv, None)
+        .unwrap();
+    assert!(csv_export.contains("bank_account"));
+    assert!(csv_export.contains("drivers_license"));
+    assert!(csv_export.contains("passport"));
+
+    let _ = std::fs::remove_file(&temp_db);
+}
+
+#[tokio::test]
+async fn test_sync_reads_organizations_from_profile_organizations() {
+    let server = MockServer::start().await;
+    let engine = DefaultCryptoEngine;
+    let fixtures = V2TestFixtures::new();
+    let (sk, vk) = generate_signing_keypair();
+    let org_key = OrgKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let enc_org_key = wrap_org_key_v2(&fixtures.user_key, &org_key, Some(&sk)).unwrap();
+    let ck = engine.generate_cipher_key(&EncryptionProfile::V2).unwrap();
+    let enc_ck = engine
+        .encrypt_for_container(
+            ck.as_bytes(),
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::Org(&org_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap();
+    let sealed = engine
+        .seal_cipher_blob(
+            &serde_json::to_vec(&json!({
+                "name": "VW Org Login",
+                "notes": Value::Null,
+                "typeData": {
+                    "type": "login",
+                    "username": "orguser@example.com",
+                    "password": "org-secret-value!"
+                }
+            }))
+            .unwrap(),
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::Org(&org_key),
+                existing_item_profile: None,
+                cipher_key: Some(&ck),
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap();
+
+    // Vaultwarden omits top-level `organizations` and nests them under `profile.organizations`.
+    let sync_body = json!({
+        "profile": {
+            "id": "acct-vw-profile-orgs",
+            "email": TEST_EMAIL,
+            "key": fixtures.enc_user_key,
+            "privateKey": fixtures.enc_private_key,
+            "encryptionProfileHint": "v2",
+            "userDecryptionOptions": {
+                "verifyingKey": STANDARD.encode(vk.as_bytes())
+            },
+            "organizations": [{
+                "id": "org-from-profile",
+                "name": "VW Profile Org",
+                "enabled": true,
+                "encryptionProfile": "v2",
+                "key": enc_org_key.0
+            }]
+        },
+        "folders": [],
+        "collections": [],
+        "ciphers": [{
+            "id": "c-vw-org-1",
+            "organizationId": "org-from-profile",
+            "type": 1,
+            "key": enc_ck.0,
+            "name": Value::Null,
+            "login": Value::Null,
+            "data": sealed,
+            "collectionIds": []
+        }]
+    });
+    mount_auth_and_sync(&server, &fixtures, sync_body).await;
+
+    let temp_db = std::env::temp_dir().join(format!("fw-core-vw-orgs-{}.db", uuid::Uuid::new_v4()));
+    let api = BitwardenApiClient::new(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        "dev-vw-orgs".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .unwrap();
+    let mut core = VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        VaultStore::open(&temp_db).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        api,
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+
+    assert_eq!(core.list_organizations().unwrap().len(), 1);
+    let item = core.get_item("c-vw-org-1").unwrap();
+    assert_eq!(item.name, "VW Org Login");
+    match &item.data {
+        VaultItemData::Login(l) => assert_eq!(l.password.as_deref(), Some("org-secret-value!")),
+        other => panic!("expected Login, got {other:?}"),
+    }
+    let _ = std::fs::remove_file(&temp_db);
+}
+
+#[tokio::test]
+async fn test_blob_encrypted_cipher_with_attachments_and_move_to_org() {
+    let server = MockServer::start().await;
+    let engine = DefaultCryptoEngine;
+    let fixtures = V2TestFixtures::new();
+    let (sk, vk) = generate_signing_keypair();
+    let org_key = OrgKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let enc_org_key = wrap_org_key_v2(&fixtures.user_key, &org_key, Some(&sk)).unwrap();
+    let personal_ck = engine.generate_cipher_key(&EncryptionProfile::V2).unwrap();
+    let enc_personal_ck = engine
+        .encrypt_for_container(
+            personal_ck.as_bytes(),
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::User(&fixtures.user_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap();
+    let item_ctx = EncryptContext {
+        container_profile: EncryptionProfile::V2,
+        container_key: ContainerKey::User(&fixtures.user_key),
+        existing_item_profile: None,
+        cipher_key: Some(&personal_ck),
+        signing_key: None,
+        allow_explicit_org_v1_downgrade: false,
+    };
+    let att_key = engine.generate_cipher_key(&EncryptionProfile::V2).unwrap();
+    let enc_att_key = engine
+        .encrypt_for_container(att_key.as_bytes(), &item_ctx)
+        .unwrap();
+    let enc_att_name = engine
+        .encrypt_for_container(b"secret.txt", &item_ctx)
+        .unwrap();
+    let sealed = engine
+        .seal_cipher_blob(
+            &serde_json::to_vec(&json!({
+                "name": "Blob With Attachment",
+                "notes": Value::Null,
+                "typeData": { "type": "login", "username": "u", "password": "p" }
+            }))
+            .unwrap(),
+            &item_ctx,
+        )
+        .unwrap();
+
+    let captured_put: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let captured_clone = Arc::clone(&captured_put);
+
+    let sync_body = json!({
+        "profile": {
+            "id": "acct-blob-att",
+            "email": TEST_EMAIL,
+            "key": fixtures.enc_user_key,
+            "privateKey": fixtures.enc_private_key,
+            "encryptionProfileHint": "v2",
+            "userDecryptionOptions": {
+                "verifyingKey": STANDARD.encode(vk.as_bytes())
+            }
+        },
+        "organizations": [{
+            "id": "org-att-v2",
+            "name": "Att Org",
+            "enabled": true,
+            "encryptionProfile": "v2",
+            "key": enc_org_key.0
+        }],
+        "collections": [{
+            "id": "col-att-rw",
+            "organizationId": "org-att-v2",
+            "readOnly": false
+        }],
+        "folders": [],
+        "ciphers": [{
+            "id": "b-att-1",
+            "type": 1,
+            "key": enc_personal_ck.0,
+            "name": Value::Null,
+            "login": Value::Null,
+            "data": sealed,
+            "attachments": [{
+                "id": "att-1",
+                "fileName": enc_att_name.0,
+                "size": 12,
+                "key": enc_att_key.0
+            }],
+            "collectionIds": []
+        }]
+    });
+    mount_auth_and_sync(&server, &fixtures, sync_body).await;
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/b-att-1"))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            *captured_clone.lock().unwrap() = Some(body.clone());
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_db =
+        std::env::temp_dir().join(format!("fw-core-blob-att-{}.db", uuid::Uuid::new_v4()));
+    let api = BitwardenApiClient::new(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        "dev-blob-att".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .unwrap();
+    let mut core = VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        VaultStore::open(&temp_db).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        api,
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+
+    let fetched = core.get_item("b-att-1").unwrap();
+    assert_eq!(fetched.attachments.len(), 1);
+    assert_eq!(fetched.attachments[0].file_name, "secret.txt");
+
+    let moved = core
+        .move_item_to_org(
+            "b-att-1",
+            "org-att-v2",
+            vec!["col-att-rw".to_string()],
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved.name, "Blob With Attachment");
+    assert_eq!(moved.attachments.len(), 1);
+    assert_eq!(moved.attachments[0].file_name, "secret.txt");
+    assert!(captured_put
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|v| v.get("data"))
+        .and_then(Value::as_str)
+        .is_some_and(fw_crypto::is_cipher_blob));
+
+    let _ = std::fs::remove_file(&temp_db);
+}
+
+#[tokio::test]
+async fn test_blob_encrypted_cipher_keyless_and_type_switch_update() {
+    let server = MockServer::start().await;
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let mk = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .unwrap();
+    let user_key = UserKey::new(vec![0x72u8; 64]);
+    let wrapped_user_key = engine.wrap_user_key(&mk, &user_key).unwrap();
+    let sealed = engine
+        .seal_cipher_blob(
+            &serde_json::to_vec(&json!({
+                "name": "Keyless Login",
+                "notes": "switch me",
+                "typeData": { "type": "login", "username": "u", "password": "pw" }
+            }))
+            .unwrap(),
+            &EncryptContext {
+                container_profile: EncryptionProfile::V1,
+                container_key: ContainerKey::User(&user_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap();
+
+    let captured_put: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let captured_clone = Arc::clone(&captured_put);
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0, "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-blob-keyless",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "Key": wrapped_user_key.0
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": "acct-blob-keyless",
+                "email": TEST_EMAIL,
+                "key": wrapped_user_key.0
+            },
+            "folders": [],
+            "collections": [],
+            "organizations": [],
+            "ciphers": [{
+                "id": "b-keyless-1",
+                "type": 1,
+                "key": Value::Null,
+                "name": Value::Null,
+                "login": Value::Null,
+                "data": sealed,
+                "collectionIds": []
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/b-keyless-1"))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            *captured_clone.lock().unwrap() = Some(body.clone());
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_db =
+        std::env::temp_dir().join(format!("fw-core-blob-keyless-{}.db", uuid::Uuid::new_v4()));
+    let api = BitwardenApiClient::new(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        "dev-blob-keyless".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .unwrap();
+    let mut core = VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        VaultStore::open(&temp_db).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        api,
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+
+    let mut item = core.get_item("b-keyless-1").unwrap();
+    assert_eq!(item.name, "Keyless Login");
+    item.name = "Switched To Bank".to_string();
+    let mut switched_bank = BankAccountData::default();
+    switched_bank.bank_name = Some("New Bank".to_string());
+    switched_bank.account_number = Some("555666".to_string());
+    item.data = VaultItemData::BankAccount(Box::new(switched_bank));
+    let updated = core.update_item("b-keyless-1", item).await.unwrap();
+    assert_eq!(updated.data.cipher_type(), CipherType::BankAccount);
+
+    let sent = captured_put.lock().unwrap().clone().expect("PUT captured");
+    let sent_data = sent["data"].as_str().expect("blob data");
+    let unsealed = engine
+        .unseal_cipher_blob(
+            sent_data,
+            &fw_crypto::DecryptContext {
+                container_key: ContainerKey::User(&user_key),
+                cipher_key: None,
+                verifying_key: None,
+                require_signature_if_present: false,
+            },
+        )
+        .unwrap();
+    let parsed: Value = serde_json::from_slice(&unsealed).unwrap();
+    assert_eq!(parsed["typeData"]["type"], json!("bankAccount"));
+    assert_eq!(parsed["typeData"]["bankName"], json!("New Bank"));
+    assert!(parsed["typeData"].get("password").is_none());
+
+    let _ = std::fs::remove_file(&temp_db);
+}
+
+#[tokio::test]
+async fn test_partial_data_pam_cipher_fails_closed() {
+    let server = MockServer::start().await;
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let mk = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .unwrap();
+    let user_key = UserKey::new(vec![0x63u8; 64]);
+    let wrapped_user_key = engine.wrap_user_key(&mk, &user_key).unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0, "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-partial-data",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "Key": wrapped_user_key.0
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": "acct-partial-data",
+                "email": TEST_EMAIL,
+                "key": wrapped_user_key.0
+            },
+            "folders": [],
+            "collections": [],
+            "organizations": [],
+            "ciphers": [{
+                "id": "pam-1",
+                "type": 1,
+                "name": Value::Null,
+                "data": Value::Null,
+                "partialData": "2.AAAA|BBBB|CCCC",
+                "favorite": false,
+                "reprompt": 0,
+                "collectionIds": []
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let temp_db =
+        std::env::temp_dir().join(format!("fw-core-partial-data-{}.db", uuid::Uuid::new_v4()));
+    let api = BitwardenApiClient::new(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        "dev-partial-data".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .unwrap();
+    let mut core = VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        VaultStore::open(&temp_db).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        api,
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    let err = core
+        .login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .expect_err("partialData PAM cipher must fail closed");
+    assert!(
+        matches!(
+            err,
+            CoreError::Crypto(CryptoError::UnsupportedEncryptionVersion(ref tag))
+                if tag == "partial-data"
+        ),
+        "expected UnsupportedEncryptionVersion(partial-data), got {err:?}"
+    );
+
+    // ReadOnlyVaultSession must also fail closed on a stored partialData cipher.
+    let mut ro_store = VaultStore::open(&temp_db).unwrap();
+    let account_id = AccountId("acct-partial-data".to_string());
+    ro_store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: account_id.clone(),
+                server_url: server.uri(),
+                identity_url: server.uri(),
+                email: TEST_EMAIL.to_string(),
+                kdf_json: json!({ "kdf": 0, "kdfIterations": TEST_KDF_ITERATIONS }).to_string(),
+                encrypted_profile_key: wrapped_user_key.0.clone(),
+                encrypted_private_key: None,
+                user_decryption_options_json: None,
+                account_revision: None,
+                encryption_profile_hint: "v1".to_string(),
+                last_sync_utc: None,
+            },
+            ciphers: vec![(
+                "pam-1".to_string(),
+                json!({
+                    "id": "pam-1",
+                    "type": 1,
+                    "name": Value::Null,
+                    "data": Value::Null,
+                    "partialData": "2.AAAA|BBBB|CCCC",
+                    "collectionIds": []
+                })
+                .to_string(),
+            )],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .unwrap();
+    let ro_err = match ReadOnlyVaultSession::unlock_with_user_key(
+        &DefaultCryptoEngine,
+        &ro_store,
+        &account_id,
+        user_key,
+    ) {
+        Ok(_) => panic!("ReadOnlyVaultSession must fail closed on partialData cipher"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            ro_err,
+            CoreError::Crypto(CryptoError::UnsupportedEncryptionVersion(ref tag))
+                if tag == "partial-data"
+        ),
+        "expected UnsupportedEncryptionVersion(partial-data), got {ro_err:?}"
+    );
+
+    let _ = std::fs::remove_file(&temp_db);
+}
+
+#[tokio::test]
+async fn test_legacy_all_eight_cipher_types_roundtrip() {
+    let server = MockServer::start().await;
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let mk = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .unwrap();
+    let user_key = UserKey::new(vec![0x64u8; 64]);
+    let wrapped_user_key = engine.wrap_user_key(&mk, &user_key).unwrap();
+    let account_id = AccountId("acct-all8-legacy".to_string());
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0, "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-all8-legacy",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "Key": wrapped_user_key.0
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": account_id.0,
+                "email": TEST_EMAIL,
+                "key": wrapped_user_key.0
+            },
+            "folders": [],
+            "collections": [],
+            "organizations": [],
+            "ciphers": []
+        })))
+        .mount(&server)
+        .await;
+
+    let next_seq = Arc::new(Mutex::new(0usize));
+    Mock::given(method("POST"))
+        .and(path("/api/ciphers"))
+        .respond_with(move |req: &Request| {
+            let mut body: Value = serde_json::from_slice(&req.body).unwrap();
+            let mut seq = next_seq.lock().unwrap();
+            *seq += 1;
+            body["id"] = json!(format!("legacy-type-{seq}"));
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .expect(8)
+        .mount(&server)
+        .await;
+
+    let temp_db =
+        std::env::temp_dir().join(format!("fw-core-all8-legacy-{}.db", uuid::Uuid::new_v4()));
+    let api = BitwardenApiClient::new(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        "dev-all8-legacy".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .unwrap();
+    let mut core = VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        VaultStore::open(&temp_db).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        api,
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+
+    let mut items_to_create: Vec<(CipherType, NewVaultItem)> = Vec::new();
+    items_to_create.push((
+        CipherType::Login,
+        NewVaultItem {
+            name: "Legacy Login".to_string(),
+            notes: Some("login note".to_string()),
+            folder_id: None,
+            organization_id: None,
+            collection_ids: vec![],
+            favorite: false,
+            reprompt: 0,
+            fields: vec![],
+            data: VaultItemData::Login(LoginData {
+                username: Some("alice".to_string()),
+                password: Some("s3cr3t!".to_string()),
+                totp: None,
+                uris: vec![LoginUri {
+                    uri: "https://example.com".to_string(),
+                    match_type: Some(UriMatchType::BaseDomain),
+                }],
+                fido2_credentials: vec![],
+            }),
+        },
+    ));
+    items_to_create.push((
+        CipherType::SecureNote,
+        NewVaultItem {
+            name: "Legacy Note".to_string(),
+            notes: Some("note body".to_string()),
+            folder_id: None,
+            organization_id: None,
+            collection_ids: vec![],
+            favorite: false,
+            reprompt: 0,
+            fields: vec![CustomField {
+                field_type: 0,
+                name: Some("token".to_string()),
+                value: Some("tok-123".to_string()),
+                linked_id: None,
+            }],
+            data: VaultItemData::SecureNote(SecureNoteData { note_type: 0 }),
+        },
+    ));
+    let mut card = CardData::default();
+    card.cardholder_name = Some("Alice Example".to_string());
+    card.number = Some("4111111111111111".to_string());
+    card.brand = Some("Visa".to_string());
+    items_to_create.push((
+        CipherType::Card,
+        NewVaultItem {
+            name: "Legacy Card".to_string(),
+            notes: None,
+            folder_id: None,
+            organization_id: None,
+            collection_ids: vec![],
+            favorite: false,
+            reprompt: 0,
+            fields: vec![],
+            data: VaultItemData::Card(card),
+        },
+    ));
+    let mut identity = IdentityData::default();
+    identity.first_name = Some("Alice".to_string());
+    identity.last_name = Some("Example".to_string());
+    items_to_create.push((
+        CipherType::Identity,
+        NewVaultItem {
+            name: "Legacy Identity".to_string(),
+            notes: None,
+            folder_id: None,
+            organization_id: None,
+            collection_ids: vec![],
+            favorite: false,
+            reprompt: 0,
+            fields: vec![],
+            data: VaultItemData::Identity(Box::new(identity)),
+        },
+    ));
+    items_to_create.push((
+        CipherType::SshKey,
+        NewVaultItem {
+            name: "Legacy SSH".to_string(),
+            notes: None,
+            folder_id: None,
+            organization_id: None,
+            collection_ids: vec![],
+            favorite: false,
+            reprompt: 0,
+            fields: vec![],
+            data: VaultItemData::SshKey(SshKeyData {
+                private_key: Some("-----BEGIN OPENSSH PRIVATE KEY-----".to_string()),
+                public_key: Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI".to_string()),
+                key_fingerprint: Some("SHA256:test".to_string()),
+            }),
+        },
+    ));
+    let mut bank = BankAccountData::default();
+    bank.bank_name = Some("Legacy Bank".to_string());
+    bank.account_number = Some("11223344".to_string());
+    items_to_create.push((
+        CipherType::BankAccount,
+        NewVaultItem {
+            name: "Legacy Bank".to_string(),
+            notes: None,
+            folder_id: None,
+            organization_id: None,
+            collection_ids: vec![],
+            favorite: false,
+            reprompt: 0,
+            fields: vec![],
+            data: VaultItemData::BankAccount(Box::new(bank)),
+        },
+    ));
+    let mut dl = DriversLicenseData::default();
+    dl.first_name = Some("Alice".to_string());
+    dl.license_number = Some("DL-888".to_string());
+    items_to_create.push((
+        CipherType::DriversLicense,
+        NewVaultItem {
+            name: "Legacy DL".to_string(),
+            notes: None,
+            folder_id: None,
+            organization_id: None,
+            collection_ids: vec![],
+            favorite: false,
+            reprompt: 0,
+            fields: vec![],
+            data: VaultItemData::DriversLicense(Box::new(dl)),
+        },
+    ));
+    let mut passport = PassportData::default();
+    passport.given_name = Some("Alice".to_string());
+    passport.passport_number = Some("P-777".to_string());
+    items_to_create.push((
+        CipherType::Passport,
+        NewVaultItem {
+            name: "Legacy Passport".to_string(),
+            notes: None,
+            folder_id: None,
+            organization_id: None,
+            collection_ids: vec![],
+            favorite: false,
+            reprompt: 0,
+            fields: vec![],
+            data: VaultItemData::Passport(Box::new(passport)),
+        },
+    ));
+
+    let mut created_ids = Vec::new();
+    for (expected_type, new_item) in items_to_create {
+        let created = core.create_item(new_item).await.unwrap();
+        assert_eq!(created.data.cipher_type(), expected_type);
+        let fetched = core.get_item(&created.id).unwrap();
+        assert_eq!(fetched.data.cipher_type(), expected_type);
+        assert!(!fetched.name.is_empty());
+        created_ids.push((created.id.clone(), expected_type));
+    }
+
+    let json_export = core
+        .export_vault(TEST_PASSWORD, ExportFormat::Json, None)
+        .unwrap();
+    for marker in [
+        "login",
+        "secureNote",
+        "card",
+        "identity",
+        "sshKey",
+        "bankAccount",
+        "driversLicense",
+        "passport",
+    ] {
+        assert!(json_export.contains(marker), "JSON export missing {marker}");
+    }
+    let csv_export = core
+        .export_vault(TEST_PASSWORD, ExportFormat::Csv, None)
+        .unwrap();
+    for marker in [
+        "login",
+        "note",
+        "card",
+        "identity",
+        "ssh_key",
+        "bank_account",
+        "drivers_license",
+        "passport",
+    ] {
+        assert!(csv_export.contains(marker), "CSV export missing {marker}");
+    }
+
+    let ro_store = VaultStore::open(&temp_db).unwrap();
+    let ro = ReadOnlyVaultSession::unlock_with_user_key(
+        &DefaultCryptoEngine,
+        &ro_store,
+        &account_id,
+        user_key,
+    )
+    .expect("readonly unlock with all 8 legacy cipher types");
+    assert_eq!(ro.item_count(), 8);
+    for (id, expected_type) in created_ids {
+        let item = ro.get_credential(&id).unwrap();
+        assert_eq!(item.data.cipher_type(), expected_type);
+        assert!(!item.name.is_empty());
+    }
+
+    let _ = std::fs::remove_file(&temp_db);
+}
+
+#[tokio::test]
+async fn test_legacy_type0_cipher_field_and_deprecated_org_keys_fail_closed() {
+    let server = MockServer::start().await;
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let mk = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .unwrap();
+    let user_key = UserKey::new(vec![0x65u8; 64]);
+    let wrapped_user_key = engine.wrap_user_key(&mk, &user_key).unwrap();
+    let enc_priv_key = engine
+        .encrypt_v1(&pem_to_der(TEST_RSA_PRIVATE_KEY_PEM), user_key.as_bytes())
+        .unwrap();
+
+    // Case 1: Legacy cipher with unauthenticated Type 0 field fails closed with tag "0".
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0, "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-type0-cipher",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "Key": wrapped_user_key.0
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": "acct-type0-cipher",
+                "email": TEST_EMAIL,
+                "key": wrapped_user_key.0,
+                "privateKey": enc_priv_key.0
+            },
+            "folders": [],
+            "collections": [],
+            "organizations": [],
+            "ciphers": [{
+                "id": "c-type0",
+                "type": 1,
+                "name": "0.AAAA|BBBB",
+                "collectionIds": []
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_db = std::env::temp_dir().join(format!(
+        "fw-core-type0-deprecated-{}.db",
+        uuid::Uuid::new_v4()
+    ));
+    let api = BitwardenApiClient::new(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        "dev-type0-deprecated".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .unwrap();
+    let mut core = VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        VaultStore::open(&temp_db).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        api,
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    let err = core
+        .login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .expect_err("Type 0 cipher field must fail closed");
+    assert!(
+        matches!(
+            err,
+            CoreError::Crypto(CryptoError::UnsupportedEncryptionVersion(ref tag))
+                if tag == "0"
+        ),
+        "expected UnsupportedEncryptionVersion(0), got {err:?}"
+    );
+
+    // Case 2: Deprecated RSA+HMAC org keys (Type 5 / Type 6) are classified Unknown
+    // and never unwrapped into usable org keys.
+    for (org_id, key_str, expected_tag) in [
+        ("org-t5", "5.AAAA|BBBB", "5."),
+        ("org-t6", "6.AAAA|BBBB", "6."),
+    ] {
+        let mut ro_store = VaultStore::open(&temp_db).unwrap();
+        let account_id = AccountId(format!("acct-{org_id}"));
+        ro_store
+            .replace_sync_snapshot(&SyncSnapshot {
+                profile: StoredAccountProfile {
+                    account_id: account_id.clone(),
+                    server_url: server.uri(),
+                    identity_url: server.uri(),
+                    email: TEST_EMAIL.to_string(),
+                    kdf_json: json!({ "kdf": 0, "kdfIterations": TEST_KDF_ITERATIONS }).to_string(),
+                    encrypted_profile_key: wrapped_user_key.0.clone(),
+                    encrypted_private_key: Some(enc_priv_key.0.clone()),
+                    user_decryption_options_json: None,
+                    account_revision: None,
+                    encryption_profile_hint: "v1".to_string(),
+                    last_sync_utc: None,
+                },
+                ciphers: vec![(
+                    format!("c-{org_id}"),
+                    json!({
+                        "id": format!("c-{org_id}"),
+                        "organizationId": org_id,
+                        "type": 1,
+                        "name": "2.AAAA|BBBB|CCCC",
+                        "collectionIds": []
+                    })
+                    .to_string(),
+                )],
+                folders: vec![],
+                collections: vec![],
+                organizations: vec![(
+                    org_id.to_string(),
+                    json!({
+                        "id": org_id,
+                        "name": "Deprecated Org",
+                        "key": key_str,
+                        "enabled": true
+                    })
+                    .to_string(),
+                )],
+            })
+            .unwrap();
+        let ro_err = match ReadOnlyVaultSession::unlock_with_user_key(
+            &DefaultCryptoEngine,
+            &ro_store,
+            &account_id,
+            UserKey::new(user_key.as_bytes().to_vec()),
+        ) {
+            Ok(_) => panic!("deprecated org key {expected_tag} must not decrypt org ciphers"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(ro_err, CoreError::NotFound),
+            "expected NotFound for un-unwrapped {expected_tag} org key, got {ro_err:?}"
+        );
+    }
+
     let _ = std::fs::remove_file(&temp_db);
 }

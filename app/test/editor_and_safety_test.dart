@@ -1349,5 +1349,99 @@ void main() {
         isNull,
       );
     });
+
+    testWidgets(
+      'supports bank account, drivers license, passport, single-card secure note, and unnamed custom field',
+      (tester) async {
+        final fake = FakeFreshWardenBridge.seeded(
+          initialAuthState: SessionAuthState.unlocked,
+        );
+        final bridge = _SpyBridge(fake);
+        final container = await pumpDesktopApp(tester, bridge);
+
+        // 1. Secure Note renders its note body once inside the Secure Note card
+        //    and displays localized unnamed/linked custom field labels.
+        final note = await container.read(vaultProvider.notifier).createItem(
+              const NewVaultItem(
+                name: 'Token Note',
+                notes: 'single-rendered-secret-note',
+                fields: [
+                  CustomField(
+                    fieldType: CustomFieldType.text,
+                    name: 'token',
+                    value: 'abc',
+                  ),
+                  CustomField(
+                    fieldType: CustomFieldType.text,
+                    name: '',
+                    value: 'xyz',
+                  ),
+                  CustomField(
+                    fieldType: CustomFieldType.linked,
+                    name: 'linkedRef',
+                    linkedId: 100,
+                  ),
+                ],
+                data: SecureNoteData(),
+              ),
+            );
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('detail_item_title')), findsOneWidget);
+        expect(find.text('single-rendered-secret-note'), findsOneWidget);
+        expect(find.text('Unnamed Field'), findsOneWidget);
+        expect(find.text('Linked (#100)'), findsOneWidget);
+        expect(find.text('Notes'), findsNothing);
+        expect(note.cipherType, CipherType.secureNote);
+
+        // 2. Create & display Bank Account, Driver's License, and Passport.
+        await tapKey(tester, const Key('new_item_button'));
+        await selectCipherType(tester, CipherType.bankAccount);
+        await enterEditorText(tester, const Key('editor_name_field'), 'Checking');
+        await enterEditorText(
+          tester,
+          const Key('editor_bank_name_field'),
+          'Acme Bank',
+        );
+        await enterEditorText(
+          tester,
+          const Key('editor_bank_account_number_field'),
+          '123456',
+        );
+        await tapKey(tester, const Key('editor_save_button'));
+        final bank = container.read(vaultProvider).selectedItem!;
+        expect(bank.cipherType, CipherType.bankAccount);
+        expect((bank.data as BankAccountData).bankName, 'Acme Bank');
+
+        await tapKey(tester, const Key('new_item_button'));
+        await selectCipherType(tester, CipherType.driversLicense);
+        await enterEditorText(tester, const Key('editor_name_field'), 'My DL');
+        await enterEditorText(
+          tester,
+          const Key('editor_dl_number_field'),
+          'DL-42',
+        );
+        await tapKey(tester, const Key('editor_save_button'));
+        final dl = container.read(vaultProvider).selectedItem!;
+        expect(dl.cipherType, CipherType.driversLicense);
+        expect((dl.data as DriversLicenseData).licenseNumber, 'DL-42');
+
+        await tapKey(tester, const Key('new_item_button'));
+        await selectCipherType(tester, CipherType.passport);
+        await enterEditorText(
+          tester,
+          const Key('editor_name_field'),
+          'My Passport',
+        );
+        await enterEditorText(
+          tester,
+          const Key('editor_passport_number_field'),
+          'P-99',
+        );
+        await tapKey(tester, const Key('editor_save_button'));
+        final passport = container.read(vaultProvider).selectedItem!;
+        expect(passport.cipherType, CipherType.passport);
+        expect((passport.data as PassportData).passportNumber, 'P-99');
+      },
+    );
   });
 }

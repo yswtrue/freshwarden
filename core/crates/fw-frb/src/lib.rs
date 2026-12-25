@@ -27,13 +27,13 @@ pub use desktop_agent::{
     default_nm_endpoint, default_primary_endpoint, DesktopAgentClient, DesktopAgentConfig,
 };
 pub use dto::{
-    AttachmentMetaDto, BiometricStatusDto, CardDataDto, CipherTypeDto, CollectionDto,
-    CustomFieldDto, DebugLogsDto, DownloadedAttachmentDto, EncryptionProfileDto, ExportFormatDto,
-    ExportVaultResultDto, Fido2CredentialDto, FolderDto, FrbError, IdentityDataDto,
-    LoginApiKeyRequest, LoginDataDto, LoginPasswordRequest, LoginUriDto,
+    AttachmentMetaDto, BankAccountDataDto, BiometricStatusDto, CardDataDto, CipherTypeDto,
+    CollectionDto, CustomFieldDto, DebugLogsDto, DownloadedAttachmentDto, DriversLicenseDataDto,
+    EncryptionProfileDto, ExportFormatDto, ExportVaultResultDto, Fido2CredentialDto, FolderDto,
+    FrbError, IdentityDataDto, LoginApiKeyRequest, LoginDataDto, LoginPasswordRequest, LoginUriDto,
     NativeMessagingBrowserStatusDto, NativeMessagingStatusDto, NewVaultItemDto, OrganizationDto,
     OtpAlgorithmDto, OtpAuthSpecDto, PasskeyAssertionRequestDto, PasskeyAssertionResponseDto,
-    PasskeyCreateRequestDto, PasskeyCreateResponseDto, PassphraseGenOptionsDto,
+    PasskeyCreateRequestDto, PasskeyCreateResponseDto, PassphraseGenOptionsDto, PassportDataDto,
     PasswordGenOptionsDto, SecureNoteDataDto, SessionStatusDto, SignatureStatusDto,
     SshAgentStatusDto, SshKeyDataDto, TotpCodeDto, TwoFactorSubmissionDto, UnlockRequest,
     UploadAttachmentRequest, UriMatchTypeDto, UsernameGenOptionsDto, VaultItemDataDto,

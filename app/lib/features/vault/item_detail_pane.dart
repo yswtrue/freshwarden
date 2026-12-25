@@ -37,6 +37,13 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
   bool _revealPassport = false;
   bool _revealLicense = false;
   bool _revealSshPrivateKey = false;
+  bool _revealAccountNumber = false;
+  bool _revealRoutingNumber = false;
+  bool _revealPin = false;
+  bool _revealIban = false;
+  bool _revealDriversLicenseNumber = false;
+  bool _revealPassportNumber = false;
+  bool _revealNationalId = false;
   final Set<int> _revealedFieldIndices = <int>{};
 
   void _resetRevealFlags() {
@@ -47,6 +54,13 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
     _revealPassport = false;
     _revealLicense = false;
     _revealSshPrivateKey = false;
+    _revealAccountNumber = false;
+    _revealRoutingNumber = false;
+    _revealPin = false;
+    _revealIban = false;
+    _revealDriversLicenseNumber = false;
+    _revealPassportNumber = false;
+    _revealNationalId = false;
     _revealedFieldIndices.clear();
   }
 
@@ -199,7 +213,9 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
           _buildHeader(context, item, canMutate, session.online),
           const SizedBox(height: 20),
           _buildTypePayload(context, item),
-          if (item.notes != null && item.notes!.isNotEmpty) ...[
+          if (item.data is! SecureNoteData &&
+              item.notes != null &&
+              item.notes!.isNotEmpty) ...[
             const SizedBox(height: 16),
             _SectionCard(
               title: l10n.notes,
@@ -373,22 +389,38 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
   }
 
   Widget _buildTypePayload(BuildContext context, VaultItem item) {
+    final l10n = AppLocalizations.of(context);
     return switch (item.data) {
       LoginData data => _buildLoginDetails(context, item.id, data),
       CardData data => _buildCardDetails(context, data),
       IdentityData data => _buildIdentityDetails(context, data),
       SecureNoteData() => _SectionCard(
-          title: AppLocalizations.of(context).typeSecureNote,
-          child: Text(
-            item.notes == null || item.notes!.isEmpty
-                ? AppLocalizations.of(context).emptySecureNote
-                : AppLocalizations.of(context).encryptedNoteBelow,
-            style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+          title: l10n.typeSecureNote,
+          child: item.notes == null || item.notes!.isEmpty
+              ? Text(
+                  l10n.emptySecureNote,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                )
+              : Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: SelectableText(item.notes!),
+                    ),
+                    IconButton(
+                      tooltip: l10n.copyNotes,
+                      onPressed: () => _copySensitive(item.notes!, l10n.notes),
+                      icon: const Icon(Icons.copy_outlined, size: 18),
+                    ),
+                  ],
                 ),
-          ),
         ),
       SshKeyData data => _buildSshKeyDetails(context, data),
+      BankAccountData data => _buildBankAccountDetails(context, data),
+      DriversLicenseData data => _buildDriversLicenseDetails(context, data),
+      PassportData data => _buildPassportDetails(context, data),
     };
   }
 
@@ -652,9 +684,296 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
     );
   }
 
+  Widget _buildBankAccountDetails(BuildContext context, BankAccountData data) {
+    final l10n = AppLocalizations.of(context);
+    return _SectionCard(
+      title: l10n.bankAccountDetails,
+      child: Column(
+        children: [
+          if (data.bankName != null && data.bankName!.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.bankName,
+              value: data.bankName!,
+              onCopy: () => _copySensitive(data.bankName!, l10n.bankName),
+            ),
+          if (data.nameOnAccount != null && data.nameOnAccount!.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.nameOnAccount,
+              value: data.nameOnAccount!,
+              onCopy: () =>
+                  _copySensitive(data.nameOnAccount!, l10n.nameOnAccount),
+            ),
+          if (data.accountType != null && data.accountType!.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.accountType,
+              value: data.accountType!,
+              onCopy: () => _copySensitive(data.accountType!, l10n.accountType),
+            ),
+          if (data.accountNumber != null && data.accountNumber!.isNotEmpty)
+            _SecretFieldRow(
+              label: l10n.accountNumber,
+              value: data.accountNumber!,
+              revealed: _revealAccountNumber,
+              onToggleReveal: () => setState(
+                () => _revealAccountNumber = !_revealAccountNumber,
+              ),
+              onCopy: () =>
+                  _copySensitive(data.accountNumber!, l10n.accountNumber),
+            ),
+          if (data.routingNumber != null && data.routingNumber!.isNotEmpty)
+            _SecretFieldRow(
+              label: l10n.routingNumber,
+              value: data.routingNumber!,
+              revealed: _revealRoutingNumber,
+              onToggleReveal: () => setState(
+                () => _revealRoutingNumber = !_revealRoutingNumber,
+              ),
+              onCopy: () =>
+                  _copySensitive(data.routingNumber!, l10n.routingNumber),
+            ),
+          if (data.branchNumber != null && data.branchNumber!.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.branchNumber,
+              value: data.branchNumber!,
+              onCopy: () =>
+                  _copySensitive(data.branchNumber!, l10n.branchNumber),
+            ),
+          if (data.pin != null && data.pin!.isNotEmpty)
+            _SecretFieldRow(
+              label: l10n.pinLabel,
+              value: data.pin!,
+              revealed: _revealPin,
+              onToggleReveal: () => setState(() => _revealPin = !_revealPin),
+              onCopy: () => _copySensitive(data.pin!, l10n.pinLabel),
+            ),
+          if (data.swiftCode != null && data.swiftCode!.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.swiftCode,
+              value: data.swiftCode!,
+              monospace: true,
+              onCopy: () => _copySensitive(data.swiftCode!, l10n.swiftCode),
+            ),
+          if (data.iban != null && data.iban!.isNotEmpty)
+            _SecretFieldRow(
+              label: l10n.ibanLabel,
+              value: data.iban!,
+              revealed: _revealIban,
+              onToggleReveal: () => setState(() => _revealIban = !_revealIban),
+              onCopy: () => _copySensitive(data.iban!, l10n.ibanLabel),
+            ),
+          if (data.bankContactPhone != null &&
+              data.bankContactPhone!.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.bankContactPhone,
+              value: data.bankContactPhone!,
+              onCopy: () => _copySensitive(
+                data.bankContactPhone!,
+                l10n.bankContactPhone,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDriversLicenseDetails(
+    BuildContext context,
+    DriversLicenseData data,
+  ) {
+    final l10n = AppLocalizations.of(context);
+    final fullName = [data.firstName, data.middleName, data.lastName]
+        .where((v) => v != null && v.isNotEmpty)
+        .join(' ');
+    return _SectionCard(
+      title: l10n.driversLicenseDetails,
+      child: Column(
+        children: [
+          if (fullName.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.fullName,
+              value: fullName,
+              onCopy: () => _copySensitive(fullName, l10n.fullName),
+            ),
+          if (data.licenseNumber != null && data.licenseNumber!.isNotEmpty)
+            _SecretFieldRow(
+              label: l10n.licenseNumber,
+              value: data.licenseNumber!,
+              revealed: _revealDriversLicenseNumber,
+              onToggleReveal: () => setState(
+                () =>
+                    _revealDriversLicenseNumber = !_revealDriversLicenseNumber,
+              ),
+              onCopy: () =>
+                  _copySensitive(data.licenseNumber!, l10n.licenseNumber),
+            ),
+          if (data.dateOfBirth != null && data.dateOfBirth!.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.dateOfBirth,
+              value: data.dateOfBirth!,
+              onCopy: () => _copySensitive(data.dateOfBirth!, l10n.dateOfBirth),
+            ),
+          if (data.licenseClass != null && data.licenseClass!.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.licenseClass,
+              value: data.licenseClass!,
+              onCopy: () =>
+                  _copySensitive(data.licenseClass!, l10n.licenseClass),
+            ),
+          if (data.issuingCountry != null && data.issuingCountry!.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.issuingCountry,
+              value: data.issuingCountry!,
+              onCopy: () =>
+                  _copySensitive(data.issuingCountry!, l10n.issuingCountry),
+            ),
+          if (data.issuingState != null && data.issuingState!.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.issuingState,
+              value: data.issuingState!,
+              onCopy: () =>
+                  _copySensitive(data.issuingState!, l10n.issuingState),
+            ),
+          if (data.issueDate != null && data.issueDate!.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.issueDate,
+              value: data.issueDate!,
+              onCopy: () => _copySensitive(data.issueDate!, l10n.issueDate),
+            ),
+          if (data.expirationDate != null && data.expirationDate!.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.expirationDate,
+              value: data.expirationDate!,
+              onCopy: () =>
+                  _copySensitive(data.expirationDate!, l10n.expirationDate),
+            ),
+          if (data.issuingAuthority != null &&
+              data.issuingAuthority!.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.issuingAuthority,
+              value: data.issuingAuthority!,
+              onCopy: () => _copySensitive(
+                data.issuingAuthority!,
+                l10n.issuingAuthority,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPassportDetails(BuildContext context, PassportData data) {
+    final l10n = AppLocalizations.of(context);
+    final fullName = [data.givenName, data.surname]
+        .where((v) => v != null && v.isNotEmpty)
+        .join(' ');
+    return _SectionCard(
+      title: l10n.passportDetails,
+      child: Column(
+        children: [
+          if (fullName.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.fullName,
+              value: fullName,
+              onCopy: () => _copySensitive(fullName, l10n.fullName),
+            ),
+          if (data.passportNumber != null && data.passportNumber!.isNotEmpty)
+            _SecretFieldRow(
+              label: l10n.passportNumber,
+              value: data.passportNumber!,
+              revealed: _revealPassportNumber,
+              onToggleReveal: () => setState(
+                () => _revealPassportNumber = !_revealPassportNumber,
+              ),
+              onCopy: () =>
+                  _copySensitive(data.passportNumber!, l10n.passportNumber),
+            ),
+          if (data.nationalIdentificationNumber != null &&
+              data.nationalIdentificationNumber!.isNotEmpty)
+            _SecretFieldRow(
+              label: l10n.nationalIdNumber,
+              value: data.nationalIdentificationNumber!,
+              revealed: _revealNationalId,
+              onToggleReveal: () =>
+                  setState(() => _revealNationalId = !_revealNationalId),
+              onCopy: () => _copySensitive(
+                data.nationalIdentificationNumber!,
+                l10n.nationalIdNumber,
+              ),
+            ),
+          if (data.dateOfBirth != null && data.dateOfBirth!.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.dateOfBirth,
+              value: data.dateOfBirth!,
+              onCopy: () => _copySensitive(data.dateOfBirth!, l10n.dateOfBirth),
+            ),
+          if (data.sex != null && data.sex!.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.sexLabel,
+              value: data.sex!,
+              onCopy: () => _copySensitive(data.sex!, l10n.sexLabel),
+            ),
+          if (data.birthPlace != null && data.birthPlace!.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.birthPlace,
+              value: data.birthPlace!,
+              onCopy: () => _copySensitive(data.birthPlace!, l10n.birthPlace),
+            ),
+          if (data.nationality != null && data.nationality!.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.nationality,
+              value: data.nationality!,
+              onCopy: () => _copySensitive(data.nationality!, l10n.nationality),
+            ),
+          if (data.issuingCountry != null && data.issuingCountry!.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.issuingCountry,
+              value: data.issuingCountry!,
+              onCopy: () =>
+                  _copySensitive(data.issuingCountry!, l10n.issuingCountry),
+            ),
+          if (data.passportType != null && data.passportType!.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.passportType,
+              value: data.passportType!,
+              onCopy: () =>
+                  _copySensitive(data.passportType!, l10n.passportType),
+            ),
+          if (data.issuingAuthority != null &&
+              data.issuingAuthority!.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.issuingAuthority,
+              value: data.issuingAuthority!,
+              onCopy: () => _copySensitive(
+                data.issuingAuthority!,
+                l10n.issuingAuthority,
+              ),
+            ),
+          if (data.issueDate != null && data.issueDate!.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.issueDate,
+              value: data.issueDate!,
+              onCopy: () => _copySensitive(data.issueDate!, l10n.issueDate),
+            ),
+          if (data.expirationDate != null && data.expirationDate!.isNotEmpty)
+            _CopyableFieldRow(
+              label: l10n.expirationDate,
+              value: data.expirationDate!,
+              onCopy: () =>
+                  _copySensitive(data.expirationDate!, l10n.expirationDate),
+            ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildCustomField(CustomField field, int index) {
-    final label = field.name ?? 'Custom Field';
-    final value = field.value ?? '';
+    final l10n = AppLocalizations.of(context);
+    final rawName = field.name?.trim();
+    final label =
+        (rawName == null || rawName.isEmpty) ? l10n.unnamedField : rawName;
+    final value = field.fieldType == CustomFieldType.linked
+        ? (field.linkedId != null ? l10n.linkedFieldValue(field.linkedId!) : '')
+        : (field.value ?? '');
     if (field.isHidden) {
       final revealed = _revealedFieldIndices.contains(index);
       return _SecretFieldRow(

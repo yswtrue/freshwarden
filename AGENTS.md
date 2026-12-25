@@ -58,6 +58,9 @@ When adding or modifying a rule, add valid/invalid test cases in `rules/ast-grep
 
 ## Verification Gates
 
+- **Bitwarden SDK & client version:** [core/bitwarden-protocol.json](./core/bitwarden-protocol.json) is the single source of truth for `Bitwarden-Client-Version` (CalVer injected by `fw-api/build.rs`), pinned SDK rev, and the 16-surface protocol registry. Run `python3 scripts/audit-bitwarden-protocols.py` to detect missing/untracked SDK protocols and `python3 scripts/sync-bitwarden-sdk.py --check` (or `--apply`) to check/sync `bitwarden/sdk-internal`.
+- Any Bitwarden/Vaultwarden data format change or version bump must update [docs/compatibility-matrix.md](./docs/compatibility-matrix.md) and its paired unit + integration tests (enforced by `packaging/scripts/validate-packaging.sh`).
+
 Run the relevant subset after every change and the full suite before committing milestone/cleanup work:
 
 ```bash

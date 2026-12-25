@@ -152,7 +152,7 @@ fn symmetric_key_from_v2_bytes(key: &[u8]) -> Result<SymmetricCryptoKey, CryptoE
     }
 }
 
-fn symmetric_key_from_any_bytes(key: &[u8]) -> Result<SymmetricCryptoKey, CryptoError> {
+pub(crate) fn symmetric_key_from_any_bytes(key: &[u8]) -> Result<SymmetricCryptoKey, CryptoError> {
     let parsed = SymmetricCryptoKey::try_from(&BitwardenLegacyKeyBytes::from(key))
         .map_err(|_| CryptoError::InvalidKey)?;
     match parsed {

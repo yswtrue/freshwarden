@@ -13,6 +13,7 @@
   <a href="#应用截图">应用截图</a> ·
   <a href="#核心功能">核心功能</a> ·
   <a href="#平台支持">平台支持</a> ·
+  <a href="./docs/compatibility-matrix.md">兼容矩阵</a> ·
   <a href="#安全与隐私">安全与隐私</a> ·
   <a href="./docs/DEVELOPMENT.md">开发文档</a>
 </p>
@@ -52,7 +53,7 @@
 - 支持两步登录（2FA）：**TOTP 验证器**、**Email 验证码**、**Duo**、**YubiKey OTP** 及新设备邮箱验证（WebAuthn / FIDO2 登录交互弹窗尚未支持）。
 
 ### 完整的密码库管理
-- 完整支持 5 类条目：**登录凭证**、**安全笔记**、**卡片**、**身份信息**、**SSH 密钥**，以及自定义字段、URI 匹配规则与通行密钥（Passkeys）查看。
+- 完整支持 8 类条目：**登录凭证**、**安全笔记**、**卡片**、**身份信息**、**SSH 密钥**、**银行账户**、**驾驶证**、**护照**（兼容 Legacy 与最新 `SealedCipherBlob` 格式），以及自定义字段、URI 匹配规则与通行密钥（Passkeys）查看。
 - 内置 **实时 TOTP 动态口令** 与倒计时环，支持扫码导入 `otpauth://`。
 - 内置 **密码 / 密码短语 / 用户名生成器**。
 - 支持 **文件夹**、**组织与集合**（只读集合自动拦截修改）、**搜索（`Ctrl+K`）**、**收藏**、**回收站** 与 **加密附件** 上传/下载。
@@ -96,6 +97,8 @@
 | **浏览器扩展** | 已可用 | Native Messaging 安全通信、零浏览器本地持久化 |
 
 > 使用 Linux Flatpak 打包环境时，浏览器跨沙箱配置请参考 [Linux Flatpak 沙箱说明](./docs/linux-flatpak-sandbox.md)。
+>
+> NixOS 用户可直接通过 Flake 安装并启用 Cachix 二进制缓存，详见 [NixOS Flake 安装与 Cachix 缓存配置](./docs/nixos-flake-and-cache.md)。
 
 ---
 
@@ -122,6 +125,7 @@
 构建步骤、工具链配置（Rust / Flutter / mise / devenv / Android NDK）、双 Docker 集成测试与调试排错均已独立整理至：
 
 - **[开发文档（docs/DEVELOPMENT.md）](./docs/DEVELOPMENT.md)**
+- [Bitwarden / Vaultwarden 兼容矩阵](./docs/compatibility-matrix.md)
 - [架构设计文档](./docs/superpowers/specs/2026-12-24-freshwarden-architecture-design.md)
 - [Vaultwarden / Bitwarden 互操作验证清单](./docs/testing/m1-interop-verification.md)
 - [移动端架构与签名说明](./docs/mobile-architecture-and-signing.md)

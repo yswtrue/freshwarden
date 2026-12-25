@@ -12,6 +12,9 @@ pub enum CipherType {
     Card = 3,
     Identity = 4,
     SshKey = 5,
+    BankAccount = 6,
+    DriversLicense = 7,
+    Passport = 8,
 }
 
 impl CipherType {
@@ -23,6 +26,9 @@ impl CipherType {
             3 => Some(Self::Card),
             4 => Some(Self::Identity),
             5 => Some(Self::SshKey),
+            6 => Some(Self::BankAccount),
+            7 => Some(Self::DriversLicense),
+            8 => Some(Self::Passport),
             _ => None,
         }
     }
@@ -329,6 +335,201 @@ impl fmt::Debug for SshKeyData {
     }
 }
 
+/// Decrypted bank account payload (`CipherType = 6`).
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct BankAccountData {
+    pub bank_name: Option<String>,
+    pub name_on_account: Option<String>,
+    pub account_type: Option<String>,
+    pub account_number: Option<String>,
+    pub routing_number: Option<String>,
+    pub branch_number: Option<String>,
+    pub pin: Option<String>,
+    pub swift_code: Option<String>,
+    pub iban: Option<String>,
+    pub bank_contact_phone: Option<String>,
+}
+
+impl Zeroize for BankAccountData {
+    fn zeroize(&mut self) {
+        self.bank_name.zeroize();
+        self.name_on_account.zeroize();
+        self.account_type.zeroize();
+        self.account_number.zeroize();
+        self.routing_number.zeroize();
+        self.branch_number.zeroize();
+        self.pin.zeroize();
+        self.swift_code.zeroize();
+        self.iban.zeroize();
+        self.bank_contact_phone.zeroize();
+    }
+}
+
+impl Drop for BankAccountData {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for BankAccountData {}
+
+impl fmt::Debug for BankAccountData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BankAccountData")
+            .field("bank_name", &self.bank_name)
+            .field("name_on_account", &self.name_on_account)
+            .field("account_type", &self.account_type)
+            .field(
+                "account_number",
+                &self.account_number.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "routing_number",
+                &self.routing_number.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("branch_number", &self.branch_number)
+            .field("pin", &self.pin.as_ref().map(|_| "[REDACTED]"))
+            .field("swift_code", &self.swift_code)
+            .field("iban", &self.iban.as_ref().map(|_| "[REDACTED]"))
+            .field("bank_contact_phone", &self.bank_contact_phone)
+            .finish()
+    }
+}
+
+/// Decrypted driver's license payload (`CipherType = 7`).
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct DriversLicenseData {
+    pub first_name: Option<String>,
+    pub middle_name: Option<String>,
+    pub last_name: Option<String>,
+    pub date_of_birth: Option<String>,
+    pub license_number: Option<String>,
+    pub issuing_country: Option<String>,
+    pub issuing_state: Option<String>,
+    pub issue_date: Option<String>,
+    pub expiration_date: Option<String>,
+    pub issuing_authority: Option<String>,
+    pub license_class: Option<String>,
+}
+
+impl Zeroize for DriversLicenseData {
+    fn zeroize(&mut self) {
+        self.first_name.zeroize();
+        self.middle_name.zeroize();
+        self.last_name.zeroize();
+        self.date_of_birth.zeroize();
+        self.license_number.zeroize();
+        self.issuing_country.zeroize();
+        self.issuing_state.zeroize();
+        self.issue_date.zeroize();
+        self.expiration_date.zeroize();
+        self.issuing_authority.zeroize();
+        self.license_class.zeroize();
+    }
+}
+
+impl Drop for DriversLicenseData {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for DriversLicenseData {}
+
+impl fmt::Debug for DriversLicenseData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DriversLicenseData")
+            .field("first_name", &self.first_name)
+            .field("middle_name", &self.middle_name)
+            .field("last_name", &self.last_name)
+            .field("date_of_birth", &self.date_of_birth)
+            .field(
+                "license_number",
+                &self.license_number.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("issuing_country", &self.issuing_country)
+            .field("issuing_state", &self.issuing_state)
+            .field("issue_date", &self.issue_date)
+            .field("expiration_date", &self.expiration_date)
+            .field("issuing_authority", &self.issuing_authority)
+            .field("license_class", &self.license_class)
+            .finish()
+    }
+}
+
+/// Decrypted passport payload (`CipherType = 8`).
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct PassportData {
+    pub surname: Option<String>,
+    pub given_name: Option<String>,
+    pub date_of_birth: Option<String>,
+    pub sex: Option<String>,
+    pub birth_place: Option<String>,
+    pub nationality: Option<String>,
+    pub issuing_country: Option<String>,
+    pub passport_number: Option<String>,
+    pub passport_type: Option<String>,
+    pub national_identification_number: Option<String>,
+    pub issuing_authority: Option<String>,
+    pub issue_date: Option<String>,
+    pub expiration_date: Option<String>,
+}
+
+impl Zeroize for PassportData {
+    fn zeroize(&mut self) {
+        self.surname.zeroize();
+        self.given_name.zeroize();
+        self.date_of_birth.zeroize();
+        self.sex.zeroize();
+        self.birth_place.zeroize();
+        self.nationality.zeroize();
+        self.issuing_country.zeroize();
+        self.passport_number.zeroize();
+        self.passport_type.zeroize();
+        self.national_identification_number.zeroize();
+        self.issuing_authority.zeroize();
+        self.issue_date.zeroize();
+        self.expiration_date.zeroize();
+    }
+}
+
+impl Drop for PassportData {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for PassportData {}
+
+impl fmt::Debug for PassportData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PassportData")
+            .field("surname", &self.surname)
+            .field("given_name", &self.given_name)
+            .field("date_of_birth", &self.date_of_birth)
+            .field("sex", &self.sex)
+            .field("birth_place", &self.birth_place)
+            .field("nationality", &self.nationality)
+            .field("issuing_country", &self.issuing_country)
+            .field(
+                "passport_number",
+                &self.passport_number.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("passport_type", &self.passport_type)
+            .field(
+                "national_identification_number",
+                &self
+                    .national_identification_number
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
+            .field("issuing_authority", &self.issuing_authority)
+            .field("issue_date", &self.issue_date)
+            .field("expiration_date", &self.expiration_date)
+            .finish()
+    }
+}
+
 /// Decrypted custom field on a vault item.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CustomField {
@@ -387,6 +588,9 @@ pub enum VaultItemData {
     Card(CardData),
     Identity(Box<IdentityData>),
     SshKey(SshKeyData),
+    BankAccount(Box<BankAccountData>),
+    DriversLicense(Box<DriversLicenseData>),
+    Passport(Box<PassportData>),
 }
 
 impl VaultItemData {
@@ -398,6 +602,9 @@ impl VaultItemData {
             Self::Card(_) => CipherType::Card,
             Self::Identity(_) => CipherType::Identity,
             Self::SshKey(_) => CipherType::SshKey,
+            Self::BankAccount(_) => CipherType::BankAccount,
+            Self::DriversLicense(_) => CipherType::DriversLicense,
+            Self::Passport(_) => CipherType::Passport,
         }
     }
 }
@@ -430,6 +637,9 @@ impl Zeroize for VaultItemData {
             Self::Card(card) => card.zeroize(),
             Self::Identity(id) => id.zeroize(),
             Self::SshKey(ssh) => ssh.zeroize(),
+            Self::BankAccount(bank) => bank.zeroize(),
+            Self::DriversLicense(dl) => dl.zeroize(),
+            Self::Passport(passport) => passport.zeroize(),
         }
     }
 }
@@ -523,6 +733,47 @@ impl VaultItem {
             ),
             VaultItemData::SecureNote(_) => (None, Vec::new(), false, false),
             VaultItemData::SshKey(ssh) => (ssh.key_fingerprint.clone(), Vec::new(), false, false),
+            VaultItemData::BankAccount(bank) => (
+                bank.bank_name
+                    .clone()
+                    .or_else(|| bank.name_on_account.clone()),
+                Vec::new(),
+                false,
+                false,
+            ),
+            VaultItemData::DriversLicense(dl) => {
+                let full_name = [dl.first_name.as_deref(), dl.last_name.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let subtitle = if !full_name.is_empty() {
+                    Some(full_name)
+                } else {
+                    dl.issuing_state
+                        .clone()
+                        .or_else(|| dl.issuing_country.clone())
+                };
+                (subtitle, Vec::new(), false, false)
+            }
+            VaultItemData::Passport(passport) => {
+                let full_name = [passport.given_name.as_deref(), passport.surname.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let subtitle = if !full_name.is_empty() {
+                    Some(full_name)
+                } else {
+                    passport
+                        .nationality
+                        .clone()
+                        .or_else(|| passport.issuing_country.clone())
+                };
+                (subtitle, Vec::new(), false, false)
+            }
         };
 
         VaultItemSummary {

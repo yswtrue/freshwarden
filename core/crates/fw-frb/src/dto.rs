@@ -203,6 +203,9 @@ pub enum CipherTypeDto {
     Card,
     Identity,
     SshKey,
+    BankAccount,
+    DriversLicense,
+    Passport,
 }
 
 impl CipherTypeDto {
@@ -213,6 +216,9 @@ impl CipherTypeDto {
             3 => Ok(Self::Card),
             4 => Ok(Self::Identity),
             5 => Ok(Self::SshKey),
+            6 => Ok(Self::BankAccount),
+            7 => Ok(Self::DriversLicense),
+            8 => Ok(Self::Passport),
             other => Err(FrbError::InvalidInput {
                 message: format!("unknown cipher_type code: {other}"),
             }),
@@ -226,6 +232,9 @@ impl CipherTypeDto {
             Self::Card => 3,
             Self::Identity => 4,
             Self::SshKey => 5,
+            Self::BankAccount => 6,
+            Self::DriversLicense => 7,
+            Self::Passport => 8,
         }
     }
 }
@@ -766,6 +775,195 @@ impl fmt::Debug for SshKeyDataDto {
     }
 }
 
+/// Decrypted bank account payload (`CipherType = 6`).
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BankAccountDataDto {
+    pub bank_name: Option<String>,
+    pub name_on_account: Option<String>,
+    pub account_type: Option<String>,
+    pub account_number: Option<String>,
+    pub routing_number: Option<String>,
+    pub branch_number: Option<String>,
+    pub pin: Option<String>,
+    pub swift_code: Option<String>,
+    pub iban: Option<String>,
+    pub bank_contact_phone: Option<String>,
+}
+
+impl Zeroize for BankAccountDataDto {
+    fn zeroize(&mut self) {
+        self.bank_name.zeroize();
+        self.name_on_account.zeroize();
+        self.account_type.zeroize();
+        self.account_number.zeroize();
+        self.routing_number.zeroize();
+        self.branch_number.zeroize();
+        self.pin.zeroize();
+        self.swift_code.zeroize();
+        self.iban.zeroize();
+        self.bank_contact_phone.zeroize();
+    }
+}
+
+impl Drop for BankAccountDataDto {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl fmt::Debug for BankAccountDataDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BankAccountDataDto")
+            .field("bank_name", &self.bank_name)
+            .field("name_on_account", &self.name_on_account)
+            .field("account_type", &self.account_type)
+            .field(
+                "account_number",
+                &self.account_number.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "routing_number",
+                &self.routing_number.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("branch_number", &self.branch_number)
+            .field("pin", &self.pin.as_ref().map(|_| "[REDACTED]"))
+            .field("swift_code", &self.swift_code)
+            .field("iban", &self.iban.as_ref().map(|_| "[REDACTED]"))
+            .field("bank_contact_phone", &self.bank_contact_phone)
+            .finish()
+    }
+}
+
+/// Decrypted driver's license payload (`CipherType = 7`).
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DriversLicenseDataDto {
+    pub first_name: Option<String>,
+    pub middle_name: Option<String>,
+    pub last_name: Option<String>,
+    pub date_of_birth: Option<String>,
+    pub license_number: Option<String>,
+    pub issuing_country: Option<String>,
+    pub issuing_state: Option<String>,
+    pub issue_date: Option<String>,
+    pub expiration_date: Option<String>,
+    pub issuing_authority: Option<String>,
+    pub license_class: Option<String>,
+}
+
+impl Zeroize for DriversLicenseDataDto {
+    fn zeroize(&mut self) {
+        self.first_name.zeroize();
+        self.middle_name.zeroize();
+        self.last_name.zeroize();
+        self.date_of_birth.zeroize();
+        self.license_number.zeroize();
+        self.issuing_country.zeroize();
+        self.issuing_state.zeroize();
+        self.issue_date.zeroize();
+        self.expiration_date.zeroize();
+        self.issuing_authority.zeroize();
+        self.license_class.zeroize();
+    }
+}
+
+impl Drop for DriversLicenseDataDto {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl fmt::Debug for DriversLicenseDataDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DriversLicenseDataDto")
+            .field("first_name", &self.first_name)
+            .field("middle_name", &self.middle_name)
+            .field("last_name", &self.last_name)
+            .field("date_of_birth", &self.date_of_birth)
+            .field(
+                "license_number",
+                &self.license_number.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("issuing_country", &self.issuing_country)
+            .field("issuing_state", &self.issuing_state)
+            .field("issue_date", &self.issue_date)
+            .field("expiration_date", &self.expiration_date)
+            .field("issuing_authority", &self.issuing_authority)
+            .field("license_class", &self.license_class)
+            .finish()
+    }
+}
+
+/// Decrypted passport payload (`CipherType = 8`).
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PassportDataDto {
+    pub surname: Option<String>,
+    pub given_name: Option<String>,
+    pub date_of_birth: Option<String>,
+    pub sex: Option<String>,
+    pub birth_place: Option<String>,
+    pub nationality: Option<String>,
+    pub issuing_country: Option<String>,
+    pub passport_number: Option<String>,
+    pub passport_type: Option<String>,
+    pub national_identification_number: Option<String>,
+    pub issuing_authority: Option<String>,
+    pub issue_date: Option<String>,
+    pub expiration_date: Option<String>,
+}
+
+impl Zeroize for PassportDataDto {
+    fn zeroize(&mut self) {
+        self.surname.zeroize();
+        self.given_name.zeroize();
+        self.date_of_birth.zeroize();
+        self.sex.zeroize();
+        self.birth_place.zeroize();
+        self.nationality.zeroize();
+        self.issuing_country.zeroize();
+        self.passport_number.zeroize();
+        self.passport_type.zeroize();
+        self.national_identification_number.zeroize();
+        self.issuing_authority.zeroize();
+        self.issue_date.zeroize();
+        self.expiration_date.zeroize();
+    }
+}
+
+impl Drop for PassportDataDto {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl fmt::Debug for PassportDataDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PassportDataDto")
+            .field("surname", &self.surname)
+            .field("given_name", &self.given_name)
+            .field("date_of_birth", &self.date_of_birth)
+            .field("sex", &self.sex)
+            .field("birth_place", &self.birth_place)
+            .field("nationality", &self.nationality)
+            .field("issuing_country", &self.issuing_country)
+            .field(
+                "passport_number",
+                &self.passport_number.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("passport_type", &self.passport_type)
+            .field(
+                "national_identification_number",
+                &self
+                    .national_identification_number
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
+            .field("issuing_authority", &self.issuing_authority)
+            .field("issue_date", &self.issue_date)
+            .field("expiration_date", &self.expiration_date)
+            .finish()
+    }
+}
+
 /// Custom field on a vault item.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomFieldDto {
@@ -847,6 +1045,9 @@ pub enum VaultItemDataDto {
     Card(CardDataDto),
     Identity(IdentityDataDto),
     SshKey(SshKeyDataDto),
+    BankAccount(BankAccountDataDto),
+    DriversLicense(DriversLicenseDataDto),
+    Passport(PassportDataDto),
 }
 
 impl Zeroize for VaultItemDataDto {
@@ -857,6 +1058,9 @@ impl Zeroize for VaultItemDataDto {
             Self::Card(card) => card.zeroize(),
             Self::Identity(id) => id.zeroize(),
             Self::SshKey(ssh) => ssh.zeroize(),
+            Self::BankAccount(bank) => bank.zeroize(),
+            Self::DriversLicense(dl) => dl.zeroize(),
+            Self::Passport(passport) => passport.zeroize(),
         }
     }
 }
@@ -869,6 +1073,9 @@ impl VaultItemDataDto {
             Self::Card(_) => CipherTypeDto::Card,
             Self::Identity(_) => CipherTypeDto::Identity,
             Self::SshKey(_) => CipherTypeDto::SshKey,
+            Self::BankAccount(_) => CipherTypeDto::BankAccount,
+            Self::DriversLicense(_) => CipherTypeDto::DriversLicense,
+            Self::Passport(_) => CipherTypeDto::Passport,
         }
     }
 }
@@ -1267,6 +1474,49 @@ mod wire {
                 "public_key": ssh.public_key,
                 "key_fingerprint": ssh.key_fingerprint,
             }),
+            VaultItemDataDto::BankAccount(bank) => json!({
+                "type": "bank_account",
+                "bank_name": bank.bank_name,
+                "name_on_account": bank.name_on_account,
+                "account_type": bank.account_type,
+                "account_number": bank.account_number,
+                "routing_number": bank.routing_number,
+                "branch_number": bank.branch_number,
+                "pin": bank.pin,
+                "swift_code": bank.swift_code,
+                "iban": bank.iban,
+                "bank_contact_phone": bank.bank_contact_phone,
+            }),
+            VaultItemDataDto::DriversLicense(dl) => json!({
+                "type": "drivers_license",
+                "first_name": dl.first_name,
+                "middle_name": dl.middle_name,
+                "last_name": dl.last_name,
+                "date_of_birth": dl.date_of_birth,
+                "license_number": dl.license_number,
+                "issuing_country": dl.issuing_country,
+                "issuing_state": dl.issuing_state,
+                "issue_date": dl.issue_date,
+                "expiration_date": dl.expiration_date,
+                "issuing_authority": dl.issuing_authority,
+                "license_class": dl.license_class,
+            }),
+            VaultItemDataDto::Passport(passport) => json!({
+                "type": "passport",
+                "surname": passport.surname,
+                "given_name": passport.given_name,
+                "date_of_birth": passport.date_of_birth,
+                "sex": passport.sex,
+                "birth_place": passport.birth_place,
+                "nationality": passport.nationality,
+                "issuing_country": passport.issuing_country,
+                "passport_number": passport.passport_number,
+                "passport_type": passport.passport_type,
+                "national_identification_number": passport.national_identification_number,
+                "issuing_authority": passport.issuing_authority,
+                "issue_date": passport.issue_date,
+                "expiration_date": passport.expiration_date,
+            }),
         }
     }
 
@@ -1391,6 +1641,46 @@ mod wire {
                 private_key: opt_str(value, "private_key"),
                 public_key: opt_str(value, "public_key"),
                 key_fingerprint: opt_str(value, "key_fingerprint"),
+            })),
+            "bank_account" => Ok(VaultItemDataDto::BankAccount(BankAccountDataDto {
+                bank_name: opt_str(value, "bank_name"),
+                name_on_account: opt_str(value, "name_on_account"),
+                account_type: opt_str(value, "account_type"),
+                account_number: opt_str(value, "account_number"),
+                routing_number: opt_str(value, "routing_number"),
+                branch_number: opt_str(value, "branch_number"),
+                pin: opt_str(value, "pin"),
+                swift_code: opt_str(value, "swift_code"),
+                iban: opt_str(value, "iban"),
+                bank_contact_phone: opt_str(value, "bank_contact_phone"),
+            })),
+            "drivers_license" => Ok(VaultItemDataDto::DriversLicense(DriversLicenseDataDto {
+                first_name: opt_str(value, "first_name"),
+                middle_name: opt_str(value, "middle_name"),
+                last_name: opt_str(value, "last_name"),
+                date_of_birth: opt_str(value, "date_of_birth"),
+                license_number: opt_str(value, "license_number"),
+                issuing_country: opt_str(value, "issuing_country"),
+                issuing_state: opt_str(value, "issuing_state"),
+                issue_date: opt_str(value, "issue_date"),
+                expiration_date: opt_str(value, "expiration_date"),
+                issuing_authority: opt_str(value, "issuing_authority"),
+                license_class: opt_str(value, "license_class"),
+            })),
+            "passport" => Ok(VaultItemDataDto::Passport(PassportDataDto {
+                surname: opt_str(value, "surname"),
+                given_name: opt_str(value, "given_name"),
+                date_of_birth: opt_str(value, "date_of_birth"),
+                sex: opt_str(value, "sex"),
+                birth_place: opt_str(value, "birth_place"),
+                nationality: opt_str(value, "nationality"),
+                issuing_country: opt_str(value, "issuing_country"),
+                passport_number: opt_str(value, "passport_number"),
+                passport_type: opt_str(value, "passport_type"),
+                national_identification_number: opt_str(value, "national_identification_number"),
+                issuing_authority: opt_str(value, "issuing_authority"),
+                issue_date: opt_str(value, "issue_date"),
+                expiration_date: opt_str(value, "expiration_date"),
             })),
             other => Err(invalid_wire(&format!("unknown item data type: {other}"))),
         }

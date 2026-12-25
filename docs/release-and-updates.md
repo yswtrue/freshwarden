@@ -13,7 +13,17 @@ FreshWarden follows **Semantic Versioning (`MAJOR.MINOR.PATCH`)**:
   - `app/pubspec.yaml` (`version: X.Y.Z+BUILD`)
   - `browser/package.json`, `browser/manifest.chrome.json`, `browser/manifest.firefox.json`
   - `packaging/windows/AppxManifest.xml` (`Identity/@Version="X.Y.Z.0"`)
+  - `docs/compatibility-matrix.md` (`版本兼容演进记录` table row for `vX.Y.Z`)
 - **Release trigger**: Pushing a tag matching `v*` triggers `.github/workflows/release.yml`, which validates packaging, builds all platform artifacts, publishes checksums, and creates the GitHub Release.
+
+### Pre-Release Compatibility Matrix & Test Checklist
+
+Before pushing any release tag `vX.Y.Z`:
+
+1. Check upstream Bitwarden / Vaultwarden releases for new encryption versions, `SealedCipherBlob` `format_version` updates, org key formats, `CipherType` additions, or sync schema changes (`python3 scripts/sync-bitwarden-sdk.py --check` and `python3 scripts/audit-bitwarden-protocols.py`).
+2. Update [compatibility-matrix.md](compatibility-matrix.md): adjust the Mermaid architecture diagram if data flows changed, update matrix rows/statuses, and append a `vX.Y.Z` row in the release compatibility history table.
+3. Ensure every matrix row has paired unit tests (`fw-crypto`) and integration tests (`fw-core` / `app/test`). When server protocol behavior changed, run live Docker interop tests (`cargo test -p fw-core --test interop_v1_v2 -- --ignored`).
+4. Run `bash packaging/scripts/validate-packaging.sh` (also enforced automatically in CI and `.github/workflows/release.yml`) to confirm `Cargo.toml` version parity and 100% test-name traceability.
 
 ## 2. Checksum & Signature Verification
 

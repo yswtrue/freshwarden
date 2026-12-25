@@ -135,6 +135,24 @@ pub trait CryptoEngine: Send + Sync {
         ctx: &DecryptContext<'_>,
     ) -> Result<DecryptedPayload, CryptoError>;
 
+    fn unwrap_cipher_key(
+        &self,
+        blob: &EncryptedBlob,
+        ctx: &DecryptContext<'_>,
+    ) -> Result<(CipherKey, SignatureStatus), CryptoError>;
+
+    fn unseal_cipher_blob(
+        &self,
+        opaque_blob: &str,
+        ctx: &DecryptContext<'_>,
+    ) -> Result<Zeroizing<Vec<u8>>, CryptoError>;
+
+    fn seal_cipher_blob(
+        &self,
+        content_json: &[u8],
+        ctx: &EncryptContext<'_>,
+    ) -> Result<String, CryptoError>;
+
     fn encrypt_attachment_auto(
         &self,
         data: &[u8],
@@ -512,6 +530,30 @@ impl CryptoEngine for DefaultCryptoEngine {
     ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
         router::decrypt_attachment_auto(self, data, profile, ctx)
     }
+
+    fn unwrap_cipher_key(
+        &self,
+        blob: &EncryptedBlob,
+        ctx: &DecryptContext<'_>,
+    ) -> Result<(CipherKey, SignatureStatus), CryptoError> {
+        router::unwrap_cipher_key_auto(self, blob, ctx)
+    }
+
+    fn unseal_cipher_blob(
+        &self,
+        opaque_blob: &str,
+        ctx: &DecryptContext<'_>,
+    ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+        router::unseal_cipher_blob_auto(opaque_blob, ctx)
+    }
+
+    fn seal_cipher_blob(
+        &self,
+        content_json: &[u8],
+        ctx: &EncryptContext<'_>,
+    ) -> Result<String, CryptoError> {
+        router::seal_cipher_blob_auto(content_json, ctx)
+    }
 }
 
 #[cfg(test)]
@@ -566,5 +608,54 @@ mod tests {
             EncryptionProfile::V2
         );
         assert!(engine.unwrap_user_key(&mk_old, &wrapped_v2).is_err());
+    }
+
+    #[test]
+    fn test_v1_type0_user_key_allowed_but_cipher_field_rejected() {
+        use crate::types::ContainerKey;
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        let engine = DefaultCryptoEngine;
+        // Official Bitwarden SDK test vector (bitwarden-crypto/src/keys/master_key.rs::test_decrypt_cbc256)
+        let mk_bytes = STANDARD
+            .decode("hvBMMb1t79YssFZkpetYsM3deyVuQv4r88Uj9gvYe08=")
+            .expect("valid base64 master key");
+        let mk = MasterKey::new(mk_bytes);
+        let type0_blob = EncryptedBlob(
+            "0.tn/heK4HLbbEe+yEkC+kvw==|8QM94f7aVTtjm/bmvRdVxOxiLiiZtHYYO7+oBdjFCkilncesx0iVrXPl+tMKqW+Jo7+FtZdPNsTrL6RdoG7i5QbCRVwK+9010+xm7MTQY8s="
+                .to_string(),
+        );
+
+        let user_key = engine
+            .unwrap_user_key(&mk, &type0_blob)
+            .expect("legacy Type 0 user key unwrap should remain supported");
+        let mut expected_user_key = vec![
+            116, 170, 187, 43, 80, 212, 193, 202, 234, 181, 57, 66, 151, 249, 59, 47, 70, 16, 57,
+            4, 170, 78, 85, 241, 152, 232, 91, 57, 9, 87, 209, 245,
+        ];
+        expected_user_key.extend_from_slice(&[
+            40, 245, 106, 140, 2, 225, 138, 213, 98, 223, 92, 168, 135, 208, 22, 194, 31, 21, 178,
+            252, 203, 198, 35, 174, 53, 218, 254, 151, 235, 57, 7, 98,
+        ]);
+        assert_eq!(user_key.as_bytes(), expected_user_key.as_slice());
+
+        // Type 0 (unauthenticated AES-256-CBC) must be rejected for cipher fields.
+        assert_eq!(
+            engine
+                .decrypt_v1(&type0_blob, user_key.as_bytes())
+                .unwrap_err(),
+            CryptoError::UnsupportedEncryptionVersion("0".to_string())
+        );
+
+        let dec_ctx = DecryptContext {
+            container_key: ContainerKey::User(&user_key),
+            cipher_key: None,
+            verifying_key: None,
+            require_signature_if_present: false,
+        };
+        assert_eq!(
+            engine.decrypt_auto(&type0_blob, &dec_ctx).unwrap_err(),
+            CryptoError::UnsupportedEncryptionVersion("0".to_string())
+        );
     }
 }

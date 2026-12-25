@@ -8,9 +8,10 @@
 use std::fmt;
 
 use crate::dto::{
-    AttachmentMetaDto, CardDataDto, CustomFieldDto, EncryptionProfileDto, Fido2CredentialDto,
-    IdentityDataDto, LoginDataDto, LoginUriDto, NewVaultItemDto, SecureNoteDataDto,
-    SignatureStatusDto, SshKeyDataDto, VaultItemDataDto, VaultItemDto,
+    AttachmentMetaDto, BankAccountDataDto, CardDataDto, CustomFieldDto, DriversLicenseDataDto,
+    EncryptionProfileDto, Fido2CredentialDto, IdentityDataDto, LoginDataDto, LoginUriDto,
+    NewVaultItemDto, PassportDataDto, SecureNoteDataDto, SignatureStatusDto, SshKeyDataDto,
+    VaultItemDataDto, VaultItemDto,
 };
 
 /// Wire representation of [`Fido2CredentialDto`] without `Drop`.
@@ -312,6 +313,221 @@ impl From<SshKeyDataFfi> for SshKeyDataDto {
     }
 }
 
+/// Wire representation of [`BankAccountDataDto`] without `Drop`.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct BankAccountDataFfi {
+    pub bank_name: Option<String>,
+    pub name_on_account: Option<String>,
+    pub account_type: Option<String>,
+    pub account_number: Option<String>,
+    pub routing_number: Option<String>,
+    pub branch_number: Option<String>,
+    pub pin: Option<String>,
+    pub swift_code: Option<String>,
+    pub iban: Option<String>,
+    pub bank_contact_phone: Option<String>,
+}
+
+impl fmt::Debug for BankAccountDataFfi {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BankAccountDataFfi")
+            .field("bank_name", &self.bank_name)
+            .field("name_on_account", &self.name_on_account)
+            .field("account_type", &self.account_type)
+            .field(
+                "account_number",
+                &self.account_number.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "routing_number",
+                &self.routing_number.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("pin", &self.pin.as_ref().map(|_| "[REDACTED]"))
+            .field("iban", &self.iban.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+impl From<BankAccountDataDto> for BankAccountDataFfi {
+    fn from(d: BankAccountDataDto) -> Self {
+        Self {
+            bank_name: d.bank_name.clone(),
+            name_on_account: d.name_on_account.clone(),
+            account_type: d.account_type.clone(),
+            account_number: d.account_number.clone(),
+            routing_number: d.routing_number.clone(),
+            branch_number: d.branch_number.clone(),
+            pin: d.pin.clone(),
+            swift_code: d.swift_code.clone(),
+            iban: d.iban.clone(),
+            bank_contact_phone: d.bank_contact_phone.clone(),
+        }
+    }
+}
+
+impl From<BankAccountDataFfi> for BankAccountDataDto {
+    fn from(f: BankAccountDataFfi) -> Self {
+        Self {
+            bank_name: f.bank_name,
+            name_on_account: f.name_on_account,
+            account_type: f.account_type,
+            account_number: f.account_number,
+            routing_number: f.routing_number,
+            branch_number: f.branch_number,
+            pin: f.pin,
+            swift_code: f.swift_code,
+            iban: f.iban,
+            bank_contact_phone: f.bank_contact_phone,
+        }
+    }
+}
+
+/// Wire representation of [`DriversLicenseDataDto`] without `Drop`.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct DriversLicenseDataFfi {
+    pub first_name: Option<String>,
+    pub middle_name: Option<String>,
+    pub last_name: Option<String>,
+    pub date_of_birth: Option<String>,
+    pub license_number: Option<String>,
+    pub issuing_country: Option<String>,
+    pub issuing_state: Option<String>,
+    pub issue_date: Option<String>,
+    pub expiration_date: Option<String>,
+    pub issuing_authority: Option<String>,
+    pub license_class: Option<String>,
+}
+
+impl fmt::Debug for DriversLicenseDataFfi {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DriversLicenseDataFfi")
+            .field("first_name", &self.first_name)
+            .field("last_name", &self.last_name)
+            .field(
+                "license_number",
+                &self.license_number.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("issuing_country", &self.issuing_country)
+            .field("issuing_state", &self.issuing_state)
+            .finish()
+    }
+}
+
+impl From<DriversLicenseDataDto> for DriversLicenseDataFfi {
+    fn from(d: DriversLicenseDataDto) -> Self {
+        Self {
+            first_name: d.first_name.clone(),
+            middle_name: d.middle_name.clone(),
+            last_name: d.last_name.clone(),
+            date_of_birth: d.date_of_birth.clone(),
+            license_number: d.license_number.clone(),
+            issuing_country: d.issuing_country.clone(),
+            issuing_state: d.issuing_state.clone(),
+            issue_date: d.issue_date.clone(),
+            expiration_date: d.expiration_date.clone(),
+            issuing_authority: d.issuing_authority.clone(),
+            license_class: d.license_class.clone(),
+        }
+    }
+}
+
+impl From<DriversLicenseDataFfi> for DriversLicenseDataDto {
+    fn from(f: DriversLicenseDataFfi) -> Self {
+        Self {
+            first_name: f.first_name,
+            middle_name: f.middle_name,
+            last_name: f.last_name,
+            date_of_birth: f.date_of_birth,
+            license_number: f.license_number,
+            issuing_country: f.issuing_country,
+            issuing_state: f.issuing_state,
+            issue_date: f.issue_date,
+            expiration_date: f.expiration_date,
+            issuing_authority: f.issuing_authority,
+            license_class: f.license_class,
+        }
+    }
+}
+
+/// Wire representation of [`PassportDataDto`] without `Drop`.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct PassportDataFfi {
+    pub surname: Option<String>,
+    pub given_name: Option<String>,
+    pub date_of_birth: Option<String>,
+    pub sex: Option<String>,
+    pub birth_place: Option<String>,
+    pub nationality: Option<String>,
+    pub issuing_country: Option<String>,
+    pub passport_number: Option<String>,
+    pub passport_type: Option<String>,
+    pub national_identification_number: Option<String>,
+    pub issuing_authority: Option<String>,
+    pub issue_date: Option<String>,
+    pub expiration_date: Option<String>,
+}
+
+impl fmt::Debug for PassportDataFfi {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PassportDataFfi")
+            .field("surname", &self.surname)
+            .field("given_name", &self.given_name)
+            .field(
+                "passport_number",
+                &self.passport_number.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "national_identification_number",
+                &self
+                    .national_identification_number
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
+            .field("issuing_country", &self.issuing_country)
+            .finish()
+    }
+}
+
+impl From<PassportDataDto> for PassportDataFfi {
+    fn from(d: PassportDataDto) -> Self {
+        Self {
+            surname: d.surname.clone(),
+            given_name: d.given_name.clone(),
+            date_of_birth: d.date_of_birth.clone(),
+            sex: d.sex.clone(),
+            birth_place: d.birth_place.clone(),
+            nationality: d.nationality.clone(),
+            issuing_country: d.issuing_country.clone(),
+            passport_number: d.passport_number.clone(),
+            passport_type: d.passport_type.clone(),
+            national_identification_number: d.national_identification_number.clone(),
+            issuing_authority: d.issuing_authority.clone(),
+            issue_date: d.issue_date.clone(),
+            expiration_date: d.expiration_date.clone(),
+        }
+    }
+}
+
+impl From<PassportDataFfi> for PassportDataDto {
+    fn from(f: PassportDataFfi) -> Self {
+        Self {
+            surname: f.surname,
+            given_name: f.given_name,
+            date_of_birth: f.date_of_birth,
+            sex: f.sex,
+            birth_place: f.birth_place,
+            nationality: f.nationality,
+            issuing_country: f.issuing_country,
+            passport_number: f.passport_number,
+            passport_type: f.passport_type,
+            national_identification_number: f.national_identification_number,
+            issuing_authority: f.issuing_authority,
+            issue_date: f.issue_date,
+            expiration_date: f.expiration_date,
+        }
+    }
+}
+
 /// Wire representation of [`CustomFieldDto`] without `Drop`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CustomFieldFfi {
@@ -408,6 +624,9 @@ pub enum VaultItemDataFfi {
     Card(CardDataFfi),
     Identity(IdentityDataFfi),
     SshKey(SshKeyDataFfi),
+    BankAccount(BankAccountDataFfi),
+    DriversLicense(DriversLicenseDataFfi),
+    Passport(PassportDataFfi),
 }
 
 impl From<VaultItemDataDto> for VaultItemDataFfi {
@@ -418,6 +637,11 @@ impl From<VaultItemDataDto> for VaultItemDataFfi {
             VaultItemDataDto::Card(v) => Self::Card(CardDataFfi::from(v)),
             VaultItemDataDto::Identity(v) => Self::Identity(IdentityDataFfi::from(v)),
             VaultItemDataDto::SshKey(v) => Self::SshKey(SshKeyDataFfi::from(v)),
+            VaultItemDataDto::BankAccount(v) => Self::BankAccount(BankAccountDataFfi::from(v)),
+            VaultItemDataDto::DriversLicense(v) => {
+                Self::DriversLicense(DriversLicenseDataFfi::from(v))
+            }
+            VaultItemDataDto::Passport(v) => Self::Passport(PassportDataFfi::from(v)),
         }
     }
 }
@@ -430,6 +654,11 @@ impl From<VaultItemDataFfi> for VaultItemDataDto {
             VaultItemDataFfi::Card(v) => Self::Card(CardDataDto::from(v)),
             VaultItemDataFfi::Identity(v) => Self::Identity(IdentityDataDto::from(v)),
             VaultItemDataFfi::SshKey(v) => Self::SshKey(SshKeyDataDto::from(v)),
+            VaultItemDataFfi::BankAccount(v) => Self::BankAccount(BankAccountDataDto::from(v)),
+            VaultItemDataFfi::DriversLicense(v) => {
+                Self::DriversLicense(DriversLicenseDataDto::from(v))
+            }
+            VaultItemDataFfi::Passport(v) => Self::Passport(PassportDataDto::from(v)),
         }
     }
 }

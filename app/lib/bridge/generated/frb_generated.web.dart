@@ -43,6 +43,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AutoTypeStatus dco_decode_auto_type_status(dynamic raw);
 
   @protected
+  BankAccountDataFfi dco_decode_bank_account_data_ffi(dynamic raw);
+
+  @protected
   BiometricAssurance dco_decode_biometric_assurance(dynamic raw);
 
   @protected
@@ -55,7 +58,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool dco_decode_bool(dynamic raw);
 
   @protected
+  BankAccountDataFfi dco_decode_box_autoadd_bank_account_data_ffi(dynamic raw);
+
+  @protected
   CardDataFfi dco_decode_box_autoadd_card_data_ffi(dynamic raw);
+
+  @protected
+  DriversLicenseDataFfi dco_decode_box_autoadd_drivers_license_data_ffi(
+    dynamic raw,
+  );
 
   @protected
   IdentityDataFfi dco_decode_box_autoadd_identity_data_ffi(dynamic raw);
@@ -79,6 +90,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PassphraseGenOptionsDto dco_decode_box_autoadd_passphrase_gen_options_dto(
     dynamic raw,
   );
+
+  @protected
+  PassportDataFfi dco_decode_box_autoadd_passport_data_ffi(dynamic raw);
 
   @protected
   PasswordGenOptionsDto dco_decode_box_autoadd_password_gen_options_dto(
@@ -125,6 +139,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   DebugLogsDto dco_decode_debug_logs_dto(dynamic raw);
+
+  @protected
+  DriversLicenseDataFfi dco_decode_drivers_license_data_ffi(dynamic raw);
 
   @protected
   EncryptionProfileDto dco_decode_encryption_profile_dto(dynamic raw);
@@ -247,6 +264,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PassphraseGenOptionsDto dco_decode_passphrase_gen_options_dto(dynamic raw);
 
   @protected
+  PassportDataFfi dco_decode_passport_data_ffi(dynamic raw);
+
+  @protected
   PasswordGenOptionsDto dco_decode_password_gen_options_dto(dynamic raw);
 
   @protected
@@ -323,6 +343,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AutoTypeStatus sse_decode_auto_type_status(SseDeserializer deserializer);
 
   @protected
+  BankAccountDataFfi sse_decode_bank_account_data_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   BiometricAssurance sse_decode_biometric_assurance(
     SseDeserializer deserializer,
   );
@@ -341,7 +366,17 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool sse_decode_bool(SseDeserializer deserializer);
 
   @protected
+  BankAccountDataFfi sse_decode_box_autoadd_bank_account_data_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   CardDataFfi sse_decode_box_autoadd_card_data_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  DriversLicenseDataFfi sse_decode_box_autoadd_drivers_license_data_ffi(
     SseDeserializer deserializer,
   );
 
@@ -373,6 +408,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PassphraseGenOptionsDto sse_decode_box_autoadd_passphrase_gen_options_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PassportDataFfi sse_decode_box_autoadd_passport_data_ffi(
     SseDeserializer deserializer,
   );
 
@@ -431,6 +471,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   DebugLogsDto sse_decode_debug_logs_dto(SseDeserializer deserializer);
+
+  @protected
+  DriversLicenseDataFfi sse_decode_drivers_license_data_ffi(
+    SseDeserializer deserializer,
+  );
 
   @protected
   EncryptionProfileDto sse_decode_encryption_profile_dto(
@@ -585,6 +630,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  PassportDataFfi sse_decode_passport_data_ffi(SseDeserializer deserializer);
+
+  @protected
   PasswordGenOptionsDto sse_decode_password_gen_options_dto(
     SseDeserializer deserializer,
   );
@@ -681,6 +729,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_bank_account_data_ffi(
+    BankAccountDataFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_biometric_assurance(
     BiometricAssurance self,
     SseSerializer serializer,
@@ -702,8 +756,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_bool(bool self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_bank_account_data_ffi(
+    BankAccountDataFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_card_data_ffi(
     CardDataFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_drivers_license_data_ffi(
+    DriversLicenseDataFfi self,
     SseSerializer serializer,
   );
 
@@ -740,6 +806,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_passphrase_gen_options_dto(
     PassphraseGenOptionsDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_passport_data_ffi(
+    PassportDataFfi self,
     SseSerializer serializer,
   );
 
@@ -808,6 +880,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_debug_logs_dto(DebugLogsDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_drivers_license_data_ffi(
+    DriversLicenseDataFfi self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_encryption_profile_dto(
@@ -1004,6 +1082,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_passphrase_gen_options_dto(
     PassphraseGenOptionsDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_passport_data_ffi(
+    PassportDataFfi self,
     SseSerializer serializer,
   );
 

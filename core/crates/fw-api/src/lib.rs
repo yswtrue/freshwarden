@@ -11,7 +11,10 @@ mod sync;
 
 pub use auth::{AuthTokens, ChangeMasterPasswordRequest, PreloginResponse, TwoFactorSubmission};
 pub use ciphers::RawCipherJson;
-pub use config::{effective_client_version, BitwardenApiClient, ServerEndpoints};
+pub use config::{
+    effective_client_version, BitwardenApiClient, ServerEndpoints,
+    DEFAULT_BITWARDEN_CLIENT_VERSION, PINNED_BITWARDEN_SDK_REV, PINNED_BITWARDEN_SDK_VERSION,
+};
 pub use error::{ApiError, TwoFactorProvider};
 pub use realtime::{NotificationEvent, NotificationStream, WebSocketNotificationStream};
 pub use sync::SyncResponse;

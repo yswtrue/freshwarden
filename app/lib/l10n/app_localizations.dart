@@ -99,6 +99,9 @@ class AppLocalizations {
   String get filterIdentities => _t('Identities', '身份');
   String get filterNotes => _t('Notes', '安全笔记');
   String get filterSsh => _t('SSH', 'SSH');
+  String get filterBankAccounts => _t('Bank', '银行账户');
+  String get filterDriversLicenses => _t('License', '驾驶证');
+  String get filterPassports => _t('Passport', '护照');
   String get filterTrash => _t('Trash', '回收站');
   String get desktopVaultUnlockedTitle =>
       _t('FreshWarden — Vault Unlocked', 'FreshWarden — 已解锁');
@@ -206,6 +209,40 @@ class AppLocalizations {
   String get typeIdentity => _t('Identity', '身份');
   String get typeSecureNote => _t('Secure Note', '安全笔记');
   String get typeSshKey => _t('SSH Key', 'SSH 密钥');
+  String get typeBankAccount => _t('Bank Account', '银行账户');
+  String get typeDriversLicense => _t("Driver's License", '驾驶证');
+  String get typePassport => _t('Passport', '护照');
+  String get bankAccountDetails => _t('Bank Account Details', '银行账户详情');
+  String get driversLicenseDetails => _t("Driver's License Details", '驾驶证详情');
+  String get passportDetails => _t('Passport Details', '护照详情');
+  String get bankName => _t('Bank Name', '银行名称');
+  String get nameOnAccount => _t('Name on Account', '户名');
+  String get accountType => _t('Account Type', '账户类型');
+  String get accountNumber => _t('Account Number', '账号');
+  String get routingNumber => _t('Routing Number', '路由号');
+  String get branchNumber => _t('Branch Number', '支行号');
+  String get pinLabel => _t('PIN', 'PIN 码');
+  String get swiftCode => _t('SWIFT Code', 'SWIFT 代码');
+  String get ibanLabel => _t('IBAN', 'IBAN');
+  String get bankContactPhone => _t('Bank Phone', '银行电话');
+  String get dateOfBirth => _t('Date of Birth', '出生日期');
+  String get licenseNumber => _t('License Number', '证件号码');
+  String get issuingCountry => _t('Issuing Country', '签发国家');
+  String get issuingState => _t('Issuing State', '签发州/省');
+  String get issueDate => _t('Issue Date', '签发日期');
+  String get expirationDate => _t('Expiration Date', '有效期至');
+  String get issuingAuthority => _t('Issuing Authority', '签发机关');
+  String get licenseClass => _t('License Class', '准驾车型');
+  String get surname => _t('Surname', '姓');
+  String get givenName => _t('Given Name', '名');
+  String get sexLabel => _t('Sex', '性别');
+  String get birthPlace => _t('Birth Place', '出生地');
+  String get nationality => _t('Nationality', '国籍');
+  String get passportNumber => _t('Passport Number', '护照号');
+  String get passportType => _t('Passport Type', '护照类型');
+  String get nationalIdNumber => _t('National ID', '身份证号');
+  String get unnamedField => _t('Unnamed Field', '未命名字段');
+  String linkedFieldValue(int id) => _t('Linked (#$id)', '关联字段 (#$id)');
   String get permanentlyDelete => _t('Delete Permanently', '永久删除');
 
   // ---------- Settings ----------
@@ -449,6 +486,9 @@ class AppLocalizations {
         'identity' => typeIdentity,
         'secureNote' => typeSecureNote,
         'sshKey' => typeSshKey,
+        'bankAccount' => typeBankAccount,
+        'driversLicense' => typeDriversLicense,
+        'passport' => typePassport,
         _ => typeKey,
       };
 

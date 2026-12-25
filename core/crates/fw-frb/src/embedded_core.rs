@@ -14,11 +14,12 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use fw_api::{BitwardenApiClient, ServerEndpoints, TwoFactorProvider, TwoFactorSubmission};
 use fw_core::{
-    AttachmentMeta, CardData, CipherType, Clock, CollectionSummary, CoreError, CustomField,
-    ExportFormat, Fido2Credential, FolderItem, IdentityData, LoginData, LoginUri, NewVaultItem,
-    OrganizationSummary, PasskeyAssertionRequest, PasskeyAssertionResponse, PasskeyCreateRequest,
-    PasskeyCreateResponse, PasswordGenOptions, SecureNoteData, SshKeyData, SystemClock, TotpCode,
-    UriMatchType, VaultCore, VaultItem, VaultItemData, VaultItemSummary,
+    AttachmentMeta, BankAccountData, CardData, CipherType, Clock, CollectionSummary, CoreError,
+    CustomField, DriversLicenseData, ExportFormat, Fido2Credential, FolderItem, IdentityData,
+    LoginData, LoginUri, NewVaultItem, OrganizationSummary, PasskeyAssertionRequest,
+    PasskeyAssertionResponse, PasskeyCreateRequest, PasskeyCreateResponse, PassportData,
+    PasswordGenOptions, SecureNoteData, SshKeyData, SystemClock, TotpCode, UriMatchType, VaultCore,
+    VaultItem, VaultItemData, VaultItemSummary,
 };
 use fw_crypto::{DefaultCryptoEngine, EncryptionProfile, SignatureStatus};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -31,12 +32,12 @@ use zeroize::Zeroizing;
 
 use crate::client::{generate_passphrase_local, generate_username_local, CoreClient};
 use crate::dto::{
-    AttachmentMetaDto, BiometricStatusDto, CardDataDto, CipherTypeDto, CollectionDto,
-    CustomFieldDto, DebugLogsDto, DownloadedAttachmentDto, EncryptionProfileDto, ExportFormatDto,
-    ExportVaultResultDto, Fido2CredentialDto, FolderDto, FrbError, IdentityDataDto,
-    LoginApiKeyRequest, LoginDataDto, LoginPasswordRequest, LoginUriDto, NewVaultItemDto,
-    OrganizationDto, PasskeyAssertionRequestDto, PasskeyAssertionResponseDto,
-    PasskeyCreateRequestDto, PasskeyCreateResponseDto, PassphraseGenOptionsDto,
+    AttachmentMetaDto, BankAccountDataDto, BiometricStatusDto, CardDataDto, CipherTypeDto,
+    CollectionDto, CustomFieldDto, DebugLogsDto, DownloadedAttachmentDto, DriversLicenseDataDto,
+    EncryptionProfileDto, ExportFormatDto, ExportVaultResultDto, Fido2CredentialDto, FolderDto,
+    FrbError, IdentityDataDto, LoginApiKeyRequest, LoginDataDto, LoginPasswordRequest, LoginUriDto,
+    NewVaultItemDto, OrganizationDto, PasskeyAssertionRequestDto, PasskeyAssertionResponseDto,
+    PasskeyCreateRequestDto, PasskeyCreateResponseDto, PassphraseGenOptionsDto, PassportDataDto,
     PasswordGenOptionsDto, SecureNoteDataDto, SessionStatusDto, SignatureStatusDto,
     SshAgentStatusDto, SshKeyDataDto, TotpCodeDto, TwoFactorSubmissionDto, UnlockRequest,
     UploadAttachmentRequest, UriMatchTypeDto, UsernameGenOptionsDto, VaultItemDataDto,
@@ -976,6 +977,9 @@ fn cipher_type_to_dto(kind: CipherType) -> CipherTypeDto {
         CipherType::Card => CipherTypeDto::Card,
         CipherType::Identity => CipherTypeDto::Identity,
         CipherType::SshKey => CipherTypeDto::SshKey,
+        CipherType::BankAccount => CipherTypeDto::BankAccount,
+        CipherType::DriversLicense => CipherTypeDto::DriversLicense,
+        CipherType::Passport => CipherTypeDto::Passport,
     }
 }
 
@@ -1156,6 +1160,48 @@ fn data_to_dto(data: &VaultItemData) -> VaultItemDataDto {
             public_key: ssh.public_key.clone(),
             key_fingerprint: ssh.key_fingerprint.clone(),
         }),
+        VaultItemData::BankAccount(bank) => VaultItemDataDto::BankAccount(BankAccountDataDto {
+            bank_name: bank.bank_name.clone(),
+            name_on_account: bank.name_on_account.clone(),
+            account_type: bank.account_type.clone(),
+            account_number: bank.account_number.clone(),
+            routing_number: bank.routing_number.clone(),
+            branch_number: bank.branch_number.clone(),
+            pin: bank.pin.clone(),
+            swift_code: bank.swift_code.clone(),
+            iban: bank.iban.clone(),
+            bank_contact_phone: bank.bank_contact_phone.clone(),
+        }),
+        VaultItemData::DriversLicense(dl) => {
+            VaultItemDataDto::DriversLicense(DriversLicenseDataDto {
+                first_name: dl.first_name.clone(),
+                middle_name: dl.middle_name.clone(),
+                last_name: dl.last_name.clone(),
+                date_of_birth: dl.date_of_birth.clone(),
+                license_number: dl.license_number.clone(),
+                issuing_country: dl.issuing_country.clone(),
+                issuing_state: dl.issuing_state.clone(),
+                issue_date: dl.issue_date.clone(),
+                expiration_date: dl.expiration_date.clone(),
+                issuing_authority: dl.issuing_authority.clone(),
+                license_class: dl.license_class.clone(),
+            })
+        }
+        VaultItemData::Passport(passport) => VaultItemDataDto::Passport(PassportDataDto {
+            surname: passport.surname.clone(),
+            given_name: passport.given_name.clone(),
+            date_of_birth: passport.date_of_birth.clone(),
+            sex: passport.sex.clone(),
+            birth_place: passport.birth_place.clone(),
+            nationality: passport.nationality.clone(),
+            issuing_country: passport.issuing_country.clone(),
+            passport_number: passport.passport_number.clone(),
+            passport_type: passport.passport_type.clone(),
+            national_identification_number: passport.national_identification_number.clone(),
+            issuing_authority: passport.issuing_authority.clone(),
+            issue_date: passport.issue_date.clone(),
+            expiration_date: passport.expiration_date.clone(),
+        }),
     }
 }
 
@@ -1229,6 +1275,50 @@ fn data_from_dto(data: &VaultItemDataDto) -> VaultItemData {
             public_key: ssh.public_key.clone(),
             key_fingerprint: ssh.key_fingerprint.clone(),
         }),
+        VaultItemDataDto::BankAccount(bank) => {
+            VaultItemData::BankAccount(Box::new(BankAccountData {
+                bank_name: bank.bank_name.clone(),
+                name_on_account: bank.name_on_account.clone(),
+                account_type: bank.account_type.clone(),
+                account_number: bank.account_number.clone(),
+                routing_number: bank.routing_number.clone(),
+                branch_number: bank.branch_number.clone(),
+                pin: bank.pin.clone(),
+                swift_code: bank.swift_code.clone(),
+                iban: bank.iban.clone(),
+                bank_contact_phone: bank.bank_contact_phone.clone(),
+            }))
+        }
+        VaultItemDataDto::DriversLicense(dl) => {
+            VaultItemData::DriversLicense(Box::new(DriversLicenseData {
+                first_name: dl.first_name.clone(),
+                middle_name: dl.middle_name.clone(),
+                last_name: dl.last_name.clone(),
+                date_of_birth: dl.date_of_birth.clone(),
+                license_number: dl.license_number.clone(),
+                issuing_country: dl.issuing_country.clone(),
+                issuing_state: dl.issuing_state.clone(),
+                issue_date: dl.issue_date.clone(),
+                expiration_date: dl.expiration_date.clone(),
+                issuing_authority: dl.issuing_authority.clone(),
+                license_class: dl.license_class.clone(),
+            }))
+        }
+        VaultItemDataDto::Passport(passport) => VaultItemData::Passport(Box::new(PassportData {
+            surname: passport.surname.clone(),
+            given_name: passport.given_name.clone(),
+            date_of_birth: passport.date_of_birth.clone(),
+            sex: passport.sex.clone(),
+            birth_place: passport.birth_place.clone(),
+            nationality: passport.nationality.clone(),
+            issuing_country: passport.issuing_country.clone(),
+            passport_number: passport.passport_number.clone(),
+            passport_type: passport.passport_type.clone(),
+            national_identification_number: passport.national_identification_number.clone(),
+            issuing_authority: passport.issuing_authority.clone(),
+            issue_date: passport.issue_date.clone(),
+            expiration_date: passport.expiration_date.clone(),
+        })),
     }
 }
 

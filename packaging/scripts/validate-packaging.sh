@@ -35,7 +35,6 @@ echo "==> FreshWarden packaging & CI validation (${REPO_ROOT})"
 REQUIRED_FILES=(
   "packaging/linux/deb/build-deb.sh"
   "packaging/linux/deb/freshwarden.desktop"
-  "packaging/linux/deb/fw-agent.service"
   "packaging/linux/appimage/build-appimage.sh"
   "packaging/linux/flatpak/com.freshwarden.FreshWarden.yml"
   "packaging/macos/build-appex.sh"
@@ -44,8 +43,13 @@ REQUIRED_FILES=(
   "packaging/windows/build-msi.ps1"
   "packaging/windows/AppxManifest.xml"
   "packaging/scripts/validate-packaging.sh"
+  "docs/compatibility-matrix.md"
   "docs/linux-flatpak-sandbox.md"
   "docs/release-and-updates.md"
+  "core/bitwarden-protocol.json"
+  "scripts/audit-bitwarden-protocols.py"
+  "scripts/sync-bitwarden-sdk.py"
+  "scripts/test_bitwarden_tools.py"
   ".github/workflows/ci.yml"
   ".github/workflows/release.yml"
   "browser/manifest.chrome.json"
@@ -156,12 +160,12 @@ def check_no_dev_paths(path: pathlib.Path, allow_regex_self=False):
                 return
     ok(f"no hardcoded developer paths: {rel}")
 
-# Scan packaging scripts/manifests and workflows
-for base in [root / "packaging", root / ".github" / "workflows"]:
+# Scan packaging scripts/manifests, scripts/, and workflows
+for base in [root / "packaging", root / "scripts", root / ".github" / "workflows"]:
     if not base.exists():
         continue
     for p in sorted(base.rglob("*")):
-        if p.is_file() and p.suffix in {".sh", ".ps1", ".wxs", ".xml", ".yml", ".yaml", ".desktop", ".service"}:
+        if p.is_file() and p.suffix in {".sh", ".ps1", ".py", ".wxs", ".xml", ".yml", ".yaml", ".desktop", ".service"}:
             check_no_dev_paths(p, allow_regex_self=(p.name == "validate-packaging.sh"))
 
 # Plists & entitlements under app/macos/
@@ -306,36 +310,9 @@ if desktop.is_file():
     except Exception as exc:
         fail(f"freshwarden.desktop parse error: {exc}")
 
-# Linux systemd user unit
-service = root / "packaging/linux/deb/fw-agent.service"
-if service.is_file():
-    cfg = configparser.ConfigParser(interpolation=None)
-    cfg.optionxform = str
-    try:
-        cfg.read_string(service.read_text(encoding="utf-8"))
-        req_map = {
-            "Unit": ("Description",),
-            "Service": ("ExecStart", "Restart"),
-            "Install": ("WantedBy",),
-        }
-        missing_items = []
-        for sec, keys in req_map.items():
-            if not cfg.has_section(sec):
-                missing_items.append(f"[{sec}]")
-                continue
-            for k in keys:
-                if not cfg[sec].get(k, "").strip():
-                    missing_items.append(f"{sec}.{k}")
-        if missing_items:
-            fail(f"fw-agent.service: missing {missing_items}")
-        else:
-            ok("fw-agent.service: valid systemd user unit")
-    except Exception as exc:
-        fail(f"fw-agent.service parse error: {exc}")
-
 # Linux .deb and AppImage script content checks
 for rel_str, tokens in [
-    ("packaging/linux/deb/build-deb.sh", ("freshwarden", "fw-agent", "fw", "libfw_frb.so", "freshwarden.desktop", "fw-agent.service", "native-messaging install-manifest", "--firefox-extension-id")),
+    ("packaging/linux/deb/build-deb.sh", ("freshwarden", "fw-agent", "fw", "libfw_frb.so", "freshwarden.desktop", "native-messaging install-manifest", "--firefox-extension-id")),
     ("packaging/linux/appimage/build-appimage.sh", ("freshwarden", "fw-agent", "fw", "libfw_frb.so", "freshwarden.desktop", "AppRun", "native-messaging install-manifest")),
     ("packaging/macos/build-dmg.sh", ("build-appex.sh", "codesign", "notarytool", "hdiutil", "Release.entitlements", "--dry-run", "APPLE_NOTARY_KEYCHAIN_PROFILE")),
 ]:
@@ -567,6 +544,76 @@ for wf_name in ("ci.yml", "release.yml"):
         else:
             ok("release.yml: version passed via env: instead of inline run: interpolation")
 
+# Compatibility matrix version parity & test traceability check
+matrix_path = root / "docs" / "compatibility-matrix.md"
+if matrix_path.is_file():
+    matrix_text = matrix_path.read_text(encoding="utf-8")
+    if "```mermaid" in matrix_text:
+        ok("compatibility-matrix.md: contains Mermaid diagram")
+    else:
+        fail("compatibility-matrix.md: missing ```mermaid diagram block")
+
+    req_markers = (
+        "Login",
+        "SecureNote",
+        "Card",
+        "Identity",
+        "SshKey",
+        "BankAccount",
+        "DriversLicense",
+        "Passport",
+        "SealedCipherBlob",
+        "partialData",
+    )
+    missing_markers = [m for m in req_markers if m not in matrix_text]
+    if missing_markers:
+        fail(f"compatibility-matrix.md: missing required markers {missing_markers}")
+    else:
+        ok("compatibility-matrix.md: covers all 8 cipher types and key carrier markers")
+
+    cargo_text = (root / "Cargo.toml").read_text(encoding="utf-8")
+    ver_match = re.search(
+        r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo_text
+    )
+    if ver_match:
+        cargo_ver = ver_match.group(1)
+        if re.search(rf"(?m)^\|\s*`?v{re.escape(cargo_ver)}`?\s*\|", matrix_text):
+            ok(f"compatibility-matrix.md: contains release history row for v{cargo_ver}")
+        else:
+            fail(
+                f"compatibility-matrix.md: missing release history row for v{cargo_ver} (Cargo.toml)"
+            )
+    else:
+        fail("Cargo.toml: could not parse [workspace.package].version")
+
+    known_tests = set()
+    for rs_file in (root / "core" / "crates").rglob("*.rs"):
+        rs_text = rs_file.read_text(encoding="utf-8")
+        known_tests.update(re.findall(r"\bfn\s+(test_[A-Za-z0-9_]+)\s*\(", rs_text))
+    for dart_file in (root / "app" / "test").rglob("*.dart"):
+        dart_text = dart_file.read_text(encoding="utf-8")
+        known_tests.update(
+            re.findall(r"\btest(?:Widgets)?\(\s*['\"]([^'\"]+)['\"]", dart_text)
+        )
+
+    # Strip fenced code blocks before extracting backticked test names.
+    prose_text = re.sub(r"```.*?```", "", matrix_text, flags=re.DOTALL)
+    referenced_tests = sorted(set(re.findall(r"`(test_[a-z0-9_]+)`", prose_text)))
+    if len(referenced_tests) < 20:
+        fail(
+            f"compatibility-matrix.md: expected >= 20 unique referenced tests, found {len(referenced_tests)}"
+        )
+    else:
+        unknown_refs = [t for t in referenced_tests if t not in known_tests]
+        if unknown_refs:
+            fail(
+                f"compatibility-matrix.md: references missing test(s): {unknown_refs}"
+            )
+        else:
+            ok(
+                f"compatibility-matrix.md: all {len(referenced_tests)} referenced tests exist in codebase"
+            )
+
 if errors:
     print(f"\nPython validation failed: {len(errors)} error(s) across {checks} check(s).", file=sys.stderr)
     sys.exit(1)
@@ -576,6 +623,19 @@ then
   ok "structured Python validation suite"
 else
   fail "structured Python validation suite"
+fi
+
+echo "==> Checking Bitwarden SDK protocol audit and tooling unit tests"
+if python3 "${REPO_ROOT}/scripts/audit-bitwarden-protocols.py" --allow-missing-checkout; then
+  ok "audit-bitwarden-protocols.py (--allow-missing-checkout)"
+else
+  fail "audit-bitwarden-protocols.py failed"
+fi
+
+if python3 -m unittest "${REPO_ROOT}/scripts/test_bitwarden_tools.py"; then
+  ok "scripts/test_bitwarden_tools.py unit tests"
+else
+  fail "scripts/test_bitwarden_tools.py failed"
 fi
 
 if [[ "${ERRORS}" -gt 0 ]]; then

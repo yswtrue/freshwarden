@@ -12,10 +12,13 @@ import '../mobile/mobile_platform_channel.dart';
 import '../mobile/mobile_qr_scanner_sheet.dart';
 import '../vault/sidebar_nav.dart';
 import 'attachments_section.dart';
+import 'bank_account_fields.dart';
 import 'card_fields.dart';
+import 'drivers_license_fields.dart';
 import 'identity_fields.dart';
 import 'login_fields.dart';
 import 'move_to_org_dialog.dart';
+import 'passport_fields.dart';
 import 'ssh_key_fields.dart';
 
 /// Parsed pre-fill payload produced by a browser `DesktopEditRequested` event.
@@ -68,6 +71,9 @@ DesktopEditDraft? parseDesktopEditDraft(String draftJson) {
     CipherType.identity => _parseIdentityData(decoded),
     CipherType.secureNote => const SecureNoteData(),
     CipherType.sshKey => _parseSshKeyData(decoded),
+    CipherType.bankAccount => _parseBankAccountData(decoded),
+    CipherType.driversLicense => _parseDriversLicenseData(decoded),
+    CipherType.passport => _parsePassportData(decoded),
   };
 
   return DesktopEditDraft(
@@ -114,6 +120,9 @@ CipherType _parseCipherType(Object? raw) {
       3 => CipherType.card,
       4 => CipherType.identity,
       5 => CipherType.sshKey,
+      6 => CipherType.bankAccount,
+      7 => CipherType.driversLicense,
+      8 => CipherType.passport,
       _ => CipherType.login,
     };
   }
@@ -123,6 +132,9 @@ CipherType _parseCipherType(Object? raw) {
       'card' => CipherType.card,
       'identity' => CipherType.identity,
       'sshkey' || 'ssh' => CipherType.sshKey,
+      'bankaccount' => CipherType.bankAccount,
+      'driverslicense' => CipherType.driversLicense,
+      'passport' => CipherType.passport,
       _ => CipherType.login,
     };
   }
@@ -231,7 +243,66 @@ SshKeyData _parseSshKeyData(Map<String, dynamic> root) {
   return SshKeyData(
     publicKey: _asString(s['publicKey'] ?? s['public_key']),
     privateKey: _asString(s['privateKey'] ?? s['private_key']),
-    keyFingerprint: _asString(s['keyFingerprint'] ?? s['key_fingerprint']),
+    keyFingerprint: _asString(
+      s['keyFingerprint'] ?? s['key_fingerprint'] ?? s['fingerprint'],
+    ),
+  );
+}
+
+BankAccountData _parseBankAccountData(Map<String, dynamic> root) {
+  final s = _sectionOrRoot(root, const ['bankAccount', 'bank_account']);
+  return BankAccountData(
+    bankName: _asString(s['bankName'] ?? s['bank_name']),
+    nameOnAccount: _asString(s['nameOnAccount'] ?? s['name_on_account']),
+    accountType: _asString(s['accountType'] ?? s['account_type']),
+    accountNumber: _asString(s['accountNumber'] ?? s['account_number']),
+    routingNumber: _asString(s['routingNumber'] ?? s['routing_number']),
+    branchNumber: _asString(s['branchNumber'] ?? s['branch_number']),
+    pin: _asString(s['pin']),
+    swiftCode: _asString(s['swiftCode'] ?? s['swift_code']),
+    iban: _asString(s['iban']),
+    bankContactPhone:
+        _asString(s['bankContactPhone'] ?? s['bank_contact_phone']),
+  );
+}
+
+DriversLicenseData _parseDriversLicenseData(Map<String, dynamic> root) {
+  final s = _sectionOrRoot(root, const ['driversLicense', 'drivers_license']);
+  return DriversLicenseData(
+    firstName: _asString(s['firstName'] ?? s['first_name']),
+    middleName: _asString(s['middleName'] ?? s['middle_name']),
+    lastName: _asString(s['lastName'] ?? s['last_name']),
+    dateOfBirth: _asString(s['dateOfBirth'] ?? s['date_of_birth']),
+    licenseNumber: _asString(s['licenseNumber'] ?? s['license_number']),
+    issuingCountry: _asString(s['issuingCountry'] ?? s['issuing_country']),
+    issuingState: _asString(s['issuingState'] ?? s['issuing_state']),
+    issueDate: _asString(s['issueDate'] ?? s['issue_date']),
+    expirationDate: _asString(s['expirationDate'] ?? s['expiration_date']),
+    issuingAuthority:
+        _asString(s['issuingAuthority'] ?? s['issuing_authority']),
+    licenseClass: _asString(s['licenseClass'] ?? s['license_class']),
+  );
+}
+
+PassportData _parsePassportData(Map<String, dynamic> root) {
+  final s = _sectionOrRoot(root, const ['passport']);
+  return PassportData(
+    surname: _asString(s['surname']),
+    givenName: _asString(s['givenName'] ?? s['given_name']),
+    dateOfBirth: _asString(s['dateOfBirth'] ?? s['date_of_birth']),
+    sex: _asString(s['sex']),
+    birthPlace: _asString(s['birthPlace'] ?? s['birth_place']),
+    nationality: _asString(s['nationality']),
+    issuingCountry: _asString(s['issuingCountry'] ?? s['issuing_country']),
+    passportNumber: _asString(s['passportNumber'] ?? s['passport_number']),
+    passportType: _asString(s['passportType'] ?? s['passport_type']),
+    nationalIdentificationNumber: _asString(
+      s['nationalIdentificationNumber'] ?? s['national_identification_number'],
+    ),
+    issuingAuthority:
+        _asString(s['issuingAuthority'] ?? s['issuing_authority']),
+    issueDate: _asString(s['issueDate'] ?? s['issue_date']),
+    expirationDate: _asString(s['expirationDate'] ?? s['expiration_date']),
   );
 }
 
@@ -355,6 +426,46 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
   late final TextEditingController _sshPrivateKeyController;
   late final TextEditingController _sshFingerprintController;
 
+  // Bank account controllers
+  late final TextEditingController _bankNameController;
+  late final TextEditingController _bankHolderController;
+  late final TextEditingController _bankTypeController;
+  late final TextEditingController _bankAccountNumberController;
+  late final TextEditingController _bankRoutingNumberController;
+  late final TextEditingController _bankBranchNumberController;
+  late final TextEditingController _bankPinController;
+  late final TextEditingController _bankSwiftController;
+  late final TextEditingController _bankIbanController;
+  late final TextEditingController _bankPhoneController;
+
+  // Driver's license controllers
+  late final TextEditingController _dlFirstNameController;
+  late final TextEditingController _dlMiddleNameController;
+  late final TextEditingController _dlLastNameController;
+  late final TextEditingController _dlDobController;
+  late final TextEditingController _dlNumberController;
+  late final TextEditingController _dlCountryController;
+  late final TextEditingController _dlStateController;
+  late final TextEditingController _dlIssueDateController;
+  late final TextEditingController _dlExpirationDateController;
+  late final TextEditingController _dlAuthorityController;
+  late final TextEditingController _dlClassController;
+
+  // Passport controllers
+  late final TextEditingController _passportSurnameController;
+  late final TextEditingController _passportGivenNameController;
+  late final TextEditingController _passportDobController;
+  late final TextEditingController _passportSexController;
+  late final TextEditingController _passportBirthPlaceController;
+  late final TextEditingController _passportNationalityController;
+  late final TextEditingController _passportCountryController;
+  late final TextEditingController _passportNumberController;
+  late final TextEditingController _passportTypeController;
+  late final TextEditingController _passportNationalIdController;
+  late final TextEditingController _passportAuthorityController;
+  late final TextEditingController _passportIssueDateController;
+  late final TextEditingController _passportExpirationDateController;
+
   final List<_CustomFieldDraft> _customFields = [];
 
   bool _isSaving = false;
@@ -466,6 +577,12 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
     final identity =
         seedData is IdentityData ? seedData : const IdentityData();
     final ssh = seedData is SshKeyData ? seedData : const SshKeyData();
+    final bank =
+        seedData is BankAccountData ? seedData : const BankAccountData();
+    final dl =
+        seedData is DriversLicenseData ? seedData : const DriversLicenseData();
+    final passport =
+        seedData is PassportData ? seedData : const PassportData();
     if (seedData is SecureNoteData) {
       _secureNoteType = seedData.noteType;
     }
@@ -525,6 +642,64 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
     _sshFingerprintController =
         TextEditingController(text: ssh.keyFingerprint ?? '');
 
+    _bankNameController = TextEditingController(text: bank.bankName ?? '');
+    _bankHolderController =
+        TextEditingController(text: bank.nameOnAccount ?? '');
+    _bankTypeController = TextEditingController(text: bank.accountType ?? '');
+    _bankAccountNumberController =
+        TextEditingController(text: bank.accountNumber ?? '');
+    _bankRoutingNumberController =
+        TextEditingController(text: bank.routingNumber ?? '');
+    _bankBranchNumberController =
+        TextEditingController(text: bank.branchNumber ?? '');
+    _bankPinController = TextEditingController(text: bank.pin ?? '');
+    _bankSwiftController = TextEditingController(text: bank.swiftCode ?? '');
+    _bankIbanController = TextEditingController(text: bank.iban ?? '');
+    _bankPhoneController =
+        TextEditingController(text: bank.bankContactPhone ?? '');
+
+    _dlFirstNameController = TextEditingController(text: dl.firstName ?? '');
+    _dlMiddleNameController = TextEditingController(text: dl.middleName ?? '');
+    _dlLastNameController = TextEditingController(text: dl.lastName ?? '');
+    _dlDobController = TextEditingController(text: dl.dateOfBirth ?? '');
+    _dlNumberController = TextEditingController(text: dl.licenseNumber ?? '');
+    _dlCountryController =
+        TextEditingController(text: dl.issuingCountry ?? '');
+    _dlStateController = TextEditingController(text: dl.issuingState ?? '');
+    _dlIssueDateController = TextEditingController(text: dl.issueDate ?? '');
+    _dlExpirationDateController =
+        TextEditingController(text: dl.expirationDate ?? '');
+    _dlAuthorityController =
+        TextEditingController(text: dl.issuingAuthority ?? '');
+    _dlClassController = TextEditingController(text: dl.licenseClass ?? '');
+
+    _passportSurnameController =
+        TextEditingController(text: passport.surname ?? '');
+    _passportGivenNameController =
+        TextEditingController(text: passport.givenName ?? '');
+    _passportDobController =
+        TextEditingController(text: passport.dateOfBirth ?? '');
+    _passportSexController = TextEditingController(text: passport.sex ?? '');
+    _passportBirthPlaceController =
+        TextEditingController(text: passport.birthPlace ?? '');
+    _passportNationalityController =
+        TextEditingController(text: passport.nationality ?? '');
+    _passportCountryController =
+        TextEditingController(text: passport.issuingCountry ?? '');
+    _passportNumberController =
+        TextEditingController(text: passport.passportNumber ?? '');
+    _passportTypeController =
+        TextEditingController(text: passport.passportType ?? '');
+    _passportNationalIdController = TextEditingController(
+      text: passport.nationalIdentificationNumber ?? '',
+    );
+    _passportAuthorityController =
+        TextEditingController(text: passport.issuingAuthority ?? '');
+    _passportIssueDateController =
+        TextEditingController(text: passport.issueDate ?? '');
+    _passportExpirationDateController =
+        TextEditingController(text: passport.expirationDate ?? '');
+
     final initialFields = item?.fields ?? draft?.fields ?? const [];
     for (final field in initialFields) {
       _customFields.add(
@@ -575,6 +750,40 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
     _sshPublicKeyController.dispose();
     _sshPrivateKeyController.dispose();
     _sshFingerprintController.dispose();
+    _bankNameController.dispose();
+    _bankHolderController.dispose();
+    _bankTypeController.dispose();
+    _bankAccountNumberController.dispose();
+    _bankRoutingNumberController.dispose();
+    _bankBranchNumberController.dispose();
+    _bankPinController.dispose();
+    _bankSwiftController.dispose();
+    _bankIbanController.dispose();
+    _bankPhoneController.dispose();
+    _dlFirstNameController.dispose();
+    _dlMiddleNameController.dispose();
+    _dlLastNameController.dispose();
+    _dlDobController.dispose();
+    _dlNumberController.dispose();
+    _dlCountryController.dispose();
+    _dlStateController.dispose();
+    _dlIssueDateController.dispose();
+    _dlExpirationDateController.dispose();
+    _dlAuthorityController.dispose();
+    _dlClassController.dispose();
+    _passportSurnameController.dispose();
+    _passportGivenNameController.dispose();
+    _passportDobController.dispose();
+    _passportSexController.dispose();
+    _passportBirthPlaceController.dispose();
+    _passportNationalityController.dispose();
+    _passportCountryController.dispose();
+    _passportNumberController.dispose();
+    _passportTypeController.dispose();
+    _passportNationalIdController.dispose();
+    _passportAuthorityController.dispose();
+    _passportIssueDateController.dispose();
+    _passportExpirationDateController.dispose();
     for (final field in _customFields) {
       field.dispose();
     }
@@ -755,6 +964,47 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
           publicKey: _nullIfBlank(_sshPublicKeyController.text),
           privateKey: _nullIfEmpty(_sshPrivateKeyController.text),
           keyFingerprint: _nullIfBlank(_sshFingerprintController.text),
+        ),
+      CipherType.bankAccount => BankAccountData(
+          bankName: _nullIfBlank(_bankNameController.text),
+          nameOnAccount: _nullIfBlank(_bankHolderController.text),
+          accountType: _nullIfBlank(_bankTypeController.text),
+          accountNumber: _nullIfEmpty(_bankAccountNumberController.text),
+          routingNumber: _nullIfEmpty(_bankRoutingNumberController.text),
+          branchNumber: _nullIfBlank(_bankBranchNumberController.text),
+          pin: _nullIfEmpty(_bankPinController.text),
+          swiftCode: _nullIfBlank(_bankSwiftController.text),
+          iban: _nullIfEmpty(_bankIbanController.text),
+          bankContactPhone: _nullIfBlank(_bankPhoneController.text),
+        ),
+      CipherType.driversLicense => DriversLicenseData(
+          firstName: _nullIfBlank(_dlFirstNameController.text),
+          middleName: _nullIfBlank(_dlMiddleNameController.text),
+          lastName: _nullIfBlank(_dlLastNameController.text),
+          dateOfBirth: _nullIfBlank(_dlDobController.text),
+          licenseNumber: _nullIfEmpty(_dlNumberController.text),
+          issuingCountry: _nullIfBlank(_dlCountryController.text),
+          issuingState: _nullIfBlank(_dlStateController.text),
+          issueDate: _nullIfBlank(_dlIssueDateController.text),
+          expirationDate: _nullIfBlank(_dlExpirationDateController.text),
+          issuingAuthority: _nullIfBlank(_dlAuthorityController.text),
+          licenseClass: _nullIfBlank(_dlClassController.text),
+        ),
+      CipherType.passport => PassportData(
+          surname: _nullIfBlank(_passportSurnameController.text),
+          givenName: _nullIfBlank(_passportGivenNameController.text),
+          dateOfBirth: _nullIfBlank(_passportDobController.text),
+          sex: _nullIfBlank(_passportSexController.text),
+          birthPlace: _nullIfBlank(_passportBirthPlaceController.text),
+          nationality: _nullIfBlank(_passportNationalityController.text),
+          issuingCountry: _nullIfBlank(_passportCountryController.text),
+          passportNumber: _nullIfEmpty(_passportNumberController.text),
+          passportType: _nullIfBlank(_passportTypeController.text),
+          nationalIdentificationNumber:
+              _nullIfEmpty(_passportNationalIdController.text),
+          issuingAuthority: _nullIfBlank(_passportAuthorityController.text),
+          issueDate: _nullIfBlank(_passportIssueDateController.text),
+          expirationDate: _nullIfBlank(_passportExpirationDateController.text),
         ),
     };
   }
@@ -1120,6 +1370,49 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                     publicKeyController: _sshPublicKeyController,
                     privateKeyController: _sshPrivateKeyController,
                     fingerprintController: _sshFingerprintController,
+                    enabled: canEdit,
+                  ),
+                CipherType.bankAccount => BankAccountFields(
+                    bankNameController: _bankNameController,
+                    nameOnAccountController: _bankHolderController,
+                    accountTypeController: _bankTypeController,
+                    accountNumberController: _bankAccountNumberController,
+                    routingNumberController: _bankRoutingNumberController,
+                    branchNumberController: _bankBranchNumberController,
+                    pinController: _bankPinController,
+                    swiftCodeController: _bankSwiftController,
+                    ibanController: _bankIbanController,
+                    bankContactPhoneController: _bankPhoneController,
+                    enabled: canEdit,
+                  ),
+                CipherType.driversLicense => DriversLicenseFields(
+                    firstNameController: _dlFirstNameController,
+                    middleNameController: _dlMiddleNameController,
+                    lastNameController: _dlLastNameController,
+                    dateOfBirthController: _dlDobController,
+                    licenseNumberController: _dlNumberController,
+                    issuingCountryController: _dlCountryController,
+                    issuingStateController: _dlStateController,
+                    issueDateController: _dlIssueDateController,
+                    expirationDateController: _dlExpirationDateController,
+                    issuingAuthorityController: _dlAuthorityController,
+                    licenseClassController: _dlClassController,
+                    enabled: canEdit,
+                  ),
+                CipherType.passport => PassportFields(
+                    surnameController: _passportSurnameController,
+                    givenNameController: _passportGivenNameController,
+                    dateOfBirthController: _passportDobController,
+                    sexController: _passportSexController,
+                    birthPlaceController: _passportBirthPlaceController,
+                    nationalityController: _passportNationalityController,
+                    issuingCountryController: _passportCountryController,
+                    passportNumberController: _passportNumberController,
+                    passportTypeController: _passportTypeController,
+                    nationalIdController: _passportNationalIdController,
+                    issuingAuthorityController: _passportAuthorityController,
+                    issueDateController: _passportIssueDateController,
+                    expirationDateController: _passportExpirationDateController,
                     enabled: canEdit,
                   ),
               },

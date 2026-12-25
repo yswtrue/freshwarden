@@ -27,6 +27,9 @@ enum CipherType {
   card,
   identity,
   sshKey,
+  bankAccount,
+  driversLicense,
+  passport,
 }
 
 /// URI matching strategy mirroring Bitwarden's `UriMatchType` values.
@@ -368,6 +371,107 @@ final class SshKeyData extends VaultItemData {
   }
 }
 
+/// Decrypted bank account payload (`CipherType = 6`).
+@immutable
+final class BankAccountData extends VaultItemData {
+  const BankAccountData({
+    this.bankName,
+    this.nameOnAccount,
+    this.accountType,
+    this.accountNumber,
+    this.routingNumber,
+    this.branchNumber,
+    this.pin,
+    this.swiftCode,
+    this.iban,
+    this.bankContactPhone,
+  });
+
+  final String? bankName;
+  final String? nameOnAccount;
+  final String? accountType;
+  final String? accountNumber;
+  final String? routingNumber;
+  final String? branchNumber;
+  final String? pin;
+  final String? swiftCode;
+  final String? iban;
+  final String? bankContactPhone;
+
+  @override
+  CipherType get cipherType => CipherType.bankAccount;
+}
+
+/// Decrypted driver's license payload (`CipherType = 7`).
+@immutable
+final class DriversLicenseData extends VaultItemData {
+  const DriversLicenseData({
+    this.firstName,
+    this.middleName,
+    this.lastName,
+    this.dateOfBirth,
+    this.licenseNumber,
+    this.issuingCountry,
+    this.issuingState,
+    this.issueDate,
+    this.expirationDate,
+    this.issuingAuthority,
+    this.licenseClass,
+  });
+
+  final String? firstName;
+  final String? middleName;
+  final String? lastName;
+  final String? dateOfBirth;
+  final String? licenseNumber;
+  final String? issuingCountry;
+  final String? issuingState;
+  final String? issueDate;
+  final String? expirationDate;
+  final String? issuingAuthority;
+  final String? licenseClass;
+
+  @override
+  CipherType get cipherType => CipherType.driversLicense;
+}
+
+/// Decrypted passport payload (`CipherType = 8`).
+@immutable
+final class PassportData extends VaultItemData {
+  const PassportData({
+    this.surname,
+    this.givenName,
+    this.dateOfBirth,
+    this.sex,
+    this.birthPlace,
+    this.nationality,
+    this.issuingCountry,
+    this.passportNumber,
+    this.passportType,
+    this.nationalIdentificationNumber,
+    this.issuingAuthority,
+    this.issueDate,
+    this.expirationDate,
+  });
+
+  final String? surname;
+  final String? givenName;
+  final String? dateOfBirth;
+  final String? sex;
+  final String? birthPlace;
+  final String? nationality;
+  final String? issuingCountry;
+  final String? passportNumber;
+  final String? passportType;
+  final String? nationalIdentificationNumber;
+  final String? issuingAuthority;
+  final String? issueDate;
+  final String? expirationDate;
+
+  @override
+  CipherType get cipherType => CipherType.passport;
+}
+
 /// Lightweight vault item projection for listing, search, and URI matching.
 @immutable
 class VaultItemSummary {
@@ -478,6 +582,48 @@ class VaultItem {
       SecureNoteData() => (null, const <String>[], false, false),
       SshKeyData(:final keyFingerprint) => (
           keyFingerprint,
+          const <String>[],
+          false,
+          false,
+        ),
+      BankAccountData(:final bankName, :final nameOnAccount) => (
+          bankName ?? nameOnAccount,
+          const <String>[],
+          false,
+          false,
+        ),
+      DriversLicenseData(
+        :final firstName,
+        :final lastName,
+        :final issuingState,
+        :final issuingCountry,
+      ) => (
+          [firstName, lastName]
+                  .where((v) => v != null && v.isNotEmpty)
+                  .join(' ')
+                  .isNotEmpty
+              ? [firstName, lastName]
+                  .where((v) => v != null && v.isNotEmpty)
+                  .join(' ')
+              : (issuingState ?? issuingCountry),
+          const <String>[],
+          false,
+          false,
+        ),
+      PassportData(
+        :final givenName,
+        :final surname,
+        :final nationality,
+        :final issuingCountry,
+      ) => (
+          [givenName, surname]
+                  .where((v) => v != null && v.isNotEmpty)
+                  .join(' ')
+                  .isNotEmpty
+              ? [givenName, surname]
+                  .where((v) => v != null && v.isNotEmpty)
+                  .join(' ')
+              : (nationality ?? issuingCountry),
           const <String>[],
           false,
           false,

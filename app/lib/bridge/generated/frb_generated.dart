@@ -2093,6 +2093,26 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  BankAccountDataFfi dco_decode_bank_account_data_ffi(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 10)
+      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
+    return BankAccountDataFfi(
+      bankName: dco_decode_opt_String(arr[0]),
+      nameOnAccount: dco_decode_opt_String(arr[1]),
+      accountType: dco_decode_opt_String(arr[2]),
+      accountNumber: dco_decode_opt_String(arr[3]),
+      routingNumber: dco_decode_opt_String(arr[4]),
+      branchNumber: dco_decode_opt_String(arr[5]),
+      pin: dco_decode_opt_String(arr[6]),
+      swiftCode: dco_decode_opt_String(arr[7]),
+      iban: dco_decode_opt_String(arr[8]),
+      bankContactPhone: dco_decode_opt_String(arr[9]),
+    );
+  }
+
+  @protected
   BiometricAssurance dco_decode_biometric_assurance(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return BiometricAssurance.values[raw as int];
@@ -2132,9 +2152,23 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  BankAccountDataFfi dco_decode_box_autoadd_bank_account_data_ffi(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_bank_account_data_ffi(raw);
+  }
+
+  @protected
   CardDataFfi dco_decode_box_autoadd_card_data_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_card_data_ffi(raw);
+  }
+
+  @protected
+  DriversLicenseDataFfi dco_decode_box_autoadd_drivers_license_data_ffi(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_drivers_license_data_ffi(raw);
   }
 
   @protected
@@ -2176,6 +2210,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_passphrase_gen_options_dto(raw);
+  }
+
+  @protected
+  PassportDataFfi dco_decode_box_autoadd_passport_data_ffi(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_passport_data_ffi(raw);
   }
 
   @protected
@@ -2298,6 +2338,27 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       debugMode: dco_decode_bool(arr[0]),
       logFilePath: dco_decode_opt_String(arr[1]),
       entries: dco_decode_list_String(arr[2]),
+    );
+  }
+
+  @protected
+  DriversLicenseDataFfi dco_decode_drivers_license_data_ffi(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 11)
+      throw Exception('unexpected arr length: expect 11 but see ${arr.length}');
+    return DriversLicenseDataFfi(
+      firstName: dco_decode_opt_String(arr[0]),
+      middleName: dco_decode_opt_String(arr[1]),
+      lastName: dco_decode_opt_String(arr[2]),
+      dateOfBirth: dco_decode_opt_String(arr[3]),
+      licenseNumber: dco_decode_opt_String(arr[4]),
+      issuingCountry: dco_decode_opt_String(arr[5]),
+      issuingState: dco_decode_opt_String(arr[6]),
+      issueDate: dco_decode_opt_String(arr[7]),
+      expirationDate: dco_decode_opt_String(arr[8]),
+      issuingAuthority: dco_decode_opt_String(arr[9]),
+      licenseClass: dco_decode_opt_String(arr[10]),
     );
   }
 
@@ -2757,6 +2818,29 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  PassportDataFfi dco_decode_passport_data_ffi(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 13)
+      throw Exception('unexpected arr length: expect 13 but see ${arr.length}');
+    return PassportDataFfi(
+      surname: dco_decode_opt_String(arr[0]),
+      givenName: dco_decode_opt_String(arr[1]),
+      dateOfBirth: dco_decode_opt_String(arr[2]),
+      sex: dco_decode_opt_String(arr[3]),
+      birthPlace: dco_decode_opt_String(arr[4]),
+      nationality: dco_decode_opt_String(arr[5]),
+      issuingCountry: dco_decode_opt_String(arr[6]),
+      passportNumber: dco_decode_opt_String(arr[7]),
+      passportType: dco_decode_opt_String(arr[8]),
+      nationalIdentificationNumber: dco_decode_opt_String(arr[9]),
+      issuingAuthority: dco_decode_opt_String(arr[10]),
+      issueDate: dco_decode_opt_String(arr[11]),
+      expirationDate: dco_decode_opt_String(arr[12]),
+    );
+  }
+
+  @protected
   PasswordGenOptionsDto dco_decode_password_gen_options_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -2949,6 +3033,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         return VaultItemDataFfi_SshKey(
           dco_decode_box_autoadd_ssh_key_data_ffi(raw[1]),
         );
+      case 5:
+        return VaultItemDataFfi_BankAccount(
+          dco_decode_box_autoadd_bank_account_data_ffi(raw[1]),
+        );
+      case 6:
+        return VaultItemDataFfi_DriversLicense(
+          dco_decode_box_autoadd_drivers_license_data_ffi(raw[1]),
+        );
+      case 7:
+        return VaultItemDataFfi_Passport(
+          dco_decode_box_autoadd_passport_data_ffi(raw[1]),
+        );
       default:
         throw Exception("unreachable");
     }
@@ -3096,6 +3192,35 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  BankAccountDataFfi sse_decode_bank_account_data_ffi(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_bankName = sse_decode_opt_String(deserializer);
+    var var_nameOnAccount = sse_decode_opt_String(deserializer);
+    var var_accountType = sse_decode_opt_String(deserializer);
+    var var_accountNumber = sse_decode_opt_String(deserializer);
+    var var_routingNumber = sse_decode_opt_String(deserializer);
+    var var_branchNumber = sse_decode_opt_String(deserializer);
+    var var_pin = sse_decode_opt_String(deserializer);
+    var var_swiftCode = sse_decode_opt_String(deserializer);
+    var var_iban = sse_decode_opt_String(deserializer);
+    var var_bankContactPhone = sse_decode_opt_String(deserializer);
+    return BankAccountDataFfi(
+      bankName: var_bankName,
+      nameOnAccount: var_nameOnAccount,
+      accountType: var_accountType,
+      accountNumber: var_accountNumber,
+      routingNumber: var_routingNumber,
+      branchNumber: var_branchNumber,
+      pin: var_pin,
+      swiftCode: var_swiftCode,
+      iban: var_iban,
+      bankContactPhone: var_bankContactPhone,
+    );
+  }
+
+  @protected
   BiometricAssurance sse_decode_biometric_assurance(
     SseDeserializer deserializer,
   ) {
@@ -3143,11 +3268,27 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  BankAccountDataFfi sse_decode_box_autoadd_bank_account_data_ffi(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_bank_account_data_ffi(deserializer));
+  }
+
+  @protected
   CardDataFfi sse_decode_box_autoadd_card_data_ffi(
     SseDeserializer deserializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_card_data_ffi(deserializer));
+  }
+
+  @protected
+  DriversLicenseDataFfi sse_decode_box_autoadd_drivers_license_data_ffi(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_drivers_license_data_ffi(deserializer));
   }
 
   @protected
@@ -3197,6 +3338,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_passphrase_gen_options_dto(deserializer));
+  }
+
+  @protected
+  PassportDataFfi sse_decode_box_autoadd_passport_data_ffi(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_passport_data_ffi(deserializer));
   }
 
   @protected
@@ -3337,6 +3486,37 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       debugMode: var_debugMode,
       logFilePath: var_logFilePath,
       entries: var_entries,
+    );
+  }
+
+  @protected
+  DriversLicenseDataFfi sse_decode_drivers_license_data_ffi(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_firstName = sse_decode_opt_String(deserializer);
+    var var_middleName = sse_decode_opt_String(deserializer);
+    var var_lastName = sse_decode_opt_String(deserializer);
+    var var_dateOfBirth = sse_decode_opt_String(deserializer);
+    var var_licenseNumber = sse_decode_opt_String(deserializer);
+    var var_issuingCountry = sse_decode_opt_String(deserializer);
+    var var_issuingState = sse_decode_opt_String(deserializer);
+    var var_issueDate = sse_decode_opt_String(deserializer);
+    var var_expirationDate = sse_decode_opt_String(deserializer);
+    var var_issuingAuthority = sse_decode_opt_String(deserializer);
+    var var_licenseClass = sse_decode_opt_String(deserializer);
+    return DriversLicenseDataFfi(
+      firstName: var_firstName,
+      middleName: var_middleName,
+      lastName: var_lastName,
+      dateOfBirth: var_dateOfBirth,
+      licenseNumber: var_licenseNumber,
+      issuingCountry: var_issuingCountry,
+      issuingState: var_issuingState,
+      issueDate: var_issueDate,
+      expirationDate: var_expirationDate,
+      issuingAuthority: var_issuingAuthority,
+      licenseClass: var_licenseClass,
     );
   }
 
@@ -3985,6 +4165,39 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  PassportDataFfi sse_decode_passport_data_ffi(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_surname = sse_decode_opt_String(deserializer);
+    var var_givenName = sse_decode_opt_String(deserializer);
+    var var_dateOfBirth = sse_decode_opt_String(deserializer);
+    var var_sex = sse_decode_opt_String(deserializer);
+    var var_birthPlace = sse_decode_opt_String(deserializer);
+    var var_nationality = sse_decode_opt_String(deserializer);
+    var var_issuingCountry = sse_decode_opt_String(deserializer);
+    var var_passportNumber = sse_decode_opt_String(deserializer);
+    var var_passportType = sse_decode_opt_String(deserializer);
+    var var_nationalIdentificationNumber = sse_decode_opt_String(deserializer);
+    var var_issuingAuthority = sse_decode_opt_String(deserializer);
+    var var_issueDate = sse_decode_opt_String(deserializer);
+    var var_expirationDate = sse_decode_opt_String(deserializer);
+    return PassportDataFfi(
+      surname: var_surname,
+      givenName: var_givenName,
+      dateOfBirth: var_dateOfBirth,
+      sex: var_sex,
+      birthPlace: var_birthPlace,
+      nationality: var_nationality,
+      issuingCountry: var_issuingCountry,
+      passportNumber: var_passportNumber,
+      passportType: var_passportType,
+      nationalIdentificationNumber: var_nationalIdentificationNumber,
+      issuingAuthority: var_issuingAuthority,
+      issueDate: var_issueDate,
+      expirationDate: var_expirationDate,
+    );
+  }
+
+  @protected
   PasswordGenOptionsDto sse_decode_password_gen_options_dto(
     SseDeserializer deserializer,
   ) {
@@ -4202,6 +4415,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       case 4:
         var var_field0 = sse_decode_box_autoadd_ssh_key_data_ffi(deserializer);
         return VaultItemDataFfi_SshKey(var_field0);
+      case 5:
+        var var_field0 = sse_decode_box_autoadd_bank_account_data_ffi(
+          deserializer,
+        );
+        return VaultItemDataFfi_BankAccount(var_field0);
+      case 6:
+        var var_field0 = sse_decode_box_autoadd_drivers_license_data_ffi(
+          deserializer,
+        );
+        return VaultItemDataFfi_DriversLicense(var_field0);
+      case 7:
+        var var_field0 = sse_decode_box_autoadd_passport_data_ffi(deserializer);
+        return VaultItemDataFfi_Passport(var_field0);
       default:
         throw UnimplementedError('');
     }
@@ -4383,6 +4609,24 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_bank_account_data_ffi(
+    BankAccountDataFfi self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_opt_String(self.bankName, serializer);
+    sse_encode_opt_String(self.nameOnAccount, serializer);
+    sse_encode_opt_String(self.accountType, serializer);
+    sse_encode_opt_String(self.accountNumber, serializer);
+    sse_encode_opt_String(self.routingNumber, serializer);
+    sse_encode_opt_String(self.branchNumber, serializer);
+    sse_encode_opt_String(self.pin, serializer);
+    sse_encode_opt_String(self.swiftCode, serializer);
+    sse_encode_opt_String(self.iban, serializer);
+    sse_encode_opt_String(self.bankContactPhone, serializer);
+  }
+
+  @protected
   void sse_encode_biometric_assurance(
     BiometricAssurance self,
     SseSerializer serializer,
@@ -4421,12 +4665,30 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_box_autoadd_bank_account_data_ffi(
+    BankAccountDataFfi self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_bank_account_data_ffi(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_card_data_ffi(
     CardDataFfi self,
     SseSerializer serializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_card_data_ffi(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_drivers_license_data_ffi(
+    DriversLicenseDataFfi self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_drivers_license_data_ffi(self, serializer);
   }
 
   @protected
@@ -4481,6 +4743,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_passphrase_gen_options_dto(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_passport_data_ffi(
+    PassportDataFfi self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_passport_data_ffi(self, serializer);
   }
 
   @protected
@@ -4607,6 +4878,25 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self.debugMode, serializer);
     sse_encode_opt_String(self.logFilePath, serializer);
     sse_encode_list_String(self.entries, serializer);
+  }
+
+  @protected
+  void sse_encode_drivers_license_data_ffi(
+    DriversLicenseDataFfi self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_opt_String(self.firstName, serializer);
+    sse_encode_opt_String(self.middleName, serializer);
+    sse_encode_opt_String(self.lastName, serializer);
+    sse_encode_opt_String(self.dateOfBirth, serializer);
+    sse_encode_opt_String(self.licenseNumber, serializer);
+    sse_encode_opt_String(self.issuingCountry, serializer);
+    sse_encode_opt_String(self.issuingState, serializer);
+    sse_encode_opt_String(self.issueDate, serializer);
+    sse_encode_opt_String(self.expirationDate, serializer);
+    sse_encode_opt_String(self.issuingAuthority, serializer);
+    sse_encode_opt_String(self.licenseClass, serializer);
   }
 
   @protected
@@ -5120,6 +5410,27 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_passport_data_ffi(
+    PassportDataFfi self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_opt_String(self.surname, serializer);
+    sse_encode_opt_String(self.givenName, serializer);
+    sse_encode_opt_String(self.dateOfBirth, serializer);
+    sse_encode_opt_String(self.sex, serializer);
+    sse_encode_opt_String(self.birthPlace, serializer);
+    sse_encode_opt_String(self.nationality, serializer);
+    sse_encode_opt_String(self.issuingCountry, serializer);
+    sse_encode_opt_String(self.passportNumber, serializer);
+    sse_encode_opt_String(self.passportType, serializer);
+    sse_encode_opt_String(self.nationalIdentificationNumber, serializer);
+    sse_encode_opt_String(self.issuingAuthority, serializer);
+    sse_encode_opt_String(self.issueDate, serializer);
+    sse_encode_opt_String(self.expirationDate, serializer);
+  }
+
+  @protected
   void sse_encode_password_gen_options_dto(
     PasswordGenOptionsDto self,
     SseSerializer serializer,
@@ -5294,6 +5605,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       case VaultItemDataFfi_SshKey(field0: final field0):
         sse_encode_i_32(4, serializer);
         sse_encode_box_autoadd_ssh_key_data_ffi(field0, serializer);
+      case VaultItemDataFfi_BankAccount(field0: final field0):
+        sse_encode_i_32(5, serializer);
+        sse_encode_box_autoadd_bank_account_data_ffi(field0, serializer);
+      case VaultItemDataFfi_DriversLicense(field0: final field0):
+        sse_encode_i_32(6, serializer);
+        sse_encode_box_autoadd_drivers_license_data_ffi(field0, serializer);
+      case VaultItemDataFfi_Passport(field0: final field0):
+        sse_encode_i_32(7, serializer);
+        sse_encode_box_autoadd_passport_data_ffi(field0, serializer);
     }
   }
 

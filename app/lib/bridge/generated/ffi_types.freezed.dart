@@ -61,7 +61,7 @@ extension VaultItemDataFfiPatterns on VaultItemDataFfi {
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( VaultItemDataFfi_Login value)?  login,TResult Function( VaultItemDataFfi_SecureNote value)?  secureNote,TResult Function( VaultItemDataFfi_Card value)?  card,TResult Function( VaultItemDataFfi_Identity value)?  identity,TResult Function( VaultItemDataFfi_SshKey value)?  sshKey,required TResult orElse(),}){
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( VaultItemDataFfi_Login value)?  login,TResult Function( VaultItemDataFfi_SecureNote value)?  secureNote,TResult Function( VaultItemDataFfi_Card value)?  card,TResult Function( VaultItemDataFfi_Identity value)?  identity,TResult Function( VaultItemDataFfi_SshKey value)?  sshKey,TResult Function( VaultItemDataFfi_BankAccount value)?  bankAccount,TResult Function( VaultItemDataFfi_DriversLicense value)?  driversLicense,TResult Function( VaultItemDataFfi_Passport value)?  passport,required TResult orElse(),}){
 final _that = this;
 switch (_that) {
 case VaultItemDataFfi_Login() when login != null:
@@ -69,7 +69,10 @@ return login(_that);case VaultItemDataFfi_SecureNote() when secureNote != null:
 return secureNote(_that);case VaultItemDataFfi_Card() when card != null:
 return card(_that);case VaultItemDataFfi_Identity() when identity != null:
 return identity(_that);case VaultItemDataFfi_SshKey() when sshKey != null:
-return sshKey(_that);case _:
+return sshKey(_that);case VaultItemDataFfi_BankAccount() when bankAccount != null:
+return bankAccount(_that);case VaultItemDataFfi_DriversLicense() when driversLicense != null:
+return driversLicense(_that);case VaultItemDataFfi_Passport() when passport != null:
+return passport(_that);case _:
   return orElse();
 
 }
@@ -87,7 +90,7 @@ return sshKey(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( VaultItemDataFfi_Login value)  login,required TResult Function( VaultItemDataFfi_SecureNote value)  secureNote,required TResult Function( VaultItemDataFfi_Card value)  card,required TResult Function( VaultItemDataFfi_Identity value)  identity,required TResult Function( VaultItemDataFfi_SshKey value)  sshKey,}){
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( VaultItemDataFfi_Login value)  login,required TResult Function( VaultItemDataFfi_SecureNote value)  secureNote,required TResult Function( VaultItemDataFfi_Card value)  card,required TResult Function( VaultItemDataFfi_Identity value)  identity,required TResult Function( VaultItemDataFfi_SshKey value)  sshKey,required TResult Function( VaultItemDataFfi_BankAccount value)  bankAccount,required TResult Function( VaultItemDataFfi_DriversLicense value)  driversLicense,required TResult Function( VaultItemDataFfi_Passport value)  passport,}){
 final _that = this;
 switch (_that) {
 case VaultItemDataFfi_Login():
@@ -95,7 +98,10 @@ return login(_that);case VaultItemDataFfi_SecureNote():
 return secureNote(_that);case VaultItemDataFfi_Card():
 return card(_that);case VaultItemDataFfi_Identity():
 return identity(_that);case VaultItemDataFfi_SshKey():
-return sshKey(_that);}
+return sshKey(_that);case VaultItemDataFfi_BankAccount():
+return bankAccount(_that);case VaultItemDataFfi_DriversLicense():
+return driversLicense(_that);case VaultItemDataFfi_Passport():
+return passport(_that);}
 }
 /// A variant of `map` that fallback to returning `null`.
 ///
@@ -109,7 +115,7 @@ return sshKey(_that);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( VaultItemDataFfi_Login value)?  login,TResult? Function( VaultItemDataFfi_SecureNote value)?  secureNote,TResult? Function( VaultItemDataFfi_Card value)?  card,TResult? Function( VaultItemDataFfi_Identity value)?  identity,TResult? Function( VaultItemDataFfi_SshKey value)?  sshKey,}){
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( VaultItemDataFfi_Login value)?  login,TResult? Function( VaultItemDataFfi_SecureNote value)?  secureNote,TResult? Function( VaultItemDataFfi_Card value)?  card,TResult? Function( VaultItemDataFfi_Identity value)?  identity,TResult? Function( VaultItemDataFfi_SshKey value)?  sshKey,TResult? Function( VaultItemDataFfi_BankAccount value)?  bankAccount,TResult? Function( VaultItemDataFfi_DriversLicense value)?  driversLicense,TResult? Function( VaultItemDataFfi_Passport value)?  passport,}){
 final _that = this;
 switch (_that) {
 case VaultItemDataFfi_Login() when login != null:
@@ -117,7 +123,10 @@ return login(_that);case VaultItemDataFfi_SecureNote() when secureNote != null:
 return secureNote(_that);case VaultItemDataFfi_Card() when card != null:
 return card(_that);case VaultItemDataFfi_Identity() when identity != null:
 return identity(_that);case VaultItemDataFfi_SshKey() when sshKey != null:
-return sshKey(_that);case _:
+return sshKey(_that);case VaultItemDataFfi_BankAccount() when bankAccount != null:
+return bankAccount(_that);case VaultItemDataFfi_DriversLicense() when driversLicense != null:
+return driversLicense(_that);case VaultItemDataFfi_Passport() when passport != null:
+return passport(_that);case _:
   return null;
 
 }
@@ -134,14 +143,17 @@ return sshKey(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( LoginDataFfi field0)?  login,TResult Function( SecureNoteDataDto field0)?  secureNote,TResult Function( CardDataFfi field0)?  card,TResult Function( IdentityDataFfi field0)?  identity,TResult Function( SshKeyDataFfi field0)?  sshKey,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( LoginDataFfi field0)?  login,TResult Function( SecureNoteDataDto field0)?  secureNote,TResult Function( CardDataFfi field0)?  card,TResult Function( IdentityDataFfi field0)?  identity,TResult Function( SshKeyDataFfi field0)?  sshKey,TResult Function( BankAccountDataFfi field0)?  bankAccount,TResult Function( DriversLicenseDataFfi field0)?  driversLicense,TResult Function( PassportDataFfi field0)?  passport,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case VaultItemDataFfi_Login() when login != null:
 return login(_that.field0);case VaultItemDataFfi_SecureNote() when secureNote != null:
 return secureNote(_that.field0);case VaultItemDataFfi_Card() when card != null:
 return card(_that.field0);case VaultItemDataFfi_Identity() when identity != null:
 return identity(_that.field0);case VaultItemDataFfi_SshKey() when sshKey != null:
-return sshKey(_that.field0);case _:
+return sshKey(_that.field0);case VaultItemDataFfi_BankAccount() when bankAccount != null:
+return bankAccount(_that.field0);case VaultItemDataFfi_DriversLicense() when driversLicense != null:
+return driversLicense(_that.field0);case VaultItemDataFfi_Passport() when passport != null:
+return passport(_that.field0);case _:
   return orElse();
 
 }
@@ -159,14 +171,17 @@ return sshKey(_that.field0);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( LoginDataFfi field0)  login,required TResult Function( SecureNoteDataDto field0)  secureNote,required TResult Function( CardDataFfi field0)  card,required TResult Function( IdentityDataFfi field0)  identity,required TResult Function( SshKeyDataFfi field0)  sshKey,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( LoginDataFfi field0)  login,required TResult Function( SecureNoteDataDto field0)  secureNote,required TResult Function( CardDataFfi field0)  card,required TResult Function( IdentityDataFfi field0)  identity,required TResult Function( SshKeyDataFfi field0)  sshKey,required TResult Function( BankAccountDataFfi field0)  bankAccount,required TResult Function( DriversLicenseDataFfi field0)  driversLicense,required TResult Function( PassportDataFfi field0)  passport,}) {final _that = this;
 switch (_that) {
 case VaultItemDataFfi_Login():
 return login(_that.field0);case VaultItemDataFfi_SecureNote():
 return secureNote(_that.field0);case VaultItemDataFfi_Card():
 return card(_that.field0);case VaultItemDataFfi_Identity():
 return identity(_that.field0);case VaultItemDataFfi_SshKey():
-return sshKey(_that.field0);}
+return sshKey(_that.field0);case VaultItemDataFfi_BankAccount():
+return bankAccount(_that.field0);case VaultItemDataFfi_DriversLicense():
+return driversLicense(_that.field0);case VaultItemDataFfi_Passport():
+return passport(_that.field0);}
 }
 /// A variant of `when` that fallback to returning `null`
 ///
@@ -180,14 +195,17 @@ return sshKey(_that.field0);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( LoginDataFfi field0)?  login,TResult? Function( SecureNoteDataDto field0)?  secureNote,TResult? Function( CardDataFfi field0)?  card,TResult? Function( IdentityDataFfi field0)?  identity,TResult? Function( SshKeyDataFfi field0)?  sshKey,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( LoginDataFfi field0)?  login,TResult? Function( SecureNoteDataDto field0)?  secureNote,TResult? Function( CardDataFfi field0)?  card,TResult? Function( IdentityDataFfi field0)?  identity,TResult? Function( SshKeyDataFfi field0)?  sshKey,TResult? Function( BankAccountDataFfi field0)?  bankAccount,TResult? Function( DriversLicenseDataFfi field0)?  driversLicense,TResult? Function( PassportDataFfi field0)?  passport,}) {final _that = this;
 switch (_that) {
 case VaultItemDataFfi_Login() when login != null:
 return login(_that.field0);case VaultItemDataFfi_SecureNote() when secureNote != null:
 return secureNote(_that.field0);case VaultItemDataFfi_Card() when card != null:
 return card(_that.field0);case VaultItemDataFfi_Identity() when identity != null:
 return identity(_that.field0);case VaultItemDataFfi_SshKey() when sshKey != null:
-return sshKey(_that.field0);case _:
+return sshKey(_that.field0);case VaultItemDataFfi_BankAccount() when bankAccount != null:
+return bankAccount(_that.field0);case VaultItemDataFfi_DriversLicense() when driversLicense != null:
+return driversLicense(_that.field0);case VaultItemDataFfi_Passport() when passport != null:
+return passport(_that.field0);case _:
   return null;
 
 }
@@ -529,6 +547,210 @@ class _$VaultItemDataFfi_SshKeyCopyWithImpl<$Res>
   return _then(VaultItemDataFfi_SshKey(
 null == field0 ? _self.field0 : field0 // ignore: cast_nullable_to_non_nullable
 as SshKeyDataFfi,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class VaultItemDataFfi_BankAccount extends VaultItemDataFfi {
+  const VaultItemDataFfi_BankAccount(this.field0): super._();
+  
+
+@override final  BankAccountDataFfi field0;
+
+/// Create a copy of VaultItemDataFfi
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$VaultItemDataFfi_BankAccountCopyWith<VaultItemDataFfi_BankAccount> get copyWith => _$VaultItemDataFfi_BankAccountCopyWithImpl<VaultItemDataFfi_BankAccount>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is VaultItemDataFfi_BankAccount&&(identical(other.field0, field0) || other.field0 == field0));
+}
+
+
+@override
+int get hashCode {
+    return Object.hash(runtimeType,field0);
+}
+
+@override
+String toString() {
+    return 'VaultItemDataFfi.bankAccount(field0: $field0)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $VaultItemDataFfi_BankAccountCopyWith<$Res> implements $VaultItemDataFfiCopyWith<$Res> {
+  factory $VaultItemDataFfi_BankAccountCopyWith(VaultItemDataFfi_BankAccount value, $Res Function(VaultItemDataFfi_BankAccount) _then) = _$VaultItemDataFfi_BankAccountCopyWithImpl;
+@useResult
+$Res call({
+ BankAccountDataFfi field0
+});
+
+
+
+
+}
+/// @nodoc
+class _$VaultItemDataFfi_BankAccountCopyWithImpl<$Res>
+    implements $VaultItemDataFfi_BankAccountCopyWith<$Res> {
+  _$VaultItemDataFfi_BankAccountCopyWithImpl(this._self, this._then);
+
+  final VaultItemDataFfi_BankAccount _self;
+  final $Res Function(VaultItemDataFfi_BankAccount) _then;
+
+/// Create a copy of VaultItemDataFfi
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? field0 = null,}) {
+  return _then(VaultItemDataFfi_BankAccount(
+null == field0 ? _self.field0 : field0 // ignore: cast_nullable_to_non_nullable
+as BankAccountDataFfi,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class VaultItemDataFfi_DriversLicense extends VaultItemDataFfi {
+  const VaultItemDataFfi_DriversLicense(this.field0): super._();
+  
+
+@override final  DriversLicenseDataFfi field0;
+
+/// Create a copy of VaultItemDataFfi
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$VaultItemDataFfi_DriversLicenseCopyWith<VaultItemDataFfi_DriversLicense> get copyWith => _$VaultItemDataFfi_DriversLicenseCopyWithImpl<VaultItemDataFfi_DriversLicense>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is VaultItemDataFfi_DriversLicense&&(identical(other.field0, field0) || other.field0 == field0));
+}
+
+
+@override
+int get hashCode {
+    return Object.hash(runtimeType,field0);
+}
+
+@override
+String toString() {
+    return 'VaultItemDataFfi.driversLicense(field0: $field0)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $VaultItemDataFfi_DriversLicenseCopyWith<$Res> implements $VaultItemDataFfiCopyWith<$Res> {
+  factory $VaultItemDataFfi_DriversLicenseCopyWith(VaultItemDataFfi_DriversLicense value, $Res Function(VaultItemDataFfi_DriversLicense) _then) = _$VaultItemDataFfi_DriversLicenseCopyWithImpl;
+@useResult
+$Res call({
+ DriversLicenseDataFfi field0
+});
+
+
+
+
+}
+/// @nodoc
+class _$VaultItemDataFfi_DriversLicenseCopyWithImpl<$Res>
+    implements $VaultItemDataFfi_DriversLicenseCopyWith<$Res> {
+  _$VaultItemDataFfi_DriversLicenseCopyWithImpl(this._self, this._then);
+
+  final VaultItemDataFfi_DriversLicense _self;
+  final $Res Function(VaultItemDataFfi_DriversLicense) _then;
+
+/// Create a copy of VaultItemDataFfi
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? field0 = null,}) {
+  return _then(VaultItemDataFfi_DriversLicense(
+null == field0 ? _self.field0 : field0 // ignore: cast_nullable_to_non_nullable
+as DriversLicenseDataFfi,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class VaultItemDataFfi_Passport extends VaultItemDataFfi {
+  const VaultItemDataFfi_Passport(this.field0): super._();
+  
+
+@override final  PassportDataFfi field0;
+
+/// Create a copy of VaultItemDataFfi
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$VaultItemDataFfi_PassportCopyWith<VaultItemDataFfi_Passport> get copyWith => _$VaultItemDataFfi_PassportCopyWithImpl<VaultItemDataFfi_Passport>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is VaultItemDataFfi_Passport&&(identical(other.field0, field0) || other.field0 == field0));
+}
+
+
+@override
+int get hashCode {
+    return Object.hash(runtimeType,field0);
+}
+
+@override
+String toString() {
+    return 'VaultItemDataFfi.passport(field0: $field0)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $VaultItemDataFfi_PassportCopyWith<$Res> implements $VaultItemDataFfiCopyWith<$Res> {
+  factory $VaultItemDataFfi_PassportCopyWith(VaultItemDataFfi_Passport value, $Res Function(VaultItemDataFfi_Passport) _then) = _$VaultItemDataFfi_PassportCopyWithImpl;
+@useResult
+$Res call({
+ PassportDataFfi field0
+});
+
+
+
+
+}
+/// @nodoc
+class _$VaultItemDataFfi_PassportCopyWithImpl<$Res>
+    implements $VaultItemDataFfi_PassportCopyWith<$Res> {
+  _$VaultItemDataFfi_PassportCopyWithImpl(this._self, this._then);
+
+  final VaultItemDataFfi_Passport _self;
+  final $Res Function(VaultItemDataFfi_Passport) _then;
+
+/// Create a copy of VaultItemDataFfi
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? field0 = null,}) {
+  return _then(VaultItemDataFfi_Passport(
+null == field0 ? _self.field0 : field0 // ignore: cast_nullable_to_non_nullable
+as PassportDataFfi,
   ));
 }
 

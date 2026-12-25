@@ -221,6 +221,61 @@ fn item_to_json(item: &VaultItem) -> Value {
                 }),
             );
         }
+        VaultItemData::BankAccount(bank) => {
+            obj.insert(
+                "bankAccount".to_string(),
+                json!({
+                    "bankName": bank.bank_name,
+                    "nameOnAccount": bank.name_on_account,
+                    "accountType": bank.account_type,
+                    "accountNumber": bank.account_number,
+                    "routingNumber": bank.routing_number,
+                    "branchNumber": bank.branch_number,
+                    "pin": bank.pin,
+                    "swiftCode": bank.swift_code,
+                    "iban": bank.iban,
+                    "bankContactPhone": bank.bank_contact_phone,
+                }),
+            );
+        }
+        VaultItemData::DriversLicense(dl) => {
+            obj.insert(
+                "driversLicense".to_string(),
+                json!({
+                    "firstName": dl.first_name,
+                    "middleName": dl.middle_name,
+                    "lastName": dl.last_name,
+                    "dateOfBirth": dl.date_of_birth,
+                    "licenseNumber": dl.license_number,
+                    "issuingCountry": dl.issuing_country,
+                    "issuingState": dl.issuing_state,
+                    "issueDate": dl.issue_date,
+                    "expirationDate": dl.expiration_date,
+                    "issuingAuthority": dl.issuing_authority,
+                    "licenseClass": dl.license_class,
+                }),
+            );
+        }
+        VaultItemData::Passport(passport) => {
+            obj.insert(
+                "passport".to_string(),
+                json!({
+                    "surname": passport.surname,
+                    "givenName": passport.given_name,
+                    "dateOfBirth": passport.date_of_birth,
+                    "sex": passport.sex,
+                    "birthPlace": passport.birth_place,
+                    "nationality": passport.nationality,
+                    "issuingCountry": passport.issuing_country,
+                    "passportNumber": passport.passport_number,
+                    "passportType": passport.passport_type,
+                    "nationalIdentificationNumber": passport.national_identification_number,
+                    "issuingAuthority": passport.issuing_authority,
+                    "issueDate": passport.issue_date,
+                    "expirationDate": passport.expiration_date,
+                }),
+            );
+        }
     }
 
     Value::Object(obj)
@@ -249,6 +304,9 @@ fn render_csv(folders: &[FolderItem], items: &[VaultItem]) -> Result<Zeroizing<S
             VaultItemData::Card(_) => "card",
             VaultItemData::Identity(_) => "identity",
             VaultItemData::SshKey(_) => "ssh_key",
+            VaultItemData::BankAccount(_) => "bank_account",
+            VaultItemData::DriversLicense(_) => "drivers_license",
+            VaultItemData::Passport(_) => "passport",
         };
 
         let mut fields_lines: Vec<String> = item
@@ -336,6 +394,70 @@ fn render_csv(folders: &[FolderItem], items: &[VaultItem]) -> Result<Zeroizing<S
                 }
                 if let Some(ref v) = ssh.key_fingerprint {
                     fields_lines.push(format!("Fingerprint: {v}"));
+                }
+                (String::new(), String::new(), String::new(), String::new())
+            }
+            VaultItemData::BankAccount(bank) => {
+                for (label, value) in [
+                    ("Bank Name", &bank.bank_name),
+                    ("Name on Account", &bank.name_on_account),
+                    ("Account Type", &bank.account_type),
+                    ("Account Number", &bank.account_number),
+                    ("Routing Number", &bank.routing_number),
+                    ("Branch Number", &bank.branch_number),
+                    ("PIN", &bank.pin),
+                    ("SWIFT Code", &bank.swift_code),
+                    ("IBAN", &bank.iban),
+                    ("Bank Contact Phone", &bank.bank_contact_phone),
+                ] {
+                    if let Some(ref v) = value {
+                        fields_lines.push(format!("{label}: {v}"));
+                    }
+                }
+                (String::new(), String::new(), String::new(), String::new())
+            }
+            VaultItemData::DriversLicense(dl) => {
+                for (label, value) in [
+                    ("First Name", &dl.first_name),
+                    ("Middle Name", &dl.middle_name),
+                    ("Last Name", &dl.last_name),
+                    ("Date of Birth", &dl.date_of_birth),
+                    ("License Number", &dl.license_number),
+                    ("Issuing Country", &dl.issuing_country),
+                    ("Issuing State", &dl.issuing_state),
+                    ("Issue Date", &dl.issue_date),
+                    ("Expiration Date", &dl.expiration_date),
+                    ("Issuing Authority", &dl.issuing_authority),
+                    ("License Class", &dl.license_class),
+                ] {
+                    if let Some(ref v) = value {
+                        fields_lines.push(format!("{label}: {v}"));
+                    }
+                }
+                (String::new(), String::new(), String::new(), String::new())
+            }
+            VaultItemData::Passport(passport) => {
+                for (label, value) in [
+                    ("Surname", &passport.surname),
+                    ("Given Name", &passport.given_name),
+                    ("Date of Birth", &passport.date_of_birth),
+                    ("Sex", &passport.sex),
+                    ("Birth Place", &passport.birth_place),
+                    ("Nationality", &passport.nationality),
+                    ("Issuing Country", &passport.issuing_country),
+                    ("Passport Number", &passport.passport_number),
+                    ("Passport Type", &passport.passport_type),
+                    (
+                        "National Identification Number",
+                        &passport.national_identification_number,
+                    ),
+                    ("Issuing Authority", &passport.issuing_authority),
+                    ("Issue Date", &passport.issue_date),
+                    ("Expiration Date", &passport.expiration_date),
+                ] {
+                    if let Some(ref v) = value {
+                        fields_lines.push(format!("{label}: {v}"));
+                    }
                 }
                 (String::new(), String::new(), String::new(), String::new())
             }

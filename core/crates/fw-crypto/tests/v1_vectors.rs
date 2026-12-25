@@ -470,3 +470,37 @@ fn test_key_debug_output_redacted() {
     assert!(!payload_dbg.contains("super-secret"));
     assert!(!payload_dbg.to_ascii_lowercase().contains(hex_needle));
 }
+
+#[test]
+fn test_deprecated_rsa_hmac_types_5_and_6_rejected() {
+    let engine = DefaultCryptoEngine;
+    let private_key_der = pem_to_der(TEST_RSA_PRIVATE_KEY_PEM);
+
+    assert_eq!(
+        fw_crypto::detect_profile("5.AAAA|BBBB"),
+        EncryptionProfile::Unknown("5.".to_string())
+    );
+    assert_eq!(
+        fw_crypto::detect_profile("6.AAAA|BBBB"),
+        EncryptionProfile::Unknown("6.".to_string())
+    );
+
+    assert_eq!(
+        engine
+            .unwrap_org_key_rsa(&private_key_der, &EncryptedBlob("5.AAAA|BBBB".to_string()))
+            .unwrap_err(),
+        CryptoError::UnsupportedEncryptionVersion("5".to_string())
+    );
+    assert_eq!(
+        engine
+            .unwrap_org_key_rsa(&private_key_der, &EncryptedBlob("6.AAAA|BBBB".to_string()))
+            .unwrap_err(),
+        CryptoError::UnsupportedEncryptionVersion("6".to_string())
+    );
+    assert_eq!(
+        engine
+            .decrypt_v1(&EncryptedBlob("0.AAAA|BBBB".to_string()), &[0u8; 64])
+            .unwrap_err(),
+        CryptoError::UnsupportedEncryptionVersion("0".to_string())
+    );
+}
