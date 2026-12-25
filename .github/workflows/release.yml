@@ -775,6 +775,7 @@ jobs:
         env:
           TARGET_TAG: ${{ needs.validate.outputs.target_tag || github.ref_name }}
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           mkdir -p backfill existing
           find release-assets -type f \( \
@@ -789,7 +790,7 @@ jobs:
             exit 1
           fi
 
-          gh release download "${TARGET_TAG}" -p SHA256SUMS.txt -D existing || true
+          gh release download "${TARGET_TAG}" --repo "${GITHUB_REPOSITORY}" -p SHA256SUMS.txt -D existing || true
 
           python3 - <<'PY'
           import hashlib
@@ -821,4 +822,4 @@ jobs:
           PY
 
           ls -la backfill
-          gh release upload "${TARGET_TAG}" backfill/* --clobber
+          gh release upload "${TARGET_TAG}" --repo "${GITHUB_REPOSITORY}" backfill/* --clobber
