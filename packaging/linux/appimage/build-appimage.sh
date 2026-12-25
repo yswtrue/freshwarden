@@ -99,7 +99,6 @@ if [[ -z "${FLUTTER_BUNDLE}" ]]; then
 fi
 
 DESKTOP_SRC="${REPO_ROOT}/packaging/linux/deb/freshwarden.desktop"
-SERVICE_SRC="${REPO_ROOT}/packaging/linux/deb/fw-agent.service"
 ICON_SRC="${REPO_ROOT}/app/assets/icons/tray_icon.png"
 ICON_256_SRC="${REPO_ROOT}/app/assets/icons/app_icon_256.png"
 
@@ -109,7 +108,6 @@ for req in \
   "${BIN_DIR}/fw-agent" \
   "${BIN_DIR}/fw" \
   "${DESKTOP_SRC}" \
-  "${SERVICE_SRC}" \
   "${ICON_SRC}"; do
   if [[ ! -f "${req}" ]]; then
     echo "Required build input missing: ${req}" >&2
@@ -129,7 +127,6 @@ mkdir -p \
   "${APPDIR}/usr/share/applications" \
   "${APPDIR}/usr/share/icons/hicolor/32x32/apps" \
   "${APPDIR}/usr/share/icons/hicolor/256x256/apps" \
-  "${APPDIR}/usr/lib/systemd/user" \
   "${APPDIR}/usr/share/freshwarden"
 
 cp -a "${FLUTTER_BUNDLE}/." "${APP_DEST}/"
@@ -155,7 +152,6 @@ else
   install -m 0644 "${ICON_SRC}" "${APPDIR}/com.freshwarden.FreshWarden.png"
 fi
 ln -sf "freshwarden.png" "${APPDIR}/.DirIcon"
-install -m 0644 "${SERVICE_SRC}" "${APPDIR}/usr/lib/systemd/user/fw-agent.service"
 
 if [[ -d "${BROWSER_DIST}/chrome" || -d "${BROWSER_DIST}/firefox" ]]; then
   mkdir -p "${APPDIR}/usr/share/freshwarden/browser"

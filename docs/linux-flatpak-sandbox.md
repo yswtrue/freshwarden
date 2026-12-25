@@ -45,7 +45,7 @@ flatpak run --command=fw com.freshwarden.FreshWarden ssh-agent status
 eval "$(flatpak run --command=fw com.freshwarden.FreshWarden ssh-agent env)"
 ```
 
-If you prefer managing `fw-agent` outside the sandbox, leave the Flatpak GUI pointing at the same shared `xdg-run/freshwarden` directory (`fw-agent.service` from the native `.deb` package binds to `$XDG_RUNTIME_DIR/freshwarden/agent.sock`).
+If you prefer managing `fw-agent` outside the sandbox, run `fw-agent` on the host so it binds to the same shared `$XDG_RUNTIME_DIR/freshwarden/agent.sock` directory.
 
 ## 3. Wayland Auto-Type, Global Hotkeys & Clipboard Caveats
 

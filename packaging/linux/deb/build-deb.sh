@@ -5,7 +5,7 @@ set -euo pipefail
 #   - freshwarden (Flutter Linux release bundle + libfw_frb.so)
 #   - fw-agent (background vault & SSH Agent daemon)
 #   - fw (CLI + Native Messaging host bridge)
-#   - desktop entry, 32x32 icon, systemd user unit (`fw-agent.service`)
+#   - desktop entry, 32x32 icon
 #   - browser/dist/{chrome,firefox} (when present)
 #
 # Usage:
@@ -114,7 +114,6 @@ fi
 ICON_SRC="${REPO_ROOT}/app/assets/icons/tray_icon.png"
 ICON_256_SRC="${REPO_ROOT}/app/assets/icons/app_icon_256.png"
 DESKTOP_SRC="${SCRIPT_DIR}/freshwarden.desktop"
-SERVICE_SRC="${SCRIPT_DIR}/fw-agent.service"
 
 for req in \
   "${FLUTTER_BUNDLE}/freshwarden" \
@@ -122,8 +121,7 @@ for req in \
   "${BIN_DIR}/fw-agent" \
   "${BIN_DIR}/fw" \
   "${ICON_SRC}" \
-  "${DESKTOP_SRC}" \
-  "${SERVICE_SRC}"; do
+  "${DESKTOP_SRC}"; do
   if [[ ! -f "${req}" ]]; then
     echo "Required build input missing: ${req}" >&2
     exit 1
@@ -143,7 +141,6 @@ mkdir -p \
   "${STAGE}/usr/share/applications" \
   "${STAGE}/usr/share/icons/hicolor/32x32/apps" \
   "${STAGE}/usr/share/icons/hicolor/256x256/apps" \
-  "${STAGE}/usr/lib/systemd/user" \
   "${STAGE}/usr/share/doc/freshwarden"
 
 cp -a "${FLUTTER_BUNDLE}/." "${APP_DEST}/"
@@ -164,7 +161,6 @@ if [[ -f "${ICON_256_SRC}" ]]; then
   install -m 0644 "${ICON_256_SRC}" "${STAGE}/usr/share/icons/hicolor/256x256/apps/freshwarden.png"
   install -m 0644 "${ICON_256_SRC}" "${STAGE}/usr/share/icons/hicolor/256x256/apps/com.freshwarden.FreshWarden.png"
 fi
-install -m 0644 "${SERVICE_SRC}" "${STAGE}/usr/lib/systemd/user/fw-agent.service"
 
 if [[ -d "${BROWSER_DIST}/chrome" || -d "${BROWSER_DIST}/firefox" ]]; then
   mkdir -p "${STAGE}/usr/share/freshwarden/browser"
@@ -180,10 +176,7 @@ cat > "${STAGE}/usr/share/doc/freshwarden/POST_INSTALL.txt" <<'EOF'
 FreshWarden Post-Install Steps
 ==============================
 
-1. Optional systemd user service (runs fw-agent at login):
-     systemctl --user enable --now fw-agent.service
-
-2. Browser Native Messaging host manifest registration:
+1. Browser Native Messaging host manifest registration:
    Load the unpacked MV3 bundle from /usr/share/freshwarden/browser/{chrome,firefox}
    (or install from the browser store), then register the Native Messaging host:
      fw native-messaging install-manifest --browser chrome --extension-id <CHROME_EXTENSION_ID>
@@ -191,7 +184,7 @@ FreshWarden Post-Install Steps
      # Or register all supported browsers at once:
      fw native-messaging install-manifest --browser all --extension-id <CHROME_EXTENSION_ID> --firefox-extension-id freshwarden@freshwarden.local
 
-3. Built-in SSH Agent:
+2. Built-in SSH Agent:
      eval "$(fw ssh-agent env)"
 EOF
 
@@ -208,8 +201,7 @@ Depends: libc6, libgtk-3-0, libglib2.0-0, libsecret-1-0, libayatana-appindicator
 Maintainer: FreshWarden Maintainers <maintainers@freshwarden.local>
 Description: Bitwarden-compatible cross-platform password manager
  Includes the FreshWarden Flutter desktop application, fw-agent background
- daemon (with built-in SSH Agent), fw CLI with Native Messaging bridge, and
- systemd user unit.
+ daemon (with built-in SSH Agent), and fw CLI with Native Messaging bridge.
 EOF
 
 cat > "${STAGE}/DEBIAN/postinst" <<'EOF'
@@ -225,7 +217,6 @@ fi
 
 cat <<'MSG'
 FreshWarden installed.
-  * Optional user daemon: systemctl --user enable --now fw-agent.service
   * Browser Native Messaging:
       fw native-messaging install-manifest --browser chrome --extension-id <CHROME_EXT_ID>
       fw native-messaging install-manifest --browser firefox --extension-id freshwarden@freshwarden.local
@@ -238,9 +229,7 @@ chmod 0755 "${STAGE}/DEBIAN/postinst"
 cat > "${STAGE}/DEBIAN/prerm" <<'EOF'
 #!/bin/sh
 set -e
-# User systemd units are managed per account and intentionally left running
-# unless the user disables them with:
-#   systemctl --user disable --now fw-agent.service
+# No background service is managed by the .deb package.
 exit 0
 EOF
 chmod 0755 "${STAGE}/DEBIAN/prerm"
