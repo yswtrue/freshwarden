@@ -102,3 +102,18 @@ All signing and notarization steps in `.github/workflows/release.yml` and `packa
 | `WINDOWS_SIGN_CERT_BASE64` | Base64-encoded Authenticode `.pfx` certificate |
 | `WINDOWS_SIGN_CERT_PASSWORD` | Password for the `.pfx` certificate |
 | `APPIMAGETOOL_URL` / `APPIMAGETOOL_SHA256` (repo vars) | Optional pinned `appimagetool` release URL and required SHA-256 digest when `appimagetool` is not preinstalled |
+| `CACHIX_AUTH_TOKEN` | Optional Cachix write token used by `.github/workflows/nix-cache.yml` to push built Nix store paths (read-only when unset) |
+
+### Configuring `APPIMAGETOOL_URL` and `APPIMAGETOOL_SHA256`
+
+Set both as GitHub repository **Variables** (not Secrets) under **Settings → Secrets and variables → Actions → Variables** using a pinned versioned release (avoid `continuous`, whose SHA-256 changes on every rebuild):
+
+- `APPIMAGETOOL_URL`: `https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage`
+- `APPIMAGETOOL_SHA256`: `ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0`
+
+Or configure them via the GitHub CLI:
+
+```bash
+gh variable set APPIMAGETOOL_URL --body "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
+gh variable set APPIMAGETOOL_SHA256 --body "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+```

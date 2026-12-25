@@ -26,7 +26,7 @@ modules:
   - name: freshwarden-bundle
     buildsystem: simple
     build-commands:
-      - mkdir -p /app/lib/freshwarden /app/bin /app/share/applications /app/share/icons/hicolor/32x32/apps
+      - mkdir -p /app/lib/freshwarden /app/bin /app/share/applications /app/share/icons/hicolor/32x32/apps /app/share/icons/hicolor/256x256/apps
       - cp -a bundle/. /app/lib/freshwarden/
       - install -m 0755 fw-agent /app/lib/freshwarden/fw-agent
       - install -m 0755 fw /app/lib/freshwarden/fw
@@ -37,6 +37,7 @@ modules:
       - install -m 0644 freshwarden.desktop /app/share/applications/com.freshwarden.FreshWarden.desktop
       - sed -i 's|^Icon=.*|Icon=com.freshwarden.FreshWarden|' /app/share/applications/com.freshwarden.FreshWarden.desktop
       - install -m 0644 tray_icon.png /app/share/icons/hicolor/32x32/apps/com.freshwarden.FreshWarden.png
+      - install -m 0644 app_icon_256.png /app/share/icons/hicolor/256x256/apps/com.freshwarden.FreshWarden.png
     sources:
       # Best-effort local staging source. Replace with a versioned release archive
       # and offline vendored crate sources before submitting to Flathub.
@@ -51,3 +52,5 @@ modules:
         path: ../deb/freshwarden.desktop
       - type: file
         path: ../../../app/assets/icons/tray_icon.png
+      - type: file
+        path: ../../../app/assets/icons/app_icon_256.png

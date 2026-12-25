@@ -444,7 +444,7 @@ jobs:
         run: cargo install --locked cargo-ndk
 
       - name: Build Android Rust libraries (arm64-v8a)
-        run: bash packaging/android/build-android.sh --abi arm64-v8a
+        run: bash packaging/android/build-android.sh --abi arm64-v8a --release
 
       - name: Compile-check Android JNI shim (fw_ffi_jni.c)
         run: |
@@ -459,6 +459,8 @@ jobs:
 
       - name: Build Flutter Android release APK (arm64-v8a)
         working-directory: app
+        env:
+          FW_SKIP_CARGO_BUILD: "1"
         run: |
           flutter pub get
           flutter build apk --release --target-platform android-arm64

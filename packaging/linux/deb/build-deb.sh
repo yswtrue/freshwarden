@@ -197,7 +197,9 @@ Section: utils
 Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE_KB}
-Depends: libc6, libgtk-3-0, libglib2.0-0, libsecret-1-0, libayatana-appindicator3-1, libkeybinder-3.0-0, libxdo3 | xdotool
+Depends: libc6, libgtk-3-0, libglib2.0-0, libsecret-1-0, libayatana-appindicator3-1, libkeybinder-3.0-0, wl-clipboard | xclip, xdotool
+Recommends: wl-clipboard, xclip, grim, slurp, maim
+Suggests: ydotool, fprintd
 Maintainer: FreshWarden Maintainers <maintainers@freshwarden.local>
 Description: Bitwarden-compatible cross-platform password manager
  Includes the FreshWarden Flutter desktop application, fw-agent background
