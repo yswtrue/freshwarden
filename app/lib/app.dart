@@ -71,6 +71,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
   int _approvalEpoch = 0;
   bool _desktopUnlockDialogOpen = false;
   Route<void>? _desktopUnlockDialogRoute;
+  bool _wasBackgrounded = false;
 
   bool get _hasDesktopHosts =>
       widget.enableDesktopHosts ||
@@ -103,12 +104,21 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (!_isMobilePlatformMode) return;
-    if (!ref.read(mobileLockOnBackgroundProvider)) return;
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
-      if (ref.read(sessionProvider).isUnlocked) {
-        unawaited(ref.read(sessionProvider.notifier).lock());
+      _wasBackgrounded = true;
+      if (_isMobilePlatformMode &&
+          ref.read(mobileLockOnBackgroundProvider) &&
+          ref.read(sessionProvider).isUnlocked) {
+        // Suppress immediate auto-prompt while pausing; resume triggers it.
+        unawaited(ref.read(sessionProvider.notifier).lock(manual: true));
+      }
+      return;
+    }
+    if (state == AppLifecycleState.resumed && _wasBackgrounded) {
+      _wasBackgrounded = false;
+      if (ref.read(sessionProvider).isLocked) {
+        ref.read(sessionProvider.notifier).requestSystemAuthAutoPrompt();
       }
     }
   }
@@ -144,7 +154,8 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
       trayHost: trayHost,
       windowHost: windowHost,
       onOpenQuickAccess: _openQuickAccessFromDesktop,
-      onLockVault: () => unawaited(ref.read(sessionProvider.notifier).lock()),
+      onLockVault: () =>
+          unawaited(ref.read(sessionProvider.notifier).lock(manual: true)),
       onQuitApp: () => unawaited(lifecycle.quitApp()),
     );
 

@@ -272,19 +272,34 @@ class AppLocalizations {
       );
   String get timeoutSaved => _t('Timeout preferences saved.', '超时设置已保存。');
   String get biometricSectionTitle =>
-      _t('Biometric Unlock (Opt-In)', '生物识别解锁（可选）');
+      _t('System Authentication Unlock (Opt-In)', '系统鉴权解锁（可选）');
   String get enableBiometricTitle =>
-      _t('Enable biometric unlock', '启用生物识别解锁');
+      _t('Enable system authentication unlock', '启用系统鉴权解锁');
   String get biometricUnavailableSubtitle => _t(
-        'Biometric unlock is unavailable on this device.',
-        '此设备不支持或未配置生物识别解锁。',
+        'System authentication unlock is unavailable on this device.',
+        '此设备不支持或未配置系统鉴权解锁。',
       );
   String get biometricEnabledStatus => _t(
-        'Biometric unlock enabled for this account.',
-        '已为此账户启用生物识别解锁。',
+        'System authentication unlock enabled for this account.',
+        '已为此账户启用系统鉴权解锁。',
       );
   String get biometricDisabledStatus =>
-      _t('Biometric unlock disabled.', '已禁用生物识别解锁。');
+      _t('System authentication unlock disabled.', '已禁用系统鉴权解锁。');
+  String get autoPromptSystemAuthTitle =>
+      _t('Auto-prompt system authentication when locked', '锁定时自动弹出系统鉴权');
+  String get autoPromptSystemAuthSubtitle => _t(
+        'Automatically opens the OS password/biometric prompt once when entering the lock screen or returning to the app.',
+        '进入锁定页面或回到前台时自动弹出一次系统密码或指纹/面容验证窗口。',
+      );
+  String get unlockWithSystemAuth =>
+      _t('Unlock with System Authentication', '使用系统鉴权解锁');
+  String lockSoftwareGatedNotice(String? detail) {
+    final suffix = (detail != null && detail.isNotEmpty) ? ' $detail' : '';
+    return _t(
+      'This unlock method is software-gated and provides lower security than hardware-bound biometrics.$suffix',
+      '此系统鉴权解锁方式属于软件门控，安全性低于硬件绑定的生物识别。$suffix',
+    );
+  }
   String get appearanceTitle => _t('Appearance', '外观');
   String get themeSystem => _t('System', '跟随系统');
   String get themeLight => _t('Light', '浅色');

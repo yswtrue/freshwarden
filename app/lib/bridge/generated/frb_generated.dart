@@ -69,7 +69,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 794170632;
+  int get rustContentHash => -1639117937;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -248,6 +248,10 @@ abstract class RustLibApi extends BaseApi {
   Future<void> crateApiTrashItem({required String id});
 
   Future<SessionStatusDto> crateApiUnlockWithBiometrics({
+    required String accountId,
+  });
+
+  Future<SessionStatusDto> crateApiUnlockWithHostVerifiedBiometrics({
     required String accountId,
   });
 
@@ -1911,6 +1915,39 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<SessionStatusDto> crateApiUnlockWithHostVerifiedBiometrics({
+    required String accountId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(accountId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 55,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_session_status_dto,
+          decodeErrorData: sse_decode_frb_error,
+        ),
+        constMeta: kCrateApiUnlockWithHostVerifiedBiometricsConstMeta,
+        argValues: [accountId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiUnlockWithHostVerifiedBiometricsConstMeta =>
+      const TaskConstMeta(
+        debugName: "unlock_with_host_verified_biometrics",
+        argNames: ["accountId"],
+      );
+
+  @override
   Future<SessionStatusDto> crateApiUnlockWithPassword({
     required String accountId,
     required String password,
@@ -1924,7 +1961,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 55,
+            funcId: 56,
             port: port_,
           );
         },
@@ -1958,7 +1995,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 56,
+            funcId: 57,
             port: port_,
           );
         },
@@ -1990,7 +2027,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 57,
+            funcId: 58,
             port: port_,
           );
         },
@@ -2024,7 +2061,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 58,
+            funcId: 59,
             port: port_,
           );
         },

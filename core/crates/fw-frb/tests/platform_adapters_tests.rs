@@ -4,13 +4,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use fw_frb::api::unlock_with_biometrics_gated;
+use fw_frb::api::{unlock_with_biometrics_gated, unlock_with_host_verified_biometrics_with_client};
 use fw_frb::platform::{
-    combine_biometric_capability, detect_linux_session_type, linux_biometric_capability,
-    macos_system_biometric_capability, resolve_linux_autotype_backend, scan_qr_from_screenshot,
-    AutoTypeError, AutoTypeProvider, BiometricAssurance, BiometricCapability, BiometricProvider,
-    ClipboardGuard, ClipboardProvider, LinuxAutoTypeBackend, LinuxAutoTypeProvider,
-    LinuxSessionType, ScreenshotProvider, LINUX_SOFTWARE_GATED_NOTICE,
+    build_linux_pkcheck_process_arg, classify_linux_pkcheck_output, combine_biometric_capability,
+    detect_linux_session_type, linux_biometric_capability, macos_system_biometric_capability,
+    parse_linux_proc_stat_start_time, parse_linux_proc_status_uid, resolve_linux_autotype_backend,
+    resolve_linux_polkit_action, scan_qr_from_screenshot, AutoTypeError, AutoTypeProvider,
+    BiometricAssurance, BiometricCapability, BiometricProvider, ClipboardGuard, ClipboardProvider,
+    LinuxAutoTypeBackend, LinuxAutoTypeProvider, LinuxSessionType, ScreenshotProvider,
+    LINUX_POLKIT_ACTION_ID, LINUX_POLKIT_FALLBACK_ACTION_ID, LINUX_SOFTWARE_GATED_NOTICE,
     MACOS_NATIVE_BRIDGE_PENDING_NOTICE,
 };
 use fw_frb::{
@@ -226,13 +228,17 @@ fn test_linux_biometric_defaults_off_and_marks_software_gated() {
     );
     assert!(combined_enabled.notice.is_some());
 
-    // Missing fprintd or Polkit reports Unavailable and disables opt-in.
-    let missing_fprintd = linux_biometric_capability(false, true);
-    assert!(!missing_fprintd.available);
-    assert!(!missing_fprintd.enabled_by_user);
-    assert_eq!(missing_fprintd.assurance, BiometricAssurance::Unavailable);
-    assert!(missing_fprintd.notice.is_some());
+    // Polkit alone suffices for Linux system authentication (password + optional fprintd).
+    let polkit_only = linux_biometric_capability(false, true);
+    assert!(polkit_only.available);
+    assert!(!polkit_only.enabled_by_user);
+    assert_eq!(polkit_only.assurance, BiometricAssurance::SoftwareGated);
+    assert_eq!(
+        polkit_only.notice.as_deref(),
+        Some(LINUX_SOFTWARE_GATED_NOTICE)
+    );
 
+    // Missing Polkit reports Unavailable and disables opt-in.
     let missing_polkit = combine_biometric_capability(
         linux_biometric_capability(true, false),
         &BiometricStatusDto {
@@ -244,6 +250,45 @@ fn test_linux_biometric_defaults_off_and_marks_software_gated() {
     assert!(!missing_polkit.available);
     assert!(!missing_polkit.enabled_by_user);
     assert_eq!(missing_polkit.assurance, BiometricAssurance::Unavailable);
+    assert!(missing_polkit.notice.is_some());
+}
+
+#[test]
+fn test_linux_polkit_helpers_parse_proc_and_classify_output() {
+    assert_eq!(resolve_linux_polkit_action(true), LINUX_POLKIT_ACTION_ID);
+    assert_eq!(
+        resolve_linux_polkit_action(false),
+        LINUX_POLKIT_FALLBACK_ACTION_ID
+    );
+
+    // Process comm containing spaces and nested parentheses must not break field 22 parsing.
+    let stat = "1234 (fresh warden (gui)) S 1 1234 1234 0 -1 4194304 \
+                100 0 0 0 10 2 0 0 20 0 8 0 987654321 10000 500 18446744073709551615";
+    assert_eq!(parse_linux_proc_stat_start_time(stat), Some(987654321));
+    assert_eq!(parse_linux_proc_stat_start_time("invalid"), None);
+
+    let status = "Name:\tfreshwarden\nUid:\t1000\t1000\t1000\t1000\nGid:\t100\t100\t100\t100\n";
+    assert_eq!(parse_linux_proc_status_uid(status), Some(1000));
+    assert_eq!(parse_linux_proc_status_uid("Name:\tx\n"), None);
+
+    assert_eq!(
+        build_linux_pkcheck_process_arg(1234, Some(987654321), Some(1000)),
+        "1234,987654321,1000"
+    );
+    assert_eq!(
+        build_linux_pkcheck_process_arg(1234, None, Some(1000)),
+        "1234"
+    );
+
+    assert!(classify_linux_pkcheck_output(true, "").unwrap());
+    assert!(!classify_linux_pkcheck_output(false, "Not authorized.").unwrap());
+    assert!(!classify_linux_pkcheck_output(false, "Error: user cancelled").unwrap());
+    let err = classify_linux_pkcheck_output(
+        false,
+        "Error checking for authorization: No authentication agent available",
+    )
+    .expect_err("missing agent must return PlatformUnavailable");
+    assert!(matches!(err, FrbError::PlatformUnavailable { .. }));
 }
 
 #[test]
@@ -683,7 +728,7 @@ async fn test_unlock_with_biometrics_gated_denies_when_disabled_or_unavailable()
         account_id: Some("acct-1".to_string()),
     });
     let unavailable_bio = Arc::new(MockBiometricProvider::new(
-        linux_biometric_capability(false, true),
+        linux_biometric_capability(true, false),
         Ok(true),
     ));
     let err = unlock_with_biometrics_gated(
@@ -722,4 +767,48 @@ async fn test_unlock_with_biometrics_gated_allows_when_enabled_and_verified() {
     assert_eq!(status.account_id.as_deref(), Some("acct-1"));
     assert_eq!(bio.auth_call_count(), 1);
     assert_eq!(client.unlock_call_count(), 1);
+}
+
+#[tokio::test]
+async fn test_unlock_with_host_verified_biometrics_enforces_status_and_platform_gate() {
+    let unavailable = MockBiometricClient::new(BiometricStatusDto {
+        available: false,
+        enabled_by_user: true,
+        account_id: Some("acct-1".to_string()),
+    });
+    let err = unlock_with_host_verified_biometrics_with_client(&unavailable, "acct-1")
+        .await
+        .expect_err("unavailable storage must fail closed");
+    assert!(matches!(err, FrbError::PlatformUnavailable { .. }));
+    assert_eq!(unavailable.unlock_call_count(), 0);
+
+    let disabled = MockBiometricClient::new(BiometricStatusDto {
+        available: true,
+        enabled_by_user: false,
+        account_id: Some("acct-1".to_string()),
+    });
+    let err = unlock_with_host_verified_biometrics_with_client(&disabled, "acct-1")
+        .await
+        .expect_err("disabled account opt-in must fail closed");
+    assert!(matches!(err, FrbError::InvalidInput { .. }));
+    assert_eq!(disabled.unlock_call_count(), 0);
+
+    let enabled = MockBiometricClient::new(BiometricStatusDto {
+        available: true,
+        enabled_by_user: true,
+        account_id: Some("acct-1".to_string()),
+    });
+    let status = unlock_with_host_verified_biometrics_with_client(&enabled, "acct-1")
+        .await
+        .expect("available + enabled host-verified unlock must succeed");
+    assert!(status.unlocked);
+    assert_eq!(enabled.unlock_call_count(), 1);
+
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
+    {
+        let err = fw_frb::api::unlock_with_host_verified_biometrics("acct-1".to_string())
+            .await
+            .expect_err("desktop Linux/Windows must reject host-verified unlock");
+        assert!(matches!(err, FrbError::PlatformUnavailable { .. }));
+    }
 }

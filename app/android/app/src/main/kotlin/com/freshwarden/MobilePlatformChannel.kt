@@ -65,23 +65,33 @@ class MobilePlatformChannel(
         }
     }
 
+    private fun allowedAuthenticators(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        } else {
+            BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        }
+
     private fun handleBiometricCapability(result: MethodChannel.Result) {
         val manager = BiometricManager.from(activity)
-        val status = manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+        val strongStatus = manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+        val systemStatus = manager.canAuthenticate(allowedAuthenticators())
         val enabledByUser = keystoreStore.hasWrappedUserKey()
 
-        if (status == BiometricManager.BIOMETRIC_SUCCESS) {
-            val assurance = keystoreStore.biometricKeyAssurance()
-            val available = assurance != "unavailable"
-            val notice = if (available) {
+        if (strongStatus == BiometricManager.BIOMETRIC_SUCCESS) {
+            val rawAssurance = keystoreStore.biometricKeyAssurance()
+            val assurance = if (rawAssurance == "hardwareBound") "hardwareBound" else "softwareGated"
+            val notice = if (assurance == "hardwareBound") {
                 null
             } else {
                 "Android Keystore could not verify biometric key hardware backing."
             }
             result.success(
                 mapOf(
-                    "available" to available,
-                    "enabledByUser" to (available && enabledByUser),
+                    "available" to true,
+                    "enabledByUser" to enabledByUser,
                     "assurance" to assurance,
                     "notice" to notice,
                 ),
@@ -89,16 +99,28 @@ class MobilePlatformChannel(
             return
         }
 
-        val notice = when (status) {
+        if (systemStatus == BiometricManager.BIOMETRIC_SUCCESS) {
+            result.success(
+                mapOf(
+                    "available" to true,
+                    "enabledByUser" to enabledByUser,
+                    "assurance" to "softwareGated",
+                    "notice" to "Device lock screen credential (PIN/pattern/password) is available; strong biometric authentication is not enrolled.",
+                ),
+            )
+            return
+        }
+
+        val notice = when (systemStatus) {
             BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE ->
-                "No biometric hardware available on this device."
+                "No biometric hardware or device credential is available on this device."
             BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE ->
                 "Biometric hardware is currently unavailable."
             BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED ->
-                "No strong biometric credential is enrolled in Android settings."
+                "No screen lock or biometric credential is enrolled in Android settings."
             BiometricManager.BIOMETRIC_ERROR_SECURITY_UPDATE_REQUIRED ->
-                "A security update is required before biometrics can be used."
-            else -> "Biometric authentication is unavailable."
+                "A security update is required before system authentication can be used."
+            else -> "System authentication is unavailable."
         }
         result.success(
             mapOf(
@@ -113,10 +135,9 @@ class MobilePlatformChannel(
     private fun handleAuthenticateBiometrics(call: MethodCall, result: MethodChannel.Result) {
         val reason = call.argument<String>("reason")?.takeIf { it.isNotBlank() }
             ?: "Unlock FreshWarden"
+        val authenticators = allowedAuthenticators()
         val manager = BiometricManager.from(activity)
-        if (manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) !=
-            BiometricManager.BIOMETRIC_SUCCESS
-        ) {
+        if (manager.canAuthenticate(authenticators) != BiometricManager.BIOMETRIC_SUCCESS) {
             result.success(false)
             return
         }
@@ -145,11 +166,11 @@ class MobilePlatformChannel(
             },
         )
 
+        // Do NOT call setNegativeButtonText when DEVICE_CREDENTIAL is allowed (throws IllegalArgumentException).
         val promptInfo = BiometricPrompt.PromptInfo.Builder()
             .setTitle("FreshWarden")
             .setSubtitle(reason)
-            .setNegativeButtonText("Cancel")
-            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .setAllowedAuthenticators(authenticators)
             .build()
 
         activity.runOnUiThread {

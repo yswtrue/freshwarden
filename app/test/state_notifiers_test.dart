@@ -389,12 +389,14 @@ void main() {
       settings.setThemeMode(AppThemeMode.dark);
       settings.setAutoLockTimeoutSeconds(120);
       settings.setClipboardClearSeconds(15);
+      settings.setAutoPromptSystemAuthOnLock(true);
       await settings.setBiometricUnlockEnabled(true);
 
       final current = container.read(settingsProvider);
       expect(current.themeMode, AppThemeMode.dark);
       expect(current.autoLockTimeoutSeconds, 120);
       expect(current.clipboardClearSeconds, 15);
+      expect(current.autoPromptSystemAuthOnLock, isTrue);
       expect(current.biometricUnlockEnabled, isTrue);
       expect(
         container.read(sessionProvider).biometricCapability?.enabledByUser,

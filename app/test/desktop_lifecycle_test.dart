@@ -588,13 +588,28 @@ void main() {
       await tester.pumpAndSettle();
       expect(updatedHotkey, 'Alt+Shift+Space');
 
-      // Opt in to biometrics.
+      // Auto-prompt sub-toggle is disabled until system auth is opted in.
+      final autoPromptBefore = tester.widget<SwitchListTile>(
+        find.byKey(const Key('settings_biometric_auto_prompt_toggle')),
+      );
+      expect(autoPromptBefore.onChanged, isNull);
+
+      // Opt in to system authentication.
       await tester.ensureVisible(find.byKey(const Key('settings_biometric_toggle')));
       await tester.tap(find.byKey(const Key('settings_biometric_toggle')));
       await tester.pumpAndSettle();
 
       final bioAfter = await bridge.getBiometricCapability();
       expect(bioAfter.enabledByUser, isTrue);
+
+      // Now enable auto-prompt on lock.
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_biometric_auto_prompt_toggle')),
+      );
+      await tester.tap(
+        find.byKey(const Key('settings_biometric_auto_prompt_toggle')),
+      );
+      await tester.pumpAndSettle();
 
       // Re-reading from a fresh container with the same storage restores persisted settings.
       final freshContainer = ProviderContainer(
@@ -610,6 +625,7 @@ void main() {
       expect(persisted.autoLockTimeoutSeconds, 600);
       expect(persisted.clipboardClearSeconds, 45);
       expect(persisted.globalHotkey, 'Alt+Shift+Space');
+      expect(persisted.autoPromptSystemAuthOnLock, isTrue);
     });
 
     test('parseHotkeyAccelerator maps F1-F12 to Flutter LogicalKeyboardKey constants', () {

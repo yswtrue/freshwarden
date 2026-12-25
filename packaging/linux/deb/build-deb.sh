@@ -114,6 +114,7 @@ fi
 ICON_SRC="${REPO_ROOT}/app/assets/icons/tray_icon.png"
 ICON_256_SRC="${REPO_ROOT}/app/assets/icons/app_icon_256.png"
 DESKTOP_SRC="${SCRIPT_DIR}/freshwarden.desktop"
+POLKIT_POLICY_SRC="${REPO_ROOT}/packaging/linux/com.freshwarden.unlock.policy"
 
 for req in \
   "${FLUTTER_BUNDLE}/freshwarden" \
@@ -139,6 +140,7 @@ mkdir -p \
   "${APP_DEST}" \
   "${STAGE}/usr/bin" \
   "${STAGE}/usr/share/applications" \
+  "${STAGE}/usr/share/polkit-1/actions" \
   "${STAGE}/usr/share/icons/hicolor/32x32/apps" \
   "${STAGE}/usr/share/icons/hicolor/256x256/apps" \
   "${STAGE}/usr/share/doc/freshwarden"
@@ -155,6 +157,9 @@ ln -sf "../lib/freshwarden/fw-agent" "${STAGE}/usr/bin/fw-agent"
 ln -sf "../lib/freshwarden/fw" "${STAGE}/usr/bin/fw"
 
 install -m 0644 "${DESKTOP_SRC}" "${STAGE}/usr/share/applications/com.freshwarden.FreshWarden.desktop"
+if [[ -f "${POLKIT_POLICY_SRC}" ]]; then
+  install -m 0644 "${POLKIT_POLICY_SRC}" "${STAGE}/usr/share/polkit-1/actions/com.freshwarden.unlock.policy"
+fi
 install -m 0644 "${ICON_SRC}" "${STAGE}/usr/share/icons/hicolor/32x32/apps/freshwarden.png"
 install -m 0644 "${ICON_SRC}" "${STAGE}/usr/share/icons/hicolor/32x32/apps/com.freshwarden.FreshWarden.png"
 if [[ -f "${ICON_256_SRC}" ]]; then

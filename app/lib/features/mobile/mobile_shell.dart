@@ -62,7 +62,7 @@ class _MobileShellState extends ConsumerState<MobileShell> {
   }
 
   void _lockVault() {
-    ref.read(sessionProvider.notifier).lock();
+    ref.read(sessionProvider.notifier).lock(manual: true);
   }
 
   void _openItemDetail(VaultItemSummary summary) {

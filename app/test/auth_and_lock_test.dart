@@ -8,6 +8,7 @@ import 'package:freshwarden_app/features/auth/login_screen.dart';
 import 'package:freshwarden_app/features/auth/new_device_otp_dialog.dart';
 import 'package:freshwarden_app/features/auth/two_factor_dialog.dart';
 import 'package:freshwarden_app/state/providers.dart';
+import 'package:freshwarden_app/state/settings_notifier.dart';
 import 'package:freshwarden_app/widgets/offline_banner.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -18,12 +19,26 @@ class _RecordingAuthFakeBridge extends FakeFreshWardenBridge {
     super.email,
     super.serverUrl,
     super.online,
+    super.biometricCapability,
   });
 
   String? lastServerUrl;
   String? lastCustomCaPem;
   String? lastClientId;
   FreshWardenException? nextSyncError;
+  FreshWardenException? nextBiometricUnlockError;
+  int biometricUnlockCalls = 0;
+
+  @override
+  Future<SessionStatus> unlockWithBiometrics({required String accountId}) {
+    biometricUnlockCalls++;
+    final err = nextBiometricUnlockError;
+    if (err != null) {
+      nextBiometricUnlockError = null;
+      return Future.error(err);
+    }
+    return super.unlockWithBiometrics(accountId: accountId);
+  }
 
   @override
   Future<SessionStatus> sync() {
@@ -568,6 +583,167 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Retry Sync'), findsNothing);
       expect(container.read(sessionProvider).online, isTrue);
+    });
+
+    testWidgets(
+        'auto-prompt unlocks once on startup lock when opted in and never loops on cancel',
+        (tester) async {
+      final storage = InMemorySettingsStorage();
+      await storage.write({'autoPromptSystemAuthOnLock': true});
+
+      final unlockBridge = _RecordingAuthFakeBridge(
+        initialAuthState: SessionAuthState.locked,
+        accountId: 'acct-1',
+        email: 'alice@example.com',
+        serverUrl: 'https://vault.example.com',
+        biometricCapability: const BiometricCapabilityDto(
+          available: true,
+          enabledByUser: true,
+          assurance: BiometricAssurance.softwareGated,
+          notice: 'Polkit system auth available.',
+        ),
+      );
+      addTearDown(unlockBridge.dispose);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          key: const ValueKey('auto_prompt_success'),
+          overrides: [
+            bridgeProvider.overrideWithValue(unlockBridge),
+            settingsStorageProvider.overrideWithValue(storage),
+          ],
+          child: const FreshWardenApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(unlockBridge.biometricUnlockCalls, 1);
+      expect(find.text('FreshWarden — Vault Unlocked'), findsOneWidget);
+
+      // Cancelled/failed auto-prompt must stay on LockScreen and not re-prompt.
+      final cancelBridge = _RecordingAuthFakeBridge(
+        initialAuthState: SessionAuthState.locked,
+        accountId: 'acct-1',
+        email: 'alice@example.com',
+        serverUrl: 'https://vault.example.com',
+        biometricCapability: const BiometricCapabilityDto(
+          available: true,
+          enabledByUser: true,
+          assurance: BiometricAssurance.softwareGated,
+          notice: 'Polkit system auth available.',
+        ),
+      )..nextBiometricUnlockError = const FreshWardenException(
+          code: FreshWardenErrorCode.platformUnavailable,
+          message: 'System authentication was cancelled or not approved.',
+        );
+      addTearDown(cancelBridge.dispose);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          key: const ValueKey('auto_prompt_cancel'),
+          overrides: [
+            bridgeProvider.overrideWithValue(cancelBridge),
+            settingsStorageProvider.overrideWithValue(storage),
+          ],
+          child: const FreshWardenApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(cancelBridge.biometricUnlockCalls, 1);
+      expect(find.byType(LockScreen), findsOneWidget);
+      expect(find.byKey(const Key('lock_password_field')), findsOneWidget);
+    });
+
+    testWidgets(
+        'manual lock suppresses immediate prompt; paused->resumed triggers once; inactive->resumed does not',
+        (tester) async {
+      final storage = InMemorySettingsStorage();
+      await storage.write({'autoPromptSystemAuthOnLock': true});
+
+      final bridge = _RecordingAuthFakeBridge(
+        initialAuthState: SessionAuthState.unlocked,
+        accountId: 'acct-1',
+        email: 'alice@example.com',
+        serverUrl: 'https://vault.example.com',
+        biometricCapability: const BiometricCapabilityDto(
+          available: true,
+          enabledByUser: true,
+          assurance: BiometricAssurance.hardwareBound,
+        ),
+      );
+      addTearDown(bridge.dispose);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            bridgeProvider.overrideWithValue(bridge),
+            settingsStorageProvider.overrideWithValue(storage),
+          ],
+          child: const FreshWardenApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(FreshWardenApp)),
+      );
+      await container.read(sessionProvider.notifier).lock(manual: true);
+      await tester.pumpAndSettle();
+
+      expect(find.byType(LockScreen), findsOneWidget);
+      expect(bridge.biometricUnlockCalls, 0);
+
+      // inactive -> resumed (e.g. dismissing OS auth dialog) must NOT trigger.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(bridge.biometricUnlockCalls, 0);
+
+      // Full background cycle (inactive -> hidden -> paused -> hidden -> inactive -> resumed) triggers once.
+      bridge.nextBiometricUnlockError = const FreshWardenException(
+        code: FreshWardenErrorCode.platformUnavailable,
+        message: 'Cancelled',
+      );
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(bridge.biometricUnlockCalls, 1);
+      expect(find.byType(LockScreen), findsOneWidget);
+    });
+
+    testWidgets('logged out state never triggers system auth auto-prompt',
+        (tester) async {
+      final storage = InMemorySettingsStorage();
+      await storage.write({'autoPromptSystemAuthOnLock': true});
+
+      final bridge = _RecordingAuthFakeBridge(
+        initialAuthState: SessionAuthState.loggedOut,
+        biometricCapability: const BiometricCapabilityDto(
+          available: true,
+          enabledByUser: true,
+          assurance: BiometricAssurance.hardwareBound,
+        ),
+      );
+      addTearDown(bridge.dispose);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            bridgeProvider.overrideWithValue(bridge),
+            settingsStorageProvider.overrideWithValue(storage),
+          ],
+          child: const FreshWardenApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byType(LoginScreen), findsOneWidget);
+      expect(bridge.biometricUnlockCalls, 0);
     });
   });
 }

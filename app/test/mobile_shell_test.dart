@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:freshwarden_app/app.dart';
 import 'package:freshwarden_app/bridge/fake_bridge.dart';
 import 'package:freshwarden_app/bridge/frb_bridge.dart';
+import 'package:freshwarden_app/bridge/generated/dto.dart' as ffi_dto;
 import 'package:freshwarden_app/bridge/models.dart';
 import 'package:freshwarden_app/features/desktop/settings_screen.dart';
 import 'package:freshwarden_app/features/desktop/tray_controller.dart';
@@ -726,6 +727,17 @@ void main() {
       final bridge = FrbFreshWardenBridge(
         forceMobileMode: true,
         mobilePlatformHost: host,
+        initRustLibFn: () async {},
+        configureEmbeddedClientFn: ({
+          required String dbPath,
+          String? serverUrl,
+          required BigInt idleTimeoutSecs,
+        }) async {},
+        getBiometricStatusFn: () async => const ffi_dto.BiometricStatusDto(
+          available: true,
+          enabledByUser: true,
+          accountId: 'acct-1',
+        ),
       );
       addTearDown(bridge.dispose);
 

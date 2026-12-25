@@ -121,7 +121,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
   }
 
   void _lockVault() {
-    ref.read(sessionProvider.notifier).lock();
+    ref.read(sessionProvider.notifier).lock(manual: true);
   }
 
   void _showSnackBar(String message) {

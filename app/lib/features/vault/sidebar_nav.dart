@@ -345,7 +345,8 @@ class SidebarNav extends ConsumerWidget {
                 const SizedBox(height: 6),
                 OutlinedButton.icon(
                   key: const Key('sidebar_lock_button'),
-                  onPressed: () => ref.read(sessionProvider.notifier).lock(),
+                  onPressed: () =>
+                      ref.read(sessionProvider.notifier).lock(manual: true),
                   icon: const Icon(Icons.lock_outline, size: 16),
                   label: Text(l10n.lockVault),
                 ),

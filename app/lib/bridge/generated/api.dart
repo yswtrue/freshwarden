@@ -13,7 +13,7 @@ import 'platform/biometrics.dart';
 
 // These functions are ignored because they are not marked as `pub`: `client_slot`, `clipboard_guard`, `get_client`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `zeroize`, `zeroize`, `zeroize`, `zeroize`
-// These functions are ignored (category: IgnoreBecauseExplicitAttribute): `subscribe_events`, `unlock_with_biometrics_gated`
+// These functions are ignored (category: IgnoreBecauseExplicitAttribute): `subscribe_events`, `unlock_with_biometrics_gated`, `unlock_with_host_verified_biometrics_with_client`
 
 /// Initializes or reconfigures the global `DesktopAgentClient` used by desktop FRB calls.
 Future<void> initDesktopAgent({String? endpoint}) =>
@@ -75,6 +75,16 @@ Future<SessionStatusDto> unlockWithPassword({
 /// Unlocks with biometrics after verifying OS capability, user opt-in, and live OS biometrics.
 Future<SessionStatusDto> unlockWithBiometrics({required String accountId}) =>
     RustLib.instance.api.crateApiUnlockWithBiometrics(accountId: accountId);
+
+/// Host-verified system authentication unlock entry point for Android, iOS, and macOS.
+///
+/// Always fails closed with [`FrbError::PlatformUnavailable`] on Linux and Windows, where OS
+/// verification runs inside Rust via [`unlock_with_biometrics`].
+Future<SessionStatusDto> unlockWithHostVerifiedBiometrics({
+  required String accountId,
+}) => RustLib.instance.api.crateApiUnlockWithHostVerifiedBiometrics(
+  accountId: accountId,
+);
 
 Future<void> lockVault() => RustLib.instance.api.crateApiLockVault();
 

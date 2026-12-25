@@ -24,11 +24,17 @@ pub struct BiometricCapability {
     pub notice: Option<String>,
 }
 
-/// Mandatory user-facing warning for Linux `fprintd`/Polkit biometric unlock.
+/// Mandatory user-facing warning for Linux Polkit/fingerprint system authentication.
 pub const LINUX_SOFTWARE_GATED_NOTICE: &str =
-    "Linux fingerprint/Polkit biometric unlock is software-gated and provides lower security \
+    "Linux Polkit/fingerprint system authentication is software-gated and provides lower security \
      assurance than hardware-bound biometrics (Touch ID / Windows Hello). It is disabled by \
      default and requires explicit opt-in.";
+
+/// Preferred Polkit action ID installed by FreshWarden Linux packages (`auth_self`).
+pub const LINUX_POLKIT_ACTION_ID: &str = "com.freshwarden.unlock";
+
+/// Built-in fallback Polkit action ID used when the FreshWarden policy file is not installed.
+pub const LINUX_POLKIT_FALLBACK_ACTION_ID: &str = "org.freedesktop.policykit.exec";
 
 /// Honest unavailability notice while macOS `LocalAuthentication` native plugin verification is pending.
 pub const MACOS_NATIVE_BRIDGE_PENDING_NOTICE: &str =
@@ -49,15 +55,17 @@ pub trait BiometricProvider: Send + Sync {
     fn authenticate(&self, reason: &str) -> Result<bool, FrbError>;
 }
 
-/// Builds Linux biometric capability metadata from `fprintd` and Polkit availability.
+/// Builds Linux system authentication capability metadata from Polkit (`pkcheck`) availability.
 ///
 /// Always defaults `enabled_by_user` to `false` and marks available backends as
 /// [`BiometricAssurance::SoftwareGated`] with [`LINUX_SOFTWARE_GATED_NOTICE`].
+/// `fprintd_available` is retained for signature compatibility; Polkit supports both system
+/// password and configured `fprintd` fingerprint prompts without requiring `fprintd-verify`.
 pub fn linux_biometric_capability(
-    fprintd_available: bool,
+    _fprintd_available: bool,
     polkit_available: bool,
 ) -> BiometricCapability {
-    if fprintd_available && polkit_available {
+    if polkit_available {
         BiometricCapability {
             available: true,
             enabled_by_user: false,
@@ -70,10 +78,78 @@ pub fn linux_biometric_capability(
             enabled_by_user: false,
             assurance: BiometricAssurance::Unavailable,
             notice: Some(format!(
-                "Linux biometric unlock unavailable (requires fprintd and Polkit). {LINUX_SOFTWARE_GATED_NOTICE}"
+                "Linux system authentication unavailable (requires Polkit pkcheck). {LINUX_SOFTWARE_GATED_NOTICE}"
             )),
         }
     }
+}
+
+/// Selects the preferred `auth_self` Polkit action when installed, else falls back to the
+/// built-in `org.freedesktop.policykit.exec` action.
+pub fn resolve_linux_polkit_action(has_custom_action: bool) -> &'static str {
+    if has_custom_action {
+        LINUX_POLKIT_ACTION_ID
+    } else {
+        LINUX_POLKIT_FALLBACK_ACTION_ID
+    }
+}
+
+/// Parses field 22 (`starttime`) from Linux `/proc/<pid>/stat`, tolerating spaces and
+/// parentheses inside the process `comm` field.
+pub fn parse_linux_proc_stat_start_time(stat_content: &str) -> Option<u64> {
+    let close_paren = stat_content.rfind(')')?;
+    let after_comm = stat_content.get(close_paren + 1..)?;
+    after_comm.split_ascii_whitespace().nth(19)?.parse().ok()
+}
+
+/// Parses the real UID from the `Uid:` line in Linux `/proc/<pid>/status`.
+pub fn parse_linux_proc_status_uid(status_content: &str) -> Option<u32> {
+    for line in status_content.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            return rest.split_ascii_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
+/// Formats the `--process` argument passed to `pkcheck`.
+pub fn build_linux_pkcheck_process_arg(
+    pid: u32,
+    start_time: Option<u64>,
+    uid: Option<u32>,
+) -> String {
+    match (start_time, uid) {
+        (Some(st), Some(u)) => format!("{pid},{st},{u}"),
+        _ => pid.to_string(),
+    }
+}
+
+/// Classifies `pkcheck --allow-user-interaction` outcome into verified, denied/cancelled,
+/// or unavailable (missing authentication agent / unreachable `polkitd`).
+pub fn classify_linux_pkcheck_output(success: bool, stderr: &str) -> Result<bool, FrbError> {
+    if success {
+        return Ok(true);
+    }
+    let lower = stderr.to_ascii_lowercase();
+    const UNAVAILABLE_MARKERS: &[&str] = &[
+        "no authentication agent",
+        "serviceunknown",
+        "could not connect",
+        "failed to open connection",
+        "cannot determine",
+        "polkitd",
+        "not running",
+    ];
+    if UNAVAILABLE_MARKERS.iter().any(|m| lower.contains(m)) {
+        let trimmed = stderr.trim();
+        let detail = if trimmed.is_empty() {
+            "Polkit authentication agent is unavailable".to_string()
+        } else {
+            format!("Polkit authentication unavailable: {trimmed}")
+        };
+        return Err(FrbError::PlatformUnavailable { message: detail });
+    }
+    Ok(false)
 }
 
 /// Builds macOS `LocalAuthentication` capability metadata.
@@ -161,8 +237,8 @@ impl BiometricProvider for SystemBiometricProvider {
     fn probe_capability(&self) -> BiometricCapability {
         #[cfg(target_os = "linux")]
         {
+            let has_polkit = super::command_exists("pkcheck");
             let has_fprintd = super::command_exists("fprintd-verify");
-            let has_polkit = super::command_exists("pkexec");
             linux_biometric_capability(has_fprintd, has_polkit)
         }
         #[cfg(target_os = "macos")]
@@ -205,33 +281,44 @@ impl BiometricProvider for SystemBiometricProvider {
         #[cfg(target_os = "linux")]
         {
             let _ = reason;
-            if !super::command_exists("fprintd-verify") || !super::command_exists("pkexec") {
+            if !super::command_exists("pkcheck") {
                 return Err(FrbError::PlatformUnavailable {
-                    message: "Linux biometric unlock requires fprintd-verify and pkexec"
-                        .to_string(),
+                    message: "Linux system authentication requires Polkit pkcheck".to_string(),
                 });
             }
-            let output = std::process::Command::new("fprintd-verify")
+            let has_custom_action = super::command_exists("pkaction")
+                && std::process::Command::new("pkaction")
+                    .args(["--action-id", LINUX_POLKIT_ACTION_ID])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+            let action = resolve_linux_polkit_action(has_custom_action);
+
+            let stat = std::fs::read_to_string("/proc/self/stat").ok();
+            let status = std::fs::read_to_string("/proc/self/status").ok();
+            let start_time = stat.as_deref().and_then(parse_linux_proc_stat_start_time);
+            let uid = status.as_deref().and_then(parse_linux_proc_status_uid);
+            let process_arg = build_linux_pkcheck_process_arg(std::process::id(), start_time, uid);
+
+            // Never pass --enable-internal-agent; fail closed when no desktop Polkit agent exists.
+            let output = std::process::Command::new("pkcheck")
+                .args([
+                    "--action-id",
+                    action,
+                    "--process",
+                    &process_arg,
+                    "--allow-user-interaction",
+                ])
                 .stdin(std::process::Stdio::null())
                 .output()
                 .map_err(|err| FrbError::PlatformUnavailable {
-                    message: format!("failed to run fprintd-verify: {err}"),
+                    message: format!("failed to run pkcheck: {err}"),
                 })?;
-            let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if output.status.success() && stdout.contains("verify-match") {
-                return Ok(true);
-            }
-            let combined_lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
-            if combined_lower.contains("no devices available")
-                || combined_lower.contains("no fingers enrolled")
-                || combined_lower.contains("failed to connect")
-            {
-                return Err(FrbError::PlatformUnavailable {
-                    message: "fprintd has no enrolled fingerprint device available".to_string(),
-                });
-            }
-            Ok(false)
+            classify_linux_pkcheck_output(output.status.success(), &stderr)
         }
         #[cfg(target_os = "macos")]
         {

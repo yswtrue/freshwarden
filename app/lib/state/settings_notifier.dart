@@ -66,6 +66,14 @@ class JsonFileSettingsStorage implements SettingsStorage {
         if (appData == null || appData.isEmpty) return null;
         return File('$appData\\FreshWarden\\settings.json');
       }
+      if (Platform.isAndroid) {
+        return File('/data/user/0/com.freshwarden/no_backup/settings.json');
+      }
+      if (Platform.isIOS) {
+        final home = env['HOME'];
+        if (home == null || home.isEmpty) return null;
+        return File('$home/Documents/settings.json');
+      }
     } catch (_) {
       return null;
     }
@@ -124,6 +132,7 @@ class AppSettings {
     this.autoLockTimeoutSeconds = 300,
     this.clipboardClearSeconds = 30,
     this.biometricUnlockEnabled = false,
+    this.autoPromptSystemAuthOnLock = false,
     this.globalHotkey = 'Ctrl+Shift+Space',
     this.closeToTray = true,
     this.debugMode = false,
@@ -134,6 +143,7 @@ class AppSettings {
   final int autoLockTimeoutSeconds;
   final int clipboardClearSeconds;
   final bool biometricUnlockEnabled;
+  final bool autoPromptSystemAuthOnLock;
   final String globalHotkey;
   final bool closeToTray;
   final bool debugMode;
@@ -149,6 +159,7 @@ class AppSettings {
         'language': language.name,
         'autoLockTimeoutSeconds': autoLockTimeoutSeconds,
         'clipboardClearSeconds': clipboardClearSeconds,
+        'autoPromptSystemAuthOnLock': autoPromptSystemAuthOnLock,
         'globalHotkey': globalHotkey,
         'closeToTray': closeToTray,
         'debugMode': debugMode,
@@ -160,6 +171,7 @@ class AppSettings {
     int? autoLockTimeoutSeconds,
     int? clipboardClearSeconds,
     bool? biometricUnlockEnabled,
+    bool? autoPromptSystemAuthOnLock,
     String? globalHotkey,
     bool? closeToTray,
     bool? debugMode,
@@ -173,6 +185,8 @@ class AppSettings {
           clipboardClearSeconds ?? this.clipboardClearSeconds,
       biometricUnlockEnabled:
           biometricUnlockEnabled ?? this.biometricUnlockEnabled,
+      autoPromptSystemAuthOnLock:
+          autoPromptSystemAuthOnLock ?? this.autoPromptSystemAuthOnLock,
       globalHotkey: globalHotkey ?? this.globalHotkey,
       closeToTray: closeToTray ?? this.closeToTray,
       debugMode: debugMode ?? this.debugMode,
@@ -220,6 +234,11 @@ class SettingsNotifier extends Notifier<AppSettings> {
         ? trimmedHotkey
         : state.globalHotkey;
 
+    final autoPromptRaw = raw['autoPromptSystemAuthOnLock'];
+    final autoPromptSystemAuthOnLock = autoPromptRaw is bool
+        ? autoPromptRaw
+        : state.autoPromptSystemAuthOnLock;
+
     final closeRaw = raw['closeToTray'];
     final closeToTray = closeRaw is bool ? closeRaw : state.closeToTray;
 
@@ -239,6 +258,7 @@ class SettingsNotifier extends Notifier<AppSettings> {
       language: language,
       autoLockTimeoutSeconds: autoLock,
       clipboardClearSeconds: clipSecs,
+      autoPromptSystemAuthOnLock: autoPromptSystemAuthOnLock,
       globalHotkey: hotkey,
       closeToTray: closeToTray,
       debugMode: debugMode,
@@ -272,6 +292,11 @@ class SettingsNotifier extends Notifier<AppSettings> {
         await ref.read(bridgeProvider).setBiometricEnabled(enabled);
     state = state.copyWith(biometricUnlockEnabled: capability.enabledByUser);
     await ref.read(sessionProvider.notifier).refreshBiometricCapability();
+  }
+
+  void setAutoPromptSystemAuthOnLock(bool enabled) {
+    state = state.copyWith(autoPromptSystemAuthOnLock: enabled);
+    _persist();
   }
 
   void setGlobalHotkey(String hotkey) {

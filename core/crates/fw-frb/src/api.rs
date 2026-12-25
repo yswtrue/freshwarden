@@ -360,6 +360,50 @@ pub async fn unlock_with_biometrics(account_id: String) -> Result<SessionStatusD
     .await
 }
 
+/// Unlocks after the native mobile/macOS host confirms OS system authentication (`BiometricPrompt`
+/// / `LAContext`), still enforcing `available && enabled_by_user` inside Rust.
+#[frb(ignore)]
+pub async fn unlock_with_host_verified_biometrics_with_client(
+    client: &dyn CoreClient,
+    account_id: &str,
+) -> Result<SessionStatusDto, FrbError> {
+    let status = client.biometric_status().await?;
+    if !status.available {
+        return Err(FrbError::PlatformUnavailable {
+            message: "system authentication storage is unavailable on this device".to_string(),
+        });
+    }
+    if !status.enabled_by_user {
+        return Err(FrbError::InvalidInput {
+            message: "system authentication unlock is not enabled for this account".to_string(),
+        });
+    }
+    client.unlock_with_biometrics(account_id).await
+}
+
+/// Host-verified system authentication unlock entry point for Android, iOS, and macOS.
+///
+/// Always fails closed with [`FrbError::PlatformUnavailable`] on Linux and Windows, where OS
+/// verification runs inside Rust via [`unlock_with_biometrics`].
+pub async fn unlock_with_host_verified_biometrics(
+    account_id: String,
+) -> Result<SessionStatusDto, FrbError> {
+    #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
+    {
+        let client = get_client().await?;
+        unlock_with_host_verified_biometrics_with_client(client.as_ref(), &account_id).await
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
+    {
+        let _ = account_id;
+        Err(FrbError::PlatformUnavailable {
+            message:
+                "host-verified system authentication unlock is only supported on Android, iOS, and macOS"
+                    .to_string(),
+        })
+    }
+}
+
 pub async fn lock_vault() -> Result<(), FrbError> {
     get_client().await?.lock().await
 }

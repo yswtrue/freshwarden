@@ -26,6 +26,8 @@ class SessionState {
     this.pendingPasskeyUv,
     this.pendingDesktopUnlockReason,
     this.desktopUnlockRequestSeq = 0,
+    this.suppressAutoPromptOnLock = false,
+    this.systemAuthPromptSeq = 0,
   });
 
   final SessionAuthState authState;
@@ -43,6 +45,8 @@ class SessionState {
   final PasskeyUvRequestedEvent? pendingPasskeyUv;
   final String? pendingDesktopUnlockReason;
   final int desktopUnlockRequestSeq;
+  final bool suppressAutoPromptOnLock;
+  final int systemAuthPromptSeq;
 
   bool get isUnlocked => authState == SessionAuthState.unlocked;
   bool get isLocked => authState == SessionAuthState.locked;
@@ -73,6 +77,8 @@ class SessionState {
     String? pendingDesktopUnlockReason,
     bool clearPendingDesktopUnlockReason = false,
     int? desktopUnlockRequestSeq,
+    bool? suppressAutoPromptOnLock,
+    int? systemAuthPromptSeq,
   }) {
     return SessionState(
       authState: authState ?? this.authState,
@@ -99,6 +105,9 @@ class SessionState {
           : (pendingDesktopUnlockReason ?? this.pendingDesktopUnlockReason),
       desktopUnlockRequestSeq:
           desktopUnlockRequestSeq ?? this.desktopUnlockRequestSeq,
+      suppressAutoPromptOnLock:
+          suppressAutoPromptOnLock ?? this.suppressAutoPromptOnLock,
+      systemAuthPromptSeq: systemAuthPromptSeq ?? this.systemAuthPromptSeq,
     );
   }
 }
@@ -143,6 +152,7 @@ class SessionNotifier extends Notifier<SessionState> {
           state = state.copyWith(
             authState: SessionAuthState.unlocked,
             clearPendingDesktopUnlockReason: true,
+            suppressAutoPromptOnLock: false,
             clearError: true,
           );
         }
@@ -165,6 +175,11 @@ class SessionNotifier extends Notifier<SessionState> {
         state = state.copyWith(
           pendingDesktopUnlockReason: reason,
           desktopUnlockRequestSeq: state.desktopUnlockRequestSeq + 1,
+          suppressAutoPromptOnLock:
+              state.isLocked ? false : state.suppressAutoPromptOnLock,
+          systemAuthPromptSeq: state.isLocked
+              ? state.systemAuthPromptSeq + 1
+              : state.systemAuthPromptSeq,
         );
       case VaultDisconnectedEvent():
         state = state.copyWith(online: false);
@@ -305,7 +320,7 @@ class SessionNotifier extends Notifier<SessionState> {
     }
   }
 
-  Future<void> lock() async {
+  Future<void> lock({bool manual = false}) async {
     await _bridge.lock();
     if (_disposed) return;
     ref.read(vaultProvider.notifier).clear();
@@ -314,9 +329,20 @@ class SessionNotifier extends Notifier<SessionState> {
           ? SessionAuthState.loggedOut
           : SessionAuthState.locked,
       isBusy: false,
+      suppressAutoPromptOnLock: manual,
       clearPendingDesktopEdit: true,
       clearPendingSshApproval: true,
       clearPendingPasskeyUv: true,
+    );
+  }
+
+  /// Signals [LockScreen] to trigger one OS system authentication prompt when
+  /// auto-prompt is enabled (for example, on foreground resume).
+  void requestSystemAuthAutoPrompt() {
+    if (_disposed || !state.isLocked) return;
+    state = state.copyWith(
+      suppressAutoPromptOnLock: false,
+      systemAuthPromptSeq: state.systemAuthPromptSeq + 1,
     );
   }
 
@@ -401,6 +427,10 @@ class SessionNotifier extends Notifier<SessionState> {
       clearLastSyncUtc: status.lastSyncUtc == null,
       encryptionProfile: status.encryptionProfile,
       clearPendingDesktopUnlockReason: status.isUnlocked,
+      suppressAutoPromptOnLock: (status.isUnlocked ||
+              status.authState == SessionAuthState.loggedOut)
+          ? false
+          : state.suppressAutoPromptOnLock,
       clearError: true,
     );
     AppDebugLog.record(

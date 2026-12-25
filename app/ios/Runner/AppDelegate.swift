@@ -69,29 +69,47 @@ import UniformTypeIdentifiers
   // MARK: - Biometrics (LAContext)
 
   private func handleBiometricCapability(result: @escaping FlutterResult) {
-    let context = LAContext()
-    var error: NSError?
-    let available = context.canEvaluatePolicy(
+    let bioContext = LAContext()
+    var bioError: NSError?
+    let bioAvailable = bioContext.canEvaluatePolicy(
       .deviceOwnerAuthenticationWithBiometrics,
-      error: &error
+      error: &bioError
     )
-    let assurance = available ? "hardwareBound" : "unavailable"
+    let ownerContext = LAContext()
+    var ownerError: NSError?
+    let ownerAvailable = ownerContext.canEvaluatePolicy(
+      .deviceOwnerAuthentication,
+      error: &ownerError
+    )
+
+    let available: Bool
+    let assurance: String
     let notice: String?
-    if available {
-      switch context.biometryType {
+    if bioAvailable {
+      available = true
+      assurance = "hardwareBound"
+      switch bioContext.biometryType {
       case .faceID:
-        notice = "Face ID available (Secure Enclave)."
+        notice = "Face ID or device passcode available (Secure Enclave)."
       case .touchID:
-        notice = "Touch ID available (Secure Enclave)."
+        notice = "Touch ID or device passcode available (Secure Enclave)."
       default:
-        if #available(iOS 17.0, *), context.biometryType == .opticID {
-          notice = "Optic ID available (Secure Enclave)."
+        if #available(iOS 17.0, *), bioContext.biometryType == .opticID {
+          notice = "Optic ID or device passcode available (Secure Enclave)."
         } else {
-          notice = "Biometric authentication available."
+          notice = "Biometric or device passcode authentication available."
         }
       }
+    } else if ownerAvailable {
+      available = true
+      assurance = "softwareGated"
+      notice = "Device passcode authentication available (biometrics not enrolled)."
     } else {
-      notice = error?.localizedDescription ?? "Biometric authentication is unavailable."
+      available = false
+      assurance = "unavailable"
+      notice = ownerError?.localizedDescription
+        ?? bioError?.localizedDescription
+        ?? "System authentication is unavailable."
     }
 
     var payload: [String: Any] = [
@@ -119,7 +137,7 @@ import UniformTypeIdentifiers
     let context = LAContext()
     var canEvaluateError: NSError?
     guard context.canEvaluatePolicy(
-      .deviceOwnerAuthenticationWithBiometrics,
+      .deviceOwnerAuthentication,
       error: &canEvaluateError
     ) else {
       DispatchQueue.main.async {
@@ -129,7 +147,7 @@ import UniformTypeIdentifiers
     }
 
     context.evaluatePolicy(
-      .deviceOwnerAuthenticationWithBiometrics,
+      .deviceOwnerAuthentication,
       localizedReason: localizedReason
     ) { success, _ in
       DispatchQueue.main.async {

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>FreshWarden</vendor>
+  <vendor_url>https://github.com/freshwarden/freshwarden</vendor_url>
+
+  <action id="com.freshwarden.unlock">
+    <description>Unlock FreshWarden vault</description>
+    <description xml:lang="zh_CN">解锁 FreshWarden 密码库</description>
+    <message>Authentication is required to unlock your FreshWarden vault</message>
+    <message xml:lang="zh_CN">需要验证身份以解锁您的 FreshWarden 密码库</message>
+    <defaults>
+      <allow_any>auth_self</allow_any>
+      <allow_inactive>auth_self</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

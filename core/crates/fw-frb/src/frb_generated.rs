@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 794170632;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1639117937;
 
 // Section: executor
 
@@ -2022,6 +2022,44 @@ fn wire__crate__api__unlock_with_biometrics_impl(
         },
     )
 }
+fn wire__crate__api__unlock_with_host_verified_biometrics_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "unlock_with_host_verified_biometrics",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_account_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::dto::FrbError>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::unlock_with_host_verified_biometrics(api_account_id)
+                                .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__unlock_with_password_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -3613,10 +3651,16 @@ fn pde_ffi_dispatcher_primary_impl(
         52 => wire__crate__api__sync_vault_impl(port, ptr, rust_vec_len, data_len),
         53 => wire__crate__api__trash_item_impl(port, ptr, rust_vec_len, data_len),
         54 => wire__crate__api__unlock_with_biometrics_impl(port, ptr, rust_vec_len, data_len),
-        55 => wire__crate__api__unlock_with_password_impl(port, ptr, rust_vec_len, data_len),
-        56 => wire__crate__api__update_folder_impl(port, ptr, rust_vec_len, data_len),
-        57 => wire__crate__api__update_item_impl(port, ptr, rust_vec_len, data_len),
-        58 => wire__crate__api__upload_attachment_impl(port, ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__unlock_with_host_verified_biometrics_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        56 => wire__crate__api__unlock_with_password_impl(port, ptr, rust_vec_len, data_len),
+        57 => wire__crate__api__update_folder_impl(port, ptr, rust_vec_len, data_len),
+        58 => wire__crate__api__update_item_impl(port, ptr, rust_vec_len, data_len),
+        59 => wire__crate__api__upload_attachment_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }

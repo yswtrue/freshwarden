@@ -22,19 +22,23 @@ abstract final class PlatformCopy {
     return 'Ctrl+Shift+Space';
   }
 
-  /// Localized human-readable name for the platform biometric mechanism.
+  /// Localized human-readable name for the platform system authentication mechanism.
   static String biometricMethodName(
     TargetPlatform platform,
     AppLocalizations l10n,
   ) {
     return switch (platform) {
-      TargetPlatform.macOS => 'Touch ID',
-      TargetPlatform.iOS => 'Face ID / Touch ID',
+      TargetPlatform.macOS =>
+        l10n.isZh ? 'Touch ID / 系统密码' : 'Touch ID / macOS Password',
+      TargetPlatform.iOS =>
+        l10n.isZh ? 'Face ID / Touch ID / 锁屏密码' : 'Face ID / Touch ID / Passcode',
       TargetPlatform.windows => 'Windows Hello',
-      TargetPlatform.android =>
-        l10n.isZh ? 'Android 生物识别' : 'Android Biometrics',
-      TargetPlatform.linux => 'Polkit / fprintd',
-      TargetPlatform.fuchsia => l10n.isZh ? '系统生物识别' : 'OS Biometrics',
+      TargetPlatform.android => l10n.isZh
+          ? 'Android 指纹 / 锁屏凭据'
+          : 'Android Biometrics / Screen Lock',
+      TargetPlatform.linux =>
+        l10n.isZh ? 'Polkit 系统密码 / 指纹' : 'Polkit / fprintd',
+      TargetPlatform.fuchsia => l10n.isZh ? '系统鉴权' : 'OS System Auth',
     };
   }
 
@@ -80,8 +84,8 @@ abstract final class PlatformCopy {
   ) {
     return switch (platform) {
       TargetPlatform.linux => l10n.isZh
-          ? 'Linux 指纹 / Polkit 生物识别属于软件门控解锁，安全性低于硬件绑定生物识别（Touch ID / Windows Hello）。'
-          : 'Linux fingerprint/Polkit biometric unlock is software-gated and provides lower security assurance than hardware-bound biometrics (Touch ID / Windows Hello).',
+          ? 'Linux Polkit 系统密码 / 指纹鉴权属于软件门控解锁，安全性低于硬件绑定生物识别（Touch ID / Windows Hello）。'
+          : 'Linux Polkit/fingerprint system authentication is software-gated and provides lower security assurance than hardware-bound biometrics (Touch ID / Windows Hello).',
       TargetPlatform.android => l10n.isZh
           ? '尚未检测到硬件级（TEE / StrongBox）生物识别密钥绑定。启用后请确保已设置强锁屏凭据；高敏感操作仍建议验证主密码。'
           : 'Hardware-backed biometric key binding (TEE / StrongBox) could not be confirmed yet. This fallback provides lower assurance than hardware-bound StrongBox/TEE keys.',

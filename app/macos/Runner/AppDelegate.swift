@@ -34,18 +34,62 @@ class AppDelegate: FlutterAppDelegate {
   private func handleBiometricsCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     switch call.method {
     case "isAvailable":
+      let args = call.arguments as? [String: Any]
+      let allowDevicePasscode = (args?["allowDevicePasscode"] as? Bool) ?? true
+      let policy: LAPolicy = allowDevicePasscode
+        ? .deviceOwnerAuthentication
+        : .deviceOwnerAuthenticationWithBiometrics
       let context = LAContext()
       var error: NSError?
-      let available = context.canEvaluatePolicy(
-        .deviceOwnerAuthenticationWithBiometrics,
-        error: &error
-      )
+      let available = context.canEvaluatePolicy(policy, error: &error)
       result(available)
+
+    case "capability":
+      let bioContext = LAContext()
+      var bioError: NSError?
+      let bioAvailable = bioContext.canEvaluatePolicy(
+        .deviceOwnerAuthenticationWithBiometrics,
+        error: &bioError
+      )
+      let ownerContext = LAContext()
+      var ownerError: NSError?
+      let ownerAvailable = ownerContext.canEvaluatePolicy(
+        .deviceOwnerAuthentication,
+        error: &ownerError
+      )
+
+      let available: Bool
+      let assurance: String
+      let notice: String?
+      if bioAvailable {
+        available = true
+        assurance = "hardwareBound"
+        notice = "Touch ID or macOS login password available."
+      } else if ownerAvailable {
+        available = true
+        assurance = "softwareGated"
+        notice = "macOS login password authentication available (biometrics not enrolled)."
+      } else {
+        available = false
+        assurance = "unavailable"
+        notice = ownerError?.localizedDescription
+          ?? bioError?.localizedDescription
+          ?? "System authentication is unavailable."
+      }
+
+      var payload: [String: Any] = [
+        "available": available,
+        "assurance": assurance,
+      ]
+      if let notice {
+        payload["notice"] = notice
+      }
+      result(payload)
 
     case "authenticate":
       let args = call.arguments as? [String: Any]
       let reason = (args?["reason"] as? String) ?? "Unlock FreshWarden vault"
-      let allowDevicePasscode = (args?["allowDevicePasscode"] as? Bool) ?? false
+      let allowDevicePasscode = (args?["allowDevicePasscode"] as? Bool) ?? true
       let policy: LAPolicy = allowDevicePasscode
         ? .deviceOwnerAuthentication
         : .deviceOwnerAuthenticationWithBiometrics

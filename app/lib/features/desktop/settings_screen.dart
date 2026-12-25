@@ -497,6 +497,19 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           value: isBioEnabled,
                           onChanged: isBioAvailable ? _toggleBiometrics : null,
                         ),
+                        SwitchListTile(
+                          key: const Key('settings_biometric_auto_prompt_toggle'),
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(l10n.autoPromptSystemAuthTitle),
+                          subtitle: Text(l10n.autoPromptSystemAuthSubtitle),
+                          value: isBioEnabled &&
+                              settings.autoPromptSystemAuthOnLock,
+                          onChanged: (isBioAvailable && isBioEnabled)
+                              ? (enabled) => ref
+                                  .read(settingsProvider.notifier)
+                                  .setAutoPromptSystemAuthOnLock(enabled)
+                              : null,
+                        ),
                         if (isSoftwareGated) ...[
                           const SizedBox(height: 8),
                           Container(

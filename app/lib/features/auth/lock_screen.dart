@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
 import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
+import '../../state/session_notifier.dart';
 
 /// Vault lock screen requiring master password or optional platform biometrics to unlock.
 class LockScreen extends ConsumerStatefulWidget {
@@ -18,12 +21,46 @@ class _LockScreenState extends ConsumerState<LockScreen> {
   final _passwordFocusNode = FocusNode();
   bool _obscurePassword = true;
   String? _validationError;
+  bool _initialAutoPromptAttempted = false;
+  int _lastHandledPromptSeq = 0;
+  bool _systemAuthInFlight = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _lastHandledPromptSeq = ref.read(sessionProvider).systemAuthPromptSeq;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _maybeAutoPromptSystemAuth(fromExplicitTrigger: false);
+    });
+  }
 
   @override
   void dispose() {
     _passwordController.dispose();
     _passwordFocusNode.dispose();
     super.dispose();
+  }
+
+  void _maybeAutoPromptSystemAuth({required bool fromExplicitTrigger}) {
+    if (!mounted || _systemAuthInFlight) return;
+    if (!fromExplicitTrigger && _initialAutoPromptAttempted) return;
+    final session = ref.read(sessionProvider);
+    if (!session.isLocked ||
+        session.isBusy ||
+        session.accountId == null ||
+        session.accountId!.isEmpty) {
+      return;
+    }
+    if (!fromExplicitTrigger && session.suppressAutoPromptOnLock) return;
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (lifecycle != null && lifecycle != AppLifecycleState.resumed) return;
+    final settings = ref.read(settingsProvider);
+    if (!settings.autoPromptSystemAuthOnLock) return;
+    final bio = session.biometricCapability;
+    if (bio == null || !bio.available || !bio.enabledByUser) return;
+
+    _initialAutoPromptAttempted = true;
+    unawaited(_unlockWithBiometrics());
   }
 
   Future<void> _unlockWithPassword() async {
@@ -65,6 +102,7 @@ class _LockScreenState extends ConsumerState<LockScreen> {
   }
 
   Future<void> _unlockWithBiometrics() async {
+    if (_systemAuthInFlight) return;
     final accountId = ref.read(sessionProvider).accountId;
     if (accountId == null || accountId.isEmpty) {
       return;
@@ -72,17 +110,46 @@ class _LockScreenState extends ConsumerState<LockScreen> {
     setState(() {
       _validationError = null;
     });
+    _systemAuthInFlight = true;
     try {
       await ref
           .read(sessionProvider.notifier)
           .unlockWithBiometrics(accountId: accountId);
     } on FreshWardenException {
       // Error surfaced via sessionProvider.error.
+    } finally {
+      _systemAuthInFlight = false;
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<SessionState>(sessionProvider, (prev, next) {
+      if (next.systemAuthPromptSeq != _lastHandledPromptSeq) {
+        _lastHandledPromptSeq = next.systemAuthPromptSeq;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _maybeAutoPromptSystemAuth(fromExplicitTrigger: true);
+        });
+      }
+      if (!_initialAutoPromptAttempted &&
+          prev?.biometricCapability?.enabledByUser != true &&
+          next.biometricCapability?.enabledByUser == true) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _maybeAutoPromptSystemAuth(fromExplicitTrigger: false);
+        });
+      }
+    });
+    ref.listen<bool>(
+      settingsProvider.select((s) => s.autoPromptSystemAuthOnLock),
+      (prev, next) {
+        if (next && prev != true && !_initialAutoPromptAttempted) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            _maybeAutoPromptSystemAuth(fromExplicitTrigger: false);
+          });
+        }
+      },
+    );
+
     final l10n = AppLocalizations.of(context);
     final session = ref.watch(sessionProvider);
     final scheme = Theme.of(context).colorScheme;
@@ -260,7 +327,7 @@ class _LockScreenState extends ConsumerState<LockScreen> {
                               onPressed:
                                   session.isBusy ? null : _unlockWithBiometrics,
                               icon: const Icon(Icons.fingerprint),
-                              label: const Text('Unlock with Biometrics'),
+                              label: Text(l10n.unlockWithSystemAuth),
                             ),
                           ],
                           if (showSoftwareGatedNotice) ...[
@@ -283,7 +350,7 @@ class _LockScreenState extends ConsumerState<LockScreen> {
                                   const SizedBox(width: 8),
                                   Expanded(
                                     child: Text(
-                                      'This unlock method is software-gated and provides lower security than hardware-bound biometrics.${bio.notice != null && bio.notice!.isNotEmpty ? ' ${bio.notice}' : ''}',
+                                      l10n.lockSoftwareGatedNotice(bio.notice),
                                       style: Theme.of(context)
                                           .textTheme
                                           .bodySmall

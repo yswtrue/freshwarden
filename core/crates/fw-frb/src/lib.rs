@@ -42,10 +42,13 @@ pub use dto::{
 pub use embedded_core::{EmbeddedCoreClient, EmbeddedCoreConfig};
 pub use events::{VaultEventStream, VaultUiEvent};
 pub use platform::{
+    build_linux_pkcheck_process_arg, classify_linux_pkcheck_output,
+    parse_linux_proc_stat_start_time, parse_linux_proc_status_uid, resolve_linux_polkit_action,
     scan_qr_from_screenshot, AutoTypeError, AutoTypeProvider, AutoTypeStatus, BiometricAssurance,
     BiometricCapability, BiometricProvider, ClipboardGuard, ClipboardProvider,
     LinuxAutoTypeBackend, LinuxAutoTypeProvider, LinuxSessionType, ScreenshotProvider,
     SystemAutoTypeProvider, SystemBiometricProvider, SystemClipboardProvider,
-    SystemScreenshotProvider, DEFAULT_CLIPBOARD_CLEAR_SECS, LINUX_SOFTWARE_GATED_NOTICE,
+    SystemScreenshotProvider, DEFAULT_CLIPBOARD_CLEAR_SECS, LINUX_POLKIT_ACTION_ID,
+    LINUX_POLKIT_FALLBACK_ACTION_ID, LINUX_SOFTWARE_GATED_NOTICE,
 };
 pub use qr::{decode_otpauth_qr_png, MAX_QR_DIMENSION, MAX_QR_PIXELS, MAX_QR_PNG_BYTES};

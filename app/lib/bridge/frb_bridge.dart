@@ -3,6 +3,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
+import 'package:flutter/services.dart'
+    show MethodChannel, MissingPluginException, PlatformException;
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
     show AnyhowException, ExternalLibrary, FrbException;
 
@@ -18,12 +20,104 @@ import 'generated/platform/autotype.dart' as ffi_autotype;
 import 'generated/platform/biometrics.dart' as ffi_bio;
 import 'models.dart';
 
+/// Injectable interface for macOS `LocalAuthentication` bridged over
+/// `MethodChannel('com.freshwarden/biometrics')`.
+abstract class MacOsBiometricHost {
+  Future<BiometricCapabilityDto> capability();
+
+  Future<bool> authenticate({
+    required String reason,
+    bool allowDevicePasscode = true,
+  });
+}
+
+/// Production [MacOsBiometricHost] backed by `MethodChannel('com.freshwarden/biometrics')`.
+class MacOsBiometricChannel implements MacOsBiometricHost {
+  const MacOsBiometricChannel({
+    MethodChannel channel = const MethodChannel(channelName),
+  }) : _channel = channel;
+
+  static const String channelName = 'com.freshwarden/biometrics';
+
+  final MethodChannel _channel;
+
+  @override
+  Future<BiometricCapabilityDto> capability() async {
+    try {
+      final result =
+          await _channel.invokeMapMethod<String, dynamic>('capability');
+      if (result == null) {
+        return const BiometricCapabilityDto(
+          available: false,
+          enabledByUser: false,
+          assurance: BiometricAssurance.unavailable,
+        );
+      }
+      final available = result['available'] == true;
+      final rawAssurance = result['assurance'];
+      final assurance = switch (
+          rawAssurance is String ? rawAssurance.toLowerCase().replaceAll('_', '') : '') {
+        _ when !available => BiometricAssurance.unavailable,
+        'hardwarebound' => BiometricAssurance.hardwareBound,
+        'softwaregated' => BiometricAssurance.softwareGated,
+        'unavailable' => BiometricAssurance.unavailable,
+        _ => BiometricAssurance.softwareGated,
+      };
+      final notice =
+          result['notice'] is String ? result['notice'] as String : null;
+      return BiometricCapabilityDto(
+        available: available,
+        enabledByUser: false,
+        assurance: assurance,
+        notice: notice,
+      );
+    } on MissingPluginException catch (e) {
+      return BiometricCapabilityDto(
+        available: false,
+        enabledByUser: false,
+        assurance: BiometricAssurance.unavailable,
+        notice: e.message,
+      );
+    } on PlatformException catch (e) {
+      return BiometricCapabilityDto(
+        available: false,
+        enabledByUser: false,
+        assurance: BiometricAssurance.unavailable,
+        notice: e.message,
+      );
+    }
+  }
+
+  @override
+  Future<bool> authenticate({
+    required String reason,
+    bool allowDevicePasscode = true,
+  }) async {
+    try {
+      final ok = await _channel.invokeMethod<bool>(
+        'authenticate',
+        <String, Object?>{
+          'reason': reason,
+          'allowDevicePasscode': allowDevicePasscode,
+        },
+      );
+      return ok ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+}
+
 /// Production `flutter_rust_bridge` v2 adapter calling native `fw-frb` symbols.
 class FrbFreshWardenBridge implements FreshWardenBridge {
   FrbFreshWardenBridge({
     this.endpoint,
     MobilePlatformHost? mobilePlatformHost,
+    MacOsBiometricHost? macOsBiometricHost,
     this.forceMobileMode,
+    this.forceMacOsMode,
     this.embeddedDbPath,
     this.embeddedIdleTimeoutSecs = 900,
     Future<void> Function({
@@ -32,17 +126,34 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
       required BigInt idleTimeoutSecs,
     })? configureEmbeddedClientFn,
     Future<void> Function()? initRustLibFn,
+    Future<ffi_dto.BiometricStatusDto> Function()? getBiometricStatusFn,
+    Future<ffi_dto.BiometricStatusDto> Function({required bool enabled})?
+        setBiometricUnlockFn,
+    Future<ffi_dto.SessionStatusDto> Function({required String accountId})?
+        unlockWithHostVerifiedBiometricsFn,
   })  : _mobilePlatformHost =
             mobilePlatformHost ?? const MobilePlatformChannel(),
+        _macOsBiometricHost =
+            macOsBiometricHost ?? const MacOsBiometricChannel(),
         _configureEmbeddedClientFn =
             configureEmbeddedClientFn ?? ffi_api.configureEmbeddedClient,
-        _initRustLibFn = initRustLibFn ?? ensureRustLibInitialized;
+        _initRustLibFn = initRustLibFn ?? ensureRustLibInitialized,
+        _getBiometricStatusFn =
+            getBiometricStatusFn ?? ffi_api.getBiometricStatus,
+        _setBiometricUnlockFn =
+            setBiometricUnlockFn ?? ffi_api.setBiometricUnlock,
+        _unlockWithHostVerifiedBiometricsFn =
+            unlockWithHostVerifiedBiometricsFn ??
+                ffi_api.unlockWithHostVerifiedBiometrics;
 
   /// Optional override for the `fw-agent` IPC socket / named-pipe endpoint.
   final String? endpoint;
 
   /// Optional platform-mode override for tests (defaults to [isMobilePlatform]).
   final bool? forceMobileMode;
+
+  /// Optional macOS-mode override for tests (defaults to `Platform.isMacOS`).
+  final bool? forceMacOsMode;
 
   /// Optional vault SQLite path passed to `configureEmbeddedClient` on mobile.
   final String? embeddedDbPath;
@@ -51,14 +162,25 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
   final int embeddedIdleTimeoutSecs;
 
   final MobilePlatformHost _mobilePlatformHost;
+  final MacOsBiometricHost _macOsBiometricHost;
   final Future<void> Function({
     required String dbPath,
     String? serverUrl,
     required BigInt idleTimeoutSecs,
   }) _configureEmbeddedClientFn;
   final Future<void> Function() _initRustLibFn;
+  final Future<ffi_dto.BiometricStatusDto> Function() _getBiometricStatusFn;
+  final Future<ffi_dto.BiometricStatusDto> Function({required bool enabled})
+      _setBiometricUnlockFn;
+  final Future<ffi_dto.SessionStatusDto> Function({required String accountId})
+      _unlockWithHostVerifiedBiometricsFn;
 
   bool get _isMobileMode => forceMobileMode ?? isMobilePlatform;
+
+  bool get _isMacOsMode =>
+      forceMacOsMode ?? (!kIsWeb && Platform.isMacOS);
+
+  bool get _usesHostVerifiedAuth => _isMobileMode || _isMacOsMode;
 
   final StreamController<VaultUiEvent> _eventsController =
       StreamController<VaultUiEvent>.broadcast();
@@ -266,12 +388,43 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
   @override
   Future<SessionStatus> unlockWithBiometrics({
     required String accountId,
-  }) =>
-      _guard(() async {
-        // Delegates directly to fw-frb's gated unlock (capability + opt-in + OS auth).
-        final status = await ffi_api.unlockWithBiometrics(accountId: accountId);
+  }) async {
+    if (_usesHostVerifiedAuth) {
+      final cap = await getBiometricCapability();
+      if (!cap.available) {
+        throw FreshWardenException(
+          code: FreshWardenErrorCode.platformUnavailable,
+          message: cap.notice ??
+              'System authentication unlock is unavailable on this device.',
+        );
+      }
+      if (!cap.enabledByUser) {
+        throw const FreshWardenException(
+          code: FreshWardenErrorCode.invalidInput,
+          message: 'System authentication unlock is not enabled for this account.',
+        );
+      }
+      final verified = await authenticateBiometrics(
+        reason: 'Unlock FreshWarden vault',
+      );
+      if (!verified) {
+        throw const FreshWardenException(
+          code: FreshWardenErrorCode.platformUnavailable,
+          message: 'System authentication was cancelled or not approved.',
+        );
+      }
+      return _guard(() async {
+        final status =
+            await _unlockWithHostVerifiedBiometricsFn(accountId: accountId);
         return _fromFfiSessionStatus(status);
       });
+    }
+    return _guard(() async {
+      // Delegates directly to fw-frb's gated unlock (capability + opt-in + OS auth).
+      final status = await ffi_api.unlockWithBiometrics(accountId: accountId);
+      return _fromFfiSessionStatus(status);
+    });
+  }
 
   @override
   Future<void> lock() => _guard(() async {
@@ -591,9 +744,30 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
 
   @override
   Future<BiometricCapabilityDto> getBiometricCapability() async {
-    if (_isMobileMode) {
+    if (_usesHostVerifiedAuth) {
       try {
-        return await _mobilePlatformHost.biometricCapability();
+        final nativeCap = _isMobileMode
+            ? await _mobilePlatformHost.biometricCapability()
+            : await _macOsBiometricHost.capability();
+        if (!nativeCap.available) {
+          return nativeCap.copyWith(enabledByUser: false);
+        }
+        final status = await _guard(() => _getBiometricStatusFn());
+        if (!status.available) {
+          return BiometricCapabilityDto(
+            available: false,
+            enabledByUser: false,
+            assurance: BiometricAssurance.unavailable,
+            notice: nativeCap.notice ??
+                'System authentication storage is unavailable on this device.',
+          );
+        }
+        return BiometricCapabilityDto(
+          available: true,
+          enabledByUser: status.enabledByUser,
+          assurance: nativeCap.assurance,
+          notice: nativeCap.notice,
+        );
       } catch (err) {
         throw _mapError(err);
       }
@@ -605,12 +779,10 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
   }
 
   @override
-  Future<BiometricCapabilityDto> setBiometricEnabled(bool enabled) =>
-      _guard(() async {
-        await ffi_api.setBiometricUnlock(enabled: enabled);
-        final cap = await ffi_api.getCombinedBiometricCapability();
-        return _fromFfiBiometricCapability(cap);
-      });
+  Future<BiometricCapabilityDto> setBiometricEnabled(bool enabled) async {
+    await _guard(() => _setBiometricUnlockFn(enabled: enabled));
+    return getBiometricCapability();
+  }
 
   @override
   Future<bool> authenticateBiometrics({required String reason}) async {
@@ -618,6 +790,16 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
       try {
         return await _mobilePlatformHost.authenticateBiometrics(
           reason: reason,
+        );
+      } catch (err) {
+        throw _mapError(err);
+      }
+    }
+    if (_isMacOsMode) {
+      try {
+        return await _macOsBiometricHost.authenticate(
+          reason: reason,
+          allowDevicePasscode: true,
         );
       } catch (err) {
         throw _mapError(err);

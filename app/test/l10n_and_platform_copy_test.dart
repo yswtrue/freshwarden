@@ -191,11 +191,11 @@ void main() {
     test('biometric notices and restart policies match each target platform', () {
       expect(
         PlatformCopy.biometricMethodName(TargetPlatform.macOS, en),
-        'Touch ID',
+        'Touch ID / macOS Password',
       );
       expect(
         PlatformCopy.biometricMethodName(TargetPlatform.iOS, en),
-        'Face ID / Touch ID',
+        'Face ID / Touch ID / Passcode',
       );
       expect(
         PlatformCopy.biometricMethodName(TargetPlatform.windows, en),
@@ -203,7 +203,7 @@ void main() {
       );
       expect(
         PlatformCopy.biometricMethodName(TargetPlatform.android, zh),
-        'Android 生物识别',
+        'Android 指纹 / 锁屏凭据',
       );
       expect(
         PlatformCopy.biometricMethodName(TargetPlatform.linux, en),
