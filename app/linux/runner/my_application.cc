@@ -11,6 +11,8 @@ struct _MyApplication {
   FlView* fl_view;
   FlMethodChannel* desktop_native_channel;
   GDBusConnection* session_bus;
+  GCancellable* dbus_cancellable;
+  GArray* active_notif_ids;
   guint notif_action_sub_id;
   gulong focus_in_handler_id;
   gulong delete_event_handler_id;
@@ -193,10 +195,47 @@ static gboolean on_window_delete_event(GtkWidget* /*widget*/,
   return FALSE;
 }
 
+static void close_active_notifications(MyApplication* self) {
+  if (self->session_bus == nullptr || self->active_notif_ids == nullptr ||
+      self->active_notif_ids->len == 0) {
+    return;
+  }
+  for (guint i = 0; i < self->active_notif_ids->len; ++i) {
+    guint32 notif_id = g_array_index(self->active_notif_ids, guint32, i);
+    if (notif_id == 0) {
+      continue;
+    }
+    g_dbus_connection_call(
+        self->session_bus, "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+        "CloseNotification", g_variant_new("(u)", notif_id), nullptr,
+        G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, nullptr, nullptr);
+  }
+  g_array_set_size(self->active_notif_ids, 0);
+}
+
+static void on_notify_reply(GObject* source_object,
+                            GAsyncResult* res,
+                            gpointer user_data) {
+  g_autoptr(GError) error = nullptr;
+  g_autoptr(GVariant) reply = g_dbus_connection_call_finish(
+      G_DBUS_CONNECTION(source_object), res, &error);
+  if (error != nullptr || reply == nullptr) {
+    return;
+  }
+  MyApplication* self = MY_APPLICATION(user_data);
+  guint32 notif_id = 0;
+  g_variant_get(reply, "(u)", &notif_id);
+  if (notif_id != 0 && self->active_notif_ids != nullptr) {
+    g_array_append_val(self->active_notif_ids, notif_id);
+  }
+}
+
 static gboolean on_window_focus_in(GtkWidget* widget,
                                    GdkEventFocus* /*event*/,
-                                   gpointer /*user_data*/) {
+                                   gpointer user_data) {
   gtk_window_set_urgency_hint(GTK_WINDOW(widget), FALSE);
+  close_active_notifications(MY_APPLICATION(user_data));
   return FALSE;
 }
 
@@ -274,16 +313,21 @@ static void handle_show_notification(MyApplication* self, FlValue* args) {
   g_variant_builder_init(&hints_builder, G_VARIANT_TYPE("a{sv}"));
   g_variant_builder_add(&hints_builder, "{sv}", "desktop-entry",
                         g_variant_new_string(APPLICATION_ID));
+  // Use NORMAL urgency (1) + transient hint so Linux notification daemons honor
+  // expire_timeout and auto-dismiss instead of keeping CRITICAL popups sticky.
   g_variant_builder_add(&hints_builder, "{sv}", "urgency",
-                        g_variant_new_byte(urgent ? 2 : 1));
+                        g_variant_new_byte(1));
+  g_variant_builder_add(&hints_builder, "{sv}", "transient",
+                        g_variant_new_boolean(TRUE));
 
   g_dbus_connection_call(
       bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
       "org.freedesktop.Notifications", "Notify",
       g_variant_new("(susssasa{sv}i)", "FreshWarden", static_cast<guint32>(0),
                     APPLICATION_ID, title, body, &actions_builder,
-                    &hints_builder, static_cast<gint32>(10000)),
-      nullptr, G_DBUS_CALL_FLAGS_NONE, 3000, nullptr, nullptr, nullptr);
+                    &hints_builder, static_cast<gint32>(urgent ? 8000 : 5000)),
+      nullptr, G_DBUS_CALL_FLAGS_NONE, 3000, self->dbus_cancellable,
+      on_notify_reply, self);
 }
 
 static void desktop_native_method_call_cb(FlMethodChannel* /*channel*/,
@@ -361,6 +405,12 @@ static void desktop_native_method_call_cb(FlMethodChannel* /*channel*/,
 
   if (g_strcmp0(method, "showNotification") == 0) {
     handle_show_notification(self, args);
+    respond_success_null(method_call);
+    return;
+  }
+
+  if (g_strcmp0(method, "dismissNotifications") == 0) {
+    close_active_notifications(self);
     respond_success_null(method_call);
     return;
   }
@@ -542,6 +592,12 @@ static void my_application_shutdown(GApplication* application) {
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
   cancel_window_timers(self);
+  if (self->dbus_cancellable != nullptr) {
+    g_cancellable_cancel(self->dbus_cancellable);
+  }
+  close_active_notifications(self);
+  g_clear_object(&self->dbus_cancellable);
+  g_clear_pointer(&self->active_notif_ids, g_array_unref);
   if (self->session_bus != nullptr && self->notif_action_sub_id != 0) {
     g_dbus_connection_signal_unsubscribe(self->session_bus,
                                          self->notif_action_sub_id);
@@ -573,7 +629,10 @@ static void my_application_class_init(MyApplicationClass* klass) {
   G_OBJECT_CLASS(klass)->dispose = my_application_dispose;
 }
 
-static void my_application_init(MyApplication* self) {}
+static void my_application_init(MyApplication* self) {
+  self->dbus_cancellable = g_cancellable_new();
+  self->active_notif_ids = g_array_new(FALSE, FALSE, sizeof(guint32));
+}
 
 MyApplication* my_application_new() {
   // Set the program name to the application ID, which helps various systems

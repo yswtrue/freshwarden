@@ -43,6 +43,7 @@ const MIN_RSA_KEY_BITS: usize = 2048;
 const MAX_RSA_KEY_BITS: usize = 8192;
 const MAX_PENDING_SSH_APPROVALS: usize = 16;
 const MAX_SSH_GRACE_SECS: u64 = 3600;
+const SSH_UNLOCK_REQUEST_DEBOUNCE: Duration = Duration::from_secs(2);
 const MAX_HINT_LEN: usize = 128;
 
 const SSH_MSG_USERAUTH_REQUEST: u8 = 50;
@@ -477,6 +478,52 @@ async fn write_failure(stream: &mut LocalStream) -> Result<(), AgentError> {
 }
 
 /// Serves a single authenticated OpenSSH agent connection until EOF or shutdown.
+fn maybe_emit_ssh_unlock_request(
+    state: &mut SessionGuardState,
+    events_tx: &broadcast::Sender<AgentEvent>,
+    reason: &str,
+) -> bool {
+    if state.primary_subscribers == 0 {
+        return false;
+    }
+    let should_emit = state
+        .last_ssh_unlock_request
+        .is_none_or(|last| last.elapsed() >= SSH_UNLOCK_REQUEST_DEBOUNCE);
+    if should_emit {
+        state.last_ssh_unlock_request = Some(Instant::now());
+        let _ = events_tx.send(AgentEvent::DesktopUnlockRequested {
+            reason: reason.to_string(),
+        });
+    }
+    true
+}
+
+async fn await_vault_unlock_for_ssh(
+    stream: &mut LocalStream,
+    events_rx: &mut broadcast::Receiver<AgentEvent>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    timeout: Duration,
+) -> Result<bool, bool> {
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    let mut probe = [0u8; 1];
+
+    loop {
+        tokio::select! {
+            ev = events_rx.recv() => match ev {
+                Ok(AgentEvent::Unlocked) => return Ok(true),
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return Ok(false),
+            },
+            read_res = stream.read(&mut probe) => match read_res {
+                Ok(0) | Err(_) | Ok(_) => return Err(true),
+            },
+            _ = &mut deadline => return Ok(false),
+            _ = shutdown_rx.changed() => return Err(true),
+        }
+    }
+}
+
 pub(crate) async fn handle_ssh_connection(
     mut stream: LocalStream,
     core: Arc<Mutex<VaultCore>>,
@@ -503,21 +550,66 @@ pub(crate) async fn handle_ssh_connection(
                     write_failure(&mut stream).await?;
                     continue;
                 }
-                let (identities, newly_locked) = {
+                let (mut identities, newly_locked, wait_rx) = {
                     let mut guard = core.lock().await;
                     let newly_locked = guard.check_idle_timeout();
+                    let mut state = session_state.lock().await;
                     if newly_locked {
-                        session_state.lock().await.reset_on_lock();
+                        state.reset_on_lock();
                     }
-                    let ids = if newly_locked || !guard.is_unlocked() {
-                        Vec::new()
+                    if !newly_locked && guard.is_unlocked() {
+                        (collect_identities(&guard), false, None)
                     } else {
-                        collect_identities(&guard)
-                    };
-                    (ids, newly_locked)
+                        let has_account = guard.active_account_id().is_some();
+                        let rx = (state.primary_subscribers > 0 && has_account)
+                            .then(|| events_tx.subscribe());
+                        let has_primary = maybe_emit_ssh_unlock_request(
+                            &mut state,
+                            &events_tx,
+                            "SSH agent requested vault unlock",
+                        );
+                        (
+                            Vec::new(),
+                            newly_locked,
+                            if has_primary && has_account { rx } else { None },
+                        )
+                    }
                 };
                 if newly_locked {
                     let _ = events_tx.send(AgentEvent::Locked);
+                }
+
+                if let Some(mut rx) = wait_rx {
+                    match await_vault_unlock_for_ssh(
+                        &mut stream,
+                        &mut rx,
+                        shutdown_rx,
+                        approval_timeout,
+                    )
+                    .await
+                    {
+                        Ok(true) => {
+                            let (ids, relocked) = {
+                                let mut guard = core.lock().await;
+                                let relocked = guard.check_idle_timeout();
+                                if relocked {
+                                    session_state.lock().await.reset_on_lock();
+                                    (Vec::new(), true)
+                                } else if guard.is_unlocked() {
+                                    (collect_identities(&guard), false)
+                                } else {
+                                    (Vec::new(), false)
+                                }
+                            };
+                            if relocked {
+                                let _ = events_tx.send(AgentEvent::Locked);
+                            }
+                            identities = ids;
+                        }
+                        Ok(false) => {}
+                        Err(true) => return Ok(()),
+                        Err(false) => {}
+                    }
                 }
 
                 let resp = serialize_identities_response(identities);
@@ -547,8 +639,18 @@ pub(crate) async fn handle_ssh_connection(
                     let mut state = session_state.lock().await;
                     if newly_locked {
                         state.reset_on_lock();
+                        maybe_emit_ssh_unlock_request(
+                            &mut state,
+                            &events_tx,
+                            "SSH agent signing requires unlocking the vault",
+                        );
                         (None, true)
                     } else if !guard.is_unlocked() {
+                        maybe_emit_ssh_unlock_request(
+                            &mut state,
+                            &events_tx,
+                            "SSH agent signing requires unlocking the vault",
+                        );
                         (None, false)
                     } else {
                         let meta = find_matching_key_meta(&guard, key_blob, flags);

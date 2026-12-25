@@ -15,6 +15,9 @@ abstract class DesktopNotificationHost {
     required String body,
     bool urgent = false,
   });
+
+  /// Closes any active OS notifications previously shown by FreshWarden.
+  Future<void> dismissNotifications();
 }
 
 /// Cross-platform native desktop notification host.
@@ -92,6 +95,16 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
       }
     } catch (_) {
       // Degrade gracefully on headless CI or desktops without notification daemons.
+    }
+  }
+
+  @override
+  Future<void> dismissNotifications() async {
+    if (!isDesktopPlatform || !Platform.isLinux) return;
+    try {
+      await desktopNativeChannel.invokeMethod<void>('dismissNotifications');
+    } catch (_) {
+      // Ignore on headless CI or unsupported runners.
     }
   }
 }

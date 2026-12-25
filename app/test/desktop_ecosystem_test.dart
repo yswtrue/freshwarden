@@ -17,6 +17,7 @@ import 'package:material_ui/material_ui.dart';
 
 class _SpyNotificationHost implements DesktopNotificationHost {
   final List<({String title, String body, bool urgent})> calls = [];
+  int dismissCalls = 0;
 
   @override
   Future<void> showNotification({
@@ -25,6 +26,11 @@ class _SpyNotificationHost implements DesktopNotificationHost {
     bool urgent = false,
   }) async {
     calls.add((title: title, body: body, urgent: urgent));
+  }
+
+  @override
+  Future<void> dismissNotifications() async {
+    dismissCalls++;
   }
 }
 
@@ -647,6 +653,56 @@ void main() {
 
       expect(find.text('Unlock Requested'), findsNothing);
       expect(find.text('FreshWarden — Locked'), findsNothing);
+    });
+
+    testWidgets(
+        'DesktopUnlockRequested while locked raises window, prompts system auth even without autoPromptSetting or resumed lifecycle, and dismisses notifications on unlock',
+        (tester) async {
+      await setDesktopViewport(tester);
+      final bridge = FakeFreshWardenBridge.seeded(
+        initialAuthState: SessionAuthState.locked,
+        biometricCapability: const BiometricCapabilityDto(
+          available: true,
+          enabledByUser: true,
+          assurance: BiometricAssurance.softwareGated,
+          notice: 'Polkit available.',
+        ),
+      );
+      final windowHost = _SpyWindowHost();
+      final notificationHost = _SpyNotificationHost();
+      addTearDown(bridge.dispose);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            bridgeProvider.overrideWithValue(bridge),
+            settingsStorageProvider.overrideWithValue(InMemorySettingsStorage()),
+          ],
+          child: FreshWardenApp(
+            windowHost: windowHost,
+            trayHost: _NoopTrayHost(),
+            hotkeyHost: _NoopHotkeyHost(),
+            processExitHost: _NoopExitHost(),
+            notificationHost: notificationHost,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Simulate unfocused/inactive window on Wayland with autoPromptSystemAuthOnLock == false.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      bridge.emitEvent(
+        const VaultUiEvent.desktopUnlockRequested(
+          reason: 'SSH agent requested vault unlock',
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(windowHost.showCalls, greaterThanOrEqualTo(1));
+      expect(notificationHost.calls.length, 1);
+      expect(notificationHost.dismissCalls, 1);
+      expect(find.text('FreshWarden — Vault Unlocked'), findsOneWidget);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     });
 
     testWidgets(

@@ -51,11 +51,16 @@ class _LockScreenState extends ConsumerState<LockScreen> {
         session.accountId!.isEmpty) {
       return;
     }
+    final forceExternal = fromExplicitTrigger && session.systemAuthPromptForce;
     if (!fromExplicitTrigger && session.suppressAutoPromptOnLock) return;
     final lifecycle = WidgetsBinding.instance.lifecycleState;
-    if (lifecycle != null && lifecycle != AppLifecycleState.resumed) return;
+    if (!forceExternal &&
+        lifecycle != null &&
+        lifecycle != AppLifecycleState.resumed) {
+      return;
+    }
     final settings = ref.read(settingsProvider);
-    if (!settings.autoPromptSystemAuthOnLock) return;
+    if (!settings.autoPromptSystemAuthOnLock && !forceExternal) return;
     final bio = session.biometricCapability;
     if (bio == null || !bio.available || !bio.enabledByUser) return;
 

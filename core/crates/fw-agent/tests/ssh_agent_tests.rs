@@ -1010,3 +1010,68 @@ async fn test_ssh_agent_ecdsa_p256_p384_and_rsa_sha2_signing() {
     server.shutdown();
     handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn test_ssh_agent_locked_request_identities_emits_unlock_and_returns_keys_after_unlock() {
+    let dir = TempEndpointDir::new("fw-agent-ssh-unlock");
+    let key = generate_ed25519_key(21, "Unlock Prompt Key");
+    let pub_key = PublicKey::from_openssh(&key.public_openssh).expect("parse pub key");
+    let expected_blob = pub_key.to_bytes().expect("pub key bytes");
+    let (server, handle) = spawn_server_with_keys(&dir, &[key], Duration::from_secs(5)).await;
+
+    let mut primary_events = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect primary")
+        .subscribe_events()
+        .await
+        .expect("subscribe primary");
+    let mut nm_events = AgentClient::connect(&dir.nm())
+        .await
+        .expect("connect nm")
+        .subscribe_events()
+        .await
+        .expect("subscribe nm");
+    // Give the server a brief moment to increment primary_subscribers.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let ssh_path = dir.ssh();
+    let req_task = tokio::spawn(async move {
+        let mut ssh = ssh_transport::connect(&ssh_path)
+            .await
+            .expect("connect ssh");
+        write_ssh_msg(&mut ssh, &[SSH_AGENTC_REQUEST_IDENTITIES]).await;
+        read_ssh_msg(&mut ssh).await
+    });
+
+    let ev = timeout(Duration::from_secs(2), primary_events.next())
+        .await
+        .expect("unlock event timeout")
+        .expect("unlock event io")
+        .expect("unlock event some");
+    assert!(
+        matches!(ev, AgentEvent::DesktopUnlockRequested { .. }),
+        "expected DesktopUnlockRequested, got {ev:?}"
+    );
+
+    // Unlock vault; the in-flight REQUEST_IDENTITIES must now return the key.
+    unlock_vault(&dir.primary()).await;
+    let resp = timeout(Duration::from_secs(2), req_task)
+        .await
+        .expect("identities response timeout")
+        .expect("task join");
+    let ids = parse_identities(&resp);
+    assert_eq!(ids.len(), 1);
+    assert_eq!(ids[0].0, expected_blob);
+    assert_eq!(ids[0].1, "Unlock Prompt Key");
+
+    // RestrictedNativeMessaging must receive only Unlocked (never DesktopUnlockRequested).
+    let nm_ev = timeout(Duration::from_secs(2), nm_events.next())
+        .await
+        .expect("nm event timeout")
+        .expect("nm event io")
+        .expect("nm event some");
+    assert_eq!(nm_ev, AgentEvent::Unlocked);
+
+    server.shutdown();
+    handle.await.unwrap();
+}

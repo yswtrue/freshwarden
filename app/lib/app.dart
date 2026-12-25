@@ -444,8 +444,13 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
 
     await _showMainWindow(urgent: true);
     if (!mounted) return;
-    if (ref.read(sessionProvider).isUnlocked) {
+    final current = ref.read(sessionProvider);
+    if (current.isUnlocked) {
       ref.read(sessionProvider.notifier).consumePendingDesktopUnlockReason();
+    } else if (current.isLocked) {
+      ref.read(sessionProvider.notifier).requestSystemAuthAutoPrompt(
+            force: true,
+          );
     }
   }
 
@@ -503,6 +508,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
         _desktopUnlockDialogRoute = null;
         _desktopUnlockDialogOpen = false;
         _idleTimer?.recordActivity();
+        unawaited(_effectiveNotificationHost?.dismissNotifications());
       } else if ((prev?.isUnlocked ?? false) && !next.isUnlocked) {
         _idleTimer?.cancel();
         _approvalEpoch++;

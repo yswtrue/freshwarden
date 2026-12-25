@@ -54,6 +54,7 @@ pub(crate) struct SessionGuardState {
     pub(crate) next_ssh_request_id: u64,
     pub(crate) pending_ssh_approvals: HashMap<String, oneshot::Sender<SshApprovalDecision>>,
     pub(crate) ssh_grace_until: HashMap<String, Instant>,
+    pub(crate) last_ssh_unlock_request: Option<Instant>,
     pending_desktop_edits: VecDeque<PendingDesktopEdit>,
     pub(crate) primary_subscribers: usize,
 }
