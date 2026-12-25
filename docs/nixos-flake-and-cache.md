@@ -109,7 +109,7 @@ nix profile install github:yswtrue/freshwarden
 
 ## 3. 维护者：GitHub Actions 自动推送缓存
 
-仓库已配置 [.github/workflows/nix-cache.yml](../.github/workflows/nix-cache.yml)，在推送到 `main` 分支、打 `v*` tag 或手动触发（`workflow_dispatch`）时自动构建 `x86_64-linux` 与 `aarch64-linux` 并推送到 Cachix 的 `yswtrue` 缓存。
+仓库已配置 [.github/workflows/nix-cache.yml](../.github/workflows/nix-cache.yml)，在 `main` 分支的 `CI (Static Checks & Unit Tests)` 全部通过后自动触发（或通过 `workflow_dispatch` 手动触发），构建 `x86_64-linux` 与 `aarch64-linux` 并推送到 Cachix 的 `yswtrue` 缓存。
 
 ### 启用自动推送步骤
 

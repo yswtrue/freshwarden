@@ -197,6 +197,8 @@ flutter.buildFlutterApplication {
   postInstall = ''
     install -Dm0644 "${../packaging/linux/deb/freshwarden.desktop}" \
       "$out/share/applications/com.freshwarden.FreshWarden.desktop"
+    install -Dm0644 "${../packaging/linux/com.freshwarden.unlock.policy}" \
+      "$out/share/polkit-1/actions/com.freshwarden.unlock.policy"
     install -Dm0644 "${../app/assets/icons/tray_icon.png}" \
       "$out/share/icons/hicolor/32x32/apps/freshwarden.png"
     install -Dm0644 "${../app/assets/icons/tray_icon.png}" \
