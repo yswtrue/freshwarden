@@ -2,7 +2,11 @@
 
 FreshWarden 提供了 [flake.nix](../flake.nix)，仅暴露纯净的软件包输出（`packages.<system>.default`、`packages.<system>.freshwarden` 与 `overlays.default`），支持 `x86_64-linux` 和 `aarch64-linux`，不附带额外的 NixOS / Home Manager 模块。
 
-构建产物会自动打包同目录的 `freshwarden`（Flutter 桌面端）、`fw-agent`、`fw`（CLI 与 Native Messaging 桥接）、`lib/libfw_frb.so`，以及 `.desktop` 启动器与 32x32 / 256x256 图标，并已包装好 `xdotool`、`libayatana-appindicator`、`keybinder3`、`libsecret` 等运行时依赖。
+构建产物会自动打包同目录的 `freshwarden`（Flutter 桌面端）、`fw-agent`、`fw`（CLI 与 Native Messaging 桥接）、`lib/libfw_frb.so`，以及 `.desktop` 启动器与 32x32 / 256x256 图标，并已通过 `PATH` 后缀兜底包装了剪贴板（`wl-clipboard`、`xclip`）、TOTP 二维码截图（`grim`、`slurp`、`maim`）、Auto-Type（`xdotool`、`ydotool`）与基础命令（`coreutils`），同时包装好 `libayatana-appindicator`、`keybinder3`、`libsecret` 等运行时依赖库。
+
+> **可选系统服务提示**：以下能力依赖 NixOS 系统级服务或 setuid wrapper，无法打进软件包本身，按需在 `configuration.nix` 中开启：
+> - **指纹生物识别解锁**：`services.fprintd.enable = true;`（并配合系统 `/run/wrappers/bin/pkexec`）。
+> - **Wayland Auto-Type**：`programs.ydotool.enable = true;`（用于运行 `ydotoold` 守护进程）。
 
 ---
 

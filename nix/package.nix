@@ -23,6 +23,13 @@
   keybinder3,
   libsecret,
   xdotool,
+  ydotool,
+  wl-clipboard,
+  xclip,
+  grim,
+  slurp,
+  maim,
+  coreutils,
   libx11,
   libxi,
   libxtst,
@@ -93,6 +100,17 @@ let
       ];
     };
   };
+
+  runtimeBins = [
+    xdotool
+    ydotool
+    wl-clipboard
+    xclip
+    grim
+    slurp
+    maim
+    coreutils
+  ];
 
   runtimeLibs = [
     libayatana-appindicator
@@ -190,10 +208,10 @@ flutter.buildFlutterApplication {
   '';
 
   extraWrapProgramArgs = [
-    "--prefix"
+    "--suffix"
     "PATH"
     ":"
-    (lib.makeBinPath [ xdotool ])
+    (lib.makeBinPath runtimeBins)
     "--prefix"
     "LD_LIBRARY_PATH"
     ":"
