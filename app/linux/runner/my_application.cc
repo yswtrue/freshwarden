@@ -1,8 +1,17 @@
 #include "my_application.h"
 
+#include <cstring>
 #include <flutter_linux/flutter_linux.h>
+#include <glib/gstdio.h>
 
 #include "flutter/generated_plugin_registrant.h"
+
+struct ClipboardSecretPayload {
+  MyApplication* app;
+  guint64 generation;
+  gchar* secret;
+  gsize secret_len;
+};
 
 struct _MyApplication {
   GtkApplication parent_instance;
@@ -21,6 +30,9 @@ struct _MyApplication {
   guint nudge_idle_id;
   gint nudge_restore_w;
   gint nudge_restore_h;
+  guint clipboard_clear_timeout_id;
+  guint64 clipboard_generation;
+  ClipboardSecretPayload* clipboard_active_payload;
 };
 
 struct RemapContext {
@@ -278,6 +290,163 @@ static GDBusConnection* ensure_session_bus(MyApplication* self) {
   return self->session_bus;
 }
 
+static void cancel_clipboard_timer(MyApplication* self) {
+  if (self->clipboard_clear_timeout_id != 0) {
+    g_source_remove(self->clipboard_clear_timeout_id);
+    self->clipboard_clear_timeout_id = 0;
+  }
+}
+
+static void scrub_and_free_clipboard_payload(ClipboardSecretPayload* payload) {
+  if (payload == nullptr) {
+    return;
+  }
+  if (payload->secret != nullptr) {
+    volatile unsigned char* p =
+        reinterpret_cast<volatile unsigned char*>(payload->secret);
+    for (gsize i = 0; i < payload->secret_len; ++i) {
+      p[i] = 0;
+    }
+    g_free(payload->secret);
+    payload->secret = nullptr;
+  }
+  payload->secret_len = 0;
+  g_free(payload);
+}
+
+static void on_clipboard_get_cb(GtkClipboard* /*clipboard*/,
+                                GtkSelectionData* selection_data,
+                                guint info,
+                                gpointer user_data) {
+  ClipboardSecretPayload* payload =
+      static_cast<ClipboardSecretPayload*>(user_data);
+  if (payload == nullptr) {
+    return;
+  }
+  GdkAtom target = gtk_selection_data_get_target(selection_data);
+  if (info == 1 ||
+      target == gdk_atom_intern_static_string("x-kde-passwordManagerHint")) {
+    static const guchar kSecretHint[] = "secret";
+    gtk_selection_data_set(selection_data, target, 8, kSecretHint, 6);
+    return;
+  }
+  if (payload->secret != nullptr) {
+    gtk_selection_data_set_text(selection_data, payload->secret,
+                                static_cast<gint>(payload->secret_len));
+  }
+}
+
+static void on_clipboard_clear_cb(GtkClipboard* /*clipboard*/,
+                                  gpointer user_data) {
+  ClipboardSecretPayload* payload =
+      static_cast<ClipboardSecretPayload*>(user_data);
+  if (payload == nullptr) {
+    return;
+  }
+  if (payload->app != nullptr &&
+      payload->app->clipboard_active_payload == payload) {
+    payload->app->clipboard_active_payload = nullptr;
+    cancel_clipboard_timer(payload->app);
+  }
+  scrub_and_free_clipboard_payload(payload);
+}
+
+static gboolean on_clipboard_clear_timeout_cb(gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  self->clipboard_clear_timeout_id = 0;
+  if (self->clipboard_active_payload != nullptr &&
+      self->clipboard_active_payload->generation ==
+          self->clipboard_generation) {
+    GtkClipboard* clipboard = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    if (clipboard != nullptr) {
+      gtk_clipboard_clear(clipboard);
+    }
+  }
+  return G_SOURCE_REMOVE;
+}
+
+static void handle_copy_sensitive_clipboard(MyApplication* self,
+                                            FlValue* args,
+                                            FlMethodCall* method_call) {
+  if (args == nullptr || fl_value_get_type(args) != FL_VALUE_TYPE_MAP) {
+    g_autoptr(FlMethodResponse) response = FL_METHOD_RESPONSE(
+        fl_method_error_response_new("INVALID_ARGS",
+                                     "copySensitiveClipboard expects a map",
+                                     nullptr));
+    fl_method_call_respond(method_call, response, nullptr);
+    return;
+  }
+  FlValue* text_val = fl_value_lookup_string(args, "text");
+  if (text_val == nullptr ||
+      fl_value_get_type(text_val) != FL_VALUE_TYPE_STRING) {
+    g_autoptr(FlMethodResponse) response = FL_METHOD_RESPONSE(
+        fl_method_error_response_new("INVALID_ARGS",
+                                     "copySensitiveClipboard requires text",
+                                     nullptr));
+    fl_method_call_respond(method_call, response, nullptr);
+    return;
+  }
+  const gchar* text = fl_value_get_string(text_val);
+  gint64 ttl_seconds = 30;
+  FlValue* ttl_val = fl_value_lookup_string(args, "ttlSeconds");
+  if (ttl_val != nullptr && fl_value_get_type(ttl_val) == FL_VALUE_TYPE_INT) {
+    ttl_seconds = fl_value_get_int(ttl_val);
+  }
+  if (ttl_seconds < 0) {
+    ttl_seconds = 0;
+  } else if (ttl_seconds > 86400) {
+    ttl_seconds = 86400;
+  }
+
+  GtkClipboard* clipboard = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+  if (clipboard == nullptr) {
+    g_autoptr(FlMethodResponse) response = FL_METHOD_RESPONSE(
+        fl_method_error_response_new("CLIPBOARD_FAILED",
+                                     "GDK_SELECTION_CLIPBOARD unavailable",
+                                     nullptr));
+    fl_method_call_respond(method_call, response, nullptr);
+    return;
+  }
+
+  static const GtkTargetEntry kClipboardTargets[] = {
+      {const_cast<gchar*>("UTF8_STRING"), 0, 0},
+      {const_cast<gchar*>("text/plain;charset=utf-8"), 0, 0},
+      {const_cast<gchar*>("text/plain"), 0, 0},
+      {const_cast<gchar*>("STRING"), 0, 0},
+      {const_cast<gchar*>("x-kde-passwordManagerHint"), 0, 1},
+  };
+
+  cancel_clipboard_timer(self);
+  const guint64 next_generation = ++self->clipboard_generation;
+  ClipboardSecretPayload* payload = g_new0(ClipboardSecretPayload, 1);
+  payload->app = self;
+  payload->generation = next_generation;
+  payload->secret = g_strdup(text);
+  payload->secret_len = std::strlen(text);
+
+  gboolean ok = gtk_clipboard_set_with_data(
+      clipboard, kClipboardTargets,
+      static_cast<gint>(G_N_ELEMENTS(kClipboardTargets)), on_clipboard_get_cb,
+      on_clipboard_clear_cb, payload);
+  if (!ok) {
+    scrub_and_free_clipboard_payload(payload);
+    g_autoptr(FlMethodResponse) response = FL_METHOD_RESPONSE(
+        fl_method_error_response_new("CLIPBOARD_FAILED",
+                                     "gtk_clipboard_set_with_data failed",
+                                     nullptr));
+    fl_method_call_respond(method_call, response, nullptr);
+    return;
+  }
+
+  self->clipboard_active_payload = payload;
+  gtk_clipboard_set_can_store(clipboard, nullptr, 0);
+  if (ttl_seconds > 0) {
+    self->clipboard_clear_timeout_id = g_timeout_add_seconds(
+        static_cast<guint>(ttl_seconds), on_clipboard_clear_timeout_cb, self);
+  }
+  respond_success_null(method_call);
+}
+
 static void handle_show_notification(MyApplication* self, FlValue* args) {
   if (args == nullptr || fl_value_get_type(args) != FL_VALUE_TYPE_MAP) {
     return;
@@ -409,6 +578,11 @@ static void desktop_native_method_call_cb(FlMethodChannel* /*channel*/,
     return;
   }
 
+  if (g_strcmp0(method, "copySensitiveClipboard") == 0) {
+    handle_copy_sensitive_clipboard(self, args, method_call);
+    return;
+  }
+
   if (g_strcmp0(method, "dismissNotifications") == 0) {
     close_active_notifications(self);
     respond_success_null(method_call);
@@ -425,6 +599,36 @@ static void first_frame_cb(MyApplication* self, FlView* view) {
   gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
 }
 
+static gboolean has_system_data_file(const gchar* subdir,
+                                     const gchar* filename) {
+  const gchar* const* dirs = g_get_system_data_dirs();
+  if (dirs == nullptr) {
+    return FALSE;
+  }
+  for (gsize i = 0; dirs[i] != nullptr; ++i) {
+    g_autofree gchar* candidate =
+        g_build_filename(dirs[i], subdir, filename, nullptr);
+    if (g_file_test(candidate, G_FILE_TEST_IS_REGULAR)) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+static void cleanup_stale_nix_desktop_entry(const gchar* data_dir) {
+  g_autofree gchar* desktop_path = g_build_filename(
+      data_dir, "applications", APPLICATION_ID ".desktop", nullptr);
+  if (!g_file_test(desktop_path, G_FILE_TEST_IS_REGULAR)) {
+    return;
+  }
+  g_autofree gchar* contents = nullptr;
+  if (g_file_get_contents(desktop_path, &contents, nullptr, nullptr) &&
+      contents != nullptr &&
+      std::strstr(contents, "Exec=/nix/store/") != nullptr) {
+    g_unlink(desktop_path);
+  }
+}
+
 // Ensures Wayland compositors (e.g. KDE KWin) can resolve the app icon and
 // human-readable name via app_id -> .desktop lookup even when run from build/.
 static void ensure_wayland_desktop_entry(const gchar* exe_path,
@@ -434,22 +638,27 @@ static void ensure_wayland_desktop_entry(const gchar* exe_path,
     return;
   }
 
-  g_autofree gchar* icon_dir = g_build_filename(
-      data_dir, "icons", "hicolor", "256x256", "apps", nullptr);
-  if (g_mkdir_with_parents(icon_dir, 0755) == 0 &&
-      g_file_test(icon_path, G_FILE_TEST_IS_REGULAR)) {
-    g_autofree gchar* dest_icon = g_build_filename(
-        icon_dir, APPLICATION_ID ".png", nullptr);
-    g_autofree gchar* icon_bytes = nullptr;
-    gsize icon_len = 0;
-    if (g_file_get_contents(icon_path, &icon_bytes, &icon_len, nullptr)) {
-      g_file_set_contents(dest_icon, icon_bytes, static_cast<gssize>(icon_len),
-                          nullptr);
+  if (!has_system_data_file("icons/hicolor/256x256/apps",
+                            APPLICATION_ID ".png")) {
+    g_autofree gchar* icon_dir = g_build_filename(
+        data_dir, "icons", "hicolor", "256x256", "apps", nullptr);
+    if (g_mkdir_with_parents(icon_dir, 0755) == 0 &&
+        g_file_test(icon_path, G_FILE_TEST_IS_REGULAR)) {
+      g_autofree gchar* dest_icon =
+          g_build_filename(icon_dir, APPLICATION_ID ".png", nullptr);
+      g_autofree gchar* icon_bytes = nullptr;
+      gsize icon_len = 0;
+      if (g_file_get_contents(icon_path, &icon_bytes, &icon_len, nullptr)) {
+        g_file_set_contents(dest_icon, icon_bytes,
+                            static_cast<gssize>(icon_len), nullptr);
+      }
     }
   }
 
-  if (g_file_test("/usr/share/applications/" APPLICATION_ID ".desktop",
-                  G_FILE_TEST_IS_REGULAR)) {
+  gboolean is_nix_store = g_str_has_prefix(exe_path, "/nix/store/");
+  if (has_system_data_file("applications", APPLICATION_ID ".desktop") ||
+      is_nix_store) {
+    cleanup_stale_nix_desktop_entry(data_dir);
     return;
   }
 
@@ -592,6 +801,15 @@ static void my_application_shutdown(GApplication* application) {
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
   cancel_window_timers(self);
+  cancel_clipboard_timer(self);
+  if (self->clipboard_active_payload != nullptr) {
+    self->clipboard_active_payload->app = nullptr;
+    self->clipboard_active_payload = nullptr;
+    GtkClipboard* clipboard = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    if (clipboard != nullptr) {
+      gtk_clipboard_clear(clipboard);
+    }
+  }
   if (self->dbus_cancellable != nullptr) {
     g_cancellable_cancel(self->dbus_cancellable);
   }

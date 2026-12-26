@@ -7,6 +7,7 @@ import '../../bridge/models.dart';
 import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
 import '../../theme/desktop_theme.dart';
+import '../common/copy_toast.dart';
 
 /// Displays a live-updating TOTP verification code with countdown ring,
 /// masked authenticator seed toggle, and guarded clipboard copy.
@@ -125,24 +126,22 @@ class _TotpTileState extends ConsumerState<TotpTile> {
 
     final settings = ref.read(settingsProvider);
     final clearAfter = settings.clipboardClearDuration;
-    await ref.read(bridgeProvider).copySensitive(
-          code,
-          autoClearAfter: clearAfter,
-        );
-    if (!mounted) return;
-    if (widget.onCopied != null) {
-      widget.onCopied!(code, clearAfter);
-      return;
+    try {
+      await ref.read(bridgeProvider).copySensitive(
+            code,
+            autoClearAfter: clearAfter,
+          );
+      if (!mounted) return;
+      if (widget.onCopied != null) {
+        widget.onCopied!(code, clearAfter);
+        return;
+      }
+      final l10n = AppLocalizations.of(context);
+      showCopyToast(context, l10n.totpCopiedAutoClear(clearAfter.inSeconds));
+    } on FreshWardenException catch (e) {
+      if (!mounted) return;
+      showCopyToast(context, e.message, isError: true);
     }
-    final messenger = ScaffoldMessenger.maybeOf(context);
-    final l10n = AppLocalizations.of(context);
-    messenger?.hideCurrentSnackBar();
-    messenger?.showSnackBar(
-      SnackBar(
-        content: Text(l10n.totpCopiedAutoClear(clearAfter.inSeconds)),
-        duration: const Duration(seconds: 3),
-      ),
-    );
   }
 
   @override

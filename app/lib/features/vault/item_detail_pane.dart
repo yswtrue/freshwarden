@@ -5,6 +5,7 @@ import '../../bridge/models.dart';
 import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
 import '../../theme/desktop_theme.dart';
+import '../common/copy_toast.dart';
 import '../editor/attachments_section.dart';
 import '../editor/move_to_org_dialog.dart';
 import 'sidebar_nav.dart';
@@ -66,20 +67,21 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
 
   Future<void> _copySensitive(String value, String label) async {
     final clearAfter = ref.read(settingsProvider).clipboardClearDuration;
-    await ref.read(bridgeProvider).copySensitive(
-          value,
-          autoClearAfter: clearAfter,
-        );
-    if (!mounted) return;
-    final messenger = ScaffoldMessenger.maybeOf(context);
-    final l10n = AppLocalizations.of(context);
-    messenger?.hideCurrentSnackBar();
-    messenger?.showSnackBar(
-      SnackBar(
-        content: Text(l10n.copiedFieldAutoClear(label, clearAfter.inSeconds)),
-        duration: const Duration(seconds: 3),
-      ),
-    );
+    try {
+      await ref.read(bridgeProvider).copySensitive(
+            value,
+            autoClearAfter: clearAfter,
+          );
+      if (!mounted) return;
+      final l10n = AppLocalizations.of(context);
+      showCopyToast(
+        context,
+        l10n.copiedFieldAutoClear(label, clearAfter.inSeconds),
+      );
+    } on FreshWardenException catch (e) {
+      if (!mounted) return;
+      showCopyToast(context, e.message, isError: true);
+    }
   }
 
   Future<void> _runMutation(Future<void> Function() action) async {

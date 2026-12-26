@@ -12,6 +12,7 @@ import '../../l10n/platform_copy.dart';
 import '../../state/debug_log.dart';
 import '../../state/providers.dart';
 import '../../state/settings_notifier.dart';
+import '../common/copy_toast.dart';
 import '../mobile/mobile_platform_channel.dart';
 import 'window_lifecycle.dart';
 
@@ -149,12 +150,19 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       ...(_debugLogs?.entries ?? const <String>[]),
       ...AppDebugLog.entries(),
     ].join('\n');
-    await ref.read(bridgeProvider).copySensitive(combined);
-    if (!mounted) return;
-    setState(() {
-      _errorMessage = null;
-      _statusMessage = l10n.logsCopiedStatus;
-    });
+    try {
+      await ref.read(bridgeProvider).copySensitive(combined);
+      if (!mounted) return;
+      setState(() {
+        _errorMessage = null;
+        _statusMessage = l10n.logsCopiedStatus;
+      });
+      showCopyToast(context, l10n.logsCopiedStatus);
+    } on FreshWardenException catch (e) {
+      if (!mounted) return;
+      setState(() => _errorMessage = e.message);
+      showCopyToast(context, e.message, isError: true);
+    }
   }
 
   Future<void> _clearDebugLogs() async {
@@ -236,6 +244,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       _errorMessage = null;
       _statusMessage = l10n.sshSocketCopied;
     });
+    showCopyToast(context, l10n.sshSocketCopied);
   }
 
   Future<void> _toggleBiometrics(bool enabled) async {

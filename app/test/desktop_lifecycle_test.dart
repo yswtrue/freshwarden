@@ -175,7 +175,9 @@ class _SpyBridge extends FakeFreshWardenBridge {
   int lockCalls = 0;
   int logoutCalls = 0;
   int stopAgentCalls = 0;
+  int autoTypeCalls = 0;
   Object? nextAutoTypeError;
+  Object? nextCopyError;
 
   @override
   Stream<VaultUiEvent> get events => _inner.events;
@@ -224,8 +226,12 @@ class _SpyBridge extends FakeFreshWardenBridge {
   Future<void> copySensitive(
     String text, {
     Duration autoClearAfter = const Duration(seconds: 30),
-  }) =>
-      _inner.copySensitive(text, autoClearAfter: autoClearAfter);
+  }) async {
+    if (nextCopyError != null) {
+      throw nextCopyError!;
+    }
+    await _inner.copySensitive(text, autoClearAfter: autoClearAfter);
+  }
 
   @override
   Future<void> autoType({
@@ -233,6 +239,7 @@ class _SpyBridge extends FakeFreshWardenBridge {
     required String password,
     bool submit = false,
   }) async {
+    autoTypeCalls++;
     if (nextAutoTypeError != null) {
       throw nextAutoTypeError!;
     }
@@ -414,7 +421,10 @@ void main() {
 
       expect(find.textContaining('GitHub'), findsOneWidget);
 
-      // Copy TOTP button fetches and copies code via guarded clipboard.
+      // No Enter -> Auto-Type FilterChip toggle; Shift+Enter triggers Auto-Type directly.
+      expect(find.byType(FilterChip), findsNothing);
+
+      // Copy TOTP button fetches and copies code via guarded clipboard and shows toast.
       final totpFinder = find.byKey(const Key('quick_access_copy_totp_button'));
       expect(totpFinder, findsOneWidget);
       await tester.tap(totpFinder);
@@ -422,17 +432,102 @@ void main() {
       expect(bridge.copiedSensitiveHistory, isNotEmpty);
       final copiedTotp = bridge.copiedSensitiveHistory.last;
       expect(copiedTotp.length, 6);
+      expect(find.byKey(const Key('quick_access_status_message')), findsOneWidget);
 
-      // Pressing Enter copies the selected login password.
+      // Pressing Enter copies the selected login password and updates toast.
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
       expect(bridge.copiedSensitiveHistory.length, 2);
       expect(bridge.copiedSensitiveHistory.last, isNot(equals(copiedTotp)));
+      expect(find.byKey(const Key('quick_access_status_message')), findsOneWidget);
 
       // Pressing Escape hides the overlay.
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
       expect(dismissCount, 1);
+    });
+
+    testWidgets('test_quick_access_shift_enter_triggers_autotype',
+        (tester) async {
+      final bridge = _SpyBridge.seededUnlocked();
+      addTearDown(bridge.dispose);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            bridgeProvider.overrideWithValue(bridge),
+          ],
+          child: MaterialApp(
+            home: Scaffold(
+              body: QuickAccessOverlay(
+                onDismiss: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(QuickAccessOverlay)),
+      );
+      await container.read(sessionProvider.notifier).initialize();
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('quick_access_search_field')),
+        'GitHub',
+      );
+      await tester.pumpAndSettle();
+
+      // Holding Shift + Enter invokes Auto-Type without copying.
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.pumpAndSettle();
+
+      expect(bridge.autoTypeCalls, 1);
+      expect(bridge.copiedSensitiveHistory, isEmpty);
+      expect(find.byKey(const Key('quick_access_status_message')), findsOneWidget);
+    });
+
+    testWidgets('test_quick_access_copy_error_shows_toast', (tester) async {
+      final bridge = _SpyBridge.seededUnlocked();
+      addTearDown(bridge.dispose);
+      bridge.nextCopyError = const FreshWardenException(
+        code: FreshWardenErrorCode.platformUnavailable,
+        message: 'clipboard unavailable',
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            bridgeProvider.overrideWithValue(bridge),
+          ],
+          child: MaterialApp(
+            home: Scaffold(
+              body: QuickAccessOverlay(
+                onDismiss: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(QuickAccessOverlay)),
+      );
+      await container.read(sessionProvider.notifier).initialize();
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('quick_access_search_field')),
+        'GitHub',
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('quick_access_copy_password_button')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('quick_access_status_message')), findsOneWidget);
+      expect(find.text('clipboard unavailable'), findsOneWidget);
     });
 
     testWidgets(

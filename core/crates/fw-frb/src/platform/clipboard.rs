@@ -191,9 +191,16 @@ impl ClipboardProvider for SystemClipboardProvider {
                     text.as_bytes(),
                 );
             }
+            if is_env_nonempty("DISPLAY") && super::command_exists("xsel") {
+                return pipe_to_command_detached(
+                    "xsel",
+                    &["--clipboard", "--input"],
+                    text.as_bytes(),
+                );
+            }
             Err(FrbError::PlatformUnavailable {
                 message:
-                    "no clipboard utility found (install wl-clipboard for Wayland or xclip for X11)"
+                    "no clipboard utility found (install wl-clipboard for Wayland, or xclip/xsel for X11)"
                         .to_string(),
             })
         }
@@ -266,9 +273,31 @@ impl ClipboardProvider for SystemClipboardProvider {
                 }
                 return bytes_to_optional_zeroizing_string(output.stdout);
             }
+            if is_env_nonempty("DISPLAY") && super::command_exists("xsel") {
+                let output = std::process::Command::new("xsel")
+                    .args(["--clipboard", "--output"])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .map_err(|err| FrbError::PlatformUnavailable {
+                        message: format!("failed to run xsel: {err}"),
+                    })?;
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+                    if stderr.contains("nothing is copied")
+                        || stderr.contains("clipboard is empty")
+                        || stderr.contains("not available")
+                    {
+                        return Ok(None);
+                    }
+                    return Err(FrbError::PlatformUnavailable {
+                        message: "xsel failed to read clipboard".to_string(),
+                    });
+                }
+                return bytes_to_optional_zeroizing_string(output.stdout);
+            }
             Err(FrbError::PlatformUnavailable {
                 message:
-                    "no clipboard utility found (install wl-clipboard for Wayland or xclip for X11)"
+                    "no clipboard utility found (install wl-clipboard for Wayland, or xclip/xsel for X11)"
                         .to_string(),
             })
         }
@@ -321,9 +350,12 @@ impl ClipboardProvider for SystemClipboardProvider {
             if is_env_nonempty("DISPLAY") && super::command_exists("xclip") {
                 return pipe_to_command_detached("xclip", &["-selection", "clipboard", "-in"], &[]);
             }
+            if is_env_nonempty("DISPLAY") && super::command_exists("xsel") {
+                return run_status_command("xsel", &["--clipboard", "--clear"]);
+            }
             Err(FrbError::PlatformUnavailable {
                 message:
-                    "no clipboard utility found (install wl-clipboard for Wayland or xclip for X11)"
+                    "no clipboard utility found (install wl-clipboard for Wayland, or xclip/xsel for X11)"
                         .to_string(),
             })
         }

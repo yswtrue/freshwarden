@@ -5,6 +5,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter/src/foundation/_features.dart' as fw_features;
 import 'package:flutter/src/widgets/_window.dart' as fw;
+import 'package:flutter/src/widgets/_window_linux.dart' as fw_linux;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:window_manager/windowing.dart';
@@ -123,13 +124,27 @@ class QuickAccessWindowHandle {
       ),
     );
     try {
+      if (controller is fw_linux.WindowControllerLinux) {
+        controller.setDecorated(false);
+      }
+    } catch (_) {}
+    try {
       final nativeWin = nativeWindowOf(controller);
+      nativeWin?.setFrameless(true);
+      nativeWin?.isVisibleInTaskbar = false;
       nativeWin?.center();
       nativeWin?.isAlwaysOnTop = true;
     } catch (_) {
-      // Wayland compositors may restrict centering or always-on-top.
+      // Wayland compositors may restrict centering, always-on-top, or taskbar hints.
     }
     return QuickAccessWindowHandle._(controller, onCloseRequested);
+  }
+
+  void startDragging() {
+    if (_destroyed) return;
+    try {
+      nativeWindowOf(controller)?.startDragging();
+    } catch (_) {}
   }
 
   void activate() {
@@ -194,7 +209,19 @@ class QuickAccessStandaloneWindow extends StatelessWidget {
               const SingleActivator(LogicalKeyboardKey.escape): onDismiss,
             },
             child: Scaffold(
-              body: QuickAccessOverlay(onDismiss: onDismiss),
+              body: Builder(
+                builder: (innerContext) => DecoratedBox(
+                  decoration: BoxDecoration(
+                    border: Border.all(
+                      color: Theme.of(innerContext).colorScheme.outlineVariant,
+                    ),
+                  ),
+                  child: QuickAccessOverlay(
+                    onDismiss: onDismiss,
+                    onStartDragging: handle.startDragging,
+                  ),
+                ),
+              ),
             ),
           ),
         ),

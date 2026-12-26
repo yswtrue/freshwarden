@@ -25,10 +25,12 @@
     fontconfig
     wayland
 
-    # System tray, global hotkey, Secret Service keyring, and X11 Auto-Type support
+    # System tray, global hotkey, Secret Service keyring, clipboard, and X11 Auto-Type support
     libayatana-appindicator
     keybinder3
     libsecret
+    wl-clipboard
+    xclip
     xdotool
     xorg.libX11
     xorg.libXi

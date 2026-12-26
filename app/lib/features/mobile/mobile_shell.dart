@@ -6,6 +6,7 @@ import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
 import '../../theme/desktop_theme.dart';
 import '../../widgets/offline_banner.dart';
+import '../common/copy_toast.dart';
 import '../desktop/settings_screen.dart';
 import '../editor/attachments_section.dart';
 import '../editor/item_editor_pane.dart';
@@ -526,13 +527,16 @@ class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
             autoClearAfter: clearAfter,
           );
       if (!mounted) return;
+      final l10n = AppLocalizations.of(context);
+      final msg = l10n.copiedAutoClear(clearAfter.inSeconds);
       setState(() {
-        _statusMessage =
-            'Copied — auto-clears in ${clearAfter.inSeconds}s';
+        _statusMessage = msg;
       });
+      showCopyToast(context, msg);
     } on FreshWardenException catch (e) {
       if (!mounted) return;
       setState(() => _statusMessage = e.message);
+      showCopyToast(context, e.message, isError: true);
     }
   }
 

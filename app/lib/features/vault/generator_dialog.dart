@@ -5,6 +5,7 @@ import '../../bridge/models.dart';
 import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
 import '../../theme/desktop_theme.dart';
+import '../common/copy_toast.dart';
 
 enum _GeneratorMode {
   password,
@@ -134,15 +135,23 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
   Future<void> _copyOutput() async {
     if (_output.isEmpty) return;
     final clearAfter = ref.read(settingsProvider).clipboardClearDuration;
-    await ref.read(bridgeProvider).copySensitive(
-          _output,
-          autoClearAfter: clearAfter,
-        );
-    if (!mounted) return;
-    setState(() {
-      _statusMessage =
-          'Copied to clipboard — auto-clears in ${clearAfter.inSeconds}s';
-    });
+    try {
+      await ref.read(bridgeProvider).copySensitive(
+            _output,
+            autoClearAfter: clearAfter,
+          );
+      if (!mounted) return;
+      final l10n = AppLocalizations.of(context);
+      final msg = l10n.copiedToClipboardAutoClear(clearAfter.inSeconds);
+      setState(() {
+        _statusMessage = msg;
+      });
+      showCopyToast(context, msg);
+    } on FreshWardenException catch (e) {
+      if (!mounted) return;
+      setState(() => _statusMessage = e.message);
+      showCopyToast(context, e.message, isError: true);
+    }
   }
 
   @override

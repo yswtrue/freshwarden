@@ -517,11 +517,37 @@ class AppLocalizations {
         'Quick Access — fuzzy search vault (Esc to hide)',
         '快速访问 — 模糊搜索密码库（按 Esc 隐藏）',
       );
-  String quickAccessEnterHint(bool autoType) => _t(
-        'Enter: ${autoType ? 'Auto-Type' : 'Copy secret'}  •  Esc: Hide',
-        'Enter：${autoType ? '自动输入' : '复制密码'}  •  Esc：隐藏',
+  String get quickAccessShortcutsHint => _t(
+        'Enter: Copy  •  Shift+Enter: Auto-Type  •  Esc: Hide',
+        'Enter：复制密码  •  Shift+Enter：自动输入  •  Esc：隐藏',
       );
-  String get enterAutoTypeChip => _t('Enter → Auto-Type', 'Enter → 自动输入');
+  String get copySecret => _t('Copy Secret', '复制密码');
+  String get copyTotpShort => _t('Copy TOTP', '复制动态口令');
+  String get autoTypeAction => _t('Auto-Type', '自动输入');
+  String quickAccessCopiedSecret(String name, int seconds) => _t(
+        'Copied secret for "$name" — clears in ${seconds}s',
+        '已复制「$name」的密码 — $seconds 秒后自动清空',
+      );
+  String quickAccessCopiedTotp(String name, int remainingSecs) => _t(
+        'Copied TOTP for "$name" (${remainingSecs}s left)',
+        '已复制「$name」的动态口令（剩余 $remainingSecs 秒）',
+      );
+  String quickAccessAutoTyped(String name) => _t(
+        'Auto-Typed credentials for "$name".',
+        '已自动输入「$name」的凭据。',
+      );
+  String quickAccessNoCopyableSecret(String name) => _t(
+        'No copyable secret stored on "$name".',
+        '「$name」没有可复制的密钥。',
+      );
+  String quickAccessNoTotpSecret(String name) => _t(
+        'No TOTP secret configured for "$name".',
+        '「$name」未配置动态口令密钥。',
+      );
+  String get quickAccessAutoTypeLoginOnly => _t(
+        'Auto-Type is supported only for Login items.',
+        '自动输入仅支持登录条目。',
+      );
   String get copyPassword => _t('Copy Password', '复制密码');
   String get noMatchingVaultItems =>
       _t('No matching vault items.', '没有匹配的密码库条目。');

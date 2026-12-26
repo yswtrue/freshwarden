@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
@@ -28,14 +30,16 @@ Future<void> showQuickAccessDialog(BuildContext context) {
 }
 
 /// Spotlight-style Quick Access overlay for fuzzy lookup, guarded clipboard copy,
-/// live TOTP copy, and Auto-Type with explicit Wayland degradation fallback.
+/// live TOTP copy, and Shift+Enter Auto-Type with explicit Wayland degradation fallback.
 class QuickAccessOverlay extends ConsumerStatefulWidget {
   const QuickAccessOverlay({
     super.key,
     required this.onDismiss,
+    this.onStartDragging,
   });
 
   final VoidCallback onDismiss;
+  final VoidCallback? onStartDragging;
 
   @override
   ConsumerState<QuickAccessOverlay> createState() => _QuickAccessOverlayState();
@@ -46,12 +50,12 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
   late final FocusNode _searchFocusNode;
   String _query = '';
   int _selectedIndex = 0;
-  bool _enterTriggersAutoType = false;
   bool _busy = false;
-  String? _statusMessage;
+  Timer? _toastTimer;
+  String? _toastMessage;
+  bool _toastIsError = false;
   String? _waylandFallbackMessage;
   VaultItemSummary? _waylandFallbackItem;
-  String? _errorMessage;
 
   @override
   void initState() {
@@ -67,9 +71,26 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
 
   @override
   void dispose() {
+    _toastTimer?.cancel();
     _searchController.dispose();
     _searchFocusNode.dispose();
     super.dispose();
+  }
+
+  void _showToast(String message, {bool isError = false}) {
+    _toastTimer?.cancel();
+    if (!mounted) return;
+    setState(() {
+      _toastMessage = message;
+      _toastIsError = isError;
+    });
+    _toastTimer = Timer(const Duration(milliseconds: 2500), () {
+      if (!mounted) return;
+      setState(() {
+        _toastMessage = null;
+        _toastIsError = false;
+      });
+    });
   }
 
   List<VaultItemSummary> _rankedItems() {
@@ -114,9 +135,8 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
         event.logicalKey == LogicalKeyboardKey.numpadEnter) {
       final selected = _currentSelected(items);
       if (selected != null) {
-        final forceAutoType = _enterTriggersAutoType ||
-            HardwareKeyboard.instance.isShiftPressed;
-        if (forceAutoType && selected.cipherType == CipherType.login) {
+        final isShift = HardwareKeyboard.instance.isShiftPressed;
+        if (isShift && selected.cipherType == CipherType.login) {
           _triggerAutoType(selected);
         } else {
           _copyPassword(selected);
@@ -131,7 +151,6 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
     if (_busy) return;
     setState(() {
       _busy = true;
-      _errorMessage = null;
     });
     try {
       final item = await ref.read(bridgeProvider).getItem(summary.id);
@@ -143,10 +162,10 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
       };
       if (secret == null || secret.isEmpty) {
         if (!mounted) return;
-        setState(() {
-          _busy = false;
-          _errorMessage = 'No copyable secret stored on "${summary.name}".';
-        });
+        final l10n = AppLocalizations.of(context);
+        setState(() => _busy = false);
+        _showToast(l10n.quickAccessNoCopyableSecret(summary.name),
+            isError: true);
         return;
       }
       final clearAfter = ref.read(settingsProvider).clipboardClearDuration;
@@ -155,19 +174,19 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
             autoClearAfter: clearAfter,
           );
       if (!mounted) return;
+      final l10n = AppLocalizations.of(context);
       setState(() {
         _busy = false;
         _waylandFallbackMessage = null;
         _waylandFallbackItem = null;
-        _statusMessage =
-            'Copied secret for "${summary.name}" (clears in ${clearAfter.inSeconds}s).';
       });
+      _showToast(
+        l10n.quickAccessCopiedSecret(summary.name, clearAfter.inSeconds),
+      );
     } on FreshWardenException catch (e) {
       if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _errorMessage = e.message;
-      });
+      setState(() => _busy = false);
+      _showToast(e.message, isError: true);
     }
   }
 
@@ -175,7 +194,6 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
     if (_busy) return;
     setState(() {
       _busy = true;
-      _errorMessage = null;
     });
     try {
       final bridge = ref.read(bridgeProvider);
@@ -186,27 +204,22 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
       };
       if (totpSecret == null || totpSecret.isEmpty) {
         if (!mounted) return;
-        setState(() {
-          _busy = false;
-          _errorMessage = 'No TOTP secret configured for "${summary.name}".';
-        });
+        final l10n = AppLocalizations.of(context);
+        setState(() => _busy = false);
+        _showToast(l10n.quickAccessNoTotpSecret(summary.name), isError: true);
         return;
       }
       final totp = await bridge.computeTotp(totpSecret);
       final clearAfter = ref.read(settingsProvider).clipboardClearDuration;
       await bridge.copySensitive(totp.code, autoClearAfter: clearAfter);
       if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _statusMessage =
-            'Copied TOTP for "${summary.name}" (${totp.remainingSecs}s left).';
-      });
+      final l10n = AppLocalizations.of(context);
+      setState(() => _busy = false);
+      _showToast(l10n.quickAccessCopiedTotp(summary.name, totp.remainingSecs));
     } on FreshWardenException catch (e) {
       if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _errorMessage = e.message;
-      });
+      setState(() => _busy = false);
+      _showToast(e.message, isError: true);
     }
   }
 
@@ -214,7 +227,6 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
     if (_busy) return;
     setState(() {
       _busy = true;
-      _errorMessage = null;
       _waylandFallbackMessage = null;
       _waylandFallbackItem = null;
     });
@@ -224,10 +236,9 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
       final login = item.data;
       if (login is! LoginData) {
         if (!mounted) return;
-        setState(() {
-          _busy = false;
-          _errorMessage = 'Auto-Type is supported only for Login items.';
-        });
+        final l10n = AppLocalizations.of(context);
+        setState(() => _busy = false);
+        _showToast(l10n.quickAccessAutoTypeLoginOnly, isError: true);
         return;
       }
       await bridge.autoType(
@@ -236,10 +247,9 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
         submit: false,
       );
       if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _statusMessage = 'Auto-Typed credentials for "${summary.name}".';
-      });
+      final l10n = AppLocalizations.of(context);
+      setState(() => _busy = false);
+      _showToast(l10n.quickAccessAutoTyped(summary.name));
     } on AutoTypeError catch (e) {
       if (!mounted) return;
       final l10n = AppLocalizations.of(context);
@@ -253,10 +263,8 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
           _waylandFallbackItem = summary;
         });
       } else {
-        setState(() {
-          _busy = false;
-          _errorMessage = e.message;
-        });
+        setState(() => _busy = false);
+        _showToast(e.message, isError: true);
       }
     } on FreshWardenException catch (e) {
       if (!mounted) return;
@@ -273,10 +281,8 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
           _waylandFallbackItem = summary;
         });
       } else {
-        setState(() {
-          _busy = false;
-          _errorMessage = e.message;
-        });
+        setState(() => _busy = false);
+        _showToast(e.message, isError: true);
       }
     }
   }
@@ -327,195 +333,256 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
     return Material(
       color: scheme.surface,
       borderRadius: BorderRadius.circular(10),
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
+      child: Stack(
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Expanded(
-                  child: TextField(
-                    key: const Key('quick_access_search_field'),
-                    controller: _searchController,
-                    focusNode: _searchFocusNode,
-                    decoration: InputDecoration(
-                      hintText: l10n.quickAccessSearchHint,
-                      prefixIcon: const Icon(Icons.bolt_outlined, size: 18),
+                Row(
+                  children: [
+                    if (widget.onStartDragging != null)
+                      GestureDetector(
+                        behavior: HitTestBehavior.translucent,
+                        onPanStart: (_) => widget.onStartDragging!(),
+                        child: Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: Icon(
+                            Icons.drag_indicator,
+                            size: 18,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                    Expanded(
+                      child: TextField(
+                        key: const Key('quick_access_search_field'),
+                        controller: _searchController,
+                        focusNode: _searchFocusNode,
+                        decoration: InputDecoration(
+                          hintText: l10n.quickAccessSearchHint,
+                          prefixIcon: const Icon(Icons.bolt_outlined, size: 18),
+                        ),
+                        onChanged: (value) {
+                          setState(() {
+                            _query = value;
+                            _selectedIndex = 0;
+                            _waylandFallbackMessage = null;
+                            _waylandFallbackItem = null;
+                          });
+                        },
+                      ),
                     ),
-                    onChanged: (value) {
-                      setState(() {
-                        _query = value;
-                        _selectedIndex = 0;
-                        _waylandFallbackMessage = null;
-                        _waylandFallbackItem = null;
-                        _errorMessage = null;
-                      });
-                    },
+                    const SizedBox(width: 8),
+                    IconButton(
+                      key: const Key('quick_access_close_button'),
+                      tooltip: l10n.closeEsc,
+                      onPressed: widget.onDismiss,
+                      icon: const Icon(Icons.close, size: 18),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  onPanStart: widget.onStartDragging != null
+                      ? (_) => widget.onStartDragging!()
+                      : null,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    child: Text(
+                      l10n.quickAccessShortcutsHint,
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                    ),
                   ),
                 ),
-                const SizedBox(width: 8),
-                IconButton(
-                  key: const Key('quick_access_close_button'),
-                  tooltip: l10n.closeEsc,
-                  onPressed: widget.onDismiss,
-                  icon: const Icon(Icons.close, size: 18),
-                ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            Row(
-              children: [
-                Text(
-                  l10n.quickAccessEnterHint(_enterTriggersAutoType),
-                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                      ),
-                ),
-                const Spacer(),
-                FilterChip(
-                  label: Text(l10n.enterAutoTypeChip),
-                  selected: _enterTriggersAutoType,
-                  onSelected: (value) =>
-                      setState(() => _enterTriggersAutoType = value),
-                  visualDensity: VisualDensity.compact,
-                ),
-              ],
-            ),
-            if (_waylandFallbackMessage != null && _waylandFallbackItem != null) ...[
-              const SizedBox(height: 8),
-              Container(
-                key: const Key('wayland_autotype_degradation_banner'),
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: scheme.tertiaryContainer,
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: scheme.tertiary),
-                ),
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.warning_amber_rounded,
-                      size: 18,
-                      color: scheme.onTertiaryContainer,
+                if (_waylandFallbackMessage != null &&
+                    _waylandFallbackItem != null) ...[
+                  const SizedBox(height: 8),
+                  Container(
+                    key: const Key('wayland_autotype_degradation_banner'),
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: scheme.tertiaryContainer,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: scheme.tertiary),
                     ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        _waylandFallbackMessage!,
-                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                              color: scheme.onTertiaryContainer,
-                            ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    FilledButton.tonalIcon(
-                      key: const Key('quick_access_copy_fallback_button'),
-                      onPressed: () => _copyPassword(_waylandFallbackItem!),
-                      icon: const Icon(Icons.copy, size: 14),
-                      label: Text(l10n.copyPassword),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-            if (_errorMessage != null) ...[
-              const SizedBox(height: 8),
-              Text(
-                _errorMessage!,
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: scheme.error,
-                    ),
-              ),
-            ],
-            if (_statusMessage != null) ...[
-              const SizedBox(height: 6),
-              Text(
-                _statusMessage!,
-                key: const Key('quick_access_status_message'),
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: scheme.primary,
-                    ),
-              ),
-            ],
-            const SizedBox(height: 8),
-            const Divider(height: 1),
-            Expanded(
-              child: items.isEmpty
-                  ? Center(
-                      child: Text(
-                        l10n.noMatchingVaultItems,
-                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                              color: scheme.onSurfaceVariant,
-                            ),
-                      ),
-                    )
-                  : ListView.builder(
-                      itemCount: items.length,
-                      itemBuilder: (context, index) {
-                        final item = items[index];
-                        final isSelected = selected?.id == item.id;
-                        return ListTile(
-                          key: Key('quick_access_item_${item.id}'),
-                          dense: true,
-                          selected: isSelected,
-                          selectedTileColor:
-                              scheme.primaryContainer.withValues(alpha: 0.45),
-                          leading: Icon(cipherTypeIcon(item.cipherType), size: 18),
-                          title: Text(
-                            item.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.warning_amber_rounded,
+                          size: 18,
+                          color: scheme.onTertiaryContainer,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            _waylandFallbackMessage!,
+                            style:
+                                Theme.of(context).textTheme.bodySmall?.copyWith(
+                                      color: scheme.onTertiaryContainer,
+                                    ),
                           ),
-                          subtitle: item.subtitle != null
-                              ? Text(
-                                  item.subtitle!,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                )
-                              : null,
-                          trailing: isSelected
-                              ? const Icon(Icons.keyboard_return, size: 14)
-                              : null,
-                          onTap: () => setState(() => _selectedIndex = index),
-                        );
-                      },
+                        ),
+                        const SizedBox(width: 8),
+                        FilledButton.tonalIcon(
+                          key: const Key('quick_access_copy_fallback_button'),
+                          onPressed: () =>
+                              _copyPassword(_waylandFallbackItem!),
+                          icon: const Icon(Icons.copy, size: 14),
+                          label: Text(l10n.copyPassword),
+                        ),
+                      ],
                     ),
+                  ),
+                ],
+                const SizedBox(height: 8),
+                const Divider(height: 1),
+                Expanded(
+                  child: items.isEmpty
+                      ? Center(
+                          child: Text(
+                            l10n.noMatchingVaultItems,
+                            style: Theme.of(context)
+                                .textTheme
+                                .bodyMedium
+                                ?.copyWith(
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                          ),
+                        )
+                      : ListView.builder(
+                          itemCount: items.length,
+                          itemBuilder: (context, index) {
+                            final item = items[index];
+                            final isSelected = selected?.id == item.id;
+                            return ListTile(
+                              key: Key('quick_access_item_${item.id}'),
+                              dense: true,
+                              selected: isSelected,
+                              selectedTileColor: scheme.primaryContainer
+                                  .withValues(alpha: 0.45),
+                              leading: Icon(
+                                cipherTypeIcon(item.cipherType),
+                                size: 18,
+                              ),
+                              title: Text(
+                                item.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              subtitle: item.subtitle != null
+                                  ? Text(
+                                      item.subtitle!,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    )
+                                  : null,
+                              trailing: isSelected
+                                  ? const Icon(Icons.keyboard_return, size: 14)
+                                  : null,
+                              onTap: () =>
+                                  setState(() => _selectedIndex = index),
+                            );
+                          },
+                        ),
+                ),
+                if (selected != null) ...[
+                  const Divider(height: 1),
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        FilledButton.icon(
+                          key: const Key('quick_access_copy_password_button'),
+                          onPressed:
+                              _busy ? null : () => _copyPassword(selected),
+                          icon: const Icon(Icons.copy, size: 16),
+                          label: Text(l10n.copySecret),
+                        ),
+                        if (selected.hasTotp)
+                          OutlinedButton.icon(
+                            key: const Key('quick_access_copy_totp_button'),
+                            onPressed: _busy ? null : () => _copyTotp(selected),
+                            icon: const Icon(Icons.timer_outlined, size: 16),
+                            label: Text(l10n.copyTotpShort),
+                          ),
+                        if (selected.cipherType == CipherType.login)
+                          Tooltip(
+                            message: 'Shift+Enter',
+                            child: OutlinedButton.icon(
+                              key: const Key('quick_access_autotype_button'),
+                              onPressed: _busy
+                                  ? null
+                                  : () => _triggerAutoType(selected),
+                              icon: const Icon(
+                                Icons.keyboard_outlined,
+                                size: 16,
+                              ),
+                              label: Text(l10n.autoTypeAction),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ],
             ),
-            if (selected != null) ...[
-              const Divider(height: 1),
-              Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  children: [
-                    FilledButton.icon(
-                      key: const Key('quick_access_copy_password_button'),
-                      onPressed: _busy ? null : () => _copyPassword(selected),
-                      icon: const Icon(Icons.copy, size: 16),
-                      label: const Text('Copy Secret'),
+          ),
+          if (_toastMessage != null)
+            Positioned(
+              left: 16,
+              right: 16,
+              bottom: 12,
+              child: IgnorePointer(
+                child: Material(
+                  elevation: 4,
+                  borderRadius: BorderRadius.circular(8),
+                  color: _toastIsError
+                      ? scheme.errorContainer
+                      : scheme.inverseSurface,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
                     ),
-                    if (selected.hasTotp)
-                      OutlinedButton.icon(
-                        key: const Key('quick_access_copy_totp_button'),
-                        onPressed: _busy ? null : () => _copyTotp(selected),
-                        icon: const Icon(Icons.timer_outlined, size: 16),
-                        label: const Text('Copy TOTP'),
-                      ),
-                    if (selected.cipherType == CipherType.login)
-                      OutlinedButton.icon(
-                        key: const Key('quick_access_autotype_button'),
-                        onPressed: _busy ? null : () => _triggerAutoType(selected),
-                        icon: const Icon(Icons.keyboard_outlined, size: 16),
-                        label: const Text('Auto-Type'),
-                      ),
-                  ],
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          _toastIsError
+                              ? Icons.error_outline
+                              : Icons.check_circle_outline,
+                          size: 16,
+                          color: _toastIsError
+                              ? scheme.onErrorContainer
+                              : scheme.onInverseSurface,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            _toastMessage!,
+                            key: const Key('quick_access_status_message'),
+                            style:
+                                Theme.of(context).textTheme.bodySmall?.copyWith(
+                                      color: _toastIsError
+                                          ? scheme.onErrorContainer
+                                          : scheme.onInverseSurface,
+                                    ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
               ),
-            ],
-          ],
-        ),
+            ),
+        ],
       ),
     );
   }

@@ -8,6 +8,7 @@ import 'package:flutter/services.dart'
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
     show AnyhowException, ExternalLibrary, FrbException;
 
+import '../features/desktop/desktop_notification.dart' show desktopNativeChannel;
 import '../features/mobile/mobile_platform_channel.dart';
 import '../state/settings_notifier.dart';
 import 'bridge.dart';
@@ -723,6 +724,23 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
         throw _mapError(err);
       }
       return;
+    }
+    if (!kIsWeb && Platform.isLinux) {
+      final effectiveTtl = autoClearAfter.inSeconds.clamp(0, 86400);
+      try {
+        await desktopNativeChannel.invokeMethod<void>(
+          'copySensitiveClipboard',
+          <String, Object?>{
+            'text': text,
+            'ttlSeconds': effectiveTtl,
+          },
+        );
+        return;
+      } on MissingPluginException {
+        // Headless tests or non-GTK hosts fall back to Rust ClipboardGuard.
+      } on PlatformException {
+        // Fall back to Rust wl-copy/xclip/xsel backend if GTK clipboard failed.
+      }
     }
     return _guard(() => ffi_api.copySensitiveToClipboard(
           text: text,
