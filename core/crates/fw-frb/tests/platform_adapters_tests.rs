@@ -638,7 +638,11 @@ impl CoreClient for MockBiometricClient {
         _request_id: &str,
         _approved: bool,
         _grace_seconds: u64,
+        _until_lock: bool,
     ) -> Result<(), FrbError> {
+        unimplemented!()
+    }
+    async fn set_auto_lock_timeout(&self, _idle_timeout_secs: u64) -> Result<(), FrbError> {
         unimplemented!()
     }
     async fn respond_passkey_uv(

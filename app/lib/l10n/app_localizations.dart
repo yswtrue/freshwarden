@@ -252,6 +252,14 @@ class AppLocalizations {
       _t('Auto-lock idle timeout (seconds)', '空闲自动锁定时间（秒）');
   String get autoLockTimeoutHelper =>
       _t('30 – 86400 seconds', '30 – 86400 秒');
+  String get autoLockOnExitOnlyTitle => _t(
+        'Never auto-lock (lock only on app exit)',
+        '不自动锁定（仅在应用退出时锁定）',
+      );
+  String get autoLockOnExitOnlySubtitle => _t(
+        'Keep the vault unlocked while the app is running (including in the system tray). Locks only when you lock manually or quit the app.',
+        '应用运行期间（含最小化到托盘）保持解锁，仅在手动锁定或退出应用时锁定。',
+      );
   String get clipboardClearLabel =>
       _t('Clipboard auto-clear (seconds)', '剪贴板自动清空（秒）');
   String get clipboardClearHelper => _t('5 – 300 seconds', '5 – 300 秒');
@@ -426,6 +434,7 @@ class AppLocalizations {
         '主机未经验证：SSH 客户端未提供可识别的主机或上下文。请仅在您刚发起该 SSH 操作时批准。',
       );
   String get allowFiveMinutes => _t('Allow 5 min', '允许 5 分钟');
+  String get allowUntilLock => _t('Until locked', '直到重新锁定');
   String get allowOnce => _t('Allow once', '仅允许一次');
   String get passkeyUvTitleFull =>
       _t('Passkey Verification Request', 'Passkey 验证请求');

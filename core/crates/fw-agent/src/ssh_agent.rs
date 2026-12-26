@@ -49,10 +49,33 @@ const MAX_HINT_LEN: usize = 128;
 const SSH_MSG_USERAUTH_REQUEST: u8 = 50;
 const SSHSIG_MAGIC: &[u8] = b"SSHSIG";
 
+/// Cached per-key SSH signing grant cleared whenever the vault locks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SshGraceGrant {
+    Until(Instant),
+    UntilLock,
+}
+
+impl SshGraceGrant {
+    pub(crate) fn is_active(&self, now: Instant) -> bool {
+        match self {
+            Self::Until(until) => *until > now,
+            Self::UntilLock => true,
+        }
+    }
+}
+
+enum SshGrantedPolicy {
+    Once,
+    TimedSecs(u64),
+    UntilLock,
+}
+
 /// Approval decision delivered by a `PrimaryUser` IPC client for an SSH signing request.
 pub(crate) struct SshApprovalDecision {
     pub(crate) approved: bool,
     pub(crate) grace_seconds: u64,
+    pub(crate) until_lock: bool,
 }
 
 /// Non-secret summary of an SSH identity exposed by the agent.
@@ -655,13 +678,15 @@ pub(crate) async fn handle_ssh_connection(
                     } else {
                         let meta = find_matching_key_meta(&guard, key_blob, flags);
                         let now = Instant::now();
-                        state.ssh_grace_until.retain(|_, until| *until > now);
+                        state
+                            .ssh_grace_grants
+                            .retain(|_, grant| grant.is_active(now));
                         let epoch = state.session_epoch;
                         let grace_ok = meta.as_ref().is_some_and(|m| {
                             state
-                                .ssh_grace_until
+                                .ssh_grace_grants
                                 .get(&m.grace_key)
-                                .is_some_and(|until| *until > now)
+                                .is_some_and(|grant| grant.is_active(now))
                         });
                         (meta.map(|m| (m, grace_ok, epoch)), false)
                     }
@@ -674,8 +699,8 @@ pub(crate) async fn handle_ssh_connection(
                     continue;
                 };
 
-                let grant_grace_secs = if approved_via_grace {
-                    0
+                let granted_policy = if approved_via_grace {
+                    SshGrantedPolicy::Once
                 } else {
                     let host = extract_host_hint(data);
                     match await_ssh_approval(
@@ -690,7 +715,7 @@ pub(crate) async fn handle_ssh_connection(
                     )
                     .await
                     {
-                        Ok(secs) => secs,
+                        Ok(policy) => policy,
                         Err(close_conn) => {
                             let _ = write_failure(&mut stream).await;
                             if close_conn {
@@ -764,14 +789,22 @@ pub(crate) async fn handle_ssh_connection(
                     } else if !guard.is_unlocked() || state.session_epoch != captured_epoch {
                         (false, false)
                     } else {
-                        if grant_grace_secs > 0 {
-                            let bounded =
-                                Duration::from_secs(grant_grace_secs.min(MAX_SSH_GRACE_SECS));
-                            if let Some(expires_at) = Instant::now().checked_add(bounded) {
+                        match granted_policy {
+                            SshGrantedPolicy::UntilLock => {
                                 state
-                                    .ssh_grace_until
-                                    .insert(meta.grace_key.clone(), expires_at);
+                                    .ssh_grace_grants
+                                    .insert(meta.grace_key.clone(), SshGraceGrant::UntilLock);
                             }
+                            SshGrantedPolicy::TimedSecs(secs) => {
+                                let bounded = Duration::from_secs(secs.min(MAX_SSH_GRACE_SECS));
+                                if let Some(expires_at) = Instant::now().checked_add(bounded) {
+                                    state.ssh_grace_grants.insert(
+                                        meta.grace_key.clone(),
+                                        SshGraceGrant::Until(expires_at),
+                                    );
+                                }
+                            }
+                            SshGrantedPolicy::Once => {}
                         }
                         (true, false)
                     }
@@ -798,7 +831,7 @@ pub(crate) async fn handle_ssh_connection(
 }
 
 /// Waits for a `PrimaryUser` approval decision.
-/// Returns `Ok(grace_seconds)` on approval, or `Err(close_connection)` on failure.
+/// Returns `Ok(SshGrantedPolicy)` on approval, or `Err(close_connection)` on failure.
 #[allow(clippy::too_many_arguments)]
 async fn await_ssh_approval(
     stream: &mut LocalStream,
@@ -809,7 +842,7 @@ async fn await_ssh_approval(
     captured_epoch: u64,
     key_name: &str,
     host: &str,
-) -> Result<u64, bool> {
+) -> Result<SshGrantedPolicy, bool> {
     let (tx, mut rx) = oneshot::channel();
     let request_id = {
         let mut state = session_state.lock().await;
@@ -844,7 +877,17 @@ async fn await_ssh_approval(
         res = &mut rx => {
             guard.armed = false;
             match res {
-                Ok(SshApprovalDecision { approved: true, grace_seconds }) => Ok(grace_seconds),
+                Ok(SshApprovalDecision {
+                    approved: true,
+                    until_lock: true,
+                    ..
+                }) => Ok(SshGrantedPolicy::UntilLock),
+                Ok(SshApprovalDecision {
+                    approved: true,
+                    grace_seconds,
+                    until_lock: false,
+                }) if grace_seconds > 0 => Ok(SshGrantedPolicy::TimedSecs(grace_seconds)),
+                Ok(SshApprovalDecision { approved: true, .. }) => Ok(SshGrantedPolicy::Once),
                 Ok(SshApprovalDecision { approved: false, .. }) | Err(_) => Err(false),
             }
         }
@@ -983,12 +1026,16 @@ mod tests {
         assert_eq!(state.session_epoch, 0);
         let (tx, _rx) = oneshot::channel();
         state.pending_ssh_approvals.insert("ssh-sign-1".into(), tx);
+        state.ssh_grace_grants.insert(
+            "k-timed".into(),
+            SshGraceGrant::Until(Instant::now() + Duration::from_secs(30)),
+        );
         state
-            .ssh_grace_until
-            .insert("k".into(), Instant::now() + Duration::from_secs(30));
+            .ssh_grace_grants
+            .insert("k-until-lock".into(), SshGraceGrant::UntilLock);
         state.reset_on_lock();
         assert_eq!(state.session_epoch, 1);
         assert!(state.pending_ssh_approvals.is_empty());
-        assert!(state.ssh_grace_until.is_empty());
+        assert!(state.ssh_grace_grants.is_empty());
     }
 }

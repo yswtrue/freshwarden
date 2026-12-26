@@ -178,6 +178,7 @@ class _SpyBridge extends FakeFreshWardenBridge {
   int autoTypeCalls = 0;
   Object? nextAutoTypeError;
   Object? nextCopyError;
+  VoidCallback? onAutoType;
 
   @override
   Stream<VaultUiEvent> get events => _inner.events;
@@ -240,6 +241,7 @@ class _SpyBridge extends FakeFreshWardenBridge {
     bool submit = false,
   }) async {
     autoTypeCalls++;
+    onAutoType?.call();
     if (nextAutoTypeError != null) {
       throw nextAutoTypeError!;
     }
@@ -528,6 +530,103 @@ void main() {
 
       expect(find.byKey(const Key('quick_access_status_message')), findsOneWidget);
       expect(find.text('clipboard unavailable'), findsOneWidget);
+    });
+
+    testWidgets('test_quick_access_autotype_hides_before_typing',
+        (tester) async {
+      final events = <String>[];
+      final bridge = _SpyBridge.seededUnlocked();
+      addTearDown(bridge.dispose);
+      bridge.onAutoType = () => events.add('autoType');
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            bridgeProvider.overrideWithValue(bridge),
+            autoTypeStatusProvider.overrideWithValue(
+              const AutoTypeStatusInfo(available: true, session: 'wayland'),
+            ),
+          ],
+          child: MaterialApp(
+            home: Scaffold(
+              body: QuickAccessOverlay(
+                onDismiss: () {},
+                onBeforeAutoType: () async {
+                  events.add('beforeAutoType');
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(QuickAccessOverlay)),
+      );
+      await container.read(sessionProvider.notifier).initialize();
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('quick_access_search_field')),
+        'GitHub',
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('quick_access_autotype_button')));
+      await tester.pumpAndSettle();
+
+      expect(events, ['beforeAutoType', 'autoType']);
+
+      // When Wayland Auto-Type is unavailable, keep panel open and show fallback banner.
+      final blockedEvents = <String>[];
+      final blockedBridge = _SpyBridge.seededUnlocked();
+      addTearDown(blockedBridge.dispose);
+      blockedBridge.onAutoType = () => blockedEvents.add('autoType');
+
+      await tester.pumpWidget(
+        ProviderScope(
+          key: UniqueKey(),
+          overrides: [
+            bridgeProvider.overrideWithValue(blockedBridge),
+            autoTypeStatusProvider.overrideWithValue(
+              const AutoTypeStatusInfo(
+                available: false,
+                session: 'wayland',
+                notice: 'Wayland blocks synthetic input.',
+              ),
+            ),
+          ],
+          child: MaterialApp(
+            home: Scaffold(
+              body: QuickAccessOverlay(
+                onDismiss: () {},
+                onBeforeAutoType: () async {
+                  blockedEvents.add('beforeAutoType');
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      final blockedContainer = ProviderScope.containerOf(
+        tester.element(find.byType(QuickAccessOverlay)),
+      );
+      await blockedContainer.read(sessionProvider.notifier).initialize();
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('quick_access_search_field')),
+        'GitHub',
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('quick_access_autotype_button')));
+      await tester.pumpAndSettle();
+
+      expect(blockedEvents, isEmpty);
+      expect(
+        find.byKey(const Key('wayland_autotype_degradation_banner')),
+        findsOneWidget,
+      );
     });
 
     testWidgets(
@@ -892,6 +991,88 @@ void main() {
       expect(container.read(settingsProvider).autoLockTimeoutSeconds, 600);
     });
 
+    testWidgets(
+      'autoLockOnExitOnly toggle disables timeout field, persists, syncs 0, and prevents idle lock',
+      (tester) async {
+        final storage = InMemorySettingsStorage();
+        final bridge = FakeFreshWardenBridge.seeded(
+          initialAuthState: SessionAuthState.unlocked,
+        );
+        addTearDown(bridge.dispose);
+
+        final container = ProviderContainer(
+          overrides: [
+            bridgeProvider.overrideWithValue(bridge),
+            settingsStorageProvider.overrideWithValue(storage),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        container.read(settingsProvider.notifier).setAutoLockTimeoutSeconds(30);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const FreshWardenApp(),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byTooltip('Settings'));
+        await tester.pumpAndSettle();
+
+        final fieldBefore = tester.widget<TextField>(
+          find.byKey(const Key('settings_auto_lock_field')),
+        );
+        expect(fieldBefore.enabled, isTrue);
+
+        // Enable "Never auto-lock (lock only on app exit)".
+        await tester.ensureVisible(
+          find.byKey(const Key('settings_auto_lock_on_exit_only_toggle')),
+        );
+        await tester.tap(
+          find.byKey(const Key('settings_auto_lock_on_exit_only_toggle')),
+        );
+        await tester.pumpAndSettle();
+
+        final fieldDisabled = tester.widget<TextField>(
+          find.byKey(const Key('settings_auto_lock_field')),
+        );
+        expect(fieldDisabled.enabled, isFalse);
+        expect(bridge.lastAutoLockTimeoutSeconds, 0);
+
+        // Advancing far past the previous 30s timeout must keep the vault unlocked.
+        await tester.pump(const Duration(seconds: 60));
+        expect(
+          container.read(sessionProvider).authState,
+          SessionAuthState.unlocked,
+        );
+
+        // Reloading storage preserves autoLockOnExitOnly and original timeout seconds.
+        final reloaded = ProviderContainer(
+          overrides: [
+            bridgeProvider.overrideWithValue(bridge),
+            settingsStorageProvider.overrideWithValue(storage),
+          ],
+        );
+        addTearDown(reloaded.dispose);
+        await reloaded.read(settingsProvider.notifier).loadFromStorage();
+        expect(reloaded.read(settingsProvider).autoLockOnExitOnly, isTrue);
+        expect(reloaded.read(settingsProvider).autoLockTimeoutSeconds, 30);
+
+        // Disabling the toggle re-enables the field and syncs preserved 30s timeout.
+        await tester.tap(
+          find.byKey(const Key('settings_auto_lock_on_exit_only_toggle')),
+        );
+        await tester.pumpAndSettle();
+        final fieldReenabled = tester.widget<TextField>(
+          find.byKey(const Key('settings_auto_lock_field')),
+        );
+        expect(fieldReenabled.enabled, isTrue);
+        expect(bridge.lastAutoLockTimeoutSeconds, 30);
+      },
+    );
+
     testWidgets('disconnected event while loggedOut does not pop open dialog', (tester) async {
       final bridge = FakeFreshWardenBridge.seeded(
         initialAuthState: SessionAuthState.loggedOut,
@@ -924,6 +1105,144 @@ void main() {
 
       expect(find.text('Two-Factor Prompt'), findsOneWidget);
     });
+
+    testWidgets(
+      'matchesHotkeyKeyEvent matches exact key and modifiers on KeyDownEvent only',
+      (tester) async {
+        expect(
+          matchesHotkeyKeyEvent(
+            const KeyDownEvent(
+              physicalKey: PhysicalKeyboardKey.space,
+              logicalKey: LogicalKeyboardKey.space,
+              timeStamp: Duration.zero,
+            ),
+            'Ctrl+Shift+Space',
+          ),
+          isFalse,
+        );
+
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        try {
+          expect(
+            matchesHotkeyKeyEvent(
+              const KeyDownEvent(
+                physicalKey: PhysicalKeyboardKey.space,
+                logicalKey: LogicalKeyboardKey.space,
+                timeStamp: Duration.zero,
+              ),
+              'Ctrl+Shift+Space',
+            ),
+            isTrue,
+          );
+          expect(
+            matchesHotkeyKeyEvent(
+              const KeyRepeatEvent(
+                physicalKey: PhysicalKeyboardKey.space,
+                logicalKey: LogicalKeyboardKey.space,
+                timeStamp: Duration.zero,
+              ),
+              'Ctrl+Shift+Space',
+            ),
+            isFalse,
+          );
+          expect(
+            matchesHotkeyKeyEvent(
+              const KeyUpEvent(
+                physicalKey: PhysicalKeyboardKey.space,
+                logicalKey: LogicalKeyboardKey.space,
+                timeStamp: Duration.zero,
+              ),
+              'Ctrl+Shift+Space',
+            ),
+            isFalse,
+          );
+          expect(
+            matchesHotkeyKeyEvent(
+              const KeyDownEvent(
+                physicalKey: PhysicalKeyboardKey.space,
+                logicalKey: LogicalKeyboardKey.space,
+                timeStamp: Duration.zero,
+              ),
+              'Ctrl+Space',
+            ),
+            isFalse,
+          );
+        } finally {
+          await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+          await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        }
+      },
+    );
+
+    testWidgets(
+      'triggering global hotkey or in-app hotkey closes open Quick Access overlay',
+      (tester) async {
+        final bridge = FakeFreshWardenBridge.seeded(
+          initialAuthState: SessionAuthState.unlocked,
+        );
+        addTearDown(bridge.dispose);
+        final windowHost = _FakeDesktopWindowHost();
+        final trayHost = _FakeTrayHost();
+        final hotkeyHost = _FakeHotkeyHost();
+        final exitHost = _FakeProcessExitHost();
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              bridgeProvider.overrideWithValue(bridge),
+              settingsStorageProvider.overrideWithValue(
+                InMemorySettingsStorage(),
+              ),
+            ],
+            child: FreshWardenApp(
+              enableDesktopHosts: true,
+              windowHost: windowHost,
+              trayHost: trayHost,
+              hotkeyHost: hotkeyHost,
+              processExitHost: exitHost,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final triggerHotkey = hotkeyHost.registered['Ctrl+Shift+Space'];
+        expect(triggerHotkey, isNotNull);
+
+        // 1. Trigger opens Quick Access.
+        triggerHotkey!();
+        await tester.pumpAndSettle();
+        expect(find.byType(QuickAccessOverlay), findsOneWidget);
+
+        // 2. Trigger again closes Quick Access.
+        triggerHotkey();
+        await tester.pumpAndSettle();
+        expect(find.byType(QuickAccessOverlay), findsNothing);
+
+        // 3. Trigger a third time opens it again.
+        triggerHotkey();
+        await tester.pumpAndSettle();
+        expect(find.byType(QuickAccessOverlay), findsOneWidget);
+
+        // 4. In-app hotkey press while focused closes Quick Access, and an
+        // immediate system hotkey echo within 250ms does not re-open it.
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        try {
+          await tester.sendKeyDownEvent(LogicalKeyboardKey.space);
+          await tester.pumpAndSettle();
+        } finally {
+          await tester.sendKeyUpEvent(LogicalKeyboardKey.space);
+          await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+          await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        }
+        expect(find.byType(QuickAccessOverlay), findsNothing);
+
+        triggerHotkey();
+        await tester.pumpAndSettle();
+        expect(find.byType(QuickAccessOverlay), findsNothing);
+      },
+    );
   });
 }
 

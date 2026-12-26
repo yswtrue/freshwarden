@@ -395,6 +395,10 @@ void main() {
       final current = container.read(settingsProvider);
       expect(current.themeMode, AppThemeMode.dark);
       expect(current.autoLockTimeoutSeconds, 120);
+      expect(current.autoLockOnExitOnly, isFalse);
+      expect(current.autoLockTimeoutDuration, const Duration(seconds: 120));
+      expect(current.effectiveAutoLockTimeoutSeconds, 120);
+      expect(fakeBridge.lastAutoLockTimeoutSeconds, 120);
       expect(current.clipboardClearSeconds, 15);
       expect(current.autoPromptSystemAuthOnLock, isTrue);
       expect(current.biometricUnlockEnabled, isTrue);
@@ -402,6 +406,21 @@ void main() {
         container.read(sessionProvider).biometricCapability?.enabledByUser,
         isTrue,
       );
+
+      settings.setAutoLockOnExitOnly(true);
+      final exitOnly = container.read(settingsProvider);
+      expect(exitOnly.autoLockOnExitOnly, isTrue);
+      expect(exitOnly.autoLockTimeoutSeconds, 120);
+      expect(exitOnly.autoLockTimeoutDuration, Duration.zero);
+      expect(exitOnly.effectiveAutoLockTimeoutSeconds, 0);
+      expect(fakeBridge.lastAutoLockTimeoutSeconds, 0);
+
+      settings.setAutoLockOnExitOnly(false);
+      final restored = container.read(settingsProvider);
+      expect(restored.autoLockOnExitOnly, isFalse);
+      expect(restored.autoLockTimeoutDuration, const Duration(seconds: 120));
+      expect(restored.effectiveAutoLockTimeoutSeconds, 120);
+      expect(fakeBridge.lastAutoLockTimeoutSeconds, 120);
     });
 
     test('FrbFreshWardenBridge reports PlatformUnavailable when native lib is absent', () async {

@@ -62,6 +62,7 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
   Future<void> _respond({
     required bool approved,
     required int graceSeconds,
+    bool untilLock = false,
   }) async {
     if (_busy) return;
     setState(() {
@@ -72,7 +73,8 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
       await ref.read(bridgeProvider).respondSshApproval(
             requestId: widget.event.requestId,
             approved: approved,
-            graceSeconds: approved ? graceSeconds : 0,
+            graceSeconds: approved && !untilLock ? graceSeconds : 0,
+            untilLock: approved && untilLock,
           );
       _dismissSelf();
     } on FreshWardenException catch (e) {
@@ -91,6 +93,7 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
     final textTheme = Theme.of(context).textTheme;
 
     return AlertDialog(
+      actionsOverflowButtonSpacing: 8,
       title: Row(
         children: [
           const Icon(Icons.terminal_outlined),
@@ -175,6 +178,17 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
                     graceSeconds: _graceFiveMinutesSeconds,
                   ),
           child: Text(l10n.allowFiveMinutes),
+        ),
+        OutlinedButton(
+          key: const Key('ssh_approval_allow_until_lock_button'),
+          onPressed: _busy
+              ? null
+              : () => _respond(
+                    approved: true,
+                    graceSeconds: 0,
+                    untilLock: true,
+                  ),
+          child: Text(l10n.allowUntilLock),
         ),
         FilledButton(
           key: const Key('ssh_approval_allow_once_button'),

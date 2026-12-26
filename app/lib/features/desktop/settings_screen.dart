@@ -184,9 +184,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
   void _saveTimeouts() {
     final l10n = AppLocalizations.of(context);
+    final autoLockOnExitOnly = ref.read(settingsProvider).autoLockOnExitOnly;
     final autoLock = int.tryParse(_autoLockController.text.trim());
     final clipClear = int.tryParse(_clipboardClearController.text.trim());
-    if (autoLock == null || autoLock < 30 || autoLock > 86400) {
+    if (!autoLockOnExitOnly &&
+        (autoLock == null || autoLock < 30 || autoLock > 86400)) {
       setState(() {
         _errorMessage = l10n.timeoutAutoLockError;
         _statusMessage = null;
@@ -201,7 +203,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       return;
     }
     final notifier = ref.read(settingsProvider.notifier);
-    notifier.setAutoLockTimeoutSeconds(autoLock);
+    if (!autoLockOnExitOnly && autoLock != null) {
+      notifier.setAutoLockTimeoutSeconds(autoLock);
+    }
     notifier.setClipboardClearSeconds(clipClear);
     setState(() {
       _errorMessage = null;
@@ -373,6 +377,17 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           l10n.securityAndTimeouts,
                           style: Theme.of(context).textTheme.titleMedium,
                         ),
+                        const SizedBox(height: 8),
+                        SwitchListTile(
+                          key: const Key('settings_auto_lock_on_exit_only_toggle'),
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(l10n.autoLockOnExitOnlyTitle),
+                          subtitle: Text(l10n.autoLockOnExitOnlySubtitle),
+                          value: settings.autoLockOnExitOnly,
+                          onChanged: (value) => ref
+                              .read(settingsProvider.notifier)
+                              .setAutoLockOnExitOnly(value),
+                        ),
                         const SizedBox(height: 12),
                         if (showMobileLayout)
                           Column(
@@ -381,6 +396,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                               TextField(
                                 key: const Key('settings_auto_lock_field'),
                                 controller: _autoLockController,
+                                enabled: !settings.autoLockOnExitOnly,
                                 keyboardType: TextInputType.number,
                                 decoration: InputDecoration(
                                   labelText: l10n.autoLockTimeoutLabel,
@@ -406,9 +422,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 title: Text(l10n.lockInBackgroundTitle),
                                 subtitle: Text(l10n.lockInBackgroundSubtitle),
                                 value: lockOnBackground,
-                                onChanged: (value) => ref
-                                    .read(mobileLockOnBackgroundProvider.notifier)
-                                    .setEnabled(value),
+                                onChanged: settings.autoLockOnExitOnly
+                                    ? null
+                                    : (value) => ref
+                                        .read(mobileLockOnBackgroundProvider
+                                            .notifier)
+                                        .setEnabled(value),
                               ),
                             ],
                           )
@@ -419,6 +438,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 child: TextField(
                                   key: const Key('settings_auto_lock_field'),
                                   controller: _autoLockController,
+                                  enabled: !settings.autoLockOnExitOnly,
                                   keyboardType: TextInputType.number,
                                   decoration: InputDecoration(
                                     labelText: l10n.autoLockTimeoutLabel,

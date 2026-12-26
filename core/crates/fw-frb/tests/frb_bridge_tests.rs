@@ -992,7 +992,7 @@ async fn test_ssh_agent_status_passkey_uv_and_desktop_unlock_forwarding() {
     }
 
     // Empty request_id rejected cleanly.
-    let empty_ssh = client.respond_ssh_approval("   ", true, 0).await;
+    let empty_ssh = client.respond_ssh_approval("   ", true, 0, false).await;
     assert!(matches!(empty_ssh, Err(FrbError::InvalidInput { .. })));
 
     server.shutdown();
@@ -1098,7 +1098,7 @@ async fn test_ssh_agent_status_enabled_and_respond_ssh_approval() {
 
     // Unknown request ID fails cleanly.
     let err = client
-        .respond_ssh_approval("ssh-sign-missing", false, 300)
+        .respond_ssh_approval("ssh-sign-missing", false, 300, false)
         .await
         .expect_err("unknown ssh request id");
     assert!(err.message().contains("NOT_FOUND"));

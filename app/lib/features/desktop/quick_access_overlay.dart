@@ -11,10 +11,16 @@ import '../../state/providers.dart';
 import '../../state/vault_notifier.dart';
 import '../vault/item_list_pane.dart';
 import '../vault/sidebar_nav.dart';
+import 'window_lifecycle.dart';
 
-/// Opens [QuickAccessOverlay] as a compact floating modal dialog.
-Future<void> showQuickAccessDialog(BuildContext context) {
-  return showDialog<void>(
+/// Builds a [DialogRoute] presenting [QuickAccessOverlay] as a compact floating modal dialog.
+DialogRoute<void> buildQuickAccessDialogRoute(
+  BuildContext context, {
+  VoidCallback? onHotkeyDismiss,
+  Future<void> Function()? onBeforeAutoType,
+  void Function(String message)? onAutoTypeFailure,
+}) {
+  return DialogRoute<void>(
     context: context,
     barrierDismissible: true,
     builder: (dialogContext) => Dialog(
@@ -22,9 +28,38 @@ Future<void> showQuickAccessDialog(BuildContext context) {
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 560, maxHeight: 460),
         child: QuickAccessOverlay(
-          onDismiss: () => Navigator.of(dialogContext).pop(),
+          onDismiss: () {
+            final route = ModalRoute.of(dialogContext);
+            if (route == null || !route.isActive) return;
+            final nav = Navigator.of(dialogContext);
+            if (route.isCurrent) {
+              nav.pop();
+            } else {
+              nav.removeRoute(route);
+            }
+          },
+          onHotkeyDismiss: onHotkeyDismiss,
+          onBeforeAutoType: onBeforeAutoType,
+          onAutoTypeFailure: onAutoTypeFailure,
         ),
       ),
+    ),
+  );
+}
+
+/// Opens [QuickAccessOverlay] as a compact floating modal dialog.
+Future<void> showQuickAccessDialog(
+  BuildContext context, {
+  VoidCallback? onHotkeyDismiss,
+  Future<void> Function()? onBeforeAutoType,
+  void Function(String message)? onAutoTypeFailure,
+}) {
+  return Navigator.of(context).push(
+    buildQuickAccessDialogRoute(
+      context,
+      onHotkeyDismiss: onHotkeyDismiss,
+      onBeforeAutoType: onBeforeAutoType,
+      onAutoTypeFailure: onAutoTypeFailure,
     ),
   );
 }
@@ -35,11 +70,17 @@ class QuickAccessOverlay extends ConsumerStatefulWidget {
   const QuickAccessOverlay({
     super.key,
     required this.onDismiss,
+    this.onHotkeyDismiss,
     this.onStartDragging,
+    this.onBeforeAutoType,
+    this.onAutoTypeFailure,
   });
 
   final VoidCallback onDismiss;
+  final VoidCallback? onHotkeyDismiss;
   final VoidCallback? onStartDragging;
+  final Future<void> Function()? onBeforeAutoType;
+  final void Function(String message)? onAutoTypeFailure;
 
   @override
   ConsumerState<QuickAccessOverlay> createState() => _QuickAccessOverlayState();
@@ -106,9 +147,34 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
     return items[clamped];
   }
 
+  KeyEventResult _handleDismissKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is KeyDownEvent) {
+      if (event.logicalKey == LogicalKeyboardKey.escape) {
+        widget.onDismiss();
+        return KeyEventResult.handled;
+      }
+      if (matchesHotkeyKeyEvent(
+        event,
+        ref.read(settingsProvider).globalHotkey,
+      )) {
+        (widget.onHotkeyDismiss ?? widget.onDismiss)();
+        return KeyEventResult.handled;
+      }
+    }
+    return KeyEventResult.ignored;
+  }
+
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
+    }
+    if (event is KeyDownEvent &&
+        matchesHotkeyKeyEvent(
+          event,
+          ref.read(settingsProvider).globalHotkey,
+        )) {
+      (widget.onHotkeyDismiss ?? widget.onDismiss)();
+      return KeyEventResult.handled;
     }
     if (event.logicalKey == LogicalKeyboardKey.escape) {
       widget.onDismiss();
@@ -223,23 +289,61 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
     }
   }
 
+  Future<void> _waitForShiftRelease() async {
+    const step = Duration(milliseconds: 20);
+    var elapsed = Duration.zero;
+    const maxWait = Duration(milliseconds: 350);
+    while (mounted &&
+        HardwareKeyboard.instance.isShiftPressed &&
+        elapsed < maxWait) {
+      await Future<void>.delayed(step);
+      elapsed += step;
+    }
+  }
+
   Future<void> _triggerAutoType(VaultItemSummary summary) async {
     if (_busy) return;
+    final l10n = AppLocalizations.of(context);
+    final platform = Theme.of(context).platform;
+    final autoTypeStatus = ref.read(autoTypeStatusProvider);
+    if (!autoTypeStatus.available) {
+      final notice = autoTypeStatus.notice ?? '';
+      if (autoTypeStatus.session.toLowerCase() == 'wayland') {
+        setState(() {
+          _waylandFallbackMessage =
+              PlatformCopy.waylandAutoTypeHint(platform, l10n, notice) ??
+                  notice;
+          _waylandFallbackItem = summary;
+        });
+      } else {
+        _showToast(
+          notice.isNotEmpty ? notice : l10n.quickAccessAutoTypeLoginOnly,
+          isError: true,
+        );
+      }
+      return;
+    }
+
     setState(() {
       _busy = true;
       _waylandFallbackMessage = null;
       _waylandFallbackItem = null;
     });
+    final beforeAutoType = widget.onBeforeAutoType;
+    final onAutoTypeFailure = widget.onAutoTypeFailure;
     try {
       final bridge = ref.read(bridgeProvider);
       final item = await bridge.getItem(summary.id);
       final login = item.data;
       if (login is! LoginData) {
         if (!mounted) return;
-        final l10n = AppLocalizations.of(context);
         setState(() => _busy = false);
         _showToast(l10n.quickAccessAutoTypeLoginOnly, isError: true);
         return;
+      }
+      await _waitForShiftRelease();
+      if (beforeAutoType != null) {
+        await beforeAutoType();
       }
       await bridge.autoType(
         username: login.username ?? '',
@@ -247,13 +351,17 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
         submit: false,
       );
       if (!mounted) return;
-      final l10n = AppLocalizations.of(context);
       setState(() => _busy = false);
       _showToast(l10n.quickAccessAutoTyped(summary.name));
     } on AutoTypeError catch (e) {
-      if (!mounted) return;
-      final l10n = AppLocalizations.of(context);
-      final platform = Theme.of(context).platform;
+      if (!mounted) {
+        final msg = e.code == AutoTypeErrorCode.waylandRestricted
+            ? (PlatformCopy.waylandAutoTypeHint(platform, l10n, e.message) ??
+                e.message)
+            : e.message;
+        onAutoTypeFailure?.call(msg);
+        return;
+      }
       if (e.code == AutoTypeErrorCode.waylandRestricted) {
         setState(() {
           _busy = false;
@@ -267,11 +375,16 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
         _showToast(e.message, isError: true);
       }
     } on FreshWardenException catch (e) {
-      if (!mounted) return;
-      final l10n = AppLocalizations.of(context);
-      final platform = Theme.of(context).platform;
       final isWayland = e.code == FreshWardenErrorCode.platformUnavailable &&
           e.message.toLowerCase().contains('wayland');
+      if (!mounted) {
+        final msg = isWayland
+            ? (PlatformCopy.waylandAutoTypeHint(platform, l10n, e.message) ??
+                e.message)
+            : e.message;
+        onAutoTypeFailure?.call(msg);
+        return;
+      }
       if (isWayland) {
         setState(() {
           _busy = false;
@@ -330,10 +443,13 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
     );
     final selected = _currentSelected(items);
 
-    return Material(
-      color: scheme.surface,
-      borderRadius: BorderRadius.circular(10),
-      child: Stack(
+    return Focus(
+      skipTraversal: true,
+      onKeyEvent: _handleDismissKeyEvent,
+      child: Material(
+        color: scheme.surface,
+        borderRadius: BorderRadius.circular(10),
+        child: Stack(
         children: [
           Padding(
             padding: const EdgeInsets.all(12),
@@ -584,6 +700,7 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
             ),
         ],
       ),
+    ),
     );
   }
 }

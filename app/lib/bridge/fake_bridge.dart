@@ -89,8 +89,15 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
   final List<String> copiedSensitiveHistory = [];
   Duration? lastClipboardAutoClearAfter;
   ({String username, String password, bool submit})? lastAutoTyped;
-  final List<({String requestId, bool approved, int graceSeconds})>
-      sshApprovalResponses = [];
+  final List<
+      ({
+        String requestId,
+        bool approved,
+        int graceSeconds,
+        bool untilLock,
+      })> sshApprovalResponses = [];
+  int? lastAutoLockTimeoutSeconds;
+  final List<int> autoLockTimeoutUpdates = [];
   final List<({String requestId, bool approved, bool uvVerified})>
       passkeyUvResponses = [];
   int biometricAuthCalls = 0;
@@ -1060,6 +1067,7 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
     required String requestId,
     required bool approved,
     int graceSeconds = 0,
+    bool untilLock = false,
   }) async {
     if (requestId.trim().isEmpty) {
       throw const FreshWardenException(
@@ -1070,8 +1078,17 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
     sshApprovalResponses.add((
       requestId: requestId,
       approved: approved,
-      graceSeconds: approved ? (graceSeconds < 0 ? 0 : graceSeconds) : 0,
+      graceSeconds:
+          approved && !untilLock ? (graceSeconds < 0 ? 0 : graceSeconds) : 0,
+      untilLock: approved && untilLock,
     ));
+  }
+
+  @override
+  Future<void> setAutoLockTimeout(int idleTimeoutSecs) async {
+    final normalized = idleTimeoutSecs < 0 ? 0 : idleTimeoutSecs;
+    lastAutoLockTimeoutSeconds = normalized;
+    autoLockTimeoutUpdates.add(normalized);
   }
 
   @override

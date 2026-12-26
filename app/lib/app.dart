@@ -64,6 +64,8 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
   TrayController? _tray;
   IdleAutoLockTimer? _idleTimer;
   bool _quickAccessOpen = false;
+  DialogRoute<void>? _quickAccessDialogRoute;
+  DateTime? _lastInAppQuickAccessHotkeyDismissAt;
   QuickAccessWindowHandle? _quickAccessHandle;
   final ListQueue<_PendingApproval> _approvalQueue = ListQueue();
   final Set<String> _knownApprovalKeys = {};
@@ -108,6 +110,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
         state == AppLifecycleState.hidden) {
       _wasBackgrounded = true;
       if (_isMobilePlatformMode &&
+          !ref.read(settingsProvider).autoLockOnExitOnly &&
           ref.read(mobileLockOnBackgroundProvider) &&
           ref.read(sessionProvider).isUnlocked) {
         // Suppress immediate auto-prompt while pausing; resume triggers it.
@@ -128,9 +131,10 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
     final settingsFuture = ref.read(settingsProvider.notifier).loadFromStorage();
     await ref.read(sessionProvider.notifier).initialize();
     if (!mounted) return;
+    await settingsFuture;
+    if (!mounted) return;
+    unawaited(ref.read(settingsProvider.notifier).syncAutoLockTimeout());
     if (_shouldInitDesktopHosts) {
-      await settingsFuture;
-      if (!mounted) return;
       await _initDesktopHosts();
     }
     _idleTimer?.recordActivity();
@@ -164,7 +168,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
 
     await lifecycle.initialize(
       globalHotkey: ref.read(settingsProvider).globalHotkey,
-      onQuickAccess: _openQuickAccessFromDesktop,
+      onQuickAccess: _toggleQuickAccessFromDesktop,
     );
     await tray.initialize();
   }
@@ -207,6 +211,34 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
       await windowHost.showWindow(urgent: urgent);
       await windowHost.focusWindow();
       WidgetsBinding.instance.scheduleForcedFrame();
+    }
+  }
+
+  void _toggleQuickAccessFromDesktop() {
+    if (!mounted) return;
+    if (_quickAccessHandle != null) {
+      _closeStandaloneQuickAccess();
+      return;
+    }
+    if (_quickAccessOpen || _quickAccessDialogRoute != null) {
+      _closeQuickAccessOverlay();
+      return;
+    }
+    final lastDismiss = _lastInAppQuickAccessHotkeyDismissAt;
+    if (lastDismiss != null &&
+        DateTime.now().difference(lastDismiss) <
+            const Duration(milliseconds: 250)) {
+      return;
+    }
+    _openQuickAccessFromDesktop();
+  }
+
+  void _dismissQuickAccessByInAppHotkey() {
+    _lastInAppQuickAccessHotkeyDismissAt = DateTime.now();
+    if (_quickAccessHandle != null) {
+      _closeStandaloneQuickAccess();
+    } else {
+      _closeQuickAccessOverlay();
     }
   }
 
@@ -262,10 +294,21 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
       WidgetsBinding.instance.addPostFrameCallback((_) {
         handle.destroy();
       });
+      WidgetsBinding.instance.scheduleForcedFrame();
     } else {
       _quickAccessHandle = null;
       handle.destroy();
     }
+  }
+
+  Future<void> _prepareStandaloneQuickAccessForAutoType() async {
+    _closeStandaloneQuickAccess();
+    await WidgetsBinding.instance.endOfFrame;
+    await Future<void>.delayed(const Duration(milliseconds: 220));
+  }
+
+  void _handleQuickAccessAutoTypeFailure(String message) {
+    unawaited(_notifyDesktop(title: 'FreshWarden', body: message));
   }
 
   void _handleQuickAccessDestroyed() {
@@ -455,13 +498,42 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
   }
 
   void _showQuickAccessOverlay() {
-    if (_quickAccessOpen) return;
+    if (_quickAccessOpen || _quickAccessDialogRoute != null) return;
+    final navState = _navigatorKey.currentState;
     final navContext = _navigatorKey.currentContext;
-    if (navContext == null) return;
+    if (navState == null || navContext == null || !navContext.mounted) return;
     _quickAccessOpen = true;
-    showQuickAccessDialog(navContext).whenComplete(() {
-      _quickAccessOpen = false;
+    final route = buildQuickAccessDialogRoute(
+      navContext,
+      onHotkeyDismiss: _dismissQuickAccessByInAppHotkey,
+      onBeforeAutoType: () async {
+        _closeQuickAccessOverlay();
+        await (_lifecycle?.windowHost ?? widget.windowHost)?.hideWindow();
+        await Future<void>.delayed(const Duration(milliseconds: 220));
+      },
+      onAutoTypeFailure: _handleQuickAccessAutoTypeFailure,
+    );
+    _quickAccessDialogRoute = route;
+    navState.push(route).whenComplete(() {
+      if (identical(_quickAccessDialogRoute, route)) {
+        _quickAccessDialogRoute = null;
+        _quickAccessOpen = false;
+      }
     });
+  }
+
+  void _closeQuickAccessOverlay() {
+    final route = _quickAccessDialogRoute;
+    _quickAccessDialogRoute = null;
+    _quickAccessOpen = false;
+    if (route == null || !route.isActive) return;
+    final navState = _navigatorKey.currentState;
+    if (navState == null) return;
+    if (route.isCurrent) {
+      navState.pop();
+    } else {
+      navState.removeRoute(route);
+    }
   }
 
   void _openSettings() {
@@ -472,7 +544,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
             unawaited(
               _lifecycle?.updateHotkey(
                 hotkey,
-                onQuickAccess: _openQuickAccessFromDesktop,
+                onQuickAccess: _toggleQuickAccessFromDesktop,
               ),
             );
           },
@@ -499,6 +571,17 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
     final settings = ref.watch(settingsProvider);
     final session = ref.watch(sessionProvider);
 
+    ref.listen<AppSettings>(settingsProvider, (prev, next) {
+      if (prev?.autoLockOnExitOnly != next.autoLockOnExitOnly ||
+          prev?.autoLockTimeoutSeconds != next.autoLockTimeoutSeconds) {
+        if (next.autoLockOnExitOnly) {
+          _idleTimer?.cancel();
+        } else if (ref.read(sessionProvider).isUnlocked) {
+          _idleTimer?.recordActivity();
+        }
+      }
+    });
+
     ref.listen<SessionState>(sessionProvider, (prev, next) {
       if (next.isUnlocked && !(prev?.isUnlocked ?? false)) {
         final unlockRoute = _desktopUnlockDialogRoute;
@@ -507,6 +590,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
         }
         _desktopUnlockDialogRoute = null;
         _desktopUnlockDialogOpen = false;
+        unawaited(ref.read(settingsProvider.notifier).syncAutoLockTimeout());
         _idleTimer?.recordActivity();
         unawaited(_effectiveNotificationHost?.dismissNotifications());
       } else if ((prev?.isUnlocked ?? false) && !next.isUnlocked) {
@@ -516,6 +600,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
         _knownApprovalKeys.clear();
         _approvalDialogShowing = false;
         _closeStandaloneQuickAccess();
+        _closeQuickAccessOverlay();
         _navigatorKey.currentState?.popUntil((route) => route.isFirst);
       }
 
@@ -576,6 +661,9 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
               themeMode: themeMode,
               locale: settings.language.toLocale(),
               onDismiss: _closeStandaloneQuickAccess,
+              onHotkeyDismiss: _dismissQuickAccessByInAppHotkey,
+              onBeforeAutoType: _prepareStandaloneQuickAccessForAutoType,
+              onAutoTypeFailure: _handleQuickAccessAutoTypeFailure,
             )
           : null,
       child: Listener(

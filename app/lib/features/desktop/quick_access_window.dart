@@ -178,6 +178,9 @@ class QuickAccessStandaloneWindow extends StatelessWidget {
     required this.themeMode,
     required this.locale,
     required this.onDismiss,
+    this.onHotkeyDismiss,
+    this.onBeforeAutoType,
+    this.onAutoTypeFailure,
   });
 
   final QuickAccessWindowHandle handle;
@@ -185,6 +188,9 @@ class QuickAccessStandaloneWindow extends StatelessWidget {
   final ThemeMode themeMode;
   final Locale? locale;
   final VoidCallback onDismiss;
+  final VoidCallback? onHotkeyDismiss;
+  final Future<void> Function()? onBeforeAutoType;
+  final void Function(String message)? onAutoTypeFailure;
 
   @override
   Widget build(BuildContext context) {
@@ -218,7 +224,10 @@ class QuickAccessStandaloneWindow extends StatelessWidget {
                   ),
                   child: QuickAccessOverlay(
                     onDismiss: onDismiss,
+                    onHotkeyDismiss: onHotkeyDismiss,
                     onStartDragging: handle.startDragging,
+                    onBeforeAutoType: onBeforeAutoType,
+                    onAutoTypeFailure: onAutoTypeFailure,
                   ),
                 ),
               ),

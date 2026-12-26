@@ -600,10 +600,19 @@ pub async fn respond_ssh_approval(
     request_id: String,
     approved: bool,
     grace_seconds: u64,
+    until_lock: bool,
 ) -> Result<(), FrbError> {
     get_client()
         .await?
-        .respond_ssh_approval(&request_id, approved, grace_seconds)
+        .respond_ssh_approval(&request_id, approved, grace_seconds, until_lock)
+        .await
+}
+
+/// Updates the runtime idle auto-lock timeout in seconds (`0` disables auto-lock until explicit lock or exit).
+pub async fn set_auto_lock_timeout(idle_timeout_secs: u64) -> Result<(), FrbError> {
+    get_client()
+        .await?
+        .set_auto_lock_timeout(idle_timeout_secs)
         .await
 }
 

@@ -820,6 +820,60 @@ async fn test_idle_timeout_watcher_broadcasts_locked_event() {
     handle.await.expect("server join");
 }
 
+#[tokio::test]
+async fn test_set_auto_lock_timeout_zero_disables_idle_lock_and_is_denied_on_nm() {
+    let dir = TempEndpointDir::new("fw-agent-no-autolock");
+    let (server, handle, clock) = spawn_server(&dir, 60, 20).await;
+
+    let mut nm_client = AgentClient::connect(&dir.nm()).await.expect("connect nm");
+    let nm_resp = nm_client
+        .call(AgentRequest::SetAutoLockTimeout {
+            idle_timeout_secs: 0,
+        })
+        .await
+        .expect("nm set timeout");
+    assert!(
+        matches!(nm_resp, AgentResponse::Err { ref code, .. } if code == "FORBIDDEN_SCOPE"),
+        "expected FORBIDDEN_SCOPE for SetAutoLockTimeout on NM, got {nm_resp:?}"
+    );
+
+    let mut client = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect client");
+    assert!(matches!(
+        client
+            .call(AgentRequest::Unlock {
+                account_id: TEST_ACCOUNT_ID.to_string(),
+                password: TEST_PASSWORD.to_string(),
+            })
+            .await
+            .expect("unlock"),
+        AgentResponse::Ok(_)
+    ));
+
+    match client
+        .call(AgentRequest::SetAutoLockTimeout {
+            idle_timeout_secs: 0,
+        })
+        .await
+        .expect("set timeout 0")
+    {
+        AgentResponse::Ok(v) => assert_eq!(v["idle_timeout_secs"], json!(0)),
+        other => panic!("expected Ok, got {other:?}"),
+    }
+
+    clock.advance_both(Duration::from_secs(86_400));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    match client.call(AgentRequest::Status).await.expect("status") {
+        AgentResponse::Ok(v) => assert_eq!(v["unlocked"], json!(true)),
+        other => panic!("expected unlocked=true when auto-lock disabled, got {other:?}"),
+    }
+
+    server.shutdown();
+    handle.await.expect("server join");
+}
+
 #[test]
 fn test_sensitive_ipc_types_redact_debug_output() {
     let unlock = AgentRequest::Unlock {

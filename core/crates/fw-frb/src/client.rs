@@ -80,7 +80,9 @@ pub trait CoreClient: Send + Sync {
         request_id: &str,
         approved: bool,
         grace_seconds: u64,
+        until_lock: bool,
     ) -> Result<(), FrbError>;
+    async fn set_auto_lock_timeout(&self, idle_timeout_secs: u64) -> Result<(), FrbError>;
     async fn respond_passkey_uv(
         &self,
         request_id: &str,

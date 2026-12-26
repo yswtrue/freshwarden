@@ -154,7 +154,11 @@ abstract class FreshWardenBridge {
     required String requestId,
     required bool approved,
     int graceSeconds = 0,
+    bool untilLock = false,
   });
+
+  /// Updates the runtime idle auto-lock timeout in seconds (`0` disables auto-lock until explicit lock or exit).
+  Future<void> setAutoLockTimeout(int idleTimeoutSecs);
 
   /// Responds to a pending WebAuthn Passkey user-verification request.
   Future<void> respondPasskeyUv({

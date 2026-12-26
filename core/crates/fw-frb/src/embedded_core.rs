@@ -787,10 +787,22 @@ impl CoreClient for EmbeddedCoreClient {
         _request_id: &str,
         _approved: bool,
         _grace_seconds: u64,
+        _until_lock: bool,
     ) -> Result<(), FrbError> {
         Err(FrbError::PlatformUnavailable {
             message: MOBILE_SSH_UNAVAILABLE_NOTICE.to_string(),
         })
+    }
+
+    async fn set_auto_lock_timeout(&self, idle_timeout_secs: u64) -> Result<(), FrbError> {
+        let newly_locked = {
+            let mut guard = self.core.lock().await;
+            let newly_locked = guard.check_idle_timeout();
+            guard.set_idle_timeout_secs(idle_timeout_secs);
+            newly_locked
+        };
+        self.emit_if_locked(newly_locked);
+        Ok(())
     }
 
     async fn respond_passkey_uv(

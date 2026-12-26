@@ -194,7 +194,12 @@ void main() {
       expect(find.byType(SshApprovalDialog), findsNothing);
       expect(
         bridge.sshApprovalResponses.last,
-        (requestId: 'ssh-req-1', approved: true, graceSeconds: 0),
+        (
+          requestId: 'ssh-req-1',
+          approved: true,
+          graceSeconds: 0,
+          untilLock: false,
+        ),
       );
 
       // 2. Allow 5 min (warns for unknown host).
@@ -212,7 +217,12 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         bridge.sshApprovalResponses.last,
-        (requestId: 'ssh-req-2', approved: true, graceSeconds: 300),
+        (
+          requestId: 'ssh-req-2',
+          approved: true,
+          graceSeconds: 300,
+          untilLock: false,
+        ),
       );
 
       // 3. Deny.
@@ -230,7 +240,36 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         bridge.sshApprovalResponses.last,
-        (requestId: 'ssh-req-3', approved: false, graceSeconds: 0),
+        (
+          requestId: 'ssh-req-3',
+          approved: false,
+          graceSeconds: 0,
+          untilLock: false,
+        ),
+      );
+
+      // 4. Allow until locked.
+      bridge.emitEvent(
+        const VaultUiEvent.sshApprovalRequested(
+          requestId: 'ssh-req-4',
+          keyName: 'Deploy Key',
+          host: 'sshsig:git',
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const Key('ssh_approval_allow_until_lock_button')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(SshApprovalDialog), findsNothing);
+      expect(
+        bridge.sshApprovalResponses.last,
+        (
+          requestId: 'ssh-req-4',
+          approved: true,
+          graceSeconds: 0,
+          untilLock: true,
+        ),
       );
 
       // 4. Vault lock auto-dismisses open approval dialog.

@@ -843,14 +843,23 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
     required String requestId,
     required bool approved,
     int graceSeconds = 0,
+    bool untilLock = false,
   }) =>
       _guard(
         () => ffi_api.respondSshApproval(
           requestId: requestId,
           approved: approved,
           graceSeconds: BigInt.from(
-            approved ? (graceSeconds < 0 ? 0 : graceSeconds) : 0,
+            approved && !untilLock ? (graceSeconds < 0 ? 0 : graceSeconds) : 0,
           ),
+          untilLock: approved && untilLock,
+        ),
+      );
+
+  @override
+  Future<void> setAutoLockTimeout(int idleTimeoutSecs) => _guard(
+        () => ffi_api.setAutoLockTimeout(
+          idleTimeoutSecs: BigInt.from(idleTimeoutSecs < 0 ? 0 : idleTimeoutSecs),
         ),
       );
 

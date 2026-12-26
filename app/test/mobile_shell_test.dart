@@ -278,6 +278,12 @@ void main() {
       expect(container.read(sessionProvider).authState, SessionAuthState.unlocked);
 
       container.read(mobileLockOnBackgroundProvider.notifier).setEnabled(true);
+      container.read(settingsProvider.notifier).setAutoLockOnExitOnly(true);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump();
+      expect(container.read(sessionProvider).authState, SessionAuthState.unlocked);
+      container.read(settingsProvider.notifier).setAutoLockOnExitOnly(false);
+
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       await tester.pump();
       expect(container.read(sessionProvider).authState, SessionAuthState.locked);

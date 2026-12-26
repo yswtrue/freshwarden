@@ -203,11 +203,19 @@ Future<void> respondSshApproval({
   required String requestId,
   required bool approved,
   required BigInt graceSeconds,
+  required bool untilLock,
 }) => RustLib.instance.api.crateApiRespondSshApproval(
   requestId: requestId,
   approved: approved,
   graceSeconds: graceSeconds,
+  untilLock: untilLock,
 );
+
+/// Updates the runtime idle auto-lock timeout in seconds (`0` disables auto-lock until explicit lock or exit).
+Future<void> setAutoLockTimeout({required BigInt idleTimeoutSecs}) => RustLib
+    .instance
+    .api
+    .crateApiSetAutoLockTimeout(idleTimeoutSecs: idleTimeoutSecs);
 
 Future<void> respondPasskeyUv({
   required String requestId,

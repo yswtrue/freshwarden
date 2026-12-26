@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -130,6 +131,7 @@ class AppSettings {
     this.themeMode = AppThemeMode.system,
     this.language = AppLanguage.system,
     this.autoLockTimeoutSeconds = 300,
+    this.autoLockOnExitOnly = false,
     this.clipboardClearSeconds = 30,
     this.biometricUnlockEnabled = false,
     this.autoPromptSystemAuthOnLock = false,
@@ -141,6 +143,7 @@ class AppSettings {
   final AppThemeMode themeMode;
   final AppLanguage language;
   final int autoLockTimeoutSeconds;
+  final bool autoLockOnExitOnly;
   final int clipboardClearSeconds;
   final bool biometricUnlockEnabled;
   final bool autoPromptSystemAuthOnLock;
@@ -151,13 +154,18 @@ class AppSettings {
   Duration get clipboardClearDuration =>
       Duration(seconds: clipboardClearSeconds);
 
-  Duration get autoLockTimeoutDuration =>
-      Duration(seconds: autoLockTimeoutSeconds);
+  Duration get autoLockTimeoutDuration => autoLockOnExitOnly
+      ? Duration.zero
+      : Duration(seconds: autoLockTimeoutSeconds);
+
+  int get effectiveAutoLockTimeoutSeconds =>
+      autoLockOnExitOnly ? 0 : autoLockTimeoutSeconds;
 
   Map<String, Object?> toJson() => {
         'themeMode': themeMode.name,
         'language': language.name,
         'autoLockTimeoutSeconds': autoLockTimeoutSeconds,
+        'autoLockOnExitOnly': autoLockOnExitOnly,
         'clipboardClearSeconds': clipboardClearSeconds,
         'autoPromptSystemAuthOnLock': autoPromptSystemAuthOnLock,
         'globalHotkey': globalHotkey,
@@ -169,6 +177,7 @@ class AppSettings {
     AppThemeMode? themeMode,
     AppLanguage? language,
     int? autoLockTimeoutSeconds,
+    bool? autoLockOnExitOnly,
     int? clipboardClearSeconds,
     bool? biometricUnlockEnabled,
     bool? autoPromptSystemAuthOnLock,
@@ -181,6 +190,7 @@ class AppSettings {
       language: language ?? this.language,
       autoLockTimeoutSeconds:
           autoLockTimeoutSeconds ?? this.autoLockTimeoutSeconds,
+      autoLockOnExitOnly: autoLockOnExitOnly ?? this.autoLockOnExitOnly,
       clipboardClearSeconds:
           clipboardClearSeconds ?? this.clipboardClearSeconds,
       biometricUnlockEnabled:
@@ -222,6 +232,11 @@ class SettingsNotifier extends Notifier<AppSettings> {
         ? autoLockRaw.toInt().clamp(30, 86400)
         : state.autoLockTimeoutSeconds;
 
+    final autoLockOnExitRaw = raw['autoLockOnExitOnly'];
+    final autoLockOnExitOnly = autoLockOnExitRaw is bool
+        ? autoLockOnExitRaw
+        : state.autoLockOnExitOnly;
+
     final clipRaw = raw['clipboardClearSeconds'];
     final clipSecs = clipRaw is num
         ? clipRaw.toInt().clamp(5, 300)
@@ -257,12 +272,23 @@ class SettingsNotifier extends Notifier<AppSettings> {
       themeMode: themeMode,
       language: language,
       autoLockTimeoutSeconds: autoLock,
+      autoLockOnExitOnly: autoLockOnExitOnly,
       clipboardClearSeconds: clipSecs,
       autoPromptSystemAuthOnLock: autoPromptSystemAuthOnLock,
       globalHotkey: hotkey,
       closeToTray: closeToTray,
       debugMode: debugMode,
     );
+  }
+
+  /// Syncs the effective auto-lock timeout (`0` when exit-only) to the backing agent/core.
+  Future<void> syncAutoLockTimeout() async {
+    final secs = state.effectiveAutoLockTimeoutSeconds;
+    try {
+      await ref.read(bridgeProvider).setAutoLockTimeout(secs);
+    } catch (_) {
+      // Ignore if backing agent/core is unavailable during early startup or tests.
+    }
   }
 
   Future<void> _persist() => _storage.write(state.toJson());
@@ -280,6 +306,13 @@ class SettingsNotifier extends Notifier<AppSettings> {
   void setAutoLockTimeoutSeconds(int seconds) {
     state = state.copyWith(autoLockTimeoutSeconds: seconds.clamp(30, 86400));
     _persist();
+    unawaited(syncAutoLockTimeout());
+  }
+
+  void setAutoLockOnExitOnly(bool enabled) {
+    state = state.copyWith(autoLockOnExitOnly: enabled);
+    _persist();
+    unawaited(syncAutoLockTimeout());
   }
 
   void setClipboardClearSeconds(int seconds) {

@@ -12,12 +12,23 @@ pub struct LockPolicy {
 
 impl LockPolicy {
     /// Creates a new policy that expires when `max(monotonic_elapsed, wall_elapsed) >= idle_timeout_secs`.
+    /// Passing `0` disables idle/sleep auto-lock so the vault only locks on explicit `lock()` or process exit.
     pub fn new(idle_timeout_secs: u64) -> Self {
         Self {
             idle_timeout_secs,
             last_monotonic: None,
             last_wall: None,
         }
+    }
+
+    /// Returns the configured idle timeout in seconds (`0` means auto-lock is disabled).
+    pub fn idle_timeout_secs(&self) -> u64 {
+        self.idle_timeout_secs
+    }
+
+    /// Updates the idle timeout in seconds (`0` disables auto-lock).
+    pub fn set_idle_timeout_secs(&mut self, idle_timeout_secs: u64) {
+        self.idle_timeout_secs = idle_timeout_secs;
     }
 
     /// Records user/session activity across both clocks.
@@ -33,7 +44,11 @@ impl LockPolicy {
     }
 
     /// Returns `true` when either clock has reached or exceeded the idle timeout.
+    /// Always returns `false` when `idle_timeout_secs == 0`.
     pub fn is_expired(&self, clock: &dyn Clock) -> bool {
+        if self.idle_timeout_secs == 0 {
+            return false;
+        }
         let (Some(last_mono), Some(last_wall)) = (self.last_monotonic, self.last_wall) else {
             return false;
         };

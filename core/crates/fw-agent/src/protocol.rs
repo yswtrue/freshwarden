@@ -208,6 +208,11 @@ pub enum AgentRequest {
         request_id: String,
         approved: bool,
         grace_seconds: u64,
+        #[serde(default)]
+        until_lock: bool,
+    },
+    SetAutoLockTimeout {
+        idle_timeout_secs: u64,
     },
     SshAgentStatus,
     ExportVault {
@@ -279,6 +284,7 @@ impl AgentRequest {
             Self::RequestDesktopUnlock { .. } => "RequestDesktopUnlock",
             Self::RespondPasskeyUv { .. } => "RespondPasskeyUv",
             Self::RespondSshApproval { .. } => "RespondSshApproval",
+            Self::SetAutoLockTimeout { .. } => "SetAutoLockTimeout",
             Self::SshAgentStatus => "SshAgentStatus",
             Self::ExportVault { .. } => "ExportVault",
             Self::ChangeMasterPassword { .. } => "ChangeMasterPassword",
@@ -498,11 +504,17 @@ impl fmt::Debug for AgentRequest {
                 request_id,
                 approved,
                 grace_seconds,
+                until_lock,
             } => f
                 .debug_struct("RespondSshApproval")
                 .field("request_id", request_id)
                 .field("approved", approved)
                 .field("grace_seconds", grace_seconds)
+                .field("until_lock", until_lock)
+                .finish(),
+            Self::SetAutoLockTimeout { idle_timeout_secs } => f
+                .debug_struct("SetAutoLockTimeout")
+                .field("idle_timeout_secs", idle_timeout_secs)
                 .finish(),
             Self::SshAgentStatus => f.write_str("SshAgentStatus"),
             Self::ExportVault { format, .. } => f

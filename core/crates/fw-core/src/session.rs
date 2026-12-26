@@ -1042,6 +1042,21 @@ impl VaultCore {
             })
     }
 
+    /// Returns the configured idle timeout in seconds (`0` means auto-lock is disabled).
+    pub fn idle_timeout_secs(&self) -> u64 {
+        self.lock_policy.idle_timeout_secs()
+    }
+
+    /// Updates the idle timeout in seconds (`0` disables auto-lock).
+    /// When the vault is unlocked, activity timestamps are refreshed so switching from
+    /// disabled (or a longer timeout) to a shorter timeout starts counting from now.
+    pub fn set_idle_timeout_secs(&mut self, idle_timeout_secs: u64) {
+        self.lock_policy.set_idle_timeout_secs(idle_timeout_secs);
+        if self.session.is_some() {
+            self.lock_policy.touch(self.clock.as_ref());
+        }
+    }
+
     /// Checks dual-clock idle expiration; locks immediately and returns `true` when expired.
     pub fn check_idle_timeout(&mut self) -> bool {
         if self.session.is_none() {

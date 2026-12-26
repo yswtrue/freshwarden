@@ -294,6 +294,21 @@ HotKey? parseHotkeyAccelerator(
   );
 }
 
+/// Returns `true` when [event] is a [KeyDownEvent] matching [accelerator]
+/// (key + exact modifier set).
+bool matchesHotkeyKeyEvent(KeyEvent event, String accelerator) {
+  if (event is! KeyDownEvent) return false;
+  final hotKey = parseHotkeyAccelerator(accelerator);
+  if (hotKey == null) return false;
+  if (event.logicalKey != hotKey.key) return false;
+  final mods = hotKey.modifiers ?? const <HotKeyModifier>[];
+  final hw = HardwareKeyboard.instance;
+  return hw.isControlPressed == mods.contains(HotKeyModifier.control) &&
+      hw.isShiftPressed == mods.contains(HotKeyModifier.shift) &&
+      hw.isAltPressed == mods.contains(HotKeyModifier.alt) &&
+      hw.isMetaPressed == mods.contains(HotKeyModifier.meta);
+}
+
 LogicalKeyboardKey? _parseLogicalKey(String lower) {
   switch (lower) {
     case 'space':

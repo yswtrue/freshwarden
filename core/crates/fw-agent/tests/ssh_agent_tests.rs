@@ -389,6 +389,7 @@ async fn test_ssh_agent_fails_closed_on_lock_denial_timeout_and_pipe_fallback() 
             request_id: "ssh-sign-1".into(),
             approved: true,
             grace_seconds: 0,
+            until_lock: false,
         }
     ));
     assert!(!is_event_allowed(
@@ -428,6 +429,7 @@ async fn test_ssh_agent_fails_closed_on_lock_denial_timeout_and_pipe_fallback() 
                 request_id: "ssh-sign-1".into(),
                 approved: true,
                 grace_seconds: 0,
+                until_lock: false,
             })
             .await
             .expect("nm respond");
@@ -554,6 +556,7 @@ async fn test_ssh_agent_fails_closed_on_lock_denial_timeout_and_pipe_fallback() 
                 request_id,
                 approved: false,
                 grace_seconds: 0,
+                until_lock: false,
             })
             .await
             .expect("deny rpc");
@@ -587,6 +590,7 @@ async fn test_ssh_agent_fails_closed_on_lock_denial_timeout_and_pipe_fallback() 
                 request_id,
                 approved: true,
                 grace_seconds: 0,
+                until_lock: false,
             })
             .await
             .expect("approve rpc");
@@ -626,6 +630,7 @@ async fn test_ssh_agent_fails_closed_on_lock_denial_timeout_and_pipe_fallback() 
                 request_id,
                 approved: true,
                 grace_seconds: 30,
+                until_lock: false,
             })
             .await
             .expect("approve grace rpc");
@@ -695,6 +700,7 @@ async fn test_ssh_agent_fails_closed_on_lock_denial_timeout_and_pipe_fallback() 
                 request_id,
                 approved: true,
                 grace_seconds: 0,
+                until_lock: false,
             })
             .await
             .expect("stale approve");
@@ -879,6 +885,7 @@ async fn test_ssh_agent_real_openssh_tools_ed25519() {
             request_id,
             approved: true,
             grace_seconds: 0,
+            until_lock: false,
         })
         .await
         .expect("approve");
@@ -980,6 +987,7 @@ async fn test_ssh_agent_ecdsa_p256_p384_and_rsa_sha2_signing() {
                     request_id,
                     approved: true,
                     grace_seconds: 0,
+                    until_lock: false,
                 })
                 .await
                 .expect("approve");
@@ -1071,6 +1079,201 @@ async fn test_ssh_agent_locked_request_identities_emits_unlock_and_returns_keys_
         .expect("nm event io")
         .expect("nm event some");
     assert_eq!(nm_ev, AgentEvent::Unlocked);
+
+    server.shutdown();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_ssh_agent_until_lock_grant_persists_per_key_until_relocked() {
+    let dir = TempEndpointDir::new("fw-agent-ssh-until-lock");
+    let key_a = generate_ed25519_key(31, "Key A");
+    let key_b = generate_ed25519_key(32, "Key B");
+    let pub_a = PublicKey::from_openssh(&key_a.public_openssh).expect("parse pub a");
+    let pub_b = PublicKey::from_openssh(&key_b.public_openssh).expect("parse pub b");
+    let blob_a = pub_a.to_bytes().expect("blob a");
+    let blob_b = pub_b.to_bytes().expect("blob b");
+
+    let (server, handle) =
+        spawn_server_with_keys(&dir, &[key_a, key_b], Duration::from_secs(60)).await;
+    unlock_vault(&dir.primary()).await;
+
+    let mut events = AgentClient::connect(&dir.primary())
+        .await
+        .expect("events")
+        .subscribe_events()
+        .await
+        .expect("sub");
+    let mut ctrl = AgentClient::connect(&dir.primary()).await.expect("ctrl");
+
+    // 1. Deny with until_lock = true must NOT cache any grant.
+    {
+        let ssh_path = dir.ssh();
+        let blob = blob_a.clone();
+        let sign_task = tokio::spawn(async move {
+            let mut ssh = ssh_transport::connect(&ssh_path).await.expect("connect");
+            write_ssh_msg(&mut ssh, &build_sign_request(&blob, b"deny-until-lock", 0)).await;
+            read_ssh_msg(&mut ssh).await
+        });
+        let ev = timeout(Duration::from_secs(5), events.next())
+            .await
+            .expect("ev timeout")
+            .expect("ev io")
+            .expect("ev some");
+        let AgentEvent::SshApprovalRequested { request_id, .. } = ev else {
+            panic!("expected SshApprovalRequested, got {ev:?}");
+        };
+        let resp = ctrl
+            .call(AgentRequest::RespondSshApproval {
+                request_id,
+                approved: false,
+                grace_seconds: 0,
+                until_lock: true,
+            })
+            .await
+            .expect("deny rpc");
+        assert!(matches!(resp, AgentResponse::Ok(_)));
+        assert_eq!(sign_task.await.unwrap(), vec![SSH_AGENT_FAILURE]);
+    }
+
+    // 2. Approve key A with until_lock = true (still prompts because deny did not cache).
+    {
+        let ssh_path = dir.ssh();
+        let blob = blob_a.clone();
+        let sign_task = tokio::spawn(async move {
+            let mut ssh = ssh_transport::connect(&ssh_path).await.expect("connect");
+            write_ssh_msg(&mut ssh, &build_sign_request(&blob, b"allow-a-1", 0)).await;
+            read_ssh_msg(&mut ssh).await
+        });
+        let ev = timeout(Duration::from_secs(5), events.next())
+            .await
+            .expect("ev timeout")
+            .expect("ev io")
+            .expect("ev some");
+        let AgentEvent::SshApprovalRequested { request_id, .. } = ev else {
+            panic!("expected SshApprovalRequested, got {ev:?}");
+        };
+        let resp = ctrl
+            .call(AgentRequest::RespondSshApproval {
+                request_id,
+                approved: true,
+                grace_seconds: 0,
+                until_lock: true,
+            })
+            .await
+            .expect("approve until_lock rpc");
+        assert!(matches!(resp, AgentResponse::Ok(_)));
+        let msg = sign_task.await.unwrap();
+        assert_eq!(msg[0], SSH_AGENT_SIGN_RESPONSE);
+    }
+
+    // 3. Subsequent sign with key A must succeed without prompting.
+    {
+        let mut ssh = ssh_transport::connect(&dir.ssh()).await.expect("connect");
+        write_ssh_msg(&mut ssh, &build_sign_request(&blob_a, b"allow-a-2", 0)).await;
+        let msg = read_ssh_msg(&mut ssh).await;
+        assert_eq!(msg[0], SSH_AGENT_SIGN_RESPONSE);
+        let mut cur = &msg[1..];
+        let sig = Signature::try_from(read_ssh_string(&mut cur)).expect("decode sig");
+        pub_a
+            .key_data()
+            .verify(b"allow-a-2", &sig)
+            .expect("verify sig");
+        assert!(timeout(Duration::from_millis(120), events.next())
+            .await
+            .is_err());
+    }
+
+    // 4. Different key B must still prompt for approval.
+    {
+        let ssh_path = dir.ssh();
+        let blob = blob_b.clone();
+        let sign_task = tokio::spawn(async move {
+            let mut ssh = ssh_transport::connect(&ssh_path).await.expect("connect");
+            write_ssh_msg(&mut ssh, &build_sign_request(&blob, b"key-b-req", 0)).await;
+            read_ssh_msg(&mut ssh).await
+        });
+        let ev = timeout(Duration::from_secs(5), events.next())
+            .await
+            .expect("key B should prompt")
+            .expect("ev io")
+            .expect("ev some");
+        let AgentEvent::SshApprovalRequested {
+            request_id,
+            key_name,
+            ..
+        } = ev
+        else {
+            panic!("expected SshApprovalRequested for key B, got {ev:?}");
+        };
+        assert_eq!(key_name, "Key B");
+        let resp = ctrl
+            .call(AgentRequest::RespondSshApproval {
+                request_id,
+                approved: false,
+                grace_seconds: 0,
+                until_lock: false,
+            })
+            .await
+            .expect("deny key B");
+        assert!(matches!(resp, AgentResponse::Ok(_)));
+        assert_eq!(sign_task.await.unwrap(), vec![SSH_AGENT_FAILURE]);
+    }
+
+    // 5. Lock then unlock: key A grant must be cleared and prompt again.
+    assert!(matches!(
+        ctrl.call(AgentRequest::Lock).await.expect("lock"),
+        AgentResponse::Ok(_)
+    ));
+    let locked_ev = timeout(Duration::from_secs(2), events.next())
+        .await
+        .expect("locked ev")
+        .expect("ev io")
+        .expect("ev some");
+    assert_eq!(locked_ev, AgentEvent::Locked);
+
+    unlock_vault(&dir.primary()).await;
+    let unlocked_ev = timeout(Duration::from_secs(2), events.next())
+        .await
+        .expect("unlocked ev")
+        .expect("ev io")
+        .expect("ev some");
+    assert_eq!(unlocked_ev, AgentEvent::Unlocked);
+
+    {
+        let ssh_path = dir.ssh();
+        let blob = blob_a.clone();
+        let sign_task = tokio::spawn(async move {
+            let mut ssh = ssh_transport::connect(&ssh_path).await.expect("connect");
+            write_ssh_msg(&mut ssh, &build_sign_request(&blob, b"after-relock", 0)).await;
+            read_ssh_msg(&mut ssh).await
+        });
+        let ev = timeout(Duration::from_secs(5), events.next())
+            .await
+            .expect("key A must prompt again after lock")
+            .expect("ev io")
+            .expect("ev some");
+        let AgentEvent::SshApprovalRequested {
+            request_id,
+            key_name,
+            ..
+        } = ev
+        else {
+            panic!("expected SshApprovalRequested for key A after relock, got {ev:?}");
+        };
+        assert_eq!(key_name, "Key A");
+        let resp = ctrl
+            .call(AgentRequest::RespondSshApproval {
+                request_id,
+                approved: true,
+                grace_seconds: 0,
+                until_lock: false,
+            })
+            .await
+            .expect("approve after relock");
+        assert!(matches!(resp, AgentResponse::Ok(_)));
+        assert_eq!(sign_task.await.unwrap()[0], SSH_AGENT_SIGN_RESPONSE);
+    }
 
     server.shutdown();
     handle.await.unwrap();

@@ -812,6 +812,7 @@ impl CoreClient for DesktopAgentClient {
         request_id: &str,
         approved: bool,
         grace_seconds: u64,
+        until_lock: bool,
     ) -> Result<(), FrbError> {
         if request_id.trim().is_empty() {
             return Err(FrbError::InvalidInput {
@@ -821,9 +822,20 @@ impl CoreClient for DesktopAgentClient {
         self.request(AgentRequest::RespondSshApproval {
             request_id: request_id.to_string(),
             approved,
-            grace_seconds: if approved { grace_seconds } else { 0 },
+            grace_seconds: if approved && !until_lock {
+                grace_seconds
+            } else {
+                0
+            },
+            until_lock: approved && until_lock,
         })
         .await?;
+        Ok(())
+    }
+
+    async fn set_auto_lock_timeout(&self, idle_timeout_secs: u64) -> Result<(), FrbError> {
+        self.request(AgentRequest::SetAutoLockTimeout { idle_timeout_secs })
+            .await?;
         Ok(())
     }
 

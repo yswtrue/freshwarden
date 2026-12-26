@@ -382,6 +382,68 @@ fn test_dual_clock_locks_immediately_after_wall_clock_sleep_jump() {
     assert!(!core.is_unlocked());
 }
 
+#[test]
+fn test_idle_timeout_zero_disables_auto_lock_and_runtime_update_touches_clock() {
+    let fixtures = V2TestFixtures::new();
+    let store = VaultStore::open(Path::new(":memory:")).expect("open store");
+    let account_id = AccountId("acct-no-autolock".to_string());
+    store
+        .upsert_account_profile(&StoredAccountProfile {
+            account_id: account_id.clone(),
+            server_url: "http://127.0.0.1:9".to_string(),
+            identity_url: "http://127.0.0.1:9/identity".to_string(),
+            email: TEST_EMAIL.to_string(),
+            kdf_json: fixtures.kdf_json.clone(),
+            encrypted_profile_key: fixtures.enc_user_key.clone(),
+            encrypted_private_key: None,
+            user_decryption_options_json: None,
+            account_revision: None,
+            encryption_profile_hint: "v2".to_string(),
+            last_sync_utc: None,
+        })
+        .expect("insert profile");
+
+    let clock = Arc::new(MockClock::new(1_700_000_000));
+    let endpoints = ServerEndpoints::self_hosted("http://127.0.0.1:9", None).expect("endpoints");
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let mut core = make_core(endpoints, store, secrets, Arc::clone(&clock), 0);
+
+    core.unlock_with_password(&account_id, TEST_PASSWORD)
+        .expect("unlock");
+    assert_eq!(core.idle_timeout_secs(), 0);
+    clock.advance_wall(86_400 * 30);
+    clock.advance_monotonic(Duration::from_secs(86_400 * 30));
+    assert!(!core.check_idle_timeout());
+    assert!(core.is_unlocked());
+
+    // Manual lock still locks immediately even when auto-lock is disabled.
+    core.lock();
+    assert!(!core.is_unlocked());
+
+    // Re-unlock with a finite timeout, disable it, advance clocks, then re-enable:
+    // timestamps must refresh on update so it does not lock retroactively.
+    core.set_idle_timeout_secs(60);
+    assert_eq!(core.idle_timeout_secs(), 60);
+    core.unlock_with_password(&account_id, TEST_PASSWORD)
+        .expect("re-unlock");
+    core.set_idle_timeout_secs(0);
+    clock.advance_both(Duration::from_secs(3_600));
+    assert!(!core.check_idle_timeout());
+    assert!(core.is_unlocked());
+
+    core.set_idle_timeout_secs(60);
+    assert!(!core.check_idle_timeout());
+    assert!(core.is_unlocked());
+
+    clock.advance_both(Duration::from_secs(59));
+    assert!(!core.check_idle_timeout());
+    assert!(core.is_unlocked());
+
+    clock.advance_both(Duration::from_secs(1));
+    assert!(core.check_idle_timeout());
+    assert!(!core.is_unlocked());
+}
+
 #[tokio::test]
 async fn test_cipher_edit_preserves_unknown_json_fields() {
     let fixtures = V2TestFixtures::new();

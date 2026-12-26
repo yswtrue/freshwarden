@@ -278,12 +278,18 @@ class _SpyBridge implements FreshWardenBridge {
     required String requestId,
     required bool approved,
     int graceSeconds = 0,
+    bool untilLock = false,
   }) =>
       inner.respondSshApproval(
         requestId: requestId,
         approved: approved,
         graceSeconds: graceSeconds,
+        untilLock: untilLock,
       );
+
+  @override
+  Future<void> setAutoLockTimeout(int idleTimeoutSecs) =>
+      inner.setAutoLockTimeout(idleTimeoutSecs);
 
   @override
   Future<void> respondPasskeyUv({

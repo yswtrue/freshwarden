@@ -379,7 +379,7 @@ async fn test_embedded_core_client_full_lifecycle_and_idle_lock() {
     assert!(!ssh.running);
     assert!(ssh.notice.is_some());
     assert!(matches!(
-        client.respond_ssh_approval("req-1", true, 0).await,
+        client.respond_ssh_approval("req-1", true, 0, false).await,
         Err(FrbError::PlatformUnavailable { .. })
     ));
 }
@@ -514,4 +514,65 @@ async fn test_embedded_core_read_and_write_idle_timeout_emit_locked() {
             .expect("write idle-lock event timeout"),
         Some(VaultUiEvent::Locked)
     );
+}
+
+#[tokio::test]
+async fn test_embedded_core_set_auto_lock_timeout_zero_disables_idle_lock() {
+    let dir = TempDir::new("fw-embedded-no-autolock");
+    let mock = mount_mock_server().await;
+    let clock = Arc::new(MockClock::new(1_766_570_000));
+    let secrets = Arc::new(InMemorySecretStore::new());
+
+    let client = EmbeddedCoreClient::open(
+        EmbeddedCoreConfig {
+            db_path: dir.db_path(),
+            server_url: Some(mock.uri()),
+            custom_ca_pem: None,
+            idle_timeout_secs: 60,
+            idle_check_interval: Duration::from_secs(3600),
+            device_id: "test-mobile-no-lock".to_string(),
+            device_name: "Test Mobile No Lock".to_string(),
+        },
+        secrets,
+        clock.clone(),
+    )
+    .expect("open EmbeddedCoreClient");
+
+    client
+        .login_password(LoginPasswordRequest {
+            server_url: mock.uri(),
+            custom_ca_pem: None,
+            email: TEST_EMAIL.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
+            two_factor: None,
+            new_device_otp: None,
+        })
+        .await
+        .expect("login");
+
+    client
+        .set_auto_lock_timeout(0)
+        .await
+        .expect("disable auto-lock");
+    clock.advance_both(Duration::from_secs(86_400));
+    let status = client.status().await.expect("status");
+    assert!(status.unlocked);
+    assert!(client.list_items().await.is_ok());
+
+    client
+        .set_auto_lock_timeout(60)
+        .await
+        .expect("re-enable auto-lock");
+    assert!(
+        client
+            .status()
+            .await
+            .expect("status after re-enable")
+            .unlocked
+    );
+    clock.advance_both(Duration::from_secs(60));
+    assert!(matches!(
+        client.list_items().await,
+        Err(FrbError::Locked { .. })
+    ));
 }

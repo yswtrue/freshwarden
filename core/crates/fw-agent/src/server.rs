@@ -22,7 +22,7 @@ use crate::protocol::{
     write_frame, AgentError, AgentEvent, AgentFrame, AgentRequest, AgentResponse, EndpointKind,
     AGENT_PROTOCOL_VERSION,
 };
-use crate::ssh_agent::{self, SshApprovalDecision};
+use crate::ssh_agent::{self, SshApprovalDecision, SshGraceGrant};
 use crate::ssh_transport::{self, SshAgentConfig, SshEndpointInfo, DEFAULT_SSH_APPROVAL_TIMEOUT};
 use crate::transport::{self, LocalListener, LocalStream, PeerCredentials};
 
@@ -53,7 +53,7 @@ pub(crate) struct SessionGuardState {
     pub(crate) session_epoch: u64,
     pub(crate) next_ssh_request_id: u64,
     pub(crate) pending_ssh_approvals: HashMap<String, oneshot::Sender<SshApprovalDecision>>,
-    pub(crate) ssh_grace_until: HashMap<String, Instant>,
+    pub(crate) ssh_grace_grants: HashMap<String, SshGraceGrant>,
     pub(crate) last_ssh_unlock_request: Option<Instant>,
     pending_desktop_edits: VecDeque<PendingDesktopEdit>,
     pub(crate) primary_subscribers: usize,
@@ -65,7 +65,7 @@ impl SessionGuardState {
         self.pending_uv_approvals.clear();
         self.session_epoch = self.session_epoch.wrapping_add(1);
         self.pending_ssh_approvals.clear();
-        self.ssh_grace_until.clear();
+        self.ssh_grace_grants.clear();
     }
 
     pub(crate) fn clear_desktop_edits(&mut self) {
@@ -1521,6 +1521,7 @@ async fn dispatch_request_inner(
             request_id,
             approved,
             grace_seconds,
+            until_lock,
         } => {
             let sender = session_state
                 .lock()
@@ -1532,7 +1533,12 @@ async fn dispatch_request_inner(
                     if tx
                         .send(SshApprovalDecision {
                             approved: *approved,
-                            grace_seconds: *grace_seconds,
+                            grace_seconds: if *approved && !*until_lock {
+                                *grace_seconds
+                            } else {
+                                0
+                            },
+                            until_lock: *approved && *until_lock,
                         })
                         .is_ok()
                     {
@@ -1550,6 +1556,21 @@ async fn dispatch_request_inner(
                     message: "pending SSH approval request not found or expired".to_string(),
                 },
             }
+        }
+        AgentRequest::SetAutoLockTimeout { idle_timeout_secs } => {
+            let (effective, newly_locked) = {
+                let mut guard = core.lock().await;
+                let newly_locked = guard.check_idle_timeout();
+                if newly_locked {
+                    session_state.lock().await.reset_on_lock();
+                }
+                guard.set_idle_timeout_secs(*idle_timeout_secs);
+                (guard.idle_timeout_secs(), newly_locked)
+            };
+            if newly_locked {
+                let _ = events_tx.send(AgentEvent::Locked);
+            }
+            AgentResponse::Ok(json!({ "idle_timeout_secs": effective }))
         }
         AgentRequest::SshAgentStatus => {
             let (unlocked, keys_count, newly_locked) = {
