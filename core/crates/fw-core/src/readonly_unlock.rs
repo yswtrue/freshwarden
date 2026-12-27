@@ -14,7 +14,7 @@ use fw_storage::{AccountId, VaultStore};
 
 use crate::error::CoreError;
 use crate::models::{VaultItem, VaultItemData, VaultItemSummary};
-use crate::passkey::{self, PasskeyAssertionRequest, PasskeyAssertionResponse};
+use crate::passkey::{self, PasskeyAssertionRequest, PasskeyAssertionResponse, PasskeySummary};
 use crate::session::{
     build_session_from_snapshot, compare_match_summaries, finalize_user_profile,
     find_matching_passkey, find_matching_passkey_by_rp, load_verifying_key_from_options,
@@ -192,6 +192,47 @@ impl ReadOnlyVaultSession {
             return Err(CoreError::SignatureInvalid);
         }
         Ok(item.clone())
+    }
+
+    /// Lists non-secret metadata for active passkeys matching `rp_id` directly via
+    /// `fido2_credentials[].rp_id`.
+    ///
+    /// Ignores deleted items and items whose signature failed verification, and omits private
+    /// `key_value` material.
+    pub fn list_passkeys(&self, rp_id: &str) -> Vec<PasskeySummary> {
+        let Ok(normalized_rp) = passkey::validate_rp_id(rp_id) else {
+            return Vec::new();
+        };
+        let mut results = Vec::new();
+        for item in self.session.items.values() {
+            if item.deleted_date.is_some() || matches!(item.signature, SignatureStatus::Invalid(_))
+            {
+                continue;
+            }
+            if let VaultItemData::Login(login) = &item.data {
+                for cred in &login.fido2_credentials {
+                    if cred.rp_id.eq_ignore_ascii_case(&normalized_rp) {
+                        results.push(PasskeySummary {
+                            credential_id: passkey::credential_id_to_base64url(&cred.credential_id),
+                            rp_id: cred.rp_id.clone(),
+                            rp_name: cred.rp_name.clone(),
+                            user_name: cred.user_name.clone(),
+                            user_display_name: cred.user_display_name.clone(),
+                            item_id: Some(item.id.clone()),
+                            item_name: Some(item.name.clone()),
+                            creation_date: cred.creation_date.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        results.sort_by(|a, b| {
+            b.creation_date
+                .cmp(&a.creation_date)
+                .then_with(|| a.item_name.cmp(&b.item_name))
+                .then_with(|| a.credential_id.cmp(&b.credential_id))
+        });
+        results
     }
 
     /// Signs a WebAuthn ES256 assertion using a matching active passkey credential.
@@ -499,5 +540,161 @@ mod tests {
         .err()
         .expect("downgrade hint mismatch must fail");
         assert_eq!(err, CoreError::Crypto(CryptoError::DowngradeBlocked));
+    }
+
+    #[test]
+    fn test_readonly_list_passkeys_matches_rp_id_directly_and_ignores_invalid_sig() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use ring::rand::SystemRandom;
+        use ring::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+
+        let tmp = TempDir::new("ro-list-passkeys");
+        let db_path = tmp.0.join("vault.db");
+        let crypto = DefaultCryptoEngine;
+        let (sk, vk) = generate_signing_keypair();
+        let master_key = MasterKey::new(vec![0x77u8; 32]);
+        let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+        let wrapped_user_key = wrap_user_key_v2(&master_key, &user_key, Some(&sk)).unwrap();
+
+        let pkcs8 =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new())
+                .unwrap();
+        let kv = URL_SAFE_NO_PAD.encode(pkcs8.as_ref());
+        let uuid_str = "550e8400-e29b-41d4-a716-446655440000";
+        let expected_b64url = URL_SAFE_NO_PAD.encode([
+            0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44,
+            0x00, 0x00,
+        ]);
+
+        let signed_bad = enc_v2(&crypto, ContainerKey::User(&user_key), &sk, "Tampered");
+        let (bad_base, bad_sig_b64) = signed_bad.split_once('|').unwrap();
+        let mut bad_sig_bytes = STANDARD.decode(bad_sig_b64).unwrap();
+        let last = bad_sig_bytes.len() - 1;
+        bad_sig_bytes[last] ^= 0x01;
+        let bad_sig = STANDARD.encode(bad_sig_bytes);
+
+        let mut store = VaultStore::open(&db_path).unwrap();
+        store
+            .replace_sync_snapshot(&SyncSnapshot {
+                profile: StoredAccountProfile {
+                    account_id: AccountId("acct-ro-pk".to_string()),
+                    server_url: "https://vault.example.test".to_string(),
+                    identity_url: "https://identity.example.test".to_string(),
+                    email: "alice@example.org".to_string(),
+                    kdf_json: r#"{"kdf":0,"kdfIterations":600000}"#.to_string(),
+                    encrypted_profile_key: wrapped_user_key.0,
+                    encrypted_private_key: None,
+                    user_decryption_options_json: Some(
+                        json!({ "verifyingKey": STANDARD.encode(vk.as_bytes()) }).to_string(),
+                    ),
+                    account_revision: None,
+                    encryption_profile_hint: "v2".to_string(),
+                    last_sync_utc: None,
+                },
+                organizations: vec![],
+                collections: vec![],
+                folders: vec![],
+                ciphers: vec![
+                    // Valid passkey item with NO URIs (must still match by rp_id directly!).
+                    (
+                        "c-valid".to_string(),
+                        json!({
+                            "id": "c-valid",
+                            "type": 1,
+                            "name": enc_v2(&crypto, ContainerKey::User(&user_key), &sk, "Passkey Only"),
+                            "login": {
+                                "uris": [],
+                                "fido2Credentials": [{
+                                    "credentialId": uuid_str,
+                                    "keyType": "public-key",
+                                    "keyAlgorithm": "ECDSA",
+                                    "keyCurve": "P-256",
+                                    "keyValue": enc_v2(&crypto, ContainerKey::User(&user_key), &sk, &kv),
+                                    "rpId": "Example.COM",
+                                    "rpName": "Example",
+                                    "userHandle": "YWxpY2U",
+                                    "userName": enc_v2(&crypto, ContainerKey::User(&user_key), &sk, "alice"),
+                                    "counter": 0,
+                                    "discoverable": true,
+                                    "creationDate": "2026-12-20T00:00:00.000Z"
+                                }]
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    // Tampered item must be ignored rather than returned.
+                    (
+                        "c-tampered".to_string(),
+                        json!({
+                            "id": "c-tampered",
+                            "type": 1,
+                            "name": bad_base,
+                            "fwSignatures": { "name": bad_sig },
+                            "login": {
+                                "uris": [],
+                                "fido2Credentials": [{
+                                    "credentialId": "660e8400-e29b-41d4-a716-446655440000",
+                                    "keyType": "public-key",
+                                    "keyAlgorithm": "ECDSA",
+                                    "keyCurve": "P-256",
+                                    "keyValue": enc_v2(&crypto, ContainerKey::User(&user_key), &sk, &kv),
+                                    "rpId": "example.com",
+                                    "userHandle": "Ym9i",
+                                    "counter": 0,
+                                    "discoverable": true,
+                                    "creationDate": "2026-12-21T00:00:00.000Z"
+                                }]
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    // Deleted item must be ignored.
+                    (
+                        "c-deleted".to_string(),
+                        json!({
+                            "id": "c-deleted",
+                            "type": 1,
+                            "deletedDate": "2026-12-22T00:00:00.000Z",
+                            "name": enc_v2(&crypto, ContainerKey::User(&user_key), &sk, "Deleted"),
+                            "login": {
+                                "uris": [],
+                                "fido2Credentials": [{
+                                    "credentialId": "770e8400-e29b-41d4-a716-446655440000",
+                                    "keyType": "public-key",
+                                    "keyAlgorithm": "ECDSA",
+                                    "keyCurve": "P-256",
+                                    "keyValue": enc_v2(&crypto, ContainerKey::User(&user_key), &sk, &kv),
+                                    "rpId": "example.com",
+                                    "userHandle": "Y2hhcmxpZQ",
+                                    "counter": 0,
+                                    "discoverable": true,
+                                    "creationDate": "2026-12-22T00:00:00.000Z"
+                                }]
+                            }
+                        })
+                        .to_string(),
+                    ),
+                ],
+            })
+            .unwrap();
+        drop(store);
+
+        let ro = VaultStore::open_read_only(&db_path).unwrap();
+        let session = ReadOnlyVaultSession::unlock_with_user_key(
+            &crypto,
+            &ro,
+            &AccountId("acct-ro-pk".to_string()),
+            user_key,
+        )
+        .unwrap();
+
+        let listed = session.list_passkeys("example.com");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].credential_id, expected_b64url);
+        assert_eq!(listed[0].item_id.as_deref(), Some("c-valid"));
+        assert_eq!(listed[0].item_name.as_deref(), Some("Passkey Only"));
+        assert_eq!(listed[0].user_name.as_deref(), Some("alice"));
+        assert!(session.list_passkeys("other.example.com").is_empty());
+        assert!(session.list_passkeys("com").is_empty());
     }
 }

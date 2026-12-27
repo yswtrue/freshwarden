@@ -3,28 +3,29 @@ use std::collections::HashSet;
 use chrono::{SecondsFormat, Utc};
 use fw_api::RawCipherJson;
 use fw_crypto::{
-    detect_profile, extract_blob_wrapped_cek_profile, is_cipher_blob, CipherKey, ContainerKey,
-    CryptoEngine, CryptoError, DecryptContext, EncryptContext, EncryptedBlob, EncryptionProfile,
-    SignatureStatus, SigningKeyHandle, UserKey, VerifyingKeyHandle,
+    classify_symmetric_key, detect_profile, extract_blob_wrapped_cek_profile, is_cipher_blob,
+    CipherKey, ContainerKey, CryptoEngine, CryptoError, DecryptContext, EncryptContext,
+    EncryptedBlob, EncryptionProfile, SignatureStatus, SigningKeyHandle, UserKey,
+    VerifyingKeyHandle,
 };
 use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
-use crate::error::{map_write_api_error, CoreError};
+use crate::error::CoreError;
 use crate::models::{
     AttachmentMeta, BankAccountData, CardData, CipherType, CollectionSummary, CustomField,
     DriversLicenseData, Fido2Credential, FolderItem, IdentityData, LoginData, LoginUri,
     NewVaultItem, OrganizationSummary, PassportData, SecureNoteData, SshKeyData, UriMatchType,
     VaultItem, VaultItemData,
 };
-use crate::session::{UnlockedSession, VaultCore};
+use crate::session::{api_call_with_refresh, UnlockedSession, VaultCore};
 
 const FW_SIGNATURES_KEY: &str = "fwSignatures";
 
 impl VaultCore {
     /// Creates a new vault item on the server, persists its ciphertext mirror, and caches it.
     pub async fn create_item(&mut self, item: NewVaultItem) -> Result<VaultItem, CoreError> {
-        let (account_id, token, body) = {
+        let (account_id, body) = {
             if self.check_idle_timeout() {
                 return Err(CoreError::Locked);
             }
@@ -107,36 +108,24 @@ impl VaultCore {
             encode_item_into_raw(crypto, &draft, None, &field_ctx, &mut raw, &mut sigs)?;
             apply_signatures_map(&mut raw, sigs);
 
-            (
-                session.account_id.clone(),
-                session
-                    .access_token
-                    .as_ref()
-                    .ok_or(CoreError::NetworkRequired)?
-                    .clone(),
-                raw,
-            )
+            (session.account_id.clone(), raw)
         };
 
-        let saved = self
-            .api
-            .create_cipher(token.as_str(), &body)
-            .await
-            .map_err(map_write_api_error)?;
-        if self.check_idle_timeout() {
-            return Err(CoreError::Locked);
-        }
+        let saved = api_call_with_refresh!(self, |token| self.api.create_cipher(token, &body))?;
         let saved_id = saved
             .id
             .clone()
             .ok_or_else(|| CoreError::InvalidInput("server response missing cipher id".into()))?;
+        let decrypted = {
+            let session = self.session.as_ref().ok_or(CoreError::Locked)?;
+            decrypt_cipher(self.crypto.as_ref(), session, &saved)?
+        };
         let raw_json = serde_json::to_string(&saved)
             .map_err(|err| CoreError::InvalidInput(format!("failed to serialize cipher: {err}")))?;
         self.store
             .upsert_raw_cipher(&account_id, &saved_id, &raw_json)?;
 
         let session = self.session.as_mut().ok_or(CoreError::Locked)?;
-        let decrypted = decrypt_cipher(self.crypto.as_ref(), session, &saved)?;
         session.raw_ciphers.insert(saved_id.clone(), saved);
         session.items.insert(saved_id, decrypted.clone());
         self.lock_policy.touch(self.clock.as_ref());
@@ -150,7 +139,7 @@ impl VaultCore {
         id: &str,
         patch: VaultItem,
     ) -> Result<VaultItem, CoreError> {
-        let (account_id, token, body) = {
+        let (account_id, body) = {
             if self.check_idle_timeout() {
                 return Err(CoreError::Locked);
             }
@@ -279,31 +268,19 @@ impl VaultCore {
             }
             apply_signatures_map(&mut out, sigs);
 
-            (
-                session.account_id.clone(),
-                session
-                    .access_token
-                    .as_ref()
-                    .ok_or(CoreError::NetworkRequired)?
-                    .clone(),
-                out,
-            )
+            (session.account_id.clone(), out)
         };
 
-        let saved = self
-            .api
-            .update_cipher(token.as_str(), id, &body)
-            .await
-            .map_err(map_write_api_error)?;
-        if self.check_idle_timeout() {
-            return Err(CoreError::Locked);
-        }
+        let saved = api_call_with_refresh!(self, |token| self.api.update_cipher(token, id, &body))?;
+        let decrypted = {
+            let session = self.session.as_ref().ok_or(CoreError::Locked)?;
+            decrypt_cipher(self.crypto.as_ref(), session, &saved)?
+        };
         let raw_json = serde_json::to_string(&saved)
             .map_err(|err| CoreError::InvalidInput(format!("failed to serialize cipher: {err}")))?;
         self.store.upsert_raw_cipher(&account_id, id, &raw_json)?;
 
         let session = self.session.as_mut().ok_or(CoreError::Locked)?;
-        let decrypted = decrypt_cipher(self.crypto.as_ref(), session, &saved)?;
         session.raw_ciphers.insert(id.to_string(), saved);
         session.items.insert(id.to_string(), decrypted.clone());
         self.lock_policy.touch(self.clock.as_ref());
@@ -318,7 +295,7 @@ impl VaultCore {
         collection_ids: Vec<String>,
         confirm_v1_downgrade: bool,
     ) -> Result<VaultItem, CoreError> {
-        let (account_id, token, body) = {
+        let (account_id, body) = {
             if self.check_idle_timeout() {
                 return Err(CoreError::Locked);
             }
@@ -441,7 +418,13 @@ impl VaultCore {
                 signing_key,
                 allow_explicit_org_v1_downgrade: allow_downgrade,
             };
-            let need_old_decrypt = orig_blob_str.is_some() || !existing.attachments.is_empty();
+            let has_password_history = original_raw
+                .extra
+                .get("passwordHistory")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            let need_old_decrypt =
+                orig_blob_str.is_some() || !existing.attachments.is_empty() || has_password_history;
             let old_key_state = if need_old_decrypt {
                 let old_container =
                     resolve_container(session, existing.organization_id.as_deref())?.0;
@@ -476,6 +459,52 @@ impl VaultCore {
                     &mut out,
                     &mut sigs,
                 )?;
+                // Re-encrypt passwordHistory[*].password under the rotated cipher key (fail closed).
+                if let Some(Value::Array(arr)) = out.extra.get_mut("passwordHistory") {
+                    if !arr.is_empty() {
+                        let (old_container, old_vk, old_ck) = old_key_state
+                            .as_ref()
+                            .expect("old_key_state populated when passwordHistory non-empty");
+                        let old_sigs = existing_signatures_map(original_raw);
+                        let old_dec_ctx = DecryptContext {
+                            container_key: dup_container_key(old_container),
+                            cipher_key: old_ck.as_ref(),
+                            verifying_key: *old_vk,
+                            require_signature_if_present: false,
+                        };
+                        for (hist_idx, entry) in arr.iter_mut().enumerate() {
+                            let Some(hist_obj) = entry.as_object_mut() else {
+                                return Err(CoreError::InvalidInput(
+                                    "malformed passwordHistory entry".into(),
+                                ));
+                            };
+                            if let Some(pw_val) = hist_obj.get("password") {
+                                if !pw_val.is_null() {
+                                    let raw_pw = pw_val.as_str().ok_or_else(|| {
+                                        CoreError::InvalidInput(
+                                            "passwordHistory password must be a string".into(),
+                                        )
+                                    })?;
+                                    let field_path = format!("passwordHistory.{hist_idx}.password");
+                                    let blob = build_signed_blob(raw_pw, &field_path, &old_sigs);
+                                    let dec_pw = crypto.decrypt_auto(&blob, &old_dec_ctx)?;
+                                    if matches!(dec_pw.signature, SignatureStatus::Invalid(_)) {
+                                        return Err(CoreError::SignatureInvalid);
+                                    }
+                                    let reenc_pw = encrypt_wire_field(
+                                        crypto,
+                                        dec_pw.plaintext.as_slice(),
+                                        &field_ctx,
+                                        &field_path,
+                                        &mut sigs,
+                                    )?;
+                                    hist_obj
+                                        .insert("password".to_string(), Value::String(reenc_pw));
+                                }
+                            }
+                        }
+                    }
+                }
             }
             // Re-encrypt attachment metadata filenames/keys matched by attachment ID (not index).
             if !existing.attachments.is_empty() {
@@ -536,31 +565,19 @@ impl VaultCore {
             }
             apply_signatures_map(&mut out, sigs);
 
-            (
-                session.account_id.clone(),
-                session
-                    .access_token
-                    .as_ref()
-                    .ok_or(CoreError::NetworkRequired)?
-                    .clone(),
-                out,
-            )
+            (session.account_id.clone(), out)
         };
 
-        let saved = self
-            .api
-            .update_cipher(token.as_str(), id, &body)
-            .await
-            .map_err(map_write_api_error)?;
-        if self.check_idle_timeout() {
-            return Err(CoreError::Locked);
-        }
+        let saved = api_call_with_refresh!(self, |token| self.api.update_cipher(token, id, &body))?;
+        let decrypted = {
+            let session = self.session.as_ref().ok_or(CoreError::Locked)?;
+            decrypt_cipher(self.crypto.as_ref(), session, &saved)?
+        };
         let raw_json = serde_json::to_string(&saved)
             .map_err(|err| CoreError::InvalidInput(format!("failed to serialize cipher: {err}")))?;
         self.store.upsert_raw_cipher(&account_id, id, &raw_json)?;
 
         let session = self.session.as_mut().ok_or(CoreError::Locked)?;
-        let decrypted = decrypt_cipher(self.crypto.as_ref(), session, &saved)?;
         session.raw_ciphers.insert(id.to_string(), saved);
         session.items.insert(id.to_string(), decrypted.clone());
         self.lock_policy.touch(self.clock.as_ref());
@@ -569,7 +586,7 @@ impl VaultCore {
 
     /// Moves a cipher to trash on the server and mirrors its `deletedDate` locally.
     pub async fn trash_item(&mut self, id: &str) -> Result<(), CoreError> {
-        let (account_id, token) = {
+        let account_id = {
             let session = self.require_online_session()?;
             let existing = session.items.get(id).ok_or(CoreError::NotFound)?;
             check_collections_writable(
@@ -577,23 +594,10 @@ impl VaultCore {
                 existing.organization_id.as_deref(),
                 &existing.collection_ids,
             )?;
-            (
-                session.account_id.clone(),
-                session
-                    .access_token
-                    .as_ref()
-                    .ok_or(CoreError::NetworkRequired)?
-                    .clone(),
-            )
+            session.account_id.clone()
         };
 
-        self.api
-            .soft_delete_cipher(token.as_str(), id)
-            .await
-            .map_err(map_write_api_error)?;
-        if self.check_idle_timeout() {
-            return Err(CoreError::Locked);
-        }
+        api_call_with_refresh!(self, |token| self.api.soft_delete_cipher(token, id))?;
 
         let deleted_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
         let session = self.session.as_mut().ok_or(CoreError::Locked)?;
@@ -613,7 +617,7 @@ impl VaultCore {
 
     /// Restores a trashed cipher on the server and updates the local mirror.
     pub async fn restore_item(&mut self, id: &str) -> Result<VaultItem, CoreError> {
-        let (account_id, token) = {
+        let account_id = {
             let session = self.require_online_session()?;
             let existing = session.items.get(id).ok_or(CoreError::NotFound)?;
             check_collections_writable(
@@ -621,30 +625,19 @@ impl VaultCore {
                 existing.organization_id.as_deref(),
                 &existing.collection_ids,
             )?;
-            (
-                session.account_id.clone(),
-                session
-                    .access_token
-                    .as_ref()
-                    .ok_or(CoreError::NetworkRequired)?
-                    .clone(),
-            )
+            session.account_id.clone()
         };
 
-        let saved = self
-            .api
-            .restore_cipher(token.as_str(), id)
-            .await
-            .map_err(map_write_api_error)?;
-        if self.check_idle_timeout() {
-            return Err(CoreError::Locked);
-        }
+        let saved = api_call_with_refresh!(self, |token| self.api.restore_cipher(token, id))?;
+        let decrypted = {
+            let session = self.session.as_ref().ok_or(CoreError::Locked)?;
+            decrypt_cipher(self.crypto.as_ref(), session, &saved)?
+        };
         let raw_json = serde_json::to_string(&saved)
             .map_err(|err| CoreError::InvalidInput(format!("failed to serialize cipher: {err}")))?;
         self.store.upsert_raw_cipher(&account_id, id, &raw_json)?;
 
         let session = self.session.as_mut().ok_or(CoreError::Locked)?;
-        let decrypted = decrypt_cipher(self.crypto.as_ref(), session, &saved)?;
         session.raw_ciphers.insert(id.to_string(), saved);
         session.items.insert(id.to_string(), decrypted.clone());
         self.lock_policy.touch(self.clock.as_ref());
@@ -653,7 +646,7 @@ impl VaultCore {
 
     /// Permanently deletes a cipher on the server and removes it from the local mirror.
     pub async fn delete_item(&mut self, id: &str) -> Result<(), CoreError> {
-        let (account_id, token) = {
+        let account_id = {
             let session = self.require_online_session()?;
             let existing = session.items.get(id).ok_or(CoreError::NotFound)?;
             check_collections_writable(
@@ -661,23 +654,10 @@ impl VaultCore {
                 existing.organization_id.as_deref(),
                 &existing.collection_ids,
             )?;
-            (
-                session.account_id.clone(),
-                session
-                    .access_token
-                    .as_ref()
-                    .ok_or(CoreError::NetworkRequired)?
-                    .clone(),
-            )
+            session.account_id.clone()
         };
 
-        self.api
-            .delete_cipher_permanent(token.as_str(), id)
-            .await
-            .map_err(map_write_api_error)?;
-        if self.check_idle_timeout() {
-            return Err(CoreError::Locked);
-        }
+        api_call_with_refresh!(self, |token| self.api.delete_cipher_permanent(token, id))?;
         self.store.delete_raw_cipher(&account_id, id)?;
 
         let session = self.session.as_mut().ok_or(CoreError::Locked)?;
@@ -695,7 +675,7 @@ impl VaultCore {
         file_name: &str,
         plaintext_bytes: &[u8],
     ) -> Result<VaultItem, CoreError> {
-        let (account_id, token, file_name_enc, key_enc, encrypted_bytes, prev_ids) = {
+        let (account_id, file_name_enc, key_enc, encrypted_bytes, prev_ids) = {
             if self.check_idle_timeout() {
                 return Err(CoreError::Locked);
             }
@@ -752,11 +732,6 @@ impl VaultCore {
 
             (
                 session.account_id.clone(),
-                session
-                    .access_token
-                    .as_ref()
-                    .ok_or(CoreError::NetworkRequired)?
-                    .clone(),
                 file_name_enc,
                 key_enc,
                 encrypted_bytes,
@@ -764,27 +739,22 @@ impl VaultCore {
             )
         };
 
-        let saved = self
-            .api
-            .upload_attachment(
-                token.as_str(),
-                cipher_id,
-                &file_name_enc,
-                &key_enc,
-                encrypted_bytes.clone(),
-            )
-            .await
-            .map_err(map_write_api_error)?;
-        if self.check_idle_timeout() {
-            return Err(CoreError::Locked);
-        }
+        let saved = api_call_with_refresh!(self, |token| self.api.upload_attachment(
+            token,
+            cipher_id,
+            &file_name_enc,
+            &key_enc,
+            encrypted_bytes.clone(),
+        ))?;
+        let decrypted = {
+            let session = self.session.as_ref().ok_or(CoreError::Locked)?;
+            decrypt_cipher(self.crypto.as_ref(), session, &saved)?
+        };
         let raw_json = serde_json::to_string(&saved)
             .map_err(|err| CoreError::InvalidInput(format!("failed to serialize cipher: {err}")))?;
         self.store
             .upsert_raw_cipher(&account_id, cipher_id, &raw_json)?;
 
-        let session = self.session.as_mut().ok_or(CoreError::Locked)?;
-        let decrypted = decrypt_cipher(self.crypto.as_ref(), session, &saved)?;
         if let Some(new_att) = decrypted
             .attachments
             .iter()
@@ -797,6 +767,7 @@ impl VaultCore {
                 &encrypted_bytes,
             )?;
         }
+        let session = self.session.as_mut().ok_or(CoreError::Locked)?;
         session.raw_ciphers.insert(cipher_id.to_string(), saved);
         session
             .items
@@ -811,7 +782,10 @@ impl VaultCore {
         cipher_id: &str,
         attachment_id: &str,
     ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-        let (account_id, att_profile, enc_att_key, cached, token_opt) = {
+        if self.check_idle_timeout() {
+            return Err(CoreError::Locked);
+        }
+        let (account_id, att_profile, enc_att_key, cached) = {
             let session = self.require_unlocked()?;
             let item = session.items.get(cipher_id).ok_or(CoreError::NotFound)?;
             if matches!(item.signature, SignatureStatus::Invalid(_)) {
@@ -832,34 +806,25 @@ impl VaultCore {
                 att.profile.clone(),
                 att.key.clone(),
                 cached,
-                session
-                    .online
-                    .then(|| session.access_token.clone())
-                    .flatten(),
             )
         };
 
-        let encrypted_bytes = match cached {
-            Some(bytes) => bytes,
-            None => {
-                let token = token_opt.ok_or(CoreError::NetworkRequired)?;
-                let fetched = self
-                    .api
-                    .download_attachment(token.as_str(), cipher_id, attachment_id)
-                    .await
-                    .map_err(map_write_api_error)?;
-                if self.check_idle_timeout() {
-                    return Err(CoreError::Locked);
+        let encrypted_bytes =
+            match cached {
+                Some(bytes) => bytes,
+                None => {
+                    let fetched = api_call_with_refresh!(self, |token| self
+                        .api
+                        .download_attachment(token, cipher_id, attachment_id))?;
+                    self.store.put_encrypted_attachment(
+                        &account_id,
+                        cipher_id,
+                        attachment_id,
+                        &fetched,
+                    )?;
+                    fetched
                 }
-                self.store.put_encrypted_attachment(
-                    &account_id,
-                    cipher_id,
-                    attachment_id,
-                    &fetched,
-                )?;
-                fetched
-            }
-        };
+            };
 
         let session = self.require_unlocked()?;
         let existing = session.items.get(cipher_id).ok_or(CoreError::NotFound)?;
@@ -871,7 +836,7 @@ impl VaultCore {
         let verifying_key = resolve_verifying_key(session, existing.organization_id.as_deref());
         let (cipher_key, _) =
             unwrap_cipher_key(self.crypto.as_ref(), raw, &container_key, verifying_key)?;
-        let att_key = if let Some(ref enc_key) = enc_att_key {
+        let (att_key, resolved_profile) = if let Some(ref enc_key) = enc_att_key {
             let dec_ctx = DecryptContext {
                 container_key: dup_container_key(&container_key),
                 cipher_key: cipher_key.as_ref(),
@@ -890,9 +855,13 @@ impl VaultCore {
             if matches!(dec_key.signature, SignatureStatus::Invalid(_)) {
                 return Err(CoreError::SignatureInvalid);
             }
-            Some(CipherKey::new(dec_key.plaintext.to_vec()))
+            let key_profile = classify_symmetric_key(dec_key.plaintext.as_slice());
+            (
+                Some(CipherKey::new(dec_key.plaintext.to_vec())),
+                key_profile,
+            )
         } else {
-            cipher_key
+            (cipher_key, att_profile)
         };
 
         let att_dec_ctx = DecryptContext {
@@ -901,9 +870,11 @@ impl VaultCore {
             verifying_key,
             require_signature_if_present: false,
         };
-        let plaintext =
-            self.crypto
-                .decrypt_attachment_auto(&encrypted_bytes, &att_profile, &att_dec_ctx)?;
+        let plaintext = self.crypto.decrypt_attachment_auto(
+            &encrypted_bytes,
+            &resolved_profile,
+            &att_dec_ctx,
+        )?;
         Ok(plaintext)
     }
 
@@ -939,7 +910,7 @@ impl VaultCore {
                 "folder name cannot be empty".into(),
             ));
         }
-        let (account_id, token, name_enc) = {
+        let (account_id, name_enc) = {
             if self.check_idle_timeout() {
                 return Err(CoreError::Locked);
             }
@@ -961,25 +932,10 @@ impl VaultCore {
                 .crypto
                 .encrypt_for_container(trimmed.as_bytes(), &ctx)?
                 .0;
-            (
-                session.account_id.clone(),
-                session
-                    .access_token
-                    .as_ref()
-                    .ok_or(CoreError::NetworkRequired)?
-                    .clone(),
-                name_enc,
-            )
+            (session.account_id.clone(), name_enc)
         };
 
-        let saved = self
-            .api
-            .create_folder(token.as_str(), &name_enc)
-            .await
-            .map_err(map_write_api_error)?;
-        if self.check_idle_timeout() {
-            return Err(CoreError::Locked);
-        }
+        let saved = api_call_with_refresh!(self, |token| self.api.create_folder(token, &name_enc))?;
         let session = self.session.as_ref().ok_or(CoreError::Locked)?;
         let folder = decrypt_folder_value(
             self.crypto.as_ref(),
@@ -1003,7 +959,7 @@ impl VaultCore {
                 "folder name cannot be empty".into(),
             ));
         }
-        let (account_id, token, name_enc) = {
+        let (account_id, name_enc) = {
             if self.check_idle_timeout() {
                 return Err(CoreError::Locked);
             }
@@ -1028,25 +984,11 @@ impl VaultCore {
                 .crypto
                 .encrypt_for_container(trimmed.as_bytes(), &ctx)?
                 .0;
-            (
-                session.account_id.clone(),
-                session
-                    .access_token
-                    .as_ref()
-                    .ok_or(CoreError::NetworkRequired)?
-                    .clone(),
-                name_enc,
-            )
+            (session.account_id.clone(), name_enc)
         };
 
-        let saved = self
-            .api
-            .update_folder(token.as_str(), id, &name_enc)
-            .await
-            .map_err(map_write_api_error)?;
-        if self.check_idle_timeout() {
-            return Err(CoreError::Locked);
-        }
+        let saved =
+            api_call_with_refresh!(self, |token| self.api.update_folder(token, id, &name_enc))?;
         let session = self.session.as_ref().ok_or(CoreError::Locked)?;
         let folder = decrypt_folder_value(
             self.crypto.as_ref(),
@@ -1064,7 +1006,7 @@ impl VaultCore {
 
     /// Deletes a folder on the server, removes it from SQLite, and clears matching item folder IDs.
     pub async fn delete_folder(&mut self, id: &str) -> Result<(), CoreError> {
-        let (account_id, token) = {
+        let account_id = {
             if self.check_idle_timeout() {
                 return Err(CoreError::Locked);
             }
@@ -1072,30 +1014,33 @@ impl VaultCore {
             if !session.folders.contains_key(id) {
                 return Err(CoreError::NotFound);
             }
-            (
-                session.account_id.clone(),
-                session
-                    .access_token
-                    .as_ref()
-                    .ok_or(CoreError::NetworkRequired)?
-                    .clone(),
-            )
+            session.account_id.clone()
         };
 
-        self.api
-            .delete_folder(token.as_str(), id)
-            .await
-            .map_err(map_write_api_error)?;
-        if self.check_idle_timeout() {
-            return Err(CoreError::Locked);
-        }
+        api_call_with_refresh!(self, |token| self.api.delete_folder(token, id))?;
         self.store.delete_raw_folder(&account_id, id)?;
-        let session = self.session.as_mut().ok_or(CoreError::Locked)?;
-        session.folders.remove(id);
-        for item in session.items.values_mut() {
-            if item.folder_id.as_deref() == Some(id) {
-                item.folder_id = None;
+        let mut updated_raws = Vec::new();
+        {
+            let session = self.session.as_mut().ok_or(CoreError::Locked)?;
+            session.folders.remove(id);
+            for (cipher_id, raw) in session.raw_ciphers.iter_mut() {
+                if raw.folder_id.as_deref() == Some(id) {
+                    raw.folder_id = None;
+                    let raw_json = serde_json::to_string(raw).map_err(|err| {
+                        CoreError::InvalidInput(format!("failed to serialize cipher: {err}"))
+                    })?;
+                    updated_raws.push((cipher_id.clone(), raw_json));
+                }
             }
+            for item in session.items.values_mut() {
+                if item.folder_id.as_deref() == Some(id) {
+                    item.folder_id = None;
+                }
+            }
+        }
+        for (cipher_id, raw_json) in updated_raws {
+            self.store
+                .upsert_raw_cipher(&account_id, &cipher_id, &raw_json)?;
         }
         self.lock_policy.touch(self.clock.as_ref());
         Ok(())
@@ -1208,20 +1153,19 @@ pub(crate) fn decrypt_cipher(
                 )?
                 .unwrap_or_default();
                 let key = get_str(obj, "key").map(ToOwned::to_owned);
+                let mut key_profile_opt = None;
                 if let Some(ref enc_key) = key {
                     let key_blob =
                         build_signed_blob(enc_key, &format!("attachments.{idx}.key"), &sig_meta);
                     let dec_key = crypto.decrypt_auto(&key_blob, &dec_ctx)?;
                     merge_profile(&mut detected_profile, dec_key.profile);
                     merge_signature_status(&mut agg_sig, dec_key.signature);
+                    key_profile_opt = Some(classify_symmetric_key(dec_key.plaintext.as_slice()));
                 }
                 let size = obj
                     .get("size")
                     .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok()));
-                let profile = key
-                    .as_deref()
-                    .map(detect_profile)
-                    .unwrap_or_else(|| detected_profile.clone());
+                let profile = key_profile_opt.unwrap_or_else(|| detected_profile.clone());
                 attachments.push(AttachmentMeta {
                     id: att_id.to_string(),
                     file_name,
@@ -3117,12 +3061,15 @@ pub(crate) fn check_collections_writable(
     org_id: Option<&str>,
     collection_ids: &[String],
 ) -> Result<(), CoreError> {
-    if org_id.is_none() {
+    let Some(expected_org_id) = org_id else {
         return Ok(());
+    };
+    if collection_ids.is_empty() {
+        return Err(CoreError::ReadOnlyCollection);
     }
     for col_id in collection_ids {
         match session.collections.get(col_id) {
-            Some(c) if !c.read_only => {}
+            Some(c) if !c.read_only && c.organization_id == expected_org_id => {}
             _ => return Err(CoreError::ReadOnlyCollection),
         }
     }
@@ -3132,7 +3079,7 @@ pub(crate) fn check_collections_writable(
 fn preserved_non_field_signatures(raw: &RawCipherJson) -> Map<String, Value> {
     let mut kept = Map::new();
     for (k, v) in existing_signatures_map(raw) {
-        if k == "key" || k.starts_with("attachments.") {
+        if k == "key" || k.starts_with("attachments.") || k.starts_with("passwordHistory.") {
             kept.insert(k, v);
         }
     }

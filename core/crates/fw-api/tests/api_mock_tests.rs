@@ -908,3 +908,68 @@ async fn test_change_master_password_and_delete_account_endpoints() {
         .await
         .expect("delete_account fallback to DELETE succeeds");
 }
+
+#[tokio::test]
+async fn test_auth_tokens_drop_kdf_omission_and_signalr_pascal_case() {
+    assert!(std::mem::needs_drop::<fw_api::AuthTokens>());
+    assert!(std::mem::needs_drop::<TwoFactorSubmission>());
+
+    let server = MockServer::start().await;
+    // Token response carrying UserDecryptionOptions without KdfIterations must not fabricate kdf_json.
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-no-kdf",
+            "expires_in": 3600,
+            "UserDecryptionOptions": { "hasMasterPassword": true }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // SignalR negotiate response with PascalCase `Transport`, `Url`, and `AccessToken` fields.
+    Mock::given(method("POST"))
+        .and(path("/notifications/hub/negotiate"))
+        .and(query_param("negotiateVersion", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ConnectionToken": "conn-pascal",
+            "AvailableTransports": [
+                { "Transport": "WebSockets", "TransferFormats": ["Text"] }
+            ],
+            "Url": "http://127.0.0.1:1/hub",
+            "AccessToken": "redirect-tok"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = make_client(&server.uri());
+    let tokens = client
+        .login_api_key("user.id", "secret")
+        .await
+        .expect("api key login");
+    assert!(
+        tokens.kdf_json.is_none(),
+        "kdf_json must be None when KdfIterations is absent"
+    );
+
+    // PascalCase AvailableTransports/Url/AccessToken must parse (proceeding past transport check
+    // into WebSocket connect attempt rather than failing transport advertisement).
+    let stream = client
+        .subscribe_notifications("tok-no-kdf")
+        .await
+        .expect("negotiate falls back gracefully when unreachable");
+    match stream {
+        NotificationStream::PollingFallback { reason, .. } => {
+            assert!(
+                !reason.contains("does not advertise WebSockets"),
+                "PascalCase Transport should be recognized: {reason}"
+            );
+            assert!(
+                reason.contains("WebSocket connection failed"),
+                "PascalCase Url should be used as WebSocket target: {reason}"
+            );
+        }
+        NotificationStream::WebSocket(_) => panic!("port 1 should not connect"),
+    }
+}

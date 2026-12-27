@@ -1,6 +1,8 @@
 use std::fmt;
 
+use base64::alphabet;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use base64::Engine as _;
 use chrono::{SecondsFormat, Utc};
 use ciborium::value::Value as CborValue;
@@ -15,7 +17,19 @@ use crate::error::CoreError;
 use crate::models::Fido2Credential;
 use crate::uri_match::MULTI_PART_PUBLIC_SUFFIXES;
 
-const CREDENTIAL_ID_BYTES: usize = 32;
+const CREDENTIAL_ID_BYTES: usize = 16;
+const P256_SPKI_PREFIX: [u8; 26] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+];
+const URL_SAFE_LENIENT: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::URL_SAFE,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
+const STANDARD_LENIENT: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
 /// WebAuthn authenticator data flag: User Present (bit 0).
 pub const FLAGS_UP: u8 = 0x01;
 /// WebAuthn authenticator data flag: User Verified (bit 2).
@@ -45,6 +59,7 @@ pub struct PasskeyCreateResponse {
     pub credential_id: String,
     pub public_key_sec1: Vec<u8>,
     pub public_key_cose: Vec<u8>,
+    pub public_key_spki: Option<String>,
     pub authenticator_data: Vec<u8>,
     pub attestation_object: Vec<u8>,
     pub client_data_json: Vec<u8>,
@@ -55,6 +70,7 @@ impl fmt::Debug for PasskeyCreateResponse {
         f.debug_struct("PasskeyCreateResponse")
             .field("credential_id", &self.credential_id)
             .field("public_key_sec1_len", &self.public_key_sec1.len())
+            .field("has_public_key_spki", &self.public_key_spki.is_some())
             .field("attestation_object_len", &self.attestation_object.len())
             .finish()
     }
@@ -123,6 +139,11 @@ pub(crate) fn create_passkey(
     let mut cred_id_bytes = [0u8; CREDENTIAL_ID_BYTES];
     rng.fill(&mut cred_id_bytes)
         .map_err(|_| CoreError::InvalidInput("OS CSPRNG unavailable".into()))?;
+    // Emit a Bitwarden-compatible RFC 4122 v4 UUID for stored `Fido2Credential.credential_id`,
+    // while returning base64url(raw_bytes) in WebAuthn `PasskeyCreateResponse.credential_id`.
+    cred_id_bytes[6] = (cred_id_bytes[6] & 0x0f) | 0x40;
+    cred_id_bytes[8] = (cred_id_bytes[8] & 0x3f) | 0x80;
+    let stored_credential_id = format_uuid(&cred_id_bytes);
     let credential_id = URL_SAFE_NO_PAD.encode(cred_id_bytes);
 
     let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
@@ -137,6 +158,8 @@ pub(crate) fn create_passkey(
 
     let public_key_sec1 = key_pair.public_key().as_ref().to_vec();
     let public_key_cose = encode_cose_es256_public_key(&public_key_sec1)?;
+    let public_key_spki =
+        Some(URL_SAFE_NO_PAD.encode(encode_spki_p256_public_key(&public_key_sec1)?));
 
     let rp_id_hash = digest::digest(&digest::SHA256, rp_id.as_bytes());
     let mut authenticator_data =
@@ -177,7 +200,7 @@ pub(crate) fn create_passkey(
     .map_err(|err| CoreError::InvalidInput(format!("clientDataJSON encode failed: {err}")))?;
 
     let credential = Fido2Credential {
-        credential_id: credential_id.clone(),
+        credential_id: stored_credential_id,
         key_type: "public-key".to_string(),
         key_algorithm: "ECDSA".to_string(),
         key_curve: "P-256".to_string(),
@@ -197,6 +220,7 @@ pub(crate) fn create_passkey(
         credential_id,
         public_key_sec1,
         public_key_cose,
+        public_key_spki,
         authenticator_data,
         attestation_object,
         client_data_json,
@@ -261,8 +285,7 @@ fn sign_assertion_digest(
 
     let rng = SystemRandom::new();
     let pkcs8_bytes = Zeroizing::new(
-        URL_SAFE_NO_PAD
-            .decode(&cred.key_value)
+        decode_base64_lenient(&cred.key_value)
             .map_err(|_| CoreError::InvalidInput("invalid passkey private key encoding".into()))?,
     );
     let key_pair = EcdsaKeyPair::from_pkcs8(
@@ -273,8 +296,7 @@ fn sign_assertion_digest(
     .map_err(|_| CoreError::InvalidInput("invalid passkey PKCS#8 key".into()))?;
 
     let public_key_sec1 = key_pair.public_key().as_ref().to_vec();
-    let user_handle = URL_SAFE_NO_PAD
-        .decode(&cred.user_handle)
+    let user_handle = decode_base64_lenient(&cred.user_handle)
         .map_err(|_| CoreError::InvalidInput("invalid passkey user handle encoding".into()))?;
 
     // Synced passkeys whose counter increments are not persisted emit signCount = 0 per WebAuthn.
@@ -294,7 +316,7 @@ fn sign_assertion_digest(
         .map_err(|_| CoreError::InvalidInput("failed to sign passkey assertion".into()))?;
 
     Ok(PasskeyAssertionResponse {
-        credential_id: cred.credential_id.clone(),
+        credential_id: credential_id_to_base64url(&cred.credential_id),
         user_handle,
         authenticator_data,
         client_data_json,
@@ -397,4 +419,113 @@ fn encode_cose_es256_public_key(sec1: &[u8]) -> Result<Vec<u8>, CoreError> {
     ciborium::ser::into_writer(&map, &mut out)
         .map_err(|err| CoreError::InvalidInput(format!("COSE key encode failed: {err}")))?;
     Ok(out)
+}
+
+fn encode_spki_p256_public_key(sec1: &[u8]) -> Result<Vec<u8>, CoreError> {
+    if sec1.len() != 65 || sec1[0] != 0x04 {
+        return Err(CoreError::InvalidInput(
+            "expected 65-byte uncompressed P-256 public key".into(),
+        ));
+    }
+    let mut spki = Vec::with_capacity(P256_SPKI_PREFIX.len() + sec1.len());
+    spki.extend_from_slice(&P256_SPKI_PREFIX);
+    spki.extend_from_slice(sec1);
+    Ok(spki)
+}
+
+fn decode_base64_lenient(raw: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    let trimmed = raw.trim();
+    URL_SAFE_LENIENT
+        .decode(trimmed)
+        .or_else(|_| STANDARD_LENIENT.decode(trimmed))
+}
+
+fn format_uuid(bytes: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(36);
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn parse_hyphenated_uuid(raw: &str) -> Option<[u8; 16]> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 36
+        || bytes[8] != b'-'
+        || bytes[13] != b'-'
+        || bytes[18] != b'-'
+        || bytes[23] != b'-'
+    {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    let mut out_idx = 0usize;
+    let mut i = 0usize;
+    while i < 36 {
+        if bytes[i] == b'-' {
+            i += 1;
+            continue;
+        }
+        let hi = hex_nibble(bytes[i])?;
+        let lo = hex_nibble(bytes[i + 1])?;
+        out[out_idx] = (hi << 4) | lo;
+        out_idx += 1;
+        i += 2;
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes a Bitwarden/WebAuthn credential ID to its raw bytes.
+///
+/// Accepts:
+/// 1. 16-byte hyphenated UUID (standard Bitwarden representation),
+/// 2. `b64.<base64url>` (Bitwarden representation for non-16-byte IDs),
+/// 3. Raw base64url (with or without `=` padding).
+pub(crate) fn decode_credential_id_bytes(raw: &str) -> Option<Vec<u8>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(uuid_bytes) = parse_hyphenated_uuid(trimmed) {
+        return Some(uuid_bytes.to_vec());
+    }
+    if let Some(rest) = trimmed.strip_prefix("b64.") {
+        return decode_base64_lenient(rest).ok();
+    }
+    decode_base64_lenient(trimmed).ok()
+}
+
+/// Compares two passkey credential IDs across Bitwarden (`UUID` / `b64.<b64url>`) and WebAuthn
+/// (`base64url`) representations by normalizing to raw bytes.
+pub(crate) fn credential_ids_match(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (decode_credential_id_bytes(a), decode_credential_id_bytes(b)) {
+        (Some(ba), Some(bb)) => ba == bb,
+        _ => false,
+    }
+}
+
+/// Normalizes a stored credential ID to unpadded base64url raw bytes for WebAuthn responses,
+/// falling back to the original string only if it is not a recognized binary encoding.
+pub(crate) fn credential_id_to_base64url(raw: &str) -> String {
+    match decode_credential_id_bytes(raw) {
+        Some(bytes) => URL_SAFE_NO_PAD.encode(bytes),
+        None => raw.to_string(),
+    }
 }

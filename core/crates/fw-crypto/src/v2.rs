@@ -223,7 +223,7 @@ pub(crate) fn decrypt_v2(
     blob: &EncryptedBlob,
     key: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
-    let sym_key = symmetric_key_from_v2_bytes(key)?;
+    let sym_key = symmetric_key_from_any_bytes(key)?;
     if !blob.0.starts_with("7.") {
         return match detect_profile(&blob.0) {
             EncryptionProfile::Unknown(tag) => Err(CryptoError::UnsupportedEncryptionVersion(tag)),
@@ -250,7 +250,7 @@ pub(crate) fn decrypt_attachment_v2(
     data: &[u8],
     key: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
-    let sym_key = symmetric_key_from_v2_bytes(key)?;
+    let sym_key = symmetric_key_from_any_bytes(key)?;
     let Some(&discriminator) = data.first() else {
         return Err(CryptoError::DecryptionFailed);
     };
@@ -410,5 +410,55 @@ pub(crate) fn unwrap_org_key_v2(
             };
             Ok((org_key, sig_status))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    use super::*;
+
+    /// Official upstream `bitwarden-crypto` COSE_Encrypt0 vector encrypted with
+    /// `Aes256CbcHmacKey` (`0..64`) over `b"Message test vector"`.
+    const OFFICIAL_AES256_CBC_HMAC_COSE_ENCRYPT0: &[u8] = &[
+        131, 88, 28, 163, 1, 58, 0, 1, 17, 122, 3, 24, 42, 4, 80, 172, 78, 207, 251, 46, 8, 122,
+        89, 24, 13, 29, 209, 153, 80, 184, 233, 161, 5, 80, 55, 75, 115, 189, 172, 49, 197, 173,
+        86, 194, 208, 7, 37, 220, 26, 141, 88, 64, 126, 139, 170, 11, 45, 71, 157, 51, 11, 88, 143,
+        209, 55, 20, 233, 101, 18, 59, 6, 218, 67, 253, 125, 84, 62, 121, 185, 250, 218, 33, 162,
+        128, 77, 180, 157, 50, 13, 17, 9, 106, 214, 220, 241, 165, 121, 26, 202, 211, 185, 2, 17,
+        180, 133, 229, 38, 180, 249, 13, 113, 124, 67, 36, 112, 254,
+    ];
+
+    #[test]
+    fn test_type7_cose_decrypt_accepts_aes256_cbc_hmac_key_while_encrypt_rejects_v1_key() {
+        let v1_key_bytes: Vec<u8> = (0u8..64).collect();
+        let sym_v1 = symmetric_key_from_any_bytes(&v1_key_bytes).expect("parse 64-byte v1 key");
+        assert!(matches!(sym_v1, SymmetricCryptoKey::Aes256CbcHmacKey(_)));
+
+        let wire = format!(
+            "7.{}",
+            STANDARD.encode(OFFICIAL_AES256_CBC_HMAC_COSE_ENCRYPT0)
+        );
+        let dec = decrypt_v2(&EncryptedBlob(wire), &v1_key_bytes)
+            .expect("decrypt_v2 must accept Aes256CbcHmac key for type 7.");
+        assert_eq!(dec.as_slice(), b"Message test vector");
+
+        let mut att_buf = Vec::with_capacity(1 + OFFICIAL_AES256_CBC_HMAC_COSE_ENCRYPT0.len());
+        att_buf.push(V2_ATTACHMENT_DISCRIMINATOR);
+        att_buf.extend_from_slice(OFFICIAL_AES256_CBC_HMAC_COSE_ENCRYPT0);
+        let dec_att = decrypt_attachment_v2(&att_buf, &v1_key_bytes)
+            .expect("decrypt_attachment_v2 must accept Aes256CbcHmac key for 0x07");
+        assert_eq!(dec_att.as_slice(), b"Message test vector");
+
+        // Encrypt paths must remain strictly restricted to V2 keys (XAES-256-GCM / XChaCha20).
+        assert_eq!(
+            encrypt_v2(b"nope", &v1_key_bytes).unwrap_err(),
+            CryptoError::InvalidKey
+        );
+        assert_eq!(
+            encrypt_attachment_v2(b"nope", &v1_key_bytes).unwrap_err(),
+            CryptoError::InvalidKey
+        );
     }
 }

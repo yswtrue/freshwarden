@@ -159,8 +159,19 @@ fn match_host(target: &str, saved: &str) -> bool {
     let (Some(t_host), Some(s_host)) = (t_url.host_str(), s_url.host_str()) else {
         return false;
     };
-    t_host.eq_ignore_ascii_case(s_host)
-        && t_url.port_or_known_default() == s_url.port_or_known_default()
+    if !t_host.eq_ignore_ascii_case(s_host) {
+        return false;
+    }
+
+    let saved_has_scheme = parse_with_scheme(saved).is_some();
+    if !saved_has_scheme && !has_explicit_port(saved) {
+        // When the saved URI omits both scheme and explicit port (e.g., `example.com` or
+        // `localhost`), ignore default scheme ports (`http` 80 / `https` 443) while still
+        // requiring non-default explicit ports on the target to match.
+        return t_url.port().is_none();
+    }
+
+    t_url.port_or_known_default() == s_url.port_or_known_default()
 }
 
 fn match_base_domain(target: &str, saved: &str, extra_equivalent_domains: &[Vec<String>]) -> bool {
@@ -193,11 +204,14 @@ fn extract_host(input: &str) -> Option<String> {
     parse_url_lenient(input).and_then(|u| u.host_str().map(ToOwned::to_owned))
 }
 
+fn parse_with_scheme(input: &str) -> Option<Url> {
+    let u = Url::parse(input).ok()?;
+    u.host_str().is_some().then_some(u)
+}
+
 fn parse_url_lenient(input: &str) -> Option<Url> {
-    if let Ok(u) = Url::parse(input) {
-        if u.host_str().is_some() {
-            return Some(u);
-        }
+    if let Some(u) = parse_with_scheme(input) {
+        return Some(u);
     }
     let scheme = if is_loopback_or_has_explicit_port(input) {
         "http"
@@ -205,6 +219,20 @@ fn parse_url_lenient(input: &str) -> Option<Url> {
         "https"
     };
     Url::parse(&format!("{scheme}://{input}")).ok()
+}
+
+fn has_explicit_port(input: &str) -> bool {
+    let authority = input.split(['/', '?', '#']).next().unwrap_or(input);
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket
+            .split_once(']')
+            .and_then(|(_, rest)| rest.strip_prefix(':'))
+            .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+    } else {
+        authority
+            .rsplit_once(':')
+            .is_some_and(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+    }
 }
 
 fn is_loopback_or_has_explicit_port(input: &str) -> bool {
@@ -216,16 +244,110 @@ fn is_loopback_or_has_explicit_port(input: &str) -> bool {
         || lower.starts_with("127.0.0.1:")
         || lower == "[::1]"
         || lower.starts_with("[::1]:");
-    if is_loopback {
-        return true;
-    }
-    if let Some(after_bracket) = authority.strip_prefix('[') {
-        after_bracket
-            .split_once(']')
-            .is_some_and(|(_, rest)| rest.starts_with(':'))
-    } else {
-        authority
-            .rsplit_once(':')
-            .is_some_and(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+    is_loopback || has_explicit_port(input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_host_match_ignores_default_scheme_ports_when_saved_scheme_omitted() {
+        assert!(uris_match(
+            "https://EXAMPLE.COM/login",
+            "example.com",
+            Some(UriMatchType::Host),
+            &[]
+        ));
+        assert!(uris_match(
+            "http://example.com/login",
+            "example.com",
+            Some(UriMatchType::Host),
+            &[]
+        ));
+        assert!(uris_match(
+            "http://example.com:80/login",
+            "example.com",
+            Some(UriMatchType::Host),
+            &[]
+        ));
+        assert!(uris_match(
+            "https://example.com:443/login",
+            "example.com",
+            Some(UriMatchType::Host),
+            &[]
+        ));
+        assert!(!uris_match(
+            "https://example.com:8443/login",
+            "example.com",
+            Some(UriMatchType::Host),
+            &[]
+        ));
+        assert!(!uris_match(
+            "http://example.com:8080/login",
+            "example.com",
+            Some(UriMatchType::Host),
+            &[]
+        ));
+        assert!(!uris_match(
+            "https://sub.example.com/login",
+            "example.com",
+            Some(UriMatchType::Host),
+            &[]
+        ));
+
+        // Explicit port in scheme-omitted saved URI must match only that port.
+        assert!(uris_match(
+            "https://example.com:8443/login",
+            "example.com:8443",
+            Some(UriMatchType::Host),
+            &[]
+        ));
+        assert!(!uris_match(
+            "https://example.com/login",
+            "example.com:8443",
+            Some(UriMatchType::Host),
+            &[]
+        ));
+
+        // Loopback without scheme ignores default http/https ports, respects explicit port.
+        assert!(uris_match(
+            "https://localhost/app",
+            "localhost",
+            Some(UriMatchType::Host),
+            &[]
+        ));
+        assert!(uris_match(
+            "http://localhost/app",
+            "localhost",
+            Some(UriMatchType::Host),
+            &[]
+        ));
+        assert!(!uris_match(
+            "http://localhost:3000/app",
+            "localhost",
+            Some(UriMatchType::Host),
+            &[]
+        ));
+        assert!(uris_match(
+            "http://localhost:3000/app",
+            "localhost:3000",
+            Some(UriMatchType::Host),
+            &[]
+        ));
+
+        // Explicit scheme in saved URI continues to enforce port equality (443 vs 80).
+        assert!(!uris_match(
+            "http://example.com/login",
+            "https://example.com",
+            Some(UriMatchType::Host),
+            &[]
+        ));
+        assert!(uris_match(
+            "https://example.com:443/login",
+            "https://example.com",
+            Some(UriMatchType::Host),
+            &[]
+        ));
     }
 }

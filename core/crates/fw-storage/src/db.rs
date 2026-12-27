@@ -52,8 +52,10 @@ impl VaultStore {
         }
 
         let mut conn = Connection::open(path)?;
-        // WAL + foreign keys must be active before migrations and all queries.
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+        // busy_timeout must be active before WAL mode and migrations so concurrent openers wait.
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;",
+        )?;
         run_migrations(&mut conn)?;
 
         if !is_memory {
@@ -188,6 +190,12 @@ impl VaultStore {
                AND cipher_id NOT IN (SELECT cipher_id FROM ciphers WHERE account_id = ?1)",
             params![account_id],
         )?;
+        tx.execute(
+            "DELETE FROM encrypted_attachments
+             WHERE account_id = ?1
+               AND cipher_id NOT IN (SELECT cipher_id FROM ciphers WHERE account_id = ?1)",
+            params![account_id],
+        )?;
         replace_partition_items(
             &tx,
             "DELETE FROM folders WHERE account_id = ?1",
@@ -238,20 +246,27 @@ impl VaultStore {
         Ok(())
     }
 
-    /// Deletes a single cipher record scoped to `account_id`.
+    /// Atomically deletes a single cipher record and its dependent usage/attachment rows
+    /// scoped to `account_id`.
     pub fn delete_raw_cipher(
         &self,
         account_id: &AccountId,
         cipher_id: &str,
     ) -> Result<(), StorageError> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM encrypted_attachments WHERE account_id = ?1 AND cipher_id = ?2",
+            params![account_id.0, cipher_id],
+        )?;
+        tx.execute(
             "DELETE FROM cipher_usage WHERE account_id = ?1 AND cipher_id = ?2",
             params![account_id.0, cipher_id],
         )?;
-        self.conn.execute(
+        tx.execute(
             "DELETE FROM ciphers WHERE account_id = ?1 AND cipher_id = ?2",
             params![account_id.0, cipher_id],
         )?;
+        tx.commit()?;
         Ok(())
     }
 

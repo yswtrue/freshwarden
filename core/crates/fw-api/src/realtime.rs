@@ -149,15 +149,20 @@ struct NegotiateResponse {
     connection_id: Option<String>,
     #[serde(rename = "availableTransports", alias = "AvailableTransports", default)]
     available_transports: Option<Vec<AvailableTransport>>,
-    #[serde(default)]
+    #[serde(rename = "url", alias = "Url", default)]
     url: Option<String>,
-    #[serde(rename = "accessToken", alias = "access_token", default)]
+    #[serde(
+        rename = "accessToken",
+        alias = "AccessToken",
+        alias = "access_token",
+        default
+    )]
     access_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct AvailableTransport {
-    #[serde(default)]
+    #[serde(rename = "transport", alias = "Transport", default)]
     transport: String,
 }
 

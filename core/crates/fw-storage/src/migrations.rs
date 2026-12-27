@@ -1,5 +1,5 @@
 use crate::error::StorageError;
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 const CURRENT_SCHEMA_VERSION: i32 = 2;
 
@@ -73,18 +73,26 @@ CREATE INDEX IF NOT EXISTS idx_cipher_usage_account_last_used
     ON cipher_usage (account_id, last_used_utc DESC);
 ";
 
-/// Applies all pending SQLite schema migrations inside a transaction.
+/// Applies all pending SQLite schema migrations inside an `IMMEDIATE` transaction.
 pub fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
     let version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
     if version >= CURRENT_SCHEMA_VERSION {
         return Ok(());
     }
 
-    let tx = conn.transaction()?;
-    if version < 1 {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Re-check user_version after acquiring the IMMEDIATE write lock in case a concurrent
+    // connection completed migrations while we were waiting.
+    let current_version: i32 = tx.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    if current_version >= CURRENT_SCHEMA_VERSION {
+        tx.commit()?;
+        return Ok(());
+    }
+
+    if current_version < 1 {
         tx.execute_batch(SCHEMA_V1)?;
     }
-    if version < 2 {
+    if current_version < 2 {
         tx.execute_batch(SCHEMA_V2)?;
     }
     tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;

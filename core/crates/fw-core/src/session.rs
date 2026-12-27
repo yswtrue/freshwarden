@@ -40,6 +40,57 @@ const SECRET_BIOMETRIC_ENABLED: &str = "biometric_enabled";
 const SECRET_BIOMETRIC_USER_KEY: &str = "biometric_user_key";
 const SECRET_BIOMETRIC_WRAP_KEY: &str = "biometric_wrap_key";
 
+pub(crate) struct OnlineTokenSnapshot {
+    pub(crate) account_id: AccountId,
+    pub(crate) access_token: Zeroizing<String>,
+    pub(crate) refresh_token: Option<Zeroizing<String>>,
+}
+
+struct RefreshedSessionKeys {
+    private_key: Option<Zeroizing<Vec<u8>>>,
+    verifying_key: Option<VerifyingKeyHandle>,
+}
+
+/// Executes an authenticated API call on `VaultCore`, retrying once on HTTP 401 after
+/// refreshing and persisting rotated tokens, and re-checking idle timeout after each await.
+macro_rules! api_call_with_refresh {
+    ($core:expr, |$token:ident| $call:expr) => {{
+        let snapshot = $core.snapshot_online_tokens()?;
+        let first_res = {
+            let $token = snapshot.access_token.as_str();
+            $call.await
+        };
+        match first_res {
+            Ok(val) => {
+                if $core.check_idle_timeout() {
+                    return Err(CoreError::Locked);
+                }
+                Ok(val)
+            }
+            Err(fw_api::ApiError::Unauthorized) => {
+                let new_token = $core
+                    .refresh_session_token_after_401(&snapshot.account_id, snapshot.refresh_token)
+                    .await?;
+                let retry_res = {
+                    let $token = new_token.as_str();
+                    $call.await
+                };
+                if $core.check_idle_timeout() {
+                    return Err(CoreError::Locked);
+                }
+                retry_res.map_err(crate::error::map_write_api_error)
+            }
+            Err(err) => {
+                if $core.check_idle_timeout() {
+                    return Err(CoreError::Locked);
+                }
+                Err(crate::error::map_write_api_error(err))
+            }
+        }
+    }};
+}
+pub(crate) use api_call_with_refresh;
+
 pub(crate) struct UnlockedSession {
     pub(crate) account_id: AccountId,
     pub(crate) user_key: UserKey,
@@ -237,7 +288,7 @@ impl VaultCore {
             .await?;
 
         let sync_resp = self.api.sync(&tokens.access_token).await?;
-        let kdf_json = tokens.kdf_json.clone().unwrap_or_else(|| kdf_to_json(&kdf));
+        let kdf_json = select_valid_kdf_json(tokens.kdf_json.as_deref(), &kdf);
         let snapshot = self.build_sync_snapshot(
             &sync_resp,
             Some(email),
@@ -259,8 +310,8 @@ impl VaultCore {
         }
 
         let mut session = self.open_session_with_master_key(&snapshot.profile, &master_key)?;
-        session.access_token = Some(Zeroizing::new(tokens.access_token));
-        session.refresh_token = tokens.refresh_token.map(Zeroizing::new);
+        session.access_token = Some(Zeroizing::new(tokens.access_token.clone()));
+        session.refresh_token = tokens.refresh_token.clone().map(Zeroizing::new);
         session.online = true;
 
         tracing::info!(
@@ -286,10 +337,24 @@ impl VaultCore {
     ) -> Result<AccountId, CoreError> {
         let tokens = self.api.login_api_key(client_id, client_secret).await?;
         let sync_resp = self.api.sync(&tokens.access_token).await?;
+        let resolved_kdf_json = match tokens
+            .kdf_json
+            .as_deref()
+            .filter(|raw| parse_kdf_json(raw).is_ok())
+        {
+            Some(valid) => valid.to_string(),
+            None => {
+                let email = get_json_str(sync_resp.profile.as_object(), &["email", "Email"])
+                    .ok_or_else(|| CoreError::InvalidInput("sync profile missing email".into()))?;
+                let prelogin = self.api.prelogin(&email).await?;
+                let kdf = kdf_from_prelogin(&prelogin)?;
+                kdf_to_json(&kdf)
+            }
+        };
         let snapshot = self.build_sync_snapshot(
             &sync_resp,
             None,
-            tokens.kdf_json.as_deref(),
+            Some(&resolved_kdf_json),
             tokens.encrypted_key.as_deref(),
             tokens.private_key.as_deref(),
         )?;
@@ -441,6 +506,9 @@ impl VaultCore {
                 return Ok(());
             }
         };
+        if self.check_idle_timeout() {
+            return Ok(());
+        }
 
         let sync_resp = match self.api.sync(&tokens.access_token).await {
             Ok(s) => s,
@@ -453,8 +521,11 @@ impl VaultCore {
                 return Ok(());
             }
         };
+        if self.check_idle_timeout() {
+            return Ok(());
+        }
 
-        let kdf_json = tokens.kdf_json.clone().unwrap_or_else(|| kdf_to_json(&kdf));
+        let kdf_json = select_valid_kdf_json(tokens.kdf_json.as_deref(), &kdf);
         let snapshot = match self.build_sync_snapshot(
             &sync_resp,
             Some(&email),
@@ -469,22 +540,20 @@ impl VaultCore {
             }
         };
 
-        let staged = match self.session.as_ref() {
-            Some(session) => match build_session_from_snapshot(
-                self.crypto.as_ref(),
-                session,
-                snapshot.organizations.iter().map(|(_, v)| v.as_str()),
-                snapshot.collections.iter().map(|(_, v)| v.as_str()),
-                snapshot.folders.iter().map(|(_, v)| v.as_str()),
-                snapshot.ciphers.iter().map(|(_, v)| v.as_str()),
-            ) {
-                Ok(st) => st,
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to decrypt snapshot after re-auth");
-                    return Ok(());
-                }
-            },
-            None => return Ok(()),
+        let explicit_incoming_hint = get_json_str(
+            sync_resp.profile.as_object(),
+            &["encryptionProfileHint", "EncryptionProfileHint"],
+        );
+        let staged = match self.stage_live_sync_snapshot(
+            Some(&profile),
+            &snapshot,
+            explicit_incoming_hint.as_deref(),
+        ) {
+            Ok(st) => st,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to validate/decrypt snapshot after re-auth");
+                return Ok(());
+            }
         };
 
         let _ = self.store.replace_sync_snapshot(&snapshot);
@@ -503,8 +572,8 @@ impl VaultCore {
         if let Some(session) = self.session.as_mut() {
             staged.apply_to(session);
             session.item_usage = refreshed_usage;
-            session.access_token = Some(Zeroizing::new(tokens.access_token));
-            session.refresh_token = tokens.refresh_token.map(Zeroizing::new);
+            session.access_token = Some(Zeroizing::new(tokens.access_token.clone()));
+            session.refresh_token = tokens.refresh_token.clone().map(Zeroizing::new);
             session.online = true;
             tracing::info!(
                 account_id = %account_id.0,
@@ -532,6 +601,9 @@ impl VaultCore {
     /// Returns `true` if the session is now online and freshly synced; leaves the session
     /// unlocked in offline read-only mode and returns `false` otherwise.
     pub async fn try_reconnect_online(&mut self) -> bool {
+        if self.check_idle_timeout() {
+            return false;
+        }
         let account_id = match self.session.as_ref() {
             Some(s) => {
                 if s.online && s.access_token.is_some() {
@@ -590,6 +662,7 @@ impl VaultCore {
                     Err(ApiError::Unauthorized)
                 }
                 Err(err) => {
+                    let _ = self.check_idle_timeout();
                     tracing::warn!(
                         account_id = %account_id.0,
                         error = %err,
@@ -601,6 +674,9 @@ impl VaultCore {
         } else {
             Err(ApiError::Unauthorized)
         };
+        if self.check_idle_timeout() {
+            return false;
+        }
 
         let sync_resp = match sync_resp {
             Ok(resp) => resp,
@@ -615,6 +691,7 @@ impl VaultCore {
                 let refreshed = match self.api.refresh_token(rt.as_str()).await {
                     Ok(toks) => toks,
                     Err(err) => {
+                        let _ = self.check_idle_timeout();
                         tracing::warn!(
                             account_id = %account_id.0,
                             error = %err,
@@ -623,22 +700,12 @@ impl VaultCore {
                         return false;
                     }
                 };
-                let new_at = Zeroizing::new(refreshed.access_token);
+                let new_at = Zeroizing::new(refreshed.access_token.clone());
                 let new_rt = refreshed
                     .refresh_token
+                    .clone()
                     .map(Zeroizing::new)
                     .or_else(|| active_refresh.clone());
-                let resp = match self.api.sync(new_at.as_str()).await {
-                    Ok(r) => r,
-                    Err(err) => {
-                        tracing::warn!(
-                            account_id = %account_id.0,
-                            error = %err,
-                            "sync failed after token refresh during reconnect"
-                        );
-                        return false;
-                    }
-                };
                 let _ =
                     self.secrets
                         .set_secret(&account_id, SECRET_ACCESS_TOKEN, new_at.as_bytes());
@@ -648,6 +715,24 @@ impl VaultCore {
                         SECRET_REFRESH_TOKEN,
                         rt_new.as_bytes(),
                     );
+                }
+                if self.check_idle_timeout() {
+                    return false;
+                }
+                let resp = match self.api.sync(new_at.as_str()).await {
+                    Ok(r) => r,
+                    Err(err) => {
+                        let _ = self.check_idle_timeout();
+                        tracing::warn!(
+                            account_id = %account_id.0,
+                            error = %err,
+                            "sync failed after token refresh during reconnect"
+                        );
+                        return false;
+                    }
+                };
+                if self.check_idle_timeout() {
+                    return false;
                 }
                 active_access = Some(new_at);
                 active_refresh = new_rt;
@@ -670,22 +755,20 @@ impl VaultCore {
             }
         };
 
-        let staged = match self.session.as_ref() {
-            Some(session) => match build_session_from_snapshot(
-                self.crypto.as_ref(),
-                session,
-                snapshot.organizations.iter().map(|(_, v)| v.as_str()),
-                snapshot.collections.iter().map(|(_, v)| v.as_str()),
-                snapshot.folders.iter().map(|(_, v)| v.as_str()),
-                snapshot.ciphers.iter().map(|(_, v)| v.as_str()),
-            ) {
-                Ok(st) => st,
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to decrypt snapshot on reconnect");
-                    return false;
-                }
-            },
-            None => return false,
+        let explicit_incoming_hint = get_json_str(
+            sync_resp.profile.as_object(),
+            &["encryptionProfileHint", "EncryptionProfileHint"],
+        );
+        let staged = match self.stage_live_sync_snapshot(
+            Some(&profile),
+            &snapshot,
+            explicit_incoming_hint.as_deref(),
+        ) {
+            Ok(st) => st,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to validate/decrypt snapshot on reconnect");
+                return false;
+            }
         };
 
         let _ = self.store.replace_sync_snapshot(&snapshot);
@@ -1069,9 +1152,10 @@ impl VaultCore {
     }
 
     /// Updates the idle timeout in seconds (`0` disables auto-lock).
-    /// When the vault is unlocked, activity timestamps are refreshed so switching from
-    /// disabled (or a longer timeout) to a shorter timeout starts counting from now.
+    /// Checks for an already-expired idle timeout first so changing the timeout can never
+    /// revive a session that has already expired.
     pub fn set_idle_timeout_secs(&mut self, idle_timeout_secs: u64) {
+        let _ = self.check_idle_timeout();
         self.lock_policy.set_idle_timeout_secs(idle_timeout_secs);
         if self.session.is_some() {
             self.lock_policy.touch(self.clock.as_ref());
@@ -1095,36 +1179,25 @@ impl VaultCore {
     /// If the session is unlocked in offline mode, attempts [`Self::try_reconnect_online`] first
     /// before failing closed with [`CoreError::NetworkRequired`].
     pub async fn sync(&mut self) -> Result<(), CoreError> {
+        if self.check_idle_timeout() {
+            return Err(CoreError::Locked);
+        }
         if self
             .session
             .as_ref()
             .is_some_and(|s| !s.online || s.access_token.is_none())
             && self.try_reconnect_online().await
         {
+            if self.check_idle_timeout() {
+                return Err(CoreError::Locked);
+            }
             self.lock_policy.touch(self.clock.as_ref());
             return Ok(());
         }
-        let (account_id, token) = {
-            let session = self.require_online_session()?;
-            (
-                session.account_id.clone(),
-                session
-                    .access_token
-                    .as_ref()
-                    .ok_or(CoreError::NetworkRequired)?
-                    .clone(),
-            )
-        };
+        let account_id = self.require_online_session()?.account_id.clone();
 
         let existing = self.store.get_account_profile(&account_id)?;
-        let sync_resp = self
-            .api
-            .sync(token.as_str())
-            .await
-            .map_err(map_write_api_error)?;
-        if self.check_idle_timeout() {
-            return Err(CoreError::Locked);
-        }
+        let sync_resp = api_call_with_refresh!(self, |token| self.api.sync(token))?;
 
         let snapshot = self.build_sync_snapshot(
             &sync_resp,
@@ -1135,17 +1208,15 @@ impl VaultCore {
                 .as_ref()
                 .and_then(|p| p.encrypted_private_key.as_deref()),
         )?;
-        let staged = {
-            let session = self.session.as_ref().ok_or(CoreError::Locked)?;
-            build_session_from_snapshot(
-                self.crypto.as_ref(),
-                session,
-                snapshot.organizations.iter().map(|(_, v)| v.as_str()),
-                snapshot.collections.iter().map(|(_, v)| v.as_str()),
-                snapshot.folders.iter().map(|(_, v)| v.as_str()),
-                snapshot.ciphers.iter().map(|(_, v)| v.as_str()),
-            )?
-        };
+        let explicit_incoming_hint = get_json_str(
+            sync_resp.profile.as_object(),
+            &["encryptionProfileHint", "EncryptionProfileHint"],
+        );
+        let staged = self.stage_live_sync_snapshot(
+            existing.as_ref(),
+            &snapshot,
+            explicit_incoming_hint.as_deref(),
+        )?;
         self.store.replace_sync_snapshot(&snapshot)?;
         let account_id = snapshot.profile.account_id.clone();
         let refreshed_usage = self.store.list_cipher_usage(&account_id)?;
@@ -1161,6 +1232,9 @@ impl VaultCore {
     ///
     /// Works both online and offline. Returns the persisted monotonic timestamp (ms).
     pub fn record_item_use(&mut self, id: &str, used_at_ms: Option<i64>) -> Result<i64, CoreError> {
+        if self.check_idle_timeout() {
+            return Err(CoreError::Locked);
+        }
         let account_id = {
             let session = self.session.as_ref().ok_or(CoreError::Locked)?;
             if !session.items.contains_key(id) {
@@ -1425,15 +1499,15 @@ impl VaultCore {
             if let VaultItemData::Login(login) = &item.data {
                 for cred in &login.fido2_credentials {
                     let allow_match = allow_credential_ids.is_empty()
-                        || allow_credential_ids
-                            .iter()
-                            .any(|allowed| allowed == &cred.credential_id);
+                        || allow_credential_ids.iter().any(|allowed| {
+                            passkey::credential_ids_match(allowed, &cred.credential_id)
+                        });
                     if allow_match && cred.rp_id.eq_ignore_ascii_case(&normalized_rp) {
                         if matches!(item.signature, fw_crypto::SignatureStatus::Invalid(_)) {
                             return Err(CoreError::SignatureInvalid);
                         }
                         persisted.push(PasskeySummary {
-                            credential_id: cred.credential_id.clone(),
+                            credential_id: passkey::credential_id_to_base64url(&cred.credential_id),
                             rp_id: cred.rp_id.clone(),
                             rp_name: cred.rp_name.clone(),
                             user_name: cred.user_name.clone(),
@@ -1458,10 +1532,10 @@ impl VaultCore {
             let allow_match = allow_credential_ids.is_empty()
                 || allow_credential_ids
                     .iter()
-                    .any(|allowed| allowed == &cred.credential_id);
+                    .any(|allowed| passkey::credential_ids_match(allowed, &cred.credential_id));
             if allow_match && cred.rp_id.eq_ignore_ascii_case(&normalized_rp) {
                 ephemeral.push(PasskeySummary {
-                    credential_id: cred.credential_id.clone(),
+                    credential_id: passkey::credential_id_to_base64url(&cred.credential_id),
                     rp_id: cred.rp_id.clone(),
                     rp_name: cred.rp_name.clone(),
                     user_name: cred.user_name.clone(),
@@ -1628,6 +1702,10 @@ impl VaultCore {
     ) -> Result<PasskeyCreateResponse, CoreError> {
         {
             let session = self.require_unlocked_mut()?;
+            let rp_id = passkey::validate_rp_and_origin(&req.rp_id, &req.origin)?;
+            if has_excluded_passkey(session, &rp_id, &req.exclude_credential_ids) {
+                return Err(CoreError::CredentialExcluded);
+            }
             if let Some(ref cipher_id) = req.cipher_id {
                 check_passkey_target_item(session, cipher_id)?;
             }
@@ -1710,7 +1788,18 @@ impl VaultCore {
         let mut items: Vec<VaultItem> = session
             .items
             .values()
-            .filter(|i| i.deleted_date.is_none())
+            .filter(|i| {
+                if i.deleted_date.is_some() || i.organization_id.is_some() {
+                    return false;
+                }
+                let in_hidden_collection = i.collection_ids.iter().any(|col_id| {
+                    session
+                        .collections
+                        .get(col_id)
+                        .is_some_and(|col| col.hide_passwords)
+                });
+                !in_hidden_collection
+            })
             .cloned()
             .collect();
         items.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
@@ -1797,7 +1886,7 @@ impl VaultCore {
                         .refresh_token(rt.as_str())
                         .await
                         .map_err(map_write_api_error)?;
-                    token_to_use = Zeroizing::new(refreshed.access_token);
+                    token_to_use = Zeroizing::new(refreshed.access_token.clone());
                     self.api
                         .change_master_password(token_to_use.as_str(), &req)
                         .await
@@ -1862,7 +1951,7 @@ impl VaultCore {
                         .refresh_token(rt.as_str())
                         .await
                         .map_err(map_write_api_error)?;
-                    token_to_use = Zeroizing::new(refreshed.access_token);
+                    token_to_use = Zeroizing::new(refreshed.access_token.clone());
                     self.api
                         .delete_account(token_to_use.as_str(), hash.as_str(), None)
                         .await
@@ -1958,6 +2047,165 @@ impl VaultCore {
             return Err(CoreError::NetworkRequired);
         }
         Ok(session)
+    }
+
+    pub(crate) fn snapshot_online_tokens(&mut self) -> Result<OnlineTokenSnapshot, CoreError> {
+        let session = self.require_online_session()?;
+        Ok(OnlineTokenSnapshot {
+            account_id: session.account_id.clone(),
+            access_token: session
+                .access_token
+                .as_ref()
+                .ok_or(CoreError::NetworkRequired)?
+                .clone(),
+            refresh_token: session.refresh_token.clone(),
+        })
+    }
+
+    pub(crate) async fn refresh_session_token_after_401(
+        &mut self,
+        account_id: &AccountId,
+        refresh_token: Option<Zeroizing<String>>,
+    ) -> Result<Zeroizing<String>, CoreError> {
+        if self.check_idle_timeout() {
+            return Err(CoreError::Locked);
+        }
+        let Some(rt) = refresh_token else {
+            return Err(map_write_api_error(ApiError::Unauthorized));
+        };
+        let refreshed = self
+            .api
+            .refresh_token(rt.as_str())
+            .await
+            .map_err(map_write_api_error)?;
+        let new_at = Zeroizing::new(refreshed.access_token.clone());
+        let new_rt = refreshed
+            .refresh_token
+            .clone()
+            .map(Zeroizing::new)
+            .or(Some(rt));
+
+        // Persist rotated tokens immediately so single-use refresh tokens are not lost even if
+        // idle timeout fires while awaiting the refresh HTTP call.
+        let _ = self
+            .secrets
+            .set_secret(account_id, SECRET_ACCESS_TOKEN, new_at.as_bytes());
+        if let Some(ref rt_new) = new_rt {
+            let _ = self
+                .secrets
+                .set_secret(account_id, SECRET_REFRESH_TOKEN, rt_new.as_bytes());
+        }
+
+        if self.check_idle_timeout() {
+            return Err(CoreError::Locked);
+        }
+        let session = self.session.as_mut().ok_or(CoreError::Locked)?;
+        if session.account_id != *account_id {
+            return Err(CoreError::Locked);
+        }
+        session.access_token = Some(new_at.clone());
+        session.refresh_token = new_rt;
+        Ok(new_at)
+    }
+
+    fn stage_live_sync_snapshot(
+        &self,
+        existing: Option<&StoredAccountProfile>,
+        snapshot: &SyncSnapshot,
+        explicit_incoming_hint: Option<&str>,
+    ) -> Result<StagedVaultState, CoreError> {
+        let session = self.session.as_ref().ok_or(CoreError::Locked)?;
+
+        // Reject V2 -> V1 profile-hint downgrades fail-closed before touching SQLite.
+        // Note: a V2 COSE UserKey legitimately lives inside a `2.` V1 outer envelope on official
+        // Bitwarden Cloud when `/api/sync` omits `encryptionProfileHint`, so only treat it as a
+        // downgrade when the stored hint/outer key was already V2 or the server explicitly sends
+        // a V1 hint for a V2 session.
+        let existing_hint = existing.and_then(|p| parse_profile_hint(&p.encryption_profile_hint));
+        let existing_outer = existing.map(|p| detect_profile(&p.encrypted_profile_key));
+        let incoming_hint = parse_profile_hint(&snapshot.profile.encryption_profile_hint);
+        let explicit_hint = explicit_incoming_hint.and_then(parse_profile_hint);
+        let incoming_outer = detect_profile(&snapshot.profile.encrypted_profile_key);
+        if (existing_hint == Some(EncryptionProfile::V2)
+            && incoming_hint == Some(EncryptionProfile::V1))
+            || (existing_outer == Some(EncryptionProfile::V2)
+                && incoming_outer == EncryptionProfile::V1)
+            || (session.user_profile == EncryptionProfile::V2
+                && explicit_hint == Some(EncryptionProfile::V1))
+        {
+            return Err(CoreError::Crypto(CryptoError::DowngradeBlocked));
+        }
+
+        let outer_profile = validate_outer_envelope_profile(
+            &snapshot.profile.encryption_profile_hint,
+            &snapshot.profile.encrypted_profile_key,
+        )?;
+        let _ = finalize_user_profile(
+            &snapshot.profile.encryption_profile_hint,
+            &outer_profile,
+            &session.user_key,
+        )?;
+
+        // Decrypt and refresh verifying_key + private_key from the incoming snapshot profile
+        // into staging before unwrapping organizations, collections, folders, and ciphers.
+        let verifying_key = load_verifying_key(
+            self.secrets.as_ref(),
+            &snapshot.profile.account_id,
+            snapshot.profile.user_decryption_options_json.as_deref(),
+        )?;
+        let private_key = if let Some(ref enc_priv) = snapshot.profile.encrypted_private_key {
+            let dec = self.crypto.decrypt_auto(
+                &EncryptedBlob(enc_priv.clone()),
+                &DecryptContext {
+                    container_key: ContainerKey::User(&session.user_key),
+                    cipher_key: None,
+                    verifying_key: verifying_key.as_ref(),
+                    require_signature_if_present: false,
+                },
+            )?;
+            if matches!(dec.signature, fw_crypto::SignatureStatus::Invalid(_)) {
+                return Err(CoreError::SignatureInvalid);
+            }
+            Some(dec.plaintext)
+        } else {
+            None
+        };
+
+        let staging_session = UnlockedSession {
+            account_id: session.account_id.clone(),
+            user_key: UserKey::new(session.user_key.as_bytes().to_vec()),
+            user_profile: session.user_profile.clone(),
+            private_key: private_key.clone(),
+            signing_key: None,
+            verifying_key: verifying_key.clone(),
+            org_keys: HashMap::new(),
+            org_profiles: HashMap::new(),
+            org_verifying_keys: HashMap::new(),
+            organizations: HashMap::new(),
+            collections: HashMap::new(),
+            folders: HashMap::new(),
+            access_token: None,
+            refresh_token: None,
+            online: session.online,
+            raw_ciphers: HashMap::new(),
+            items: HashMap::new(),
+            item_usage: HashMap::new(),
+            ephemeral_passkeys: Vec::new(),
+        };
+
+        let mut staged = build_session_from_snapshot(
+            self.crypto.as_ref(),
+            &staging_session,
+            snapshot.organizations.iter().map(|(_, v)| v.as_str()),
+            snapshot.collections.iter().map(|(_, v)| v.as_str()),
+            snapshot.folders.iter().map(|(_, v)| v.as_str()),
+            snapshot.ciphers.iter().map(|(_, v)| v.as_str()),
+        )?;
+        staged.refreshed_keys = Some(RefreshedSessionKeys {
+            private_key,
+            verifying_key,
+        });
+        Ok(staged)
     }
 
     fn open_session_with_master_key(
@@ -2091,9 +2339,12 @@ impl VaultCore {
             .ok_or_else(|| CoreError::InvalidInput("sync profile missing encrypted key".into()))?;
         let encrypted_private_key = get_json_str(profile_obj, &["privateKey", "PrivateKey"])
             .or_else(|| fallback_private_key.map(ToOwned::to_owned));
-        let kdf_json = fallback_kdf_json.map(ToOwned::to_owned).unwrap_or_else(|| {
-            serde_json::json!({ "kdf": 0, "kdfIterations": 600_000 }).to_string()
-        });
+        let kdf_json = fallback_kdf_json
+            .filter(|raw| parse_kdf_json(raw).is_ok())
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| {
+                CoreError::InvalidInput("sync profile missing valid KDF parameters".into())
+            })?;
 
         let user_decryption_options_json = profile_obj
             .and_then(|o| {
@@ -2173,6 +2424,7 @@ impl VaultCore {
 }
 
 pub(crate) struct StagedVaultState {
+    refreshed_keys: Option<RefreshedSessionKeys>,
     org_keys: HashMap<String, OrgKey>,
     org_profiles: HashMap<String, EncryptionProfile>,
     org_verifying_keys: HashMap<String, VerifyingKeyHandle>,
@@ -2194,6 +2446,10 @@ impl Drop for StagedVaultState {
 
 impl StagedVaultState {
     pub(crate) fn apply_to(mut self, session: &mut UnlockedSession) {
+        if let Some(keys) = self.refreshed_keys.take() {
+            session.private_key = keys.private_key;
+            session.verifying_key = keys.verifying_key;
+        }
         session.org_keys = std::mem::take(&mut self.org_keys);
         session.org_profiles = std::mem::take(&mut self.org_profiles);
         session.org_verifying_keys = std::mem::take(&mut self.org_verifying_keys);
@@ -2452,6 +2708,7 @@ pub(crate) fn build_session_from_snapshot<'a>(
     drop(staging);
 
     Ok(StagedVaultState {
+        refreshed_keys: None,
         org_keys,
         org_profiles,
         org_verifying_keys,
@@ -2588,17 +2845,27 @@ fn kdf_to_json(kdf: &KdfConfig) -> String {
     }
 }
 
+fn select_valid_kdf_json(candidate: Option<&str>, fallback: &KdfConfig) -> String {
+    match candidate {
+        Some(raw) if parse_kdf_json(raw).is_ok() => raw.to_string(),
+        _ => kdf_to_json(fallback),
+    }
+}
+
 fn parse_kdf_json(raw: &str) -> Result<KdfConfig, CoreError> {
     let val: Value = serde_json::from_str(raw)
         .map_err(|err| CoreError::InvalidInput(format!("invalid kdf_json: {err}")))?;
     let obj = val.as_object();
-    let kdf_type = obj
-        .and_then(|o| o.get("kdf").or_else(|| o.get("Kdf")))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let kdf_type = match obj.and_then(|o| o.get("kdf").or_else(|| o.get("Kdf"))) {
+        None | Some(Value::Null) => 0,
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| CoreError::InvalidInput("kdf_json has invalid kdf type".into()))?,
+    };
     let iterations = obj
         .and_then(|o| o.get("kdfIterations").or_else(|| o.get("KdfIterations")))
         .and_then(Value::as_u64)
+        .filter(|&v| v > 0)
         .ok_or_else(|| CoreError::InvalidInput("kdf_json missing kdfIterations".into()))?
         as u32;
 
@@ -2608,11 +2875,13 @@ fn parse_kdf_json(raw: &str) -> Result<KdfConfig, CoreError> {
             let memory_mb = obj
                 .and_then(|o| o.get("kdfMemory").or_else(|| o.get("KdfMemory")))
                 .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
                 .ok_or_else(|| CoreError::InvalidInput("kdf_json missing kdfMemory".into()))?
                 as u32;
             let parallelism = obj
                 .and_then(|o| o.get("kdfParallelism").or_else(|| o.get("KdfParallelism")))
                 .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
                 .ok_or_else(|| CoreError::InvalidInput("kdf_json missing kdfParallelism".into()))?
                 as u32;
             Ok(KdfConfig::Argon2id {
@@ -2673,9 +2942,9 @@ fn has_excluded_passkey(
         if let VaultItemData::Login(login) = &item.data {
             if login.fido2_credentials.iter().any(|cred| {
                 cred.rp_id.eq_ignore_ascii_case(rp_id)
-                    && exclude_credential_ids
-                        .iter()
-                        .any(|excluded| excluded == &cred.credential_id)
+                    && exclude_credential_ids.iter().any(|excluded| {
+                        passkey::credential_ids_match(excluded, &cred.credential_id)
+                    })
             }) {
                 return true;
             }
@@ -2685,7 +2954,7 @@ fn has_excluded_passkey(
         cred.rp_id.eq_ignore_ascii_case(rp_id)
             && exclude_credential_ids
                 .iter()
-                .any(|excluded| excluded == &cred.credential_id)
+                .any(|excluded| passkey::credential_ids_match(excluded, &cred.credential_id))
     })
 }
 
@@ -2704,10 +2973,9 @@ pub(crate) fn find_matching_passkey<'a>(
             if let VaultItemData::Login(login) = &item.data {
                 for cred in &login.fido2_credentials {
                     if cred.rp_id.eq_ignore_ascii_case(&req.rp_id)
-                        && req
-                            .allow_credential_ids
-                            .iter()
-                            .any(|allowed| allowed == &cred.credential_id)
+                        && req.allow_credential_ids.iter().any(|allowed| {
+                            passkey::credential_ids_match(allowed, &cred.credential_id)
+                        })
                     {
                         if matches!(item.signature, fw_crypto::SignatureStatus::Invalid(_)) {
                             return Err(CoreError::SignatureInvalid);
@@ -2722,7 +2990,7 @@ pub(crate) fn find_matching_passkey<'a>(
                 && req
                     .allow_credential_ids
                     .iter()
-                    .any(|allowed| allowed == &cred.credential_id)
+                    .any(|allowed| passkey::credential_ids_match(allowed, &cred.credential_id))
             {
                 return Ok((cred, None));
             }
@@ -2743,7 +3011,9 @@ pub(crate) fn find_matching_passkey_by_rp<'a>(
         }
         if let VaultItemData::Login(login) = &item.data {
             for cred in &login.fido2_credentials {
-                let id_matches = credential_id.is_none_or(|wanted| wanted == cred.credential_id);
+                let id_matches = credential_id.is_none_or(|wanted| {
+                    passkey::credential_ids_match(wanted, &cred.credential_id)
+                });
                 if id_matches && cred.rp_id.eq_ignore_ascii_case(rp_id) {
                     if matches!(item.signature, fw_crypto::SignatureStatus::Invalid(_)) {
                         return Err(CoreError::SignatureInvalid);
@@ -2754,7 +3024,8 @@ pub(crate) fn find_matching_passkey_by_rp<'a>(
         }
     }
     for cred in &session.ephemeral_passkeys {
-        let id_matches = credential_id.is_none_or(|wanted| wanted == cred.credential_id);
+        let id_matches = credential_id
+            .is_none_or(|wanted| passkey::credential_ids_match(wanted, &cred.credential_id));
         if id_matches && cred.rp_id.eq_ignore_ascii_case(rp_id) {
             return Ok((cred, None));
         }

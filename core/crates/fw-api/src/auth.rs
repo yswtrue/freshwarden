@@ -40,6 +40,12 @@ impl fmt::Debug for TwoFactorSubmission {
     }
 }
 
+impl Drop for TwoFactorSubmission {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
+}
+
 /// Tokens and encrypted key material returned by Bitwarden Identity `/connect/token`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthTokens {
@@ -64,6 +70,24 @@ impl fmt::Debug for AuthTokens {
             .field("private_key", &self.private_key.is_some())
             .field("kdf_json", &self.kdf_json.is_some())
             .finish()
+    }
+}
+
+impl Drop for AuthTokens {
+    fn drop(&mut self) {
+        self.access_token.zeroize();
+        if let Some(ref mut rt) = self.refresh_token {
+            rt.zeroize();
+        }
+        if let Some(ref mut ek) = self.encrypted_key {
+            ek.zeroize();
+        }
+        if let Some(ref mut pk) = self.private_key {
+            pk.zeroize();
+        }
+        if let Some(ref mut kdf) = self.kdf_json {
+            kdf.zeroize();
+        }
     }
 }
 
@@ -186,7 +210,7 @@ impl BitwardenApiClient {
 
         if let Some(tf) = two_factor {
             form.push(("twoFactorProvider", (tf.provider as u8).to_string()));
-            form.push(("twoFactorToken", tf.token));
+            form.push(("twoFactorToken", tf.token.clone()));
             form.push((
                 "twoFactorRemember",
                 if tf.remember { "1" } else { "0" }.to_string(),
@@ -327,7 +351,9 @@ fn parse_auth_tokens(body: &str) -> Result<AuthTokens, ApiError> {
             kdf_map.insert(key.to_string(), v.clone());
         }
     }
-    let kdf_json = if kdf_map.is_empty() {
+    let has_kdf_params =
+        kdf_map.contains_key("KdfIterations") || kdf_map.contains_key("kdfIterations");
+    let kdf_json = if !has_kdf_params {
         None
     } else {
         Some(

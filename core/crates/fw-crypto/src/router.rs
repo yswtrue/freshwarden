@@ -25,7 +25,12 @@ pub fn detect_profile(raw: &str) -> EncryptionProfile {
         };
     }
 
-    if let Ok(UnsignedSharedKey::CoseEncrypt { .. }) = UnsignedSharedKey::from_str(raw) {
+    let base = match split_signed_blob(raw) {
+        Ok((b, _)) => b,
+        Err(_) => return EncryptionProfile::Unknown("unknown".to_string()),
+    };
+
+    if let Ok(UnsignedSharedKey::CoseEncrypt { .. }) = UnsignedSharedKey::from_str(base) {
         return EncryptionProfile::V2;
     }
 

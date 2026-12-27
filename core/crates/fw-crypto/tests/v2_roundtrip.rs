@@ -649,3 +649,35 @@ fn test_classify_symmetric_key_distinguishes_v1_v2_and_invalid() {
         EncryptionProfile::Unknown(_)
     ));
 }
+
+#[test]
+fn test_detect_profile_recognizes_signed_v2_asymmetric_org_key() {
+    let engine = DefaultCryptoEngine;
+    let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let org_key = OrgKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let (pub_key, priv_key) = generate_org_keypair_v2().expect("generate_org_keypair_v2");
+    let (sk, vk) = generate_signing_keypair();
+
+    let signed_enc_org_key =
+        encapsulate_org_key_v2(&pub_key, &org_key, Some(&sk)).expect("encapsulate signed org key");
+    assert!(
+        signed_enc_org_key.0.contains('|'),
+        "signed asymmetric org key must include detached signature separator"
+    );
+    assert_eq!(
+        detect_profile(&signed_enc_org_key.0),
+        EncryptionProfile::V2,
+        "detect_profile must strip detached |<sig> before UnsignedSharedKey::from_str"
+    );
+
+    let (unwrapped, sig_status) = engine
+        .unwrap_org_key_v2(
+            &user_key,
+            priv_key.as_slice(),
+            &signed_enc_org_key,
+            Some(&vk),
+        )
+        .expect("unwrap signed asymmetric org key");
+    assert_eq!(unwrapped.as_bytes(), org_key.as_bytes());
+    assert_eq!(sig_status, SignatureStatus::Verified);
+}

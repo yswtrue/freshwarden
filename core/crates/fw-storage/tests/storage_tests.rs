@@ -415,14 +415,17 @@ fn test_encrypted_attachments_account_and_cipher_isolation() {
         .put_encrypted_attachment(&acc_a, "c1", "att1", b"ENC_A_C1_ATT1")
         .expect("put attachment A");
     store
+        .put_encrypted_attachment(&acc_a, "c_orphan", "att_orphan", b"ENC_A_ORPHAN")
+        .expect("put orphan attachment A");
+    store
         .put_encrypted_attachment(&acc_b, "c1", "att1", b"ENC_B_C1_ATT1")
         .expect("put attachment B");
 
-    // Replacing sync snapshot must not cascade-delete cached encrypted attachments.
+    // Replacing sync snapshot keeps attachments for surviving ciphers and prunes orphaned ones.
     store
         .replace_sync_snapshot(&SyncSnapshot {
             profile: sample_profile("acct-a", "a@example.test", "r2"),
-            ciphers: vec![],
+            ciphers: vec![("c1".to_string(), r#"{"id":"c1"}"#.to_string())],
             folders: vec![],
             collections: vec![],
             organizations: vec![],
@@ -437,6 +440,13 @@ fn test_encrypted_attachments_account_and_cipher_isolation() {
     );
     assert_eq!(
         store
+            .get_encrypted_attachment(&acc_a, "c_orphan", "att_orphan")
+            .unwrap(),
+        None,
+        "orphaned attachment must be pruned on replace_sync_snapshot"
+    );
+    assert_eq!(
+        store
             .get_encrypted_attachment(&acc_b, "c1", "att1")
             .unwrap(),
         Some(b"ENC_B_C1_ATT1".to_vec())
@@ -446,6 +456,25 @@ fn test_encrypted_attachments_account_and_cipher_isolation() {
             .get_encrypted_attachment(&acc_a, "c1", "missing")
             .unwrap(),
         None
+    );
+
+    // Deleting a single cipher atomically prunes its encrypted attachments too.
+    store
+        .delete_raw_cipher(&acc_a, "c1")
+        .expect("delete cipher c1");
+    assert_eq!(
+        store
+            .get_encrypted_attachment(&acc_a, "c1", "att1")
+            .unwrap(),
+        None,
+        "delete_raw_cipher must prune attachments for deleted cipher"
+    );
+    assert_eq!(
+        store
+            .get_encrypted_attachment(&acc_b, "c1", "att1")
+            .unwrap(),
+        Some(b"ENC_B_C1_ATT1".to_vec()),
+        "other accounts' attachments must remain intact"
     );
 }
 
@@ -791,4 +820,37 @@ fn test_cipher_usage_migration_monotonic_prune_and_readonly_v1_compat() {
         store.list_cipher_usage(&acct_b).unwrap().get("c1"),
         Some(&4_000)
     );
+}
+
+#[test]
+fn test_concurrent_open_and_migrations_succeed_with_busy_timeout() {
+    let tmp = TempDir::new("concurrent-open");
+    let db_path = tmp.path().join("vault.db");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+
+    let handles: Vec<_> = (0..6)
+        .map(|i| {
+            let p = db_path.clone();
+            let b = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                b.wait();
+                let store = VaultStore::open(&p).expect("concurrent VaultStore::open must succeed");
+                let acct = AccountId(format!("acct-thread-{i}"));
+                store
+                    .upsert_account_profile(&sample_profile(
+                        &acct.0,
+                        &format!("t{i}@example.test"),
+                        "r1",
+                    ))
+                    .expect("concurrent upsert must succeed under busy_timeout");
+            })
+        })
+        .collect();
+
+    for h in handles {
+        h.join().expect("thread must not panic");
+    }
+
+    let store = VaultStore::open(&db_path).expect("reopen after concurrent migrations");
+    assert_eq!(store.list_account_ids().unwrap().len(), 6);
 }
