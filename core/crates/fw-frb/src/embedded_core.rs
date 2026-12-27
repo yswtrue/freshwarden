@@ -747,6 +747,7 @@ impl CoreClient for EmbeddedCoreClient {
             origin: req.origin,
             cipher_id: req.cipher_id,
             uv_verified: false,
+            exclude_credential_ids: Vec::new(),
         };
         let (result, newly_locked) = {
             let mut guard = self.core.lock().await;
@@ -774,6 +775,7 @@ impl CoreClient for EmbeddedCoreClient {
             origin: req.origin,
             credential_id: req.credential_id,
             uv_verified: false,
+            allow_credential_ids: Vec::new(),
         };
         let (result, newly_locked) = {
             let mut guard = self.core.lock().await;
@@ -835,6 +837,7 @@ impl CoreClient for EmbeddedCoreClient {
         _request_id: &str,
         _approved: bool,
         _uv_verified: bool,
+        _master_password: Option<Zeroizing<String>>,
     ) -> Result<(), FrbError> {
         Err(FrbError::PlatformUnavailable {
             message: "No pending IPC passkey UV request in embedded mode.".to_string(),

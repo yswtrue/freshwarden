@@ -469,6 +469,38 @@ class AppLocalizations {
       _t('Verify with Biometrics', '使用生物识别验证');
   String get continueWithoutUv =>
       _t('Continue without UV', '不使用 UV 继续');
+  String get passkeyAccountLabel => _t('Account', '账号');
+  String get passkeySaveTargetLabel => _t('Save to', '保存位置');
+  String passkeyPersistCreateNew(String name) => _t(
+        'New login item: $name',
+        '新建登录条目：$name',
+      );
+  String passkeyPersistAttachExisting(String name) => _t(
+        'Attach to existing item: $name',
+        '绑定到已有条目：$name',
+      );
+  String get passkeyConfirmAndSave => _t('Confirm & Save', '确认保存');
+  String get passkeyVerifyWithMasterPassword =>
+      _t('Verify with master password', '使用主密码验证');
+  String get passkeyUseMasterPasswordOption =>
+      _t('Use master password instead', '改用主密码验证');
+  String get passkeyMasterPasswordLabel => _t('Master Password', '主密码');
+  String get passkeyMasterPasswordRequiredNotice => _t(
+        'Biometrics are unavailable. Enter your master password to verify this passkey request.',
+        '当前无可用生物识别，请输入主密码以完成本次通行密钥验证。',
+      );
+  String get passkeyMasterPasswordEmpty => _t(
+        'Please enter your master password.',
+        '请输入主密码。',
+      );
+  String get passkeyMasterPasswordInvalid => _t(
+        'Incorrect master password. Please try again.',
+        '主密码错误，请重试。',
+      );
+  String get passkeySaveConfirmNotice => _t(
+        'Confirm saving this passkey to your vault.',
+        '请确认将该通行密钥保存到你的密码库。',
+      );
 
   // ---------- TOTP Tile ----------
   String totpCopiedAutoClear(int seconds) => _t(

@@ -962,6 +962,7 @@ fn parse_passkey_assertion_request(raw_json: &str) -> Result<PasskeyAssertionReq
         origin: dto.origin,
         credential_id: dto.credential_id,
         uv_verified: dto.uv_verified,
+        allow_credential_ids: Vec::new(),
     })
 }
 
@@ -991,7 +992,7 @@ fn map_core_error(err: CoreError) -> FwFfiResult {
             FwFfiResult::SignatureInvalid
         }
         CoreError::Storage(_) => FwFfiResult::StorageError,
-        CoreError::InvalidInput(_) => FwFfiResult::InvalidArg,
+        CoreError::InvalidInput(_) | CoreError::CredentialExcluded => FwFfiResult::InvalidArg,
         CoreError::Crypto(CryptoError::InvalidKey) => FwFfiResult::InvalidArg,
         CoreError::Crypto(_)
         | CoreError::NetworkRequired

@@ -18,6 +18,13 @@ export const ERROR_CODES = Object.freeze({
   INVALID_JSON: "INVALID_JSON",
   INVALID_REQUEST: "INVALID_REQUEST",
   REQUEST_TIMEOUT: "REQUEST_TIMEOUT",
+  CREDENTIAL_EXCLUDED: "CREDENTIAL_EXCLUDED",
+  NETWORK_REQUIRED: "NETWORK_REQUIRED",
+  NO_APPROVER: "NO_APPROVER",
+  UV_TIMEOUT: "UV_TIMEOUT",
+  READ_ONLY_COLLECTION: "READ_ONLY_COLLECTION",
+  SIGNATURE_INVALID: "SIGNATURE_INVALID",
+  INVALID_MASTER_PASSWORD: "INVALID_MASTER_PASSWORD",
   UNSUPPORTED_OVER_STDIO_BRIDGE: "UNSUPPORTED_OVER_STDIO_BRIDGE",
   NATIVE_HOST_UNAVAILABLE: "NATIVE_HOST_UNAVAILABLE",
   UNKNOWN_ERROR: "UNKNOWN_ERROR",
@@ -33,6 +40,20 @@ export const requests = Object.freeze({
   }),
   totp: (secretOrUri) => ({ Totp: { secret_or_uri: secretOrUri } }),
   generatePassword: (opts = {}) => ({ GeneratePassword: { opts } }),
+  passkeyList: (rpId, origin, allowCredentialIds = []) => ({
+    PasskeyList: {
+      rp_id: rpId,
+      origin,
+      allow_credential_ids: allowCredentialIds,
+    },
+  }),
+  passkeyCreateContext: (rpId, origin, excludeCredentialIds = []) => ({
+    PasskeyCreateContext: {
+      rp_id: rpId,
+      origin,
+      exclude_credential_ids: excludeCredentialIds,
+    },
+  }),
   passkeyCreate: (req) => ({ PasskeyCreate: { req } }),
   passkeyAssert: (req) => ({ PasskeyAssert: { req } }),
   requestDesktopEdit: (draft) => ({ RequestDesktopEdit: { draft } }),
@@ -155,6 +176,54 @@ export function classifyError(err) {
         message,
         retryable: true,
         userAction: "check_desktop_app",
+      };
+    case ERROR_CODES.CREDENTIAL_EXCLUDED:
+      return {
+        code: ERROR_CODES.CREDENTIAL_EXCLUDED,
+        kind: "credential_excluded",
+        message,
+        retryable: false,
+        userAction: "use_other_authenticator",
+      };
+    case ERROR_CODES.NETWORK_REQUIRED:
+      return {
+        code: ERROR_CODES.NETWORK_REQUIRED,
+        kind: "network_required",
+        message,
+        retryable: false,
+        userAction: "go_online",
+      };
+    case ERROR_CODES.NO_APPROVER:
+      return {
+        code: ERROR_CODES.NO_APPROVER,
+        kind: "no_approver",
+        message,
+        retryable: true,
+        userAction: "open_desktop_app",
+      };
+    case ERROR_CODES.UV_TIMEOUT:
+      return {
+        code: ERROR_CODES.UV_TIMEOUT,
+        kind: "uv_timeout",
+        message,
+        retryable: true,
+        userAction: "retry",
+      };
+    case ERROR_CODES.READ_ONLY_COLLECTION:
+      return {
+        code: ERROR_CODES.READ_ONLY_COLLECTION,
+        kind: "read_only_collection",
+        message,
+        retryable: false,
+        userAction: "choose_writable_item",
+      };
+    case ERROR_CODES.SIGNATURE_INVALID:
+      return {
+        code: ERROR_CODES.SIGNATURE_INVALID,
+        kind: "signature_invalid",
+        message,
+        retryable: false,
+        userAction: "inspect_desktop_app",
       };
     case ERROR_CODES.NATIVE_HOST_UNAVAILABLE:
       return {

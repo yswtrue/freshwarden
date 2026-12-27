@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use fw_agent::{
     append_line_0600, default_state_dir, env_or_marker_debug_enabled, AgentClient, AgentRequest,
@@ -6,9 +7,13 @@ use fw_agent::{
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{Mutex, Semaphore};
+use tokio::task::JoinSet;
 use zeroize::Zeroizing;
 
 use crate::CliError;
+
+const MAX_CONCURRENT_NM_REQUESTS: usize = 8;
 
 /// Independent wire protocol version for browser Native Messaging exchanges.
 pub const BROWSER_PROTOCOL_VERSION: u32 = 1;
@@ -33,21 +38,87 @@ pub const MAX_NM_OUTBOUND_LEN: usize = 1024 * 1024;
 /// [`BROWSER_PROTOCOL_VERSION`] before forwarding requests to `fw-agent`.
 pub async fn run_stdio_bridge(
     reader: impl AsyncRead,
-    writer: impl AsyncWrite,
+    writer: impl AsyncWrite + Send + 'static,
     nm_endpoint: &Path,
 ) -> Result<(), CliError> {
     tokio::pin!(reader);
-    tokio::pin!(writer);
 
     nm_debug_log(&format!(
         "fw-nm start endpoint={}",
         nm_endpoint.to_string_lossy()
     ));
     let mut client = connect_nm_client(nm_endpoint).await?;
+    let writer = Arc::new(Mutex::new(Box::pin(writer)));
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_NM_REQUESTS));
+    let mut tasks = JoinSet::new();
+    let endpoint_buf = nm_endpoint.to_path_buf();
 
     while let Some(raw_bytes) = read_nm_frame(&mut reader).await? {
-        let response = process_nm_message(&mut client, raw_bytes.as_slice()).await?;
-        write_nm_response_bounded(&mut writer, &response).await?;
+        // Reap completed concurrent tasks opportunistically without blocking reads.
+        while let Some(res) = tasks.try_join_next() {
+            if let Ok(Err(err)) = res {
+                return Err(err);
+            }
+        }
+        match parse_nm_envelope(raw_bytes.as_slice()) {
+            ParsedNmFrame::Reply(response) => {
+                let mut w = writer.lock().await;
+                write_nm_response_bounded(&mut w.as_mut(), &response).await?;
+            }
+            ParsedNmFrame::Forward { request_id, req } => {
+                if matches!(
+                    req,
+                    AgentRequest::PasskeyCreate { .. } | AgentRequest::PasskeyAssert { .. }
+                ) {
+                    // Dispatch long-running passkey operations on a dedicated IPC connection
+                    // so waiting for desktop approval never head-of-line blocks popup/autofill.
+                    let permit = sem.clone().acquire_owned().await.map_err(|_| {
+                        CliError::Protocol("native messaging semaphore closed".into())
+                    })?;
+                    let ep = endpoint_buf.clone();
+                    let w_arc = Arc::clone(&writer);
+                    let raw_len = raw_bytes.len();
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        let req_kind = req.kind_name();
+                        nm_debug_log(&format!("fw-nm request kind={req_kind} bytes={raw_len}"));
+                        let response = match AgentClient::connect(&ep).await {
+                            Ok(mut dedicated) => match dedicated.call(req).await {
+                                Ok(resp) => agent_response_to_nm_json(request_id, resp),
+                                Err(err) => {
+                                    error_envelope(request_id, "AGENT_ERROR", &err.to_string())
+                                }
+                            },
+                            Err(err) => error_envelope(request_id, "AGENT_ERROR", &err.to_string()),
+                        };
+                        let ok = response["ok"].as_bool().unwrap_or(false);
+                        let err_code = response["error"]["code"].as_str().unwrap_or("-");
+                        nm_debug_log(&format!(
+                            "fw-nm response kind={req_kind} ok={ok} err={err_code}"
+                        ));
+                        let mut w = w_arc.lock().await;
+                        write_nm_response_bounded(&mut w.as_mut(), &response).await
+                    });
+                } else {
+                    let response =
+                        forward_nm_request(&mut client, request_id, req, raw_bytes.len()).await?;
+                    let mut w = writer.lock().await;
+                    write_nm_response_bounded(&mut w.as_mut(), &response).await?;
+                }
+            }
+        }
+    }
+
+    while let Some(res) = tasks.join_next().await {
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(join_err) => {
+                return Err(CliError::Protocol(format!(
+                    "native messaging task panicked: {join_err}"
+                )));
+            }
+        }
     }
 
     nm_debug_log("fw-nm exit eof");
@@ -77,11 +148,19 @@ async fn connect_nm_client(nm_endpoint: &Path) -> Result<AgentClient, CliError> 
     }
 }
 
-async fn process_nm_message(client: &mut AgentClient, raw_bytes: &[u8]) -> Result<Value, CliError> {
+enum ParsedNmFrame {
+    Reply(Value),
+    Forward {
+        request_id: Value,
+        req: AgentRequest,
+    },
+}
+
+fn parse_nm_envelope(raw_bytes: &[u8]) -> ParsedNmFrame {
     let raw: Value = match serde_json::from_slice(raw_bytes) {
         Ok(v) => v,
         Err(err) => {
-            return Ok(error_envelope(
+            return ParsedNmFrame::Reply(error_envelope(
                 Value::Null,
                 "INVALID_JSON",
                 &format!("malformed JSON payload: {err}"),
@@ -101,7 +180,7 @@ async fn process_nm_message(client: &mut AgentClient, raw_bytes: &[u8]) -> Resul
         .or_else(|| raw.get("protocolVersion"));
 
     let Some(version_u64) = version_val.and_then(Value::as_u64) else {
-        return Ok(error_envelope(
+        return ParsedNmFrame::Reply(error_envelope(
             request_id,
             "INVALID_REQUEST",
             "missing or invalid integer `version` field",
@@ -109,7 +188,7 @@ async fn process_nm_message(client: &mut AgentClient, raw_bytes: &[u8]) -> Resul
     };
 
     let Ok(version) = u32::try_from(version_u64) else {
-        return Ok(json!({
+        return ParsedNmFrame::Reply(json!({
             "version": BROWSER_PROTOCOL_VERSION,
             "request_id": request_id,
             "ok": false,
@@ -123,7 +202,7 @@ async fn process_nm_message(client: &mut AgentClient, raw_bytes: &[u8]) -> Resul
     };
 
     if version != BROWSER_PROTOCOL_VERSION {
-        return Ok(json!({
+        return ParsedNmFrame::Reply(json!({
             "version": BROWSER_PROTOCOL_VERSION,
             "request_id": request_id,
             "ok": false,
@@ -137,7 +216,7 @@ async fn process_nm_message(client: &mut AgentClient, raw_bytes: &[u8]) -> Resul
     }
 
     let Some(req_value) = raw.get("request").cloned() else {
-        return Ok(error_envelope(
+        return ParsedNmFrame::Reply(error_envelope(
             request_id,
             "INVALID_REQUEST",
             "missing `request` field",
@@ -149,7 +228,7 @@ async fn process_nm_message(client: &mut AgentClient, raw_bytes: &[u8]) -> Resul
     if let Some(name @ ("ExportVault" | "ChangeMasterPassword" | "DeleteAccount")) =
         req_value.as_str()
     {
-        return Ok(error_envelope(
+        return ParsedNmFrame::Reply(error_envelope(
             request_id,
             "FORBIDDEN_SCOPE",
             &format!(
@@ -161,7 +240,7 @@ async fn process_nm_message(client: &mut AgentClient, raw_bytes: &[u8]) -> Resul
     let req: AgentRequest = match serde_json::from_value(req_value) {
         Ok(r) => r,
         Err(err) => {
-            return Ok(error_envelope(
+            return ParsedNmFrame::Reply(error_envelope(
                 request_id,
                 "INVALID_REQUEST",
                 &format!("invalid request payload: {err}"),
@@ -170,18 +249,24 @@ async fn process_nm_message(client: &mut AgentClient, raw_bytes: &[u8]) -> Resul
     };
 
     if matches!(req, AgentRequest::SubscribeEvents) {
-        return Ok(error_envelope(
+        return ParsedNmFrame::Reply(error_envelope(
             request_id,
             "UNSUPPORTED_OVER_STDIO_BRIDGE",
             "SubscribeEvents is not supported over the synchronous Native Messaging stdio bridge",
         ));
     }
 
+    ParsedNmFrame::Forward { request_id, req }
+}
+
+async fn forward_nm_request(
+    client: &mut AgentClient,
+    request_id: Value,
+    req: AgentRequest,
+    raw_len: usize,
+) -> Result<Value, CliError> {
     let req_kind = req.kind_name();
-    nm_debug_log(&format!(
-        "fw-nm request kind={req_kind} bytes={}",
-        raw_bytes.len()
-    ));
+    nm_debug_log(&format!("fw-nm request kind={req_kind} bytes={raw_len}"));
     let resp = client.call(req).await?;
     let out = agent_response_to_nm_json(request_id, resp);
     let ok = out["ok"].as_bool().unwrap_or(false);

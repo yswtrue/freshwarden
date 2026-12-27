@@ -1603,6 +1603,7 @@ fn wire__crate__api__respond_passkey_uv_impl(
             let api_request_id = <String>::sse_decode(&mut deserializer);
             let api_approved = <bool>::sse_decode(&mut deserializer);
             let api_uv_verified = <bool>::sse_decode(&mut deserializer);
+            let api_master_password = <Option<String>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::dto::FrbError>(
@@ -1611,6 +1612,7 @@ fn wire__crate__api__respond_passkey_uv_impl(
                             api_request_id,
                             api_approved,
                             api_uv_verified,
+                            api_master_password,
                         )
                         .await?;
                         std::result::Result::Ok(output_ok)
@@ -3659,11 +3661,19 @@ impl SseDecode for crate::events::VaultUiEvent {
                 let mut var_rpId = <String>::sse_decode(deserializer);
                 let mut var_origin = <String>::sse_decode(deserializer);
                 let mut var_action = <String>::sse_decode(deserializer);
+                let mut var_userName = <Option<String>>::sse_decode(deserializer);
+                let mut var_persistMode = <Option<String>>::sse_decode(deserializer);
+                let mut var_targetItemName = <Option<String>>::sse_decode(deserializer);
+                let mut var_uvRequired = <bool>::sse_decode(deserializer);
                 return crate::events::VaultUiEvent::PasskeyUvRequested {
                     request_id: var_requestId,
                     rp_id: var_rpId,
                     origin: var_origin,
                     action: var_action,
+                    user_name: var_userName,
+                    persist_mode: var_persistMode,
+                    target_item_name: var_targetItemName,
+                    uv_required: var_uvRequired,
                 };
             }
             7 => {
@@ -4978,12 +4988,20 @@ impl flutter_rust_bridge::IntoDart for crate::events::VaultUiEvent {
                 rp_id,
                 origin,
                 action,
+                user_name,
+                persist_mode,
+                target_item_name,
+                uv_required,
             } => [
                 6.into_dart(),
                 request_id.into_into_dart().into_dart(),
                 rp_id.into_into_dart().into_dart(),
                 origin.into_into_dart().into_dart(),
                 action.into_into_dart().into_dart(),
+                user_name.into_into_dart().into_dart(),
+                persist_mode.into_into_dart().into_dart(),
+                target_item_name.into_into_dart().into_dart(),
+                uv_required.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::events::VaultUiEvent::DesktopUnlockRequested { reason } => {
@@ -6005,12 +6023,20 @@ impl SseEncode for crate::events::VaultUiEvent {
                 rp_id,
                 origin,
                 action,
+                user_name,
+                persist_mode,
+                target_item_name,
+                uv_required,
             } => {
                 <i32>::sse_encode(6, serializer);
                 <String>::sse_encode(request_id, serializer);
                 <String>::sse_encode(rp_id, serializer);
                 <String>::sse_encode(origin, serializer);
                 <String>::sse_encode(action, serializer);
+                <Option<String>>::sse_encode(user_name, serializer);
+                <Option<String>>::sse_encode(persist_mode, serializer);
+                <Option<String>>::sse_encode(target_item_name, serializer);
+                <bool>::sse_encode(uv_required, serializer);
             }
             crate::events::VaultUiEvent::DesktopUnlockRequested { reason } => {
                 <i32>::sse_encode(7, serializer);

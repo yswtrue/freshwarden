@@ -141,7 +141,7 @@ return disconnected(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function()?  locked,TResult Function()?  unlocked,TResult Function()?  syncCompleted,TResult Function( String id,  PlatformInt64 lastUsedUtc)?  itemUsed,TResult Function( String draftJson)?  desktopEditRequested,TResult Function( String requestId,  String keyName,  String host)?  sshApprovalRequested,TResult Function( String requestId,  String rpId,  String origin,  String action)?  passkeyUvRequested,TResult Function( String reason)?  desktopUnlockRequested,TResult Function()?  disconnected,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function()?  locked,TResult Function()?  unlocked,TResult Function()?  syncCompleted,TResult Function( String id,  PlatformInt64 lastUsedUtc)?  itemUsed,TResult Function( String draftJson)?  desktopEditRequested,TResult Function( String requestId,  String keyName,  String host)?  sshApprovalRequested,TResult Function( String requestId,  String rpId,  String origin,  String action,  String? userName,  String? persistMode,  String? targetItemName,  bool uvRequired)?  passkeyUvRequested,TResult Function( String reason)?  desktopUnlockRequested,TResult Function()?  disconnected,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case VaultUiEvent_Locked() when locked != null:
 return locked();case VaultUiEvent_Unlocked() when unlocked != null:
@@ -150,7 +150,7 @@ return syncCompleted();case VaultUiEvent_ItemUsed() when itemUsed != null:
 return itemUsed(_that.id,_that.lastUsedUtc);case VaultUiEvent_DesktopEditRequested() when desktopEditRequested != null:
 return desktopEditRequested(_that.draftJson);case VaultUiEvent_SshApprovalRequested() when sshApprovalRequested != null:
 return sshApprovalRequested(_that.requestId,_that.keyName,_that.host);case VaultUiEvent_PasskeyUvRequested() when passkeyUvRequested != null:
-return passkeyUvRequested(_that.requestId,_that.rpId,_that.origin,_that.action);case VaultUiEvent_DesktopUnlockRequested() when desktopUnlockRequested != null:
+return passkeyUvRequested(_that.requestId,_that.rpId,_that.origin,_that.action,_that.userName,_that.persistMode,_that.targetItemName,_that.uvRequired);case VaultUiEvent_DesktopUnlockRequested() when desktopUnlockRequested != null:
 return desktopUnlockRequested(_that.reason);case VaultUiEvent_Disconnected() when disconnected != null:
 return disconnected();case _:
   return orElse();
@@ -170,7 +170,7 @@ return disconnected();case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function()  locked,required TResult Function()  unlocked,required TResult Function()  syncCompleted,required TResult Function( String id,  PlatformInt64 lastUsedUtc)  itemUsed,required TResult Function( String draftJson)  desktopEditRequested,required TResult Function( String requestId,  String keyName,  String host)  sshApprovalRequested,required TResult Function( String requestId,  String rpId,  String origin,  String action)  passkeyUvRequested,required TResult Function( String reason)  desktopUnlockRequested,required TResult Function()  disconnected,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function()  locked,required TResult Function()  unlocked,required TResult Function()  syncCompleted,required TResult Function( String id,  PlatformInt64 lastUsedUtc)  itemUsed,required TResult Function( String draftJson)  desktopEditRequested,required TResult Function( String requestId,  String keyName,  String host)  sshApprovalRequested,required TResult Function( String requestId,  String rpId,  String origin,  String action,  String? userName,  String? persistMode,  String? targetItemName,  bool uvRequired)  passkeyUvRequested,required TResult Function( String reason)  desktopUnlockRequested,required TResult Function()  disconnected,}) {final _that = this;
 switch (_that) {
 case VaultUiEvent_Locked():
 return locked();case VaultUiEvent_Unlocked():
@@ -179,7 +179,7 @@ return syncCompleted();case VaultUiEvent_ItemUsed():
 return itemUsed(_that.id,_that.lastUsedUtc);case VaultUiEvent_DesktopEditRequested():
 return desktopEditRequested(_that.draftJson);case VaultUiEvent_SshApprovalRequested():
 return sshApprovalRequested(_that.requestId,_that.keyName,_that.host);case VaultUiEvent_PasskeyUvRequested():
-return passkeyUvRequested(_that.requestId,_that.rpId,_that.origin,_that.action);case VaultUiEvent_DesktopUnlockRequested():
+return passkeyUvRequested(_that.requestId,_that.rpId,_that.origin,_that.action,_that.userName,_that.persistMode,_that.targetItemName,_that.uvRequired);case VaultUiEvent_DesktopUnlockRequested():
 return desktopUnlockRequested(_that.reason);case VaultUiEvent_Disconnected():
 return disconnected();}
 }
@@ -195,7 +195,7 @@ return disconnected();}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function()?  locked,TResult? Function()?  unlocked,TResult? Function()?  syncCompleted,TResult? Function( String id,  PlatformInt64 lastUsedUtc)?  itemUsed,TResult? Function( String draftJson)?  desktopEditRequested,TResult? Function( String requestId,  String keyName,  String host)?  sshApprovalRequested,TResult? Function( String requestId,  String rpId,  String origin,  String action)?  passkeyUvRequested,TResult? Function( String reason)?  desktopUnlockRequested,TResult? Function()?  disconnected,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function()?  locked,TResult? Function()?  unlocked,TResult? Function()?  syncCompleted,TResult? Function( String id,  PlatformInt64 lastUsedUtc)?  itemUsed,TResult? Function( String draftJson)?  desktopEditRequested,TResult? Function( String requestId,  String keyName,  String host)?  sshApprovalRequested,TResult? Function( String requestId,  String rpId,  String origin,  String action,  String? userName,  String? persistMode,  String? targetItemName,  bool uvRequired)?  passkeyUvRequested,TResult? Function( String reason)?  desktopUnlockRequested,TResult? Function()?  disconnected,}) {final _that = this;
 switch (_that) {
 case VaultUiEvent_Locked() when locked != null:
 return locked();case VaultUiEvent_Unlocked() when unlocked != null:
@@ -204,7 +204,7 @@ return syncCompleted();case VaultUiEvent_ItemUsed() when itemUsed != null:
 return itemUsed(_that.id,_that.lastUsedUtc);case VaultUiEvent_DesktopEditRequested() when desktopEditRequested != null:
 return desktopEditRequested(_that.draftJson);case VaultUiEvent_SshApprovalRequested() when sshApprovalRequested != null:
 return sshApprovalRequested(_that.requestId,_that.keyName,_that.host);case VaultUiEvent_PasskeyUvRequested() when passkeyUvRequested != null:
-return passkeyUvRequested(_that.requestId,_that.rpId,_that.origin,_that.action);case VaultUiEvent_DesktopUnlockRequested() when desktopUnlockRequested != null:
+return passkeyUvRequested(_that.requestId,_that.rpId,_that.origin,_that.action,_that.userName,_that.persistMode,_that.targetItemName,_that.uvRequired);case VaultUiEvent_DesktopUnlockRequested() when desktopUnlockRequested != null:
 return desktopUnlockRequested(_that.reason);case VaultUiEvent_Disconnected() when disconnected != null:
 return disconnected();case _:
   return null;
@@ -524,13 +524,17 @@ as String,
 
 
 class VaultUiEvent_PasskeyUvRequested extends VaultUiEvent {
-  const VaultUiEvent_PasskeyUvRequested({required this.requestId, required this.rpId, required this.origin, required this.action}): super._();
+  const VaultUiEvent_PasskeyUvRequested({required this.requestId, required this.rpId, required this.origin, required this.action, this.userName, this.persistMode, this.targetItemName, required this.uvRequired}): super._();
   
 
  final  String requestId;
  final  String rpId;
  final  String origin;
  final  String action;
+ final  String? userName;
+ final  String? persistMode;
+ final  String? targetItemName;
+ final  bool uvRequired;
 
 /// Create a copy of VaultUiEvent
 /// with the given fields replaced by the non-null parameter values.
@@ -542,18 +546,18 @@ $VaultUiEvent_PasskeyUvRequestedCopyWith<VaultUiEvent_PasskeyUvRequested> get co
 
 @override
 bool operator ==(Object other) {
-    return identical(this, other) || (other.runtimeType == runtimeType&&other is VaultUiEvent_PasskeyUvRequested&&(identical(other.requestId, requestId) || other.requestId == requestId)&&(identical(other.rpId, rpId) || other.rpId == rpId)&&(identical(other.origin, origin) || other.origin == origin)&&(identical(other.action, action) || other.action == action));
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is VaultUiEvent_PasskeyUvRequested&&(identical(other.requestId, requestId) || other.requestId == requestId)&&(identical(other.rpId, rpId) || other.rpId == rpId)&&(identical(other.origin, origin) || other.origin == origin)&&(identical(other.action, action) || other.action == action)&&(identical(other.userName, userName) || other.userName == userName)&&(identical(other.persistMode, persistMode) || other.persistMode == persistMode)&&(identical(other.targetItemName, targetItemName) || other.targetItemName == targetItemName)&&(identical(other.uvRequired, uvRequired) || other.uvRequired == uvRequired));
 }
 
 
 @override
 int get hashCode {
-    return Object.hash(runtimeType,requestId,rpId,origin,action);
+    return Object.hash(runtimeType,requestId,rpId,origin,action,userName,persistMode,targetItemName,uvRequired);
 }
 
 @override
 String toString() {
-    return 'VaultUiEvent.passkeyUvRequested(requestId: $requestId, rpId: $rpId, origin: $origin, action: $action)';
+    return 'VaultUiEvent.passkeyUvRequested(requestId: $requestId, rpId: $rpId, origin: $origin, action: $action, userName: $userName, persistMode: $persistMode, targetItemName: $targetItemName, uvRequired: $uvRequired)';
 }
 
 
@@ -564,7 +568,7 @@ abstract mixin class $VaultUiEvent_PasskeyUvRequestedCopyWith<$Res> implements $
   factory $VaultUiEvent_PasskeyUvRequestedCopyWith(VaultUiEvent_PasskeyUvRequested value, $Res Function(VaultUiEvent_PasskeyUvRequested) _then) = _$VaultUiEvent_PasskeyUvRequestedCopyWithImpl;
 @useResult
 $Res call({
- String requestId, String rpId, String origin, String action
+ String requestId, String rpId, String origin, String action, String? userName, String? persistMode, String? targetItemName, bool uvRequired
 });
 
 
@@ -581,13 +585,17 @@ class _$VaultUiEvent_PasskeyUvRequestedCopyWithImpl<$Res>
 
 /// Create a copy of VaultUiEvent
 /// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? requestId = null,Object? rpId = null,Object? origin = null,Object? action = null,}) {
+@pragma('vm:prefer-inline') $Res call({Object? requestId = null,Object? rpId = null,Object? origin = null,Object? action = null,Object? userName = freezed,Object? persistMode = freezed,Object? targetItemName = freezed,Object? uvRequired = null,}) {
   return _then(VaultUiEvent_PasskeyUvRequested(
 requestId: null == requestId ? _self.requestId : requestId // ignore: cast_nullable_to_non_nullable
 as String,rpId: null == rpId ? _self.rpId : rpId // ignore: cast_nullable_to_non_nullable
 as String,origin: null == origin ? _self.origin : origin // ignore: cast_nullable_to_non_nullable
 as String,action: null == action ? _self.action : action // ignore: cast_nullable_to_non_nullable
-as String,
+as String,userName: freezed == userName ? _self.userName : userName // ignore: cast_nullable_to_non_nullable
+as String?,persistMode: freezed == persistMode ? _self.persistMode : persistMode // ignore: cast_nullable_to_non_nullable
+as String?,targetItemName: freezed == targetItemName ? _self.targetItemName : targetItemName // ignore: cast_nullable_to_non_nullable
+as String?,uvRequired: null == uvRequired ? _self.uvRequired : uvRequired // ignore: cast_nullable_to_non_nullable
+as bool,
   ));
 }
 

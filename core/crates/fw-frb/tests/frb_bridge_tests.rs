@@ -896,6 +896,7 @@ async fn test_ssh_agent_status_passkey_uv_and_desktop_unlock_forwarding() {
             rp_id,
             origin,
             action,
+            ..
         } => {
             assert_eq!(rp_id, "example.com");
             assert_eq!(origin, "https://example.com");
@@ -907,7 +908,7 @@ async fn test_ssh_agent_status_passkey_uv_and_desktop_unlock_forwarding() {
 
     // Deny with uv_verified=true must fail closed (forces uv_verified=false and cancels).
     client
-        .respond_passkey_uv(&request_id, false, true)
+        .respond_passkey_uv(&request_id, false, true, None)
         .await
         .expect("respond_passkey_uv deny");
     let pk_resp = timeout(Duration::from_secs(2), pk_task)
@@ -956,7 +957,7 @@ async fn test_ssh_agent_status_passkey_uv_and_desktop_unlock_forwarding() {
         other => panic!("expected PasskeyUvRequested, got {other:?}"),
     };
     client
-        .respond_passkey_uv(&unverified_req_id, true, false)
+        .respond_passkey_uv(&unverified_req_id, true, false, None)
         .await
         .expect("respond_passkey_uv unverified approve");
     let pk_resp = timeout(Duration::from_secs(2), pk_unverified_task)
@@ -979,7 +980,7 @@ async fn test_ssh_agent_status_passkey_uv_and_desktop_unlock_forwarding() {
         other => panic!("expected PasskeyUvRequested, got {other:?}"),
     };
     client
-        .respond_passkey_uv(&approved_req_id, true, true)
+        .respond_passkey_uv(&approved_req_id, true, true, None)
         .await
         .expect("respond_passkey_uv verified approve");
     let pk_resp = timeout(Duration::from_secs(2), pk_approved_task)

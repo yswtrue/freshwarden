@@ -27,6 +27,10 @@ pub enum VaultUiEvent {
         rp_id: String,
         origin: String,
         action: String,
+        user_name: Option<String>,
+        persist_mode: Option<String>,
+        target_item_name: Option<String>,
+        uv_required: bool,
     },
     DesktopUnlockRequested {
         reason: String,
@@ -64,12 +68,20 @@ impl fmt::Debug for VaultUiEvent {
                 rp_id,
                 origin,
                 action,
+                user_name,
+                persist_mode,
+                target_item_name,
+                uv_required,
             } => f
                 .debug_struct("PasskeyUvRequested")
                 .field("request_id", request_id)
                 .field("rp_id", rp_id)
                 .field("origin", origin)
                 .field("action", action)
+                .field("user_name", user_name)
+                .field("persist_mode", persist_mode)
+                .field("target_item_name", target_item_name)
+                .field("uv_required", uv_required)
                 .finish(),
             Self::DesktopUnlockRequested { reason } => f
                 .debug_struct("DesktopUnlockRequested")
@@ -108,11 +120,19 @@ impl VaultUiEvent {
                 rp_id,
                 origin,
                 action,
+                user_name,
+                persist_mode,
+                target_item_name,
+                uv_required,
             } => Some(Self::PasskeyUvRequested {
                 request_id,
                 rp_id,
                 origin,
                 action,
+                user_name,
+                persist_mode,
+                target_item_name,
+                uv_required,
             }),
             AgentEvent::DesktopUnlockRequested { reason } => {
                 Some(Self::DesktopUnlockRequested { reason })

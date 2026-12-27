@@ -4,7 +4,7 @@
  */
 
 export const WEBAUTHN_CHANNEL = "freshwarden-webauthn";
-const WEBAUTHN_REQUEST_TIMEOUT_MS = 65000;
+const WEBAUTHN_REQUEST_TIMEOUT_MS = 180000;
 
 function toBase64Url(input) {
   const bytes =
@@ -87,6 +87,11 @@ export function serializeCreateOptions(publicKey, origin) {
   const userVerification = normalizeUserVerification(
     publicKey?.authenticatorSelection?.userVerification,
   );
+  const excludeCredentialIds = Array.isArray(publicKey?.excludeCredentials)
+    ? publicKey.excludeCredentials
+        .filter((c) => c && c.id)
+        .map((c) => toBase64Url(c.id))
+    : [];
   return {
     rp_id: rpId,
     rp_name: rpName,
@@ -96,21 +101,24 @@ export function serializeCreateOptions(publicKey, origin) {
     challenge: toBase64Url(publicKey.challenge),
     origin,
     user_verification: userVerification,
+    exclude_credential_ids: excludeCredentialIds,
   };
 }
 
 export function serializeAssertOptions(publicKey, origin) {
   const rpId = publicKey?.rpId || hostnameFromOrigin(origin);
-  const firstCred =
-    Array.isArray(publicKey?.allowCredentials) && publicKey.allowCredentials.length > 0
-      ? publicKey.allowCredentials[0]
-      : null;
+  const allowCredentialIds = Array.isArray(publicKey?.allowCredentials)
+    ? publicKey.allowCredentials
+        .filter((c) => c && c.id)
+        .map((c) => toBase64Url(c.id))
+    : [];
   const userVerification = normalizeUserVerification(publicKey?.userVerification);
   return {
     rp_id: rpId,
     challenge: toBase64Url(publicKey.challenge),
     origin,
-    credential_id: firstCred?.id ? toBase64Url(firstCred.id) : null,
+    credential_id: allowCredentialIds.length > 0 ? allowCredentialIds[0] : null,
+    allow_credential_ids: allowCredentialIds,
     user_verification: userVerification,
   };
 }
@@ -119,9 +127,15 @@ export function createWebAuthnError(classified) {
   const code = classified?.code || "UNKNOWN_ERROR";
   const message = classified?.message || "WebAuthn operation failed";
   const name =
-    code === "LOCKED" || code === "UV_REQUIRED" || code === "USER_CANCELLED"
-      ? "NotAllowedError"
-      : "OperationError";
+    code === "CREDENTIAL_EXCLUDED"
+      ? "InvalidStateError"
+      : code === "LOCKED" ||
+          code === "UV_REQUIRED" ||
+          code === "USER_CANCELLED" ||
+          code === "UV_TIMEOUT" ||
+          code === "NO_APPROVER"
+        ? "NotAllowedError"
+        : "OperationError";
   const err = new Error(message);
   err.name = name;
   err.code = code;
@@ -191,6 +205,12 @@ export function createWebAuthnInterceptor({
   const credentials = nav?.credentials;
   const originalCreate = credentials?.create?.bind(credentials) ?? null;
   const originalGet = credentials?.get?.bind(credentials) ?? null;
+  const publicKeyCredentialCtor = win?.PublicKeyCredential ?? null;
+  const originalUvpa =
+    typeof publicKeyCredentialCtor?.isUserVerifyingPlatformAuthenticatorAvailable === "function"
+      ? publicKeyCredentialCtor.isUserVerifyingPlatformAuthenticatorAvailable
+      : null;
+  let uvpaPatched = false;
   let installed = false;
 
   async function dispatch(action, req, originalFn, rawOptions, builder) {
@@ -207,6 +227,15 @@ export function createWebAuthnInterceptor({
     const resp = await transport(action, req);
     if (resp?.ok) {
       return builder(resp.data);
+    }
+    if (resp?.fallback === true) {
+      if (typeof originalFn === "function") {
+        return originalFn(rawOptions);
+      }
+      throw createWebAuthnError({
+        code: "NOT_SUPPORTED",
+        message: "native WebAuthn authenticator unavailable",
+      });
     }
 
     const error = resp?.error ?? { code: "UNKNOWN_ERROR", message: "passkey failed" };
@@ -230,7 +259,7 @@ export function createWebAuthnInterceptor({
       });
       throw createWebAuthnError(error);
     }
-    if (error.code === "USER_CANCELLED") {
+    if (error.code === "USER_CANCELLED" || error.code === "CREDENTIAL_EXCLUDED") {
       throw createWebAuthnError(error);
     }
 
@@ -238,11 +267,29 @@ export function createWebAuthnInterceptor({
     throw createWebAuthnError(error);
   }
 
+  function supportsEs256(pubKeyCredParams) {
+    if (!Array.isArray(pubKeyCredParams) || pubKeyCredParams.length === 0) {
+      return true;
+    }
+    return pubKeyCredParams.some(
+      (param) => param && param.type === "public-key" && param.alg === -7,
+    );
+  }
+
   async function handleCreate(options) {
     if (!options?.publicKey) {
       return originalCreate
         ? originalCreate(options)
         : Promise.reject(new TypeError("credentials.create unavailable"));
+    }
+    // Pass cross-platform (roaming hardware key) and non-ES256 requests directly to native WebAuthn.
+    if (
+      options.publicKey.authenticatorSelection?.authenticatorAttachment === "cross-platform" ||
+      !supportsEs256(options.publicKey.pubKeyCredParams)
+    ) {
+      return originalCreate
+        ? originalCreate(options)
+        : Promise.reject(createWebAuthnError({ code: "NOT_SUPPORTED", message: "native WebAuthn unavailable" }));
     }
     if (!isUsableHttpOrigin(win.location.origin)) {
       throw createWebAuthnError({
@@ -269,7 +316,7 @@ export function createWebAuthnInterceptor({
   }
 
   async function handleGet(options) {
-    if (!options?.publicKey) {
+    if (!options?.publicKey || options.mediation === "conditional") {
       return originalGet
         ? originalGet(options)
         : Promise.reject(new TypeError("credentials.get unavailable"));
@@ -304,6 +351,14 @@ export function createWebAuthnInterceptor({
     }
     credentials.create = handleCreate;
     credentials.get = handleGet;
+    if (
+      publicKeyCredentialCtor &&
+      isUsableHttpOrigin(win?.location?.origin)
+    ) {
+      publicKeyCredentialCtor.isUserVerifyingPlatformAuthenticatorAvailable = () =>
+        Promise.resolve(true);
+      uvpaPatched = true;
+    }
     installed = true;
   }
 
@@ -313,6 +368,14 @@ export function createWebAuthnInterceptor({
     }
     if (originalCreate) credentials.create = originalCreate;
     if (originalGet) credentials.get = originalGet;
+    if (uvpaPatched && publicKeyCredentialCtor) {
+      if (originalUvpa) {
+        publicKeyCredentialCtor.isUserVerifyingPlatformAuthenticatorAvailable = originalUvpa;
+      } else {
+        delete publicKeyCredentialCtor.isUserVerifyingPlatformAuthenticatorAvailable;
+      }
+      uvpaPatched = false;
+    }
     installed = false;
   }
 

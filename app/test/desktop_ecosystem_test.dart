@@ -319,13 +319,16 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Path A: Biometrics disabled -> fails closed with honest notice and never sends uvVerified: true.
+      // Path A: Biometrics disabled & uvRequired=true -> shows master password fallback;
+      // wrong password keeps dialog open with inline error, right password approves.
+      bridge.passkeyUvExpectedMasterPassword = 'secret-master-pw';
       bridge.emitEvent(
         const VaultUiEvent.passkeyUvRequested(
           requestId: 'pk-uv-1',
           rpId: 'github.com',
           origin: 'https://github.com',
           action: 'assert',
+          uvRequired: true,
         ),
       );
       await tester.pumpAndSettle();
@@ -336,38 +339,52 @@ void main() {
       expect(find.textContaining('https://github.com'), findsOneWidget);
       expect(find.textContaining('assert'), findsWidgets);
       expect(find.byKey(const Key('passkey_uv_unavailable_notice')), findsOneWidget);
-      expect(find.textContaining('VerifyPassword IPC'), findsOneWidget);
-      expect(find.byKey(const Key('passkey_uv_confirm_checkbox')), findsNothing);
+      expect(
+        find.byKey(const Key('passkey_uv_continue_without_uv_button')),
+        findsNothing,
+      );
       expect(bridge.passkeyUvResponses, isEmpty);
 
-      final continueWithoutUvButton =
-          find.byKey(const Key('passkey_uv_continue_without_uv_button'));
-      await tester.tap(continueWithoutUvButton);
+      await tester.enterText(
+        find.byKey(const Key('passkey_uv_master_password_field')),
+        'wrong-pw',
+      );
+      await tester.tap(find.byKey(const Key('passkey_uv_master_password_button')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('passkey_uv_error_text')), findsOneWidget);
+      expect(find.textContaining('Incorrect master password'), findsOneWidget);
+      expect(bridge.passkeyUvResponses, isEmpty);
+
+      await tester.enterText(
+        find.byKey(const Key('passkey_uv_master_password_field')),
+        'secret-master-pw',
+      );
+      await tester.tap(find.byKey(const Key('passkey_uv_master_password_button')));
       await tester.pumpAndSettle();
       expect(
         bridge.passkeyUvResponses.last,
-        (requestId: 'pk-uv-1', approved: true, uvVerified: false),
+        (requestId: 'pk-uv-1', approved: true, uvVerified: true),
       );
+      expect(bridge.passkeyUvMasterPasswords.last, 'secret-master-pw');
 
-      // Path A2: Biometrics unavailable -> also never sends uvVerified: true.
-      bridge.setBiometricCapability(
-        const BiometricCapabilityDto(
-          available: false,
-          enabledByUser: true,
-          assurance: BiometricAssurance.unavailable,
-        ),
-      );
+      // Path A2: uvRequired=false persistent attach confirmation sends approved=true, uvVerified=false.
       bridge.emitEvent(
         const VaultUiEvent.passkeyUvRequested(
           requestId: 'pk-uv-1b',
           rpId: 'gitlab.com',
           origin: 'https://gitlab.com',
-          action: 'assert',
+          action: 'create',
+          userName: 'alice@gitlab.com',
+          persistMode: 'attach_existing',
+          targetItemName: 'GitLab Work',
+          uvRequired: false,
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.byKey(const Key('passkey_uv_confirm_checkbox')), findsNothing);
-      await tester.tap(continueWithoutUvButton);
+      expect(find.textContaining('alice@gitlab.com'), findsOneWidget);
+      expect(find.textContaining('GitLab Work'), findsOneWidget);
+      expect(find.byKey(const Key('passkey_uv_save_confirm_notice')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('passkey_uv_confirm_save_button')));
       await tester.pumpAndSettle();
       expect(
         bridge.passkeyUvResponses.last,
@@ -391,7 +408,7 @@ void main() {
         (requestId: 'pk-uv-2', approved: false, uvVerified: false),
       );
 
-      // Path C: Biometrics enabled -> failed OS auth blocks approval; success approves.
+      // Path C: Biometrics enabled -> failed OS auth blocks approval; can also toggle master password fallback; success approves.
       bridge.setBiometricCapability(
         const BiometricCapabilityDto(
           available: true,
@@ -409,6 +426,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      expect(find.byKey(const Key('passkey_uv_use_password_toggle')), findsOneWidget);
 
       await tester.tap(find.byKey(const Key('passkey_uv_biometric_button')));
       await tester.pumpAndSettle();

@@ -18,8 +18,9 @@ Future<void> showPasskeyUvDialog(
 }
 
 /// Prompts explicit user verification using OS biometrics when available and
-/// enabled. Otherwise fails closed with an honest notice and never forges
-/// `uvVerified: true` before responding to `PasskeyUvRequested`.
+/// enabled, or falls back to active-session master password verification for
+/// UV-required requests. For non-UV persistent writes, allows direct confirm & save
+/// (sending `uvVerified: false` honestly).
 class PasskeyUvDialog extends ConsumerStatefulWidget {
   const PasskeyUvDialog({
     super.key,
@@ -36,12 +37,20 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
   BiometricCapabilityDto? _bioCapability;
   bool _loadingCapability = true;
   bool _busy = false;
+  bool _showMasterPasswordFallback = false;
   String? _errorMessage;
+  final TextEditingController _passwordController = TextEditingController();
 
   @override
   void initState() {
     super.initState();
     _loadCapability();
+  }
+
+  @override
+  void dispose() {
+    _passwordController.dispose();
+    super.dispose();
   }
 
   Future<void> _loadCapability() async {
@@ -106,9 +115,26 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
     await _sendResponse(approved: true, uvVerified: true);
   }
 
-  Future<void> _continueWithoutUv() async {
+  Future<void> _confirmSaveWithoutUv() async {
     if (_busy) return;
     await _sendResponse(approved: true, uvVerified: false);
+  }
+
+  Future<void> _verifyWithMasterPassword() async {
+    if (_busy) return;
+    final l10n = AppLocalizations.of(context);
+    final pw = _passwordController.text;
+    if (pw.isEmpty) {
+      setState(() {
+        _errorMessage = l10n.passkeyMasterPasswordEmpty;
+      });
+      return;
+    }
+    await _sendResponse(
+      approved: true,
+      uvVerified: true,
+      masterPassword: pw,
+    );
   }
 
   Future<void> _deny() async {
@@ -131,6 +157,7 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
   Future<void> _sendResponse({
     required bool approved,
     required bool uvVerified,
+    String? masterPassword,
   }) async {
     setState(() {
       _busy = true;
@@ -141,13 +168,21 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
             requestId: widget.event.requestId,
             approved: approved,
             uvVerified: approved && uvVerified,
+            masterPassword: approved ? masterPassword : null,
           );
       _dismissSelf();
     } on FreshWardenException catch (e) {
       if (!mounted) return;
+      final l10n = AppLocalizations.of(context);
+      final isInvalidPw =
+          masterPassword != null && e.code == FreshWardenErrorCode.unauthorized;
+      if (isInvalidPw) {
+        _passwordController.clear();
+      }
       setState(() {
         _busy = false;
-        _errorMessage = e.message;
+        _errorMessage =
+            isInvalidPw ? l10n.passkeyMasterPasswordInvalid : e.message;
       });
     }
   }
@@ -159,6 +194,22 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
     final textTheme = Theme.of(context).textTheme;
     final isSoftwareGated =
         _bioCapability?.assurance == BiometricAssurance.softwareGated;
+    final uvRequired = widget.event.uvRequired;
+    final persistMode = widget.event.persistMode;
+    final isPersistentCreate =
+        persistMode == 'create_new' || persistMode == 'attach_existing';
+    final targetName =
+        (widget.event.targetItemName?.trim().isNotEmpty ?? false)
+            ? widget.event.targetItemName!.trim()
+            : widget.event.rpId;
+    final saveTargetText = persistMode == 'create_new'
+        ? l10n.passkeyPersistCreateNew(targetName)
+        : persistMode == 'attach_existing'
+            ? l10n.passkeyPersistAttachExisting(targetName)
+            : null;
+    final needsPasswordField = uvRequired &&
+        !_loadingCapability &&
+        (!_useBiometrics || _showMasterPasswordFallback);
 
     return AlertDialog(
       title: Row(
@@ -184,14 +235,44 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
             _UvDetailRow(label: l10n.originLabel, value: widget.event.origin),
             const SizedBox(height: 6),
             _UvDetailRow(label: l10n.actionLabel, value: widget.event.action),
+            if (widget.event.userName != null &&
+                widget.event.userName!.trim().isNotEmpty) ...[
+              const SizedBox(height: 6),
+              _UvDetailRow(
+                label: l10n.passkeyAccountLabel,
+                value: widget.event.userName!.trim(),
+              ),
+            ],
+            if (saveTargetText != null) ...[
+              const SizedBox(height: 6),
+              _UvDetailRow(
+                label: l10n.passkeySaveTargetLabel,
+                value: saveTargetText,
+              ),
+            ],
             const SizedBox(height: 12),
             if (_loadingCapability)
               const Padding(
                 padding: EdgeInsets.symmetric(vertical: 12),
                 child: Center(child: CircularProgressIndicator()),
               )
-            else if (_useBiometrics) ...[
-              if (isSoftwareGated)
+            else ...[
+              if (!uvRequired && isPersistentCreate) ...[
+                Container(
+                  key: const Key('passkey_uv_save_confirm_notice'),
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: scheme.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    l10n.passkeySaveConfirmNotice,
+                    style: textTheme.bodySmall,
+                  ),
+                ),
+                const SizedBox(height: 8),
+              ],
+              if (_useBiometrics && isSoftwareGated) ...[
                 Container(
                   key: const Key('passkey_uv_software_gated_notice'),
                   padding: const EdgeInsets.all(10),
@@ -207,24 +288,43 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
                     ),
                   ),
                 ),
-            ] else ...[
-              Container(
-                key: const Key('passkey_uv_unavailable_notice'),
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: scheme.surfaceContainerHighest,
-                  borderRadius: BorderRadius.circular(8),
+                const SizedBox(height: 8),
+              ],
+              if (needsPasswordField) ...[
+                if (!_useBiometrics)
+                  Container(
+                    key: const Key('passkey_uv_unavailable_notice'),
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: scheme.surfaceContainerHighest,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      l10n.passkeyMasterPasswordRequiredNotice,
+                      style: textTheme.bodySmall,
+                    ),
+                  ),
+                const SizedBox(height: 10),
+                TextField(
+                  key: const Key('passkey_uv_master_password_field'),
+                  controller: _passwordController,
+                  obscureText: true,
+                  enabled: !_busy,
+                  autofocus: true,
+                  decoration: InputDecoration(
+                    labelText: l10n.passkeyMasterPasswordLabel,
+                    border: const OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                  onSubmitted: (_) => _verifyWithMasterPassword(),
                 ),
-                child: Text(
-                  l10n.passkeyUvUnavailableNotice,
-                  style: textTheme.bodySmall,
-                ),
-              ),
+              ],
             ],
             if (_errorMessage != null) ...[
               const SizedBox(height: 12),
               Text(
                 _errorMessage!,
+                key: const Key('passkey_uv_error_text'),
                 style: textTheme.bodySmall?.copyWith(color: scheme.error),
               ),
             ],
@@ -243,19 +343,50 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
           onPressed: _busy ? null : _deny,
           child: Text(l10n.deny),
         ),
-        if (!_loadingCapability && _useBiometrics)
-          FilledButton.icon(
-            key: const Key('passkey_uv_biometric_button'),
-            onPressed: _busy ? null : _verifyWithBiometrics,
-            icon: const Icon(Icons.fingerprint, size: 18),
-            label: Text(l10n.verifyWithBiometrics),
-          )
-        else if (!_loadingCapability)
-          OutlinedButton(
-            key: const Key('passkey_uv_continue_without_uv_button'),
-            onPressed: _busy ? null : _continueWithoutUv,
-            child: Text(l10n.continueWithoutUv),
-          ),
+        if (!_loadingCapability && uvRequired) ...[
+          if (_useBiometrics && !_showMasterPasswordFallback) ...[
+            TextButton(
+              key: const Key('passkey_uv_use_password_toggle'),
+              onPressed: _busy
+                  ? null
+                  : () => setState(() {
+                        _showMasterPasswordFallback = true;
+                        _errorMessage = null;
+                      }),
+              child: Text(l10n.passkeyUseMasterPasswordOption),
+            ),
+            FilledButton.icon(
+              key: const Key('passkey_uv_biometric_button'),
+              onPressed: _busy ? null : _verifyWithBiometrics,
+              icon: const Icon(Icons.fingerprint, size: 18),
+              label: Text(l10n.verifyWithBiometrics),
+            ),
+          ] else
+            FilledButton(
+              key: const Key('passkey_uv_master_password_button'),
+              onPressed: _busy ? null : _verifyWithMasterPassword,
+              child: Text(l10n.passkeyVerifyWithMasterPassword),
+            ),
+        ] else if (!_loadingCapability && !uvRequired) ...[
+          if (_useBiometrics) ...[
+            OutlinedButton(
+              key: const Key('passkey_uv_confirm_save_button'),
+              onPressed: _busy ? null : _confirmSaveWithoutUv,
+              child: Text(l10n.passkeyConfirmAndSave),
+            ),
+            FilledButton.icon(
+              key: const Key('passkey_uv_biometric_button'),
+              onPressed: _busy ? null : _verifyWithBiometrics,
+              icon: const Icon(Icons.fingerprint, size: 18),
+              label: Text(l10n.verifyWithBiometrics),
+            ),
+          ] else
+            FilledButton(
+              key: const Key('passkey_uv_confirm_save_button'),
+              onPressed: _busy ? null : _confirmSaveWithoutUv,
+              child: Text(l10n.passkeyConfirmAndSave),
+            ),
+        ],
       ],
     );
   }

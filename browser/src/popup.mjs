@@ -234,10 +234,19 @@ export function createPopupController({
 
       const meta = doc.createElement("div");
       meta.className = "fw-match-meta";
+      const nameRow = doc.createElement("div");
+      nameRow.className = "fw-match-name-row";
       const name = doc.createElement("span");
       name.className = "fw-match-name";
       name.textContent = item.name || "未命名登录项";
-      meta.appendChild(name);
+      nameRow.appendChild(name);
+      if (item.has_passkey) {
+        const pkBadge = doc.createElement("span");
+        pkBadge.className = "fw-badge fw-badge-passkey";
+        pkBadge.textContent = "Passkey";
+        nameRow.appendChild(pkBadge);
+      }
+      meta.appendChild(nameRow);
       if (item.subtitle) {
         const sub = doc.createElement("span");
         sub.className = "fw-match-sub";

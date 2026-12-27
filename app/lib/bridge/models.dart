@@ -1017,6 +1017,10 @@ sealed class VaultUiEvent {
     required String rpId,
     required String origin,
     required String action,
+    String? userName,
+    String? persistMode,
+    String? targetItemName,
+    bool uvRequired,
   }) = PasskeyUvRequestedEvent;
   const factory VaultUiEvent.desktopUnlockRequested({
     required String reason,
@@ -1070,12 +1074,20 @@ final class PasskeyUvRequestedEvent extends VaultUiEvent {
     required this.rpId,
     required this.origin,
     required this.action,
+    this.userName,
+    this.persistMode,
+    this.targetItemName,
+    this.uvRequired = true,
   });
 
   final String requestId;
   final String rpId;
   final String origin;
   final String action;
+  final String? userName;
+  final String? persistMode;
+  final String? targetItemName;
+  final bool uvRequired;
 }
 
 final class DesktopUnlockRequestedEvent extends VaultUiEvent {

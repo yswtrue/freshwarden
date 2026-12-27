@@ -89,6 +89,7 @@ pub trait CoreClient: Send + Sync {
         request_id: &str,
         approved: bool,
         uv_verified: bool,
+        master_password: Option<zeroize::Zeroizing<String>>,
     ) -> Result<(), FrbError>;
     async fn export_vault(
         &self,

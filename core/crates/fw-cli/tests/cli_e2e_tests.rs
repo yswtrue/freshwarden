@@ -1638,3 +1638,118 @@ fn test_sort_summary_list_recent_and_modified() {
         vec!["c2", "c3", "c1"]
     );
 }
+
+#[tokio::test]
+async fn test_cli_native_messaging_passkey_does_not_block_status() {
+    use fw_agent::{AgentClient, AgentEvent, AgentRequest, AgentResponse};
+
+    let dir = TempEndpointDir::new("fw-cli-nm-concurrent");
+    let (server, task) = spawn_test_server(&dir).await;
+    let mut primary = AgentClient::connect(&dir.primary()).await.unwrap();
+    let mut events = AgentClient::connect(&dir.primary())
+        .await
+        .unwrap()
+        .subscribe_events()
+        .await
+        .unwrap();
+
+    // Unlock vault so PasskeyCreate enters await_passkey_uv and stays pending.
+    assert!(matches!(
+        primary
+            .call(AgentRequest::Unlock {
+                account_id: TEST_ACCOUNT_ID.to_string(),
+                password: TEST_PASSWORD.to_string(),
+            })
+            .await
+            .unwrap(),
+        AgentResponse::Ok(_)
+    ));
+
+    let (bridge_in_read, mut client_write) = tokio::io::duplex(64 * 1024);
+    let (mut client_read, bridge_out_write) = tokio::io::duplex(64 * 1024);
+    let nm_endpoint = server.nm_endpoint().to_path_buf();
+    let bridge_task = tokio::spawn(async move {
+        native_messaging::run_stdio_bridge(bridge_in_read, bridge_out_write, &nm_endpoint).await
+    });
+
+    // Send a pending UV=required ephemeral PasskeyCreate (base64url of "u1" and "chal-concurrent").
+    write_nm_frame(
+        &mut client_write,
+        &json!({
+            "version": BROWSER_PROTOCOL_VERSION,
+            "request_id": 100,
+            "request": {
+                "PasskeyCreate": {
+                    "req": {
+                        "rp_id": "example.com",
+                        "rp_name": "Example",
+                        "user_id": "dTE",
+                        "user_name": "alice",
+                        "user_display_name": "Alice",
+                        "challenge": "Y2hhbC1jb25jdXJyZW50",
+                        "origin": "https://example.com",
+                        "user_verification": "required"
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+
+    let uv_req_id = loop {
+        match timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("uv event timeout")
+            .unwrap()
+            .unwrap()
+        {
+            AgentEvent::PasskeyUvRequested { request_id, .. } => break request_id,
+            AgentEvent::Unlocked => continue,
+            other => panic!("expected PasskeyUvRequested, got {other:?}"),
+        }
+    };
+
+    // While PasskeyCreate is blocked awaiting desktop approval, Status MUST respond immediately!
+    write_nm_frame(
+        &mut client_write,
+        &json!({
+            "version": BROWSER_PROTOCOL_VERSION,
+            "request_id": 101,
+            "request": "Status"
+        }),
+    )
+    .await;
+    let status_resp = timeout(Duration::from_secs(2), read_nm_frame(&mut client_read))
+        .await
+        .expect("Status must not be head-of-line blocked by pending PasskeyCreate");
+    assert_eq!(status_resp["request_id"], json!(101));
+    assert_eq!(status_resp["ok"], json!(true));
+
+    // Approve pending passkey and receive response 100.
+    assert!(matches!(
+        primary
+            .call(AgentRequest::RespondPasskeyUv {
+                request_id: uv_req_id,
+                approved: true,
+                uv_verified: true,
+                master_password: None,
+            })
+            .await
+            .unwrap(),
+        AgentResponse::Ok(_)
+    ));
+    let pk_resp = timeout(Duration::from_secs(2), read_nm_frame(&mut client_read))
+        .await
+        .expect("PasskeyCreate response timeout");
+    assert_eq!(pk_resp["request_id"], json!(100));
+    assert_eq!(pk_resp["ok"], json!(true));
+
+    drop(client_write);
+    timeout(Duration::from_secs(2), bridge_task)
+        .await
+        .expect("bridge shutdown")
+        .expect("bridge join")
+        .expect("bridge ok");
+    server.shutdown();
+    let _ = task.await;
+}

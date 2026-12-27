@@ -226,10 +226,12 @@ Future<void> respondPasskeyUv({
   required String requestId,
   required bool approved,
   required bool uvVerified,
+  String? masterPassword,
 }) => RustLib.instance.api.crateApiRespondPasskeyUv(
   requestId: requestId,
   approved: approved,
   uvVerified: uvVerified,
+  masterPassword: masterPassword,
 );
 
 OtpAuthSpecFfi decodeOtpauthQrPng({required List<int> pngBytes}) =>

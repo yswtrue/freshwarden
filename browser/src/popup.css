@@ -160,6 +160,19 @@ h2 {
   flex-direction: column;
 }
 
+.fw-match-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.fw-badge-passkey {
+  background: var(--fw-ok-bg);
+  color: var(--fw-ok-fg);
+  font-size: 10px;
+  padding: 1px 6px;
+}
+
 .fw-match-name {
   font-weight: 600;
 }

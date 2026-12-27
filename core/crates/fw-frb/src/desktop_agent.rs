@@ -858,6 +858,7 @@ impl CoreClient for DesktopAgentClient {
         request_id: &str,
         approved: bool,
         uv_verified: bool,
+        master_password: Option<Zeroizing<String>>,
     ) -> Result<(), FrbError> {
         if request_id.trim().is_empty() {
             return Err(FrbError::InvalidInput {
@@ -867,7 +868,8 @@ impl CoreClient for DesktopAgentClient {
         self.request(AgentRequest::RespondPasskeyUv {
             request_id: request_id.to_string(),
             approved,
-            uv_verified: approved && uv_verified,
+            uv_verified: approved && (uv_verified || master_password.is_some()),
+            master_password: if approved { master_password } else { None },
         })
         .await?;
         Ok(())

@@ -13,7 +13,9 @@ import {
 } from "./protocol.mjs";
 
 const ALLOWED_PASSKEY_UV = new Set(["required", "preferred", "discouraged"]);
-const DEFAULT_REQUEST_TIMEOUT_MS = 70000;
+const ALLOWED_PERSIST_MODES = new Set(["ephemeral", "create_new", "attach_existing"]);
+const MAX_CREDENTIAL_ID_LIST_LEN = 128;
+const DEFAULT_REQUEST_TIMEOUT_MS = 95000;
 const CONTENT_SCRIPT_ALLOWED_TYPES = new Set([
   "freshwarden:inline-matches",
   "freshwarden:inline-fill",
@@ -21,6 +23,8 @@ const CONTENT_SCRIPT_ALLOWED_TYPES = new Set([
   "freshwarden:get-pending-save",
   "freshwarden:confirm-pending-save",
   "freshwarden:dismiss-pending-save",
+  "freshwarden:passkey-list",
+  "freshwarden:passkey-create-context",
   "freshwarden:passkey-create",
   "freshwarden:passkey-assert",
   "freshwarden:request-desktop-unlock",
@@ -141,6 +145,20 @@ function sanitizeDraftMetadata(raw) {
   };
 }
 
+function sanitizeStringArray(raw) {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const out = [];
+  for (const entry of raw) {
+    if (typeof entry === "string" && entry.length > 0) {
+      out.push(entry);
+      if (out.length >= MAX_CREDENTIAL_ID_LIST_LEN) break;
+    }
+  }
+  return out;
+}
+
 export function sanitizePasskeyPayload(req, action = "assert") {
   if (typeof req !== "object" || req === null || Array.isArray(req)) {
     throw new TypeError("passkey request payload must be an object");
@@ -173,6 +191,35 @@ export function sanitizePasskeyPayload(req, action = "assert") {
       typeof req.credential_id === "string" && req.credential_id.length > 0
         ? req.credential_id
         : null;
+    const allowIds = sanitizeStringArray(req.allow_credential_ids);
+    if (allowIds.length > 0) {
+      out.allow_credential_ids = allowIds;
+    }
+  } else {
+    const excludeIds = sanitizeStringArray(req.exclude_credential_ids);
+    if (excludeIds.length > 0) {
+      out.exclude_credential_ids = excludeIds;
+    }
+    if (req.persist_mode !== undefined && req.persist_mode !== null) {
+      if (
+        typeof req.persist_mode !== "string" ||
+        !ALLOWED_PERSIST_MODES.has(req.persist_mode)
+      ) {
+        throw new TypeError(`invalid persist_mode value: ${String(req.persist_mode)}`);
+      }
+      out.persist_mode = req.persist_mode;
+      if (req.persist_mode === "create_new" && typeof req.item_name === "string") {
+        const trimmed = req.item_name.trim();
+        if (trimmed.length > 0) {
+          out.item_name = trimmed;
+        }
+      } else if (req.persist_mode === "attach_existing") {
+        if (typeof req.cipher_id !== "string" || req.cipher_id.trim().length === 0) {
+          throw new TypeError("attach_existing requires non-empty cipher_id");
+        }
+        out.cipher_id = req.cipher_id.trim();
+      }
+    }
   }
 
   if (req.user_verification === undefined || req.user_verification === null) {
@@ -850,6 +897,60 @@ export function createMessageRouter({
 
       case "freshwarden:generate-password":
         return bridge.send(requests.generatePassword(message.opts ?? {}));
+
+      case "freshwarden:passkey-list": {
+        const req = message.req ?? {};
+        const rpId = typeof req.rp_id === "string" ? req.rp_id.trim() : "";
+        if (!rpId) {
+          return {
+            ok: false,
+            error: classifyError({
+              code: ERROR_CODES.INVALID_REQUEST,
+              message: "passkey rp_id must be a non-empty string",
+            }),
+          };
+        }
+        let origin = typeof req.origin === "string" ? req.origin : "";
+        if (isContentScript) {
+          const senderOrigin = extractSenderOrigin(sender);
+          if (!senderOrigin) {
+            return forbidden("missing or opaque sender origin for passkey list");
+          }
+          if (origin && origin !== senderOrigin) {
+            return forbidden("passkey list origin does not match sender origin");
+          }
+          origin = senderOrigin;
+        }
+        const allowIds = sanitizeStringArray(req.allow_credential_ids);
+        return await bridge.send(requests.passkeyList(rpId, origin, allowIds));
+      }
+
+      case "freshwarden:passkey-create-context": {
+        const req = message.req ?? {};
+        const rpId = typeof req.rp_id === "string" ? req.rp_id.trim() : "";
+        if (!rpId) {
+          return {
+            ok: false,
+            error: classifyError({
+              code: ERROR_CODES.INVALID_REQUEST,
+              message: "passkey rp_id must be a non-empty string",
+            }),
+          };
+        }
+        let origin = typeof req.origin === "string" ? req.origin : "";
+        if (isContentScript) {
+          const senderOrigin = extractSenderOrigin(sender);
+          if (!senderOrigin) {
+            return forbidden("missing or opaque sender origin for passkey create context");
+          }
+          if (origin && origin !== senderOrigin) {
+            return forbidden("passkey create context origin does not match sender origin");
+          }
+          origin = senderOrigin;
+        }
+        const excludeIds = sanitizeStringArray(req.exclude_credential_ids);
+        return await bridge.send(requests.passkeyCreateContext(rpId, origin, excludeIds));
+      }
 
       case "freshwarden:passkey-create": {
         try {

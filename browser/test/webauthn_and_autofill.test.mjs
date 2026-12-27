@@ -488,12 +488,30 @@ test("origin boundary rejects forged req.origin and opaque null origins", async 
       postedToWin.push({ data, targetOrigin });
     },
   };
+  const mockDoc = createMockDocument();
   const controller = createContentController({
-    doc: createMockDocument(),
+    doc: mockDoc,
     win: mockWin,
     runtime: {
       sendMessage(msg, cb) {
         relayed.push(msg);
+        if (msg.type === "freshwarden:passkey-list") {
+          cb({
+            ok: true,
+            data: {
+              credentials: [
+                {
+                  credential_id: "cred-origin-test",
+                  rp_id: "real.example",
+                  item_id: "item-1",
+                  item_name: "Real Example",
+                  user_name: "alice",
+                },
+              ],
+            },
+          });
+          return;
+        }
         cb({ ok: true, data: {} });
       },
     },
@@ -510,6 +528,15 @@ test("origin boundary rejects forged req.origin and opaque null origins", async 
       req: { rp_id: "real.example", challenge: "AQID", origin: "https://spoof.example" },
     },
   });
+  await new Promise((r) => setTimeout(r, 10));
+  const listRelayed = relayed.filter((m) => m.type === "freshwarden:passkey-list");
+  assert.equal(listRelayed.length, 1);
+  assert.equal(listRelayed[0].req.origin, "https://real.example");
+  const overlay = mockDoc.getElementById("freshwarden-passkey-overlay");
+  assert.ok(overlay, "passkey picker overlay must appear");
+  const credBtn = overlay.querySelectorAll("button").find((b) => b.textContent.includes("Real Example"));
+  assert.ok(credBtn, "picker must render matching credential button");
+  credBtn.click();
   await new Promise((r) => setTimeout(r, 10));
   const passkeyRelayed = relayed.filter((m) => m.type === "freshwarden:passkey-assert");
   assert.equal(passkeyRelayed.length, 1);
@@ -1322,4 +1349,383 @@ test("default password manager binding toggles privacy.services.passwordSavingEn
   );
   assert.equal(denied.ok, false);
   assert.equal(denied.error.code, "FORBIDDEN_SCOPE");
+});
+
+test("webauthn_page passthroughs, full credential lists, fallback, InvalidStateError, and uvpa", async () => {
+  let nativeGetCalls = 0;
+  let nativeCreateCalls = 0;
+  const origUvpa = async () => false;
+  const mockWin = {
+    location: { origin: "https://example.com" },
+    PublicKeyCredential: {
+      isUserVerifyingPlatformAuthenticatorAvailable: origUvpa,
+    },
+  };
+  const mockNav = {
+    credentials: {
+      async get(opts) {
+        nativeGetCalls += 1;
+        return { native: true, kind: "get", opts };
+      },
+      async create(opts) {
+        nativeCreateCalls += 1;
+        return { native: true, kind: "create", opts };
+      },
+    },
+  };
+
+  let transportResp = { ok: false, fallback: true };
+  let transportCalls = 0;
+  const interceptor = createWebAuthnInterceptor({
+    win: mockWin,
+    nav: mockNav,
+    transport: async () => {
+      transportCalls += 1;
+      return transportResp;
+    },
+  });
+  interceptor.install();
+
+  // isUserVerifyingPlatformAuthenticatorAvailable returns true while installed, restored on uninstall.
+  assert.equal(
+    await mockWin.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(),
+    true,
+  );
+
+  // Full allow_credential_ids and exclude_credential_ids serialization.
+  const serializedGet = serializeAssertOptions(
+    {
+      rpId: "example.com",
+      challenge: new Uint8Array([1, 2]),
+      allowCredentials: [
+        { type: "public-key", id: new Uint8Array([10, 20]) },
+        { type: "public-key", id: new Uint8Array([30, 40]) },
+      ],
+    },
+    "https://example.com",
+  );
+  assert.equal(serializedGet.allow_credential_ids.length, 2);
+  assert.equal(serializedGet.credential_id, serializedGet.allow_credential_ids[0]);
+
+  const serializedCreate = serializeCreateOptions(
+    {
+      rp: { id: "example.com", name: "Example" },
+      user: { id: new Uint8Array([1]), name: "alice" },
+      challenge: new Uint8Array([3, 4]),
+      excludeCredentials: [
+        { type: "public-key", id: new Uint8Array([50]) },
+        { type: "public-key", id: new Uint8Array([60]) },
+      ],
+    },
+    "https://example.com",
+  );
+  assert.equal(serializedCreate.exclude_credential_ids.length, 2);
+
+  // mediation: "conditional" passes directly to native get without calling transport.
+  const condRes = await mockNav.credentials.get({
+    mediation: "conditional",
+    publicKey: { rpId: "example.com", challenge: new Uint8Array([1]) },
+  });
+  assert.equal(condRes.native, true);
+  assert.equal(transportCalls, 0);
+
+  // cross-platform attachment passes directly to native create without calling transport.
+  const crossRes = await mockNav.credentials.create({
+    publicKey: {
+      rp: { id: "example.com" },
+      user: { id: new Uint8Array([1]), name: "a" },
+      challenge: new Uint8Array([1]),
+      authenticatorSelection: { authenticatorAttachment: "cross-platform" },
+    },
+  });
+  assert.equal(crossRes.native, true);
+  assert.equal(transportCalls, 0);
+
+  // pubKeyCredParams without ES256 (-7) passes directly to native create.
+  const rs256Res = await mockNav.credentials.create({
+    publicKey: {
+      rp: { id: "example.com" },
+      user: { id: new Uint8Array([1]), name: "a" },
+      challenge: new Uint8Array([1]),
+      pubKeyCredParams: [{ type: "public-key", alg: -257 }],
+    },
+  });
+  assert.equal(rs256Res.native, true);
+  assert.equal(transportCalls, 0);
+
+  // { ok: false, fallback: true } invokes native originalGet.
+  const fallbackRes = await mockNav.credentials.get({
+    publicKey: { rpId: "example.com", challenge: new Uint8Array([1]) },
+  });
+  assert.equal(fallbackRes.native, true);
+  assert.equal(nativeGetCalls, 2);
+  assert.equal(nativeCreateCalls, 2);
+  assert.equal(transportCalls, 1);
+
+  // CREDENTIAL_EXCLUDED maps to InvalidStateError.
+  transportResp = {
+    ok: false,
+    error: { code: "CREDENTIAL_EXCLUDED", message: "already exists" },
+  };
+  await assert.rejects(
+    () =>
+      mockNav.credentials.create({
+        publicKey: {
+          rp: { id: "example.com" },
+          user: { id: new Uint8Array([1]), name: "a" },
+          challenge: new Uint8Array([1]),
+          pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+        },
+      }),
+    (err) => err.name === "InvalidStateError" && err.code === "CREDENTIAL_EXCLUDED",
+  );
+
+  interceptor.uninstall();
+  assert.equal(
+    mockWin.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable,
+    origUvpa,
+  );
+});
+
+test("content passkey overlays handle empty fallback, locked retry, create targets, excluded and offline", async () => {
+  // sanitizePasskeyPayload enforces persist_mode rules.
+  const createNew = sanitizePasskeyPayload(
+    {
+      rp_id: "example.com",
+      user_id: "dTE",
+      challenge: "AQID",
+      persist_mode: "create_new",
+      item_name: " My Site ",
+      exclude_credential_ids: ["ex-1", ""],
+    },
+    "create",
+  );
+  assert.equal(createNew.persist_mode, "create_new");
+  assert.equal(createNew.item_name, "My Site");
+  assert.deepEqual(createNew.exclude_credential_ids, ["ex-1"]);
+  assert.throws(() =>
+    sanitizePasskeyPayload(
+      { rp_id: "example.com", user_id: "dTE", challenge: "AQID", persist_mode: "attach_existing" },
+      "create",
+    ),
+  );
+  const attach = sanitizePasskeyPayload(
+    {
+      rp_id: "example.com",
+      user_id: "dTE",
+      challenge: "AQID",
+      persist_mode: "attach_existing",
+      cipher_id: "cipher-1",
+    },
+    "create",
+  );
+  assert.equal(attach.cipher_id, "cipher-1");
+
+  // 1. Empty PasskeyList resolves with fallback: true.
+  const posted = [];
+  const doc = createMockDocument();
+  const mockWin = {
+    location: { origin: "https://example.com", href: "https://example.com" },
+    addEventListener() {},
+    postMessage(data) {
+      posted.push(data);
+    },
+  };
+  let mode = "empty";
+  const sent = [];
+  const ctrl = createContentController({
+    doc,
+    win: mockWin,
+    runtime: {
+      sendMessage(msg, cb) {
+        sent.push(msg);
+        if (msg.type === "freshwarden:passkey-list") {
+          if (mode === "locked") {
+            cb({ ok: false, error: { code: "LOCKED", message: "locked" } });
+            return;
+          }
+          cb({ ok: true, data: { credentials: [] } });
+          return;
+        }
+        if (msg.type === "freshwarden:passkey-create-context") {
+          if (mode === "excluded") {
+            cb({ ok: true, data: { online: true, excluded_match: true, candidates: [] } });
+            return;
+          }
+          if (mode === "offline") {
+            cb({ ok: true, data: { online: false, excluded_match: false, candidates: [] } });
+            return;
+          }
+          cb({
+            ok: true,
+            data: {
+              online: true,
+              excluded_match: false,
+              candidates: [
+                { id: "w-1", name: "Writable", username: "alice", writable: true, reason: null },
+                { id: "ro-1", name: "ReadOnly", username: "org", writable: false, reason: "read_only" },
+              ],
+            },
+          });
+          return;
+        }
+        if (msg.type === "freshwarden:passkey-create") {
+          cb({ ok: true, data: { credential_id: "new-cred" } });
+          return;
+        }
+        cb({ ok: true, data: {} });
+      },
+    },
+  });
+
+  const emitPage = (requestId, action, req) =>
+    ctrl.handleWindowMessage({
+      source: mockWin,
+      origin: "https://example.com",
+      data: { channel: WEBAUTHN_CHANNEL, direction: "page-to-content", requestId, action, req },
+    });
+
+  emitPage("p-empty", "assert", { rp_id: "example.com", challenge: "AQID" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(posted.find((p) => p.requestId === "p-empty").response.fallback, true);
+
+  // 2. Locked list overlay retries and falls back once empty.
+  mode = "locked";
+  emitPage("p-locked", "assert", { rp_id: "example.com", challenge: "AQID" });
+  await new Promise((r) => setTimeout(r, 10));
+  mode = "empty";
+  const retryBtn = doc
+    .getElementById("freshwarden-passkey-overlay")
+    .querySelectorAll("button")
+    .find((b) => b.textContent.includes("已解锁，重试"));
+  assert.ok(retryBtn);
+  retryBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(posted.find((p) => p.requestId === "p-locked").response.fallback, true);
+
+  // 3. Create overlay: excluded_match cancel returns CREDENTIAL_EXCLUDED.
+  mode = "excluded";
+  emitPage("p-excl", "create", { rp_id: "example.com", user_id: "dTE", challenge: "AQID" });
+  await new Promise((r) => setTimeout(r, 10));
+  doc
+    .getElementById("freshwarden-passkey-overlay")
+    .querySelectorAll("button")
+    .find((b) => b.textContent === "关闭")
+    .click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(posted.find((p) => p.requestId === "p-excl").response.error.code, "CREDENTIAL_EXCLUDED");
+
+  // 4. Create overlay: offline allows fallback to browser/hardware key.
+  mode = "offline";
+  emitPage("p-off", "create", { rp_id: "example.com", user_id: "dTE", challenge: "AQID" });
+  await new Promise((r) => setTimeout(r, 10));
+  doc
+    .getElementById("freshwarden-passkey-overlay")
+    .querySelectorAll("button")
+    .find((b) => b.textContent.includes("改用浏览器/硬件密钥"))
+    .click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(posted.find((p) => p.requestId === "p-off").response.fallback, true);
+
+  // 5. Create overlay: read-only candidate disabled, writable candidate attaches cleanly.
+  mode = "ok";
+  emitPage("p-create", "create", {
+    rp_id: "example.com",
+    rp_name: "Example",
+    user_id: "dTE",
+    user_name: "alice",
+    challenge: "AQID",
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  const createOverlay = doc.getElementById("freshwarden-passkey-overlay");
+  const buttons = createOverlay.querySelectorAll("button");
+  const roBtn = buttons.find((b) => b.getAttribute("data-cipher-id") === "ro-1");
+  const wBtn = buttons.find((b) => b.getAttribute("data-cipher-id") === "w-1");
+  assert.equal(roBtn.disabled, true);
+  assert.ok(roBtn.textContent.includes("只读"));
+  wBtn.click();
+  buttons.find((b) => b.textContent === "保存通行密钥").click();
+  await new Promise((r) => setTimeout(r, 10));
+  const createMsg = sent.find((m) => m.type === "freshwarden:passkey-create");
+  assert.equal(createMsg.req.persist_mode, "attach_existing");
+  assert.equal(createMsg.req.cipher_id, "w-1");
+  assert.equal(posted.find((p) => p.requestId === "p-create").response.ok, true);
+});
+
+test("popup renders Passkey badge when item.has_passkey is true", async () => {
+  const { createPopupController } = await import("../src/popup.mjs");
+  const elements = new Map();
+  const doc = createMockDocument();
+  const makeEl = (id) => {
+    const el = new MockElement("div");
+    el.setAttribute("id", id);
+    el.replaceChildren = function (...nodes) {
+      this.children = [];
+      for (const n of nodes) this.appendChild(n);
+    };
+    elements.set(id, el);
+    return el;
+  };
+  for (const id of [
+    "fw-status-badge",
+    "fw-refresh-btn",
+    "fw-version-banner",
+    "fw-error-banner",
+    "fw-locked-panel",
+    "fw-unlock-btn",
+    "fw-current-url",
+    "fw-desktop-edit-btn",
+    "fw-matches-list",
+    "fw-matches-empty",
+    "fw-totp-section",
+    "fw-totp-code",
+    "fw-totp-remaining",
+    "fw-totp-copy-btn",
+  ]) {
+    makeEl(id);
+  }
+  const origGetById = doc.getElementById.bind(doc);
+  doc.getElementById = (id) => elements.get(id) ?? origGetById(id);
+
+  const popup = createPopupController({
+    doc,
+    runtime: {
+      sendMessage(msg, cb) {
+        if (msg.type === "freshwarden:status") {
+          cb({ ok: true, data: { unlocked: true } });
+          return;
+        }
+        if (msg.type === "freshwarden:match-uris") {
+          cb({
+            ok: true,
+            data: [
+              { id: "1", name: "WithPK", subtitle: "alice", has_passkey: true, has_totp: false },
+              { id: "2", name: "NoPK", subtitle: "bob", has_passkey: false, has_totp: false },
+            ],
+          });
+          return;
+        }
+        cb({ ok: true, data: {} });
+      },
+    },
+    tabs: {
+      query(_q, cb) {
+        cb([{ id: 1, url: "https://example.com" }]);
+      },
+    },
+  });
+  await popup.refresh();
+  const listItems = elements.get("fw-matches-list").children;
+  assert.equal(listItems.length, 2);
+  const hasBadge = (li) => {
+    const found = [];
+    const walk = (n) => {
+      if (n.textContent === "Passkey") found.push(n);
+      for (const c of n.children ?? []) walk(c);
+    };
+    walk(li);
+    return found.length > 0;
+  };
+  assert.equal(hasBadge(listItems[0]), true);
+  assert.equal(hasBadge(listItems[1]), false);
 });

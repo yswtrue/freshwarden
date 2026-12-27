@@ -18,9 +18,9 @@ use crate::protocol::{
     encode_attachment_base64, folder_to_json, organization_to_json, parse_new_vault_item,
     parse_passkey_assertion_request, parse_passkey_create_request, parse_password_gen_options,
     parse_two_factor_dto, parse_vault_item, passkey_assertion_response_to_json,
-    passkey_create_response_to_json, read_frame, summary_to_json, totp_to_json, vault_item_to_json,
-    write_frame, AgentError, AgentEvent, AgentFrame, AgentRequest, AgentResponse, EndpointKind,
-    AGENT_PROTOCOL_VERSION,
+    passkey_create_context_to_json, passkey_create_response_to_json, passkey_summary_to_json,
+    read_frame, summary_to_json, totp_to_json, vault_item_to_json, write_frame, AgentError,
+    AgentEvent, AgentFrame, AgentRequest, AgentResponse, EndpointKind, AGENT_PROTOCOL_VERSION,
 };
 use crate::ssh_agent::{self, SshApprovalDecision, SshGraceGrant};
 use crate::ssh_transport::{self, SshAgentConfig, SshEndpointInfo, DEFAULT_SSH_APPROVAL_TIMEOUT};
@@ -29,7 +29,7 @@ use crate::transport::{self, LocalListener, LocalStream, PeerCredentials};
 const EVENT_CHANNEL_CAPACITY: usize = 128;
 const MIN_LOCK_CHECK_INTERVAL_MS: u64 = 10;
 const MAX_EPHEMERAL_PASSKEYS_PER_SESSION: usize = 64;
-const PASSKEY_UV_TIMEOUT: Duration = Duration::from_secs(60);
+const PASSKEY_UV_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_PENDING_UV_APPROVALS: usize = 16;
 const DESKTOP_EDIT_TTL: Duration = Duration::from_secs(120);
 const MAX_PENDING_DESKTOP_EDITS: usize = 16;
@@ -525,7 +525,9 @@ async fn handle_connection(
                     let frame = AgentFrame {
                         protocol_version: AGENT_PROTOCOL_VERSION,
                         request_id,
-                        payload: AgentResponse::Event(AgentEvent::DesktopEditRequested { draft }),
+                        payload: AgentResponse::Event(Box::new(AgentEvent::DesktopEditRequested {
+                            draft,
+                        })),
                     };
                     write_frame(&mut stream, &frame).await?;
                 }
@@ -581,7 +583,7 @@ async fn stream_events(
                     let frame = AgentFrame {
                         protocol_version: AGENT_PROTOCOL_VERSION,
                         request_id,
-                        payload: AgentResponse::Event(ev),
+                        payload: AgentResponse::Event(Box::new(ev)),
                     };
                     write_frame(stream, &frame).await?;
                 }
@@ -611,7 +613,7 @@ async fn drain_pending_events(
                 let frame = AgentFrame {
                     protocol_version: AGENT_PROTOCOL_VERSION,
                     request_id,
-                    payload: AgentResponse::Event(ev),
+                    payload: AgentResponse::Event(Box::new(ev)),
                 };
                 write_frame(stream, &frame).await?;
             }
@@ -1374,22 +1376,221 @@ async fn dispatch_request_inner(
             };
             AgentResponse::Ok(json!({ "password": password }))
         }
+        AgentRequest::PasskeyList {
+            rp_id,
+            origin,
+            allow_credential_ids,
+        } => {
+            let (result, newly_locked) = {
+                let mut guard = core.lock().await;
+                let newly_locked = guard.check_idle_timeout();
+                if newly_locked {
+                    session_state.lock().await.reset_on_lock();
+                    (Err(CoreError::Locked), true)
+                } else {
+                    (
+                        guard.list_matching_passkeys(rp_id, origin, allow_credential_ids),
+                        false,
+                    )
+                }
+            };
+            if newly_locked {
+                let _ = events_tx.send(AgentEvent::Locked);
+            }
+            match result {
+                Ok(items) => {
+                    let out: Vec<Value> = items.iter().map(passkey_summary_to_json).collect();
+                    AgentResponse::Ok(json!({ "credentials": out }))
+                }
+                Err(err) => core_error_to_response(err),
+            }
+        }
+        AgentRequest::PasskeyCreateContext {
+            rp_id,
+            origin,
+            exclude_credential_ids,
+        } => {
+            let (result, newly_locked) = {
+                let mut guard = core.lock().await;
+                let newly_locked = guard.check_idle_timeout();
+                if newly_locked {
+                    session_state.lock().await.reset_on_lock();
+                    (Err(CoreError::Locked), true)
+                } else {
+                    (
+                        guard.passkey_create_context(rp_id, origin, exclude_credential_ids),
+                        false,
+                    )
+                }
+            };
+            if newly_locked {
+                let _ = events_tx.send(AgentEvent::Locked);
+            }
+            match result {
+                Ok(ctx) => AgentResponse::Ok(passkey_create_context_to_json(&ctx)),
+                Err(err) => core_error_to_response(err),
+            }
+        }
         AgentRequest::PasskeyCreate { req } => {
             let mut parsed = match parse_passkey_create_request(req.clone()) {
                 Ok(r) => r,
                 Err(err) => return core_error_to_response(err),
             };
+            let persist_mode = parsed
+                .persist_mode
+                .as_deref()
+                .unwrap_or("ephemeral")
+                .to_string();
             if endpoint == EndpointKind::RestrictedNativeMessaging {
-                if parsed.request.cipher_id.is_some() {
+                // Never trust client-supplied UV verification claims from the NM endpoint.
+                parsed.request.uv_verified = false;
+                if persist_mode == "ephemeral" && parsed.request.cipher_id.is_some() {
                     return AgentResponse::Err {
                         code: "FORBIDDEN_SCOPE".to_string(),
                         message: "restricted native messaging endpoint cannot attach passkeys to existing items"
                             .to_string(),
                     };
                 }
-                // Never trust client-supplied UV verification claims from the NM endpoint.
-                parsed.request.uv_verified = false;
             }
+            if persist_mode == "create_new" || persist_mode == "attach_existing" {
+                let target_cipher_id = if persist_mode == "attach_existing" {
+                    match parsed
+                        .request
+                        .cipher_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(cid) => Some(cid.to_string()),
+                        None => {
+                            return core_error_to_response(CoreError::InvalidInput(
+                                "attach_existing requires non-empty cipher_id".to_string(),
+                            ));
+                        }
+                    }
+                } else {
+                    if parsed.request.cipher_id.is_some() {
+                        return core_error_to_response(CoreError::InvalidInput(
+                            "create_new must not specify cipher_id".to_string(),
+                        ));
+                    }
+                    None
+                };
+
+                let pre_res = {
+                    let (res, newly_locked) = {
+                        let mut guard = core.lock().await;
+                        let newly_locked = guard.check_idle_timeout();
+                        let mut state = session_state.lock().await;
+                        if newly_locked {
+                            state.reset_on_lock();
+                            (Err(CoreError::Locked), true)
+                        } else {
+                            let res = guard
+                                .check_passkey_create_persist_preconditions(
+                                    &parsed.request,
+                                    target_cipher_id.as_deref(),
+                                )
+                                .map(|name| (state.session_epoch, name));
+                            (res, false)
+                        }
+                    };
+                    if newly_locked {
+                        let _ = events_tx.send(AgentEvent::Locked);
+                    }
+                    res.map_err(core_error_to_response)
+                };
+                let (captured_epoch, existing_item_name) = match pre_res {
+                    Ok(pair) => pair,
+                    Err(err_resp) => return err_resp,
+                };
+
+                let target_item_name = if persist_mode == "attach_existing" {
+                    existing_item_name
+                } else {
+                    parsed
+                        .item_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .or_else(|| {
+                            (!parsed.request.rp_name.trim().is_empty())
+                                .then(|| parsed.request.rp_name.trim().to_string())
+                        })
+                        .or_else(|| Some(parsed.request.rp_id.trim().to_string()))
+                };
+
+                let uv_required = requires_uv(parsed.user_verification.as_deref());
+                if endpoint == EndpointKind::RestrictedNativeMessaging
+                    || (uv_required && !parsed.request.uv_verified)
+                {
+                    let user_name_opt = (!parsed.request.user_name.is_empty())
+                        .then_some(parsed.request.user_name.as_str());
+                    match await_passkey_uv(
+                        stream,
+                        session_state,
+                        events_tx,
+                        shutdown_rx,
+                        PasskeyUvPrompt {
+                            rp_id: &parsed.request.rp_id,
+                            origin: &parsed.request.origin,
+                            action: "create",
+                            user_name: user_name_opt,
+                            persist_mode: Some(persist_mode.as_str()),
+                            target_item_name: target_item_name.as_deref(),
+                            uv_required,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(verified) => parsed.request.uv_verified = verified,
+                        Err(err_resp) => return err_resp,
+                    }
+                }
+
+                let (result, newly_locked) = {
+                    let mut guard = core.lock().await;
+                    let newly_locked = guard.check_idle_timeout();
+                    let still_valid = {
+                        let mut state = session_state.lock().await;
+                        if newly_locked {
+                            state.reset_on_lock();
+                            false
+                        } else {
+                            state.session_epoch == captured_epoch && guard.is_unlocked()
+                        }
+                    };
+                    if newly_locked {
+                        (Err(CoreError::Locked), true)
+                    } else if !still_valid {
+                        (Err(CoreError::Locked), false)
+                    } else if let Some(cid) = target_cipher_id {
+                        (
+                            guard.passkey_create_and_attach(parsed.request, &cid).await,
+                            false,
+                        )
+                    } else {
+                        (
+                            guard
+                                .passkey_create_and_persist_new(parsed.request, parsed.item_name)
+                                .await,
+                            false,
+                        )
+                    }
+                };
+                if newly_locked {
+                    let _ = events_tx.send(AgentEvent::Locked);
+                }
+                return match result {
+                    Ok((resp, _item)) => {
+                        let _ = events_tx.send(AgentEvent::SyncCompleted);
+                        AgentResponse::Ok(passkey_create_response_to_json(&resp))
+                    }
+                    Err(err) => core_error_to_response(err),
+                };
+            }
+
             let is_ephemeral = parsed.request.cipher_id.is_none();
             let captured_epoch =
                 match check_passkey_preconditions(core, session_state, events_tx, |guard| {
@@ -1415,20 +1616,28 @@ async fn dispatch_request_inner(
                 && (endpoint == EndpointKind::RestrictedNativeMessaging
                     || !parsed.request.uv_verified)
             {
-                if let Err(err_resp) = await_passkey_uv(
+                let user_name_opt = (!parsed.request.user_name.is_empty())
+                    .then_some(parsed.request.user_name.as_str());
+                match await_passkey_uv(
                     stream,
                     session_state,
                     events_tx,
                     shutdown_rx,
-                    &parsed.request.rp_id,
-                    &parsed.request.origin,
-                    "create",
+                    PasskeyUvPrompt {
+                        rp_id: &parsed.request.rp_id,
+                        origin: &parsed.request.origin,
+                        action: "create",
+                        user_name: user_name_opt,
+                        persist_mode: Some("ephemeral"),
+                        target_item_name: None,
+                        uv_required: true,
+                    },
                 )
                 .await
                 {
-                    return err_resp;
+                    Ok(verified) => parsed.request.uv_verified = verified,
+                    Err(err_resp) => return err_resp,
                 }
-                parsed.request.uv_verified = true;
             }
             let (result, newly_locked) = {
                 let mut guard = core.lock().await;
@@ -1485,20 +1694,26 @@ async fn dispatch_request_inner(
                 && (endpoint == EndpointKind::RestrictedNativeMessaging
                     || !parsed.request.uv_verified)
             {
-                if let Err(err_resp) = await_passkey_uv(
+                match await_passkey_uv(
                     stream,
                     session_state,
                     events_tx,
                     shutdown_rx,
-                    &parsed.request.rp_id,
-                    &parsed.request.origin,
-                    "assert",
+                    PasskeyUvPrompt {
+                        rp_id: &parsed.request.rp_id,
+                        origin: &parsed.request.origin,
+                        action: "assert",
+                        user_name: None,
+                        persist_mode: None,
+                        target_item_name: None,
+                        uv_required: true,
+                    },
                 )
                 .await
                 {
-                    return err_resp;
+                    Ok(verified) => parsed.request.uv_verified = verified,
+                    Err(err_resp) => return err_resp,
                 }
-                parsed.request.uv_verified = true;
             }
             let (result, newly_locked) = {
                 let mut guard = core.lock().await;
@@ -1536,7 +1751,75 @@ async fn dispatch_request_inner(
             request_id,
             approved,
             uv_verified,
+            master_password,
         } => {
+            if *approved {
+                if let Some(pw) = master_password {
+                    let exists = session_state
+                        .lock()
+                        .await
+                        .pending_uv_approvals
+                        .contains_key(request_id);
+                    if !exists {
+                        return AgentResponse::Err {
+                            code: "NOT_FOUND".to_string(),
+                            message: "pending passkey UV request not found or expired".to_string(),
+                        };
+                    }
+                    let verify_res = {
+                        let mut guard = core.lock().await;
+                        if guard.check_idle_timeout() {
+                            session_state.lock().await.reset_on_lock();
+                            let _ = events_tx.send(AgentEvent::Locked);
+                            Err(CoreError::Locked)
+                        } else {
+                            guard.verify_master_password(pw.as_str())
+                        }
+                    };
+                    match verify_res {
+                        Ok(()) => {
+                            let sender = session_state
+                                .lock()
+                                .await
+                                .pending_uv_approvals
+                                .remove(request_id);
+                            return match sender {
+                                Some(tx) => {
+                                    if tx
+                                        .send(PasskeyUvDecision {
+                                            approved: true,
+                                            uv_verified: true,
+                                        })
+                                        .is_ok()
+                                    {
+                                        AgentResponse::Ok(json!({ "accepted": true }))
+                                    } else {
+                                        AgentResponse::Err {
+                                            code: "NOT_FOUND".to_string(),
+                                            message:
+                                                "pending passkey UV request not found or expired"
+                                                    .to_string(),
+                                        }
+                                    }
+                                }
+                                None => AgentResponse::Err {
+                                    code: "NOT_FOUND".to_string(),
+                                    message: "pending passkey UV request not found or expired"
+                                        .to_string(),
+                                },
+                            };
+                        }
+                        Err(CoreError::Crypto(_)) => {
+                            // Keep request_id pending so the user can retry in PasskeyUvDialog.
+                            return AgentResponse::Err {
+                                code: "INVALID_MASTER_PASSWORD".to_string(),
+                                message: "master password is incorrect".to_string(),
+                            };
+                        }
+                        Err(other) => return core_error_to_response(other),
+                    }
+                }
+            }
             let sender = session_state
                 .lock()
                 .await
@@ -1887,15 +2170,23 @@ async fn check_passkey_preconditions(
     res.map_err(core_error_to_response)
 }
 
+struct PasskeyUvPrompt<'a> {
+    rp_id: &'a str,
+    origin: &'a str,
+    action: &'a str,
+    user_name: Option<&'a str>,
+    persist_mode: Option<&'a str>,
+    target_item_name: Option<&'a str>,
+    uv_required: bool,
+}
+
 async fn await_passkey_uv(
     stream: &mut LocalStream,
     session_state: &Arc<Mutex<SessionGuardState>>,
     events_tx: &broadcast::Sender<AgentEvent>,
     shutdown_rx: &mut watch::Receiver<bool>,
-    rp_id: &str,
-    origin: &str,
-    action: &str,
-) -> Result<(), AgentResponse> {
+    prompt: PasskeyUvPrompt<'_>,
+) -> Result<bool, AgentResponse> {
     let (tx, mut rx) = oneshot::channel();
     let request_id = {
         let mut state = session_state.lock().await;
@@ -1916,9 +2207,13 @@ async fn await_passkey_uv(
         state.pending_uv_approvals.insert(id.clone(), tx);
         let _ = events_tx.send(AgentEvent::PasskeyUvRequested {
             request_id: id.clone(),
-            rp_id: rp_id.to_string(),
-            origin: origin.to_string(),
-            action: action.to_string(),
+            rp_id: prompt.rp_id.to_string(),
+            origin: prompt.origin.to_string(),
+            action: prompt.action.to_string(),
+            user_name: prompt.user_name.map(ToOwned::to_owned),
+            persist_mode: prompt.persist_mode.map(ToOwned::to_owned),
+            target_item_name: prompt.target_item_name.map(ToOwned::to_owned),
+            uv_required: prompt.uv_required,
         });
         id
     };
@@ -1937,11 +2232,17 @@ async fn await_passkey_uv(
                     code: "USER_CANCELLED".to_string(),
                     message: "passkey user verification was cancelled".to_string(),
                 }),
-                Ok(PasskeyUvDecision { approved: true, uv_verified: false }) => Err(AgentResponse::Err {
-                    code: "UV_REQUIRED".to_string(),
-                    message: "passkey operation requires completed user verification".to_string(),
-                }),
-                Ok(PasskeyUvDecision { approved: true, uv_verified: true }) => Ok(()),
+                Ok(PasskeyUvDecision { approved: true, uv_verified: false }) => {
+                    if prompt.uv_required {
+                        Err(AgentResponse::Err {
+                            code: "UV_REQUIRED".to_string(),
+                            message: "passkey operation requires completed user verification".to_string(),
+                        })
+                    } else {
+                        Ok(false)
+                    }
+                }
+                Ok(PasskeyUvDecision { approved: true, uv_verified: true }) => Ok(true),
                 Err(_) => Err(core_error_to_response(CoreError::Locked)),
             }
         }
@@ -2083,7 +2384,7 @@ impl EventStream {
     pub async fn next(&mut self) -> Result<Option<AgentEvent>, AgentError> {
         match read_frame::<_, AgentResponse>(&mut self.stream).await? {
             Some(frame) => match frame.payload {
-                AgentResponse::Event(ev) => Ok(Some(ev)),
+                AgentResponse::Event(ev) => Ok(Some(*ev)),
                 other => Err(AgentError::InvalidFrame(format!(
                     "expected AgentResponse::Event on event stream, got {other:?}"
                 ))),

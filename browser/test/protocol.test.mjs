@@ -216,3 +216,43 @@ test("requests.recordItemUse formats RecordItemUse command", () => {
     request: { RecordItemUse: { id: "cipher-42" } },
   });
 });
+
+test("passkeyList, passkeyCreateContext, and passkey error classifications", () => {
+  assert.deepEqual(
+    buildRequest(9, requests.passkeyList("example.com", "https://example.com", ["c1", "c2"])),
+    {
+      version: 1,
+      request_id: 9,
+      request: {
+        PasskeyList: {
+          rp_id: "example.com",
+          origin: "https://example.com",
+          allow_credential_ids: ["c1", "c2"],
+        },
+      },
+    },
+  );
+  assert.deepEqual(
+    buildRequest(
+      10,
+      requests.passkeyCreateContext("example.com", "https://example.com", ["ex-1"]),
+    ),
+    {
+      version: 1,
+      request_id: 10,
+      request: {
+        PasskeyCreateContext: {
+          rp_id: "example.com",
+          origin: "https://example.com",
+          exclude_credential_ids: ["ex-1"],
+        },
+      },
+    },
+  );
+  assert.equal(classifyError({ code: ERROR_CODES.CREDENTIAL_EXCLUDED }).kind, "credential_excluded");
+  assert.equal(classifyError({ code: ERROR_CODES.NETWORK_REQUIRED }).kind, "network_required");
+  assert.equal(classifyError({ code: ERROR_CODES.NO_APPROVER }).kind, "no_approver");
+  assert.equal(classifyError({ code: ERROR_CODES.UV_TIMEOUT }).kind, "uv_timeout");
+  assert.equal(classifyError({ code: ERROR_CODES.READ_ONLY_COLLECTION }).kind, "read_only_collection");
+  assert.equal(classifyError({ code: ERROR_CODES.SIGNATURE_INVALID }).kind, "signature_invalid");
+});

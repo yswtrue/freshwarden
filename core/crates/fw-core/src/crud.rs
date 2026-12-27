@@ -1375,12 +1375,79 @@ pub(crate) fn decrypt_cipher(
             if let Some(Value::Array(arr)) = obj.and_then(|o| o.get("fido2Credentials")) {
                 for (idx, c) in arr.iter().enumerate() {
                     if let Some(co) = c.as_object() {
-                        let credential_id =
-                            get_str(co, "credentialId").unwrap_or_default().to_string();
+                        let credential_id = decrypt_fido2_compat_field(
+                            crypto,
+                            get_str(co, "credentialId"),
+                            &format!("login.fido2Credentials.{idx}.credentialId"),
+                            &sig_meta,
+                            &dec_ctx,
+                            &mut agg_sig,
+                            &mut detected_profile,
+                        )?
+                        .unwrap_or_default();
+                        let key_type = decrypt_fido2_compat_field(
+                            crypto,
+                            get_str(co, "keyType"),
+                            &format!("login.fido2Credentials.{idx}.keyType"),
+                            &sig_meta,
+                            &dec_ctx,
+                            &mut agg_sig,
+                            &mut detected_profile,
+                        )?
+                        .unwrap_or_else(|| "public-key".to_string());
+                        let key_algorithm = decrypt_fido2_compat_field(
+                            crypto,
+                            get_str(co, "keyAlgorithm"),
+                            &format!("login.fido2Credentials.{idx}.keyAlgorithm"),
+                            &sig_meta,
+                            &dec_ctx,
+                            &mut agg_sig,
+                            &mut detected_profile,
+                        )?
+                        .unwrap_or_else(|| "ECDSA".to_string());
+                        let key_curve = decrypt_fido2_compat_field(
+                            crypto,
+                            get_str(co, "keyCurve"),
+                            &format!("login.fido2Credentials.{idx}.keyCurve"),
+                            &sig_meta,
+                            &dec_ctx,
+                            &mut agg_sig,
+                            &mut detected_profile,
+                        )?
+                        .unwrap_or_else(|| "P-256".to_string());
                         let key_value = decrypt_opt_field(
                             crypto,
                             get_str(co, "keyValue"),
                             &format!("login.fido2Credentials.{idx}.keyValue"),
+                            &sig_meta,
+                            &dec_ctx,
+                            &mut agg_sig,
+                            &mut detected_profile,
+                        )?
+                        .unwrap_or_default();
+                        let rp_id = decrypt_fido2_compat_field(
+                            crypto,
+                            get_str(co, "rpId"),
+                            &format!("login.fido2Credentials.{idx}.rpId"),
+                            &sig_meta,
+                            &dec_ctx,
+                            &mut agg_sig,
+                            &mut detected_profile,
+                        )?
+                        .unwrap_or_default();
+                        let rp_name = decrypt_fido2_compat_field(
+                            crypto,
+                            get_str(co, "rpName"),
+                            &format!("login.fido2Credentials.{idx}.rpName"),
+                            &sig_meta,
+                            &dec_ctx,
+                            &mut agg_sig,
+                            &mut detected_profile,
+                        )?;
+                        let user_handle = decrypt_fido2_compat_field(
+                            crypto,
+                            get_str(co, "userHandle"),
+                            &format!("login.fido2Credentials.{idx}.userHandle"),
                             &sig_meta,
                             &dec_ctx,
                             &mut agg_sig,
@@ -1405,24 +1472,51 @@ pub(crate) fn decrypt_cipher(
                             &mut agg_sig,
                             &mut detected_profile,
                         )?;
+                        let counter = match co.get("counter") {
+                            Some(Value::String(s)) => decrypt_fido2_compat_field(
+                                crypto,
+                                Some(s.as_str()),
+                                &format!("login.fido2Credentials.{idx}.counter"),
+                                &sig_meta,
+                                &dec_ctx,
+                                &mut agg_sig,
+                                &mut detected_profile,
+                            )?
+                            .and_then(|v| v.trim().parse::<u32>().ok())
+                            .unwrap_or(0),
+                            Some(Value::Number(n)) => {
+                                n.as_u64().unwrap_or(0).min(u64::from(u32::MAX)) as u32
+                            }
+                            _ => 0,
+                        };
+                        let discoverable = match co.get("discoverable") {
+                            Some(Value::String(s)) => decrypt_fido2_compat_field(
+                                crypto,
+                                Some(s.as_str()),
+                                &format!("login.fido2Credentials.{idx}.discoverable"),
+                                &sig_meta,
+                                &dec_ctx,
+                                &mut agg_sig,
+                                &mut detected_profile,
+                            )?
+                            .map(|v| !v.trim().eq_ignore_ascii_case("false"))
+                            .unwrap_or(true),
+                            Some(Value::Bool(b)) => *b,
+                            _ => true,
+                        };
                         fido2_credentials.push(Fido2Credential {
                             credential_id,
-                            key_type: get_str(co, "keyType").unwrap_or("public-key").to_string(),
-                            key_algorithm: get_str(co, "keyAlgorithm")
-                                .unwrap_or("ECDSA")
-                                .to_string(),
-                            key_curve: get_str(co, "keyCurve").unwrap_or("P-256").to_string(),
+                            key_type,
+                            key_algorithm,
+                            key_curve,
                             key_value,
-                            rp_id: get_str(co, "rpId").unwrap_or_default().to_string(),
-                            rp_name: get_str(co, "rpName").map(ToOwned::to_owned),
-                            user_handle: get_str(co, "userHandle").unwrap_or_default().to_string(),
+                            rp_id,
+                            rp_name,
+                            user_handle,
                             user_name,
                             user_display_name,
-                            counter: co.get("counter").and_then(Value::as_u64).unwrap_or(0) as u32,
-                            discoverable: co
-                                .get("discoverable")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(true),
+                            counter,
+                            discoverable,
                             creation_date: get_str(co, "creationDate")
                                 .unwrap_or_default()
                                 .to_string(),
@@ -2238,21 +2332,41 @@ fn encode_item_into_raw(
                             o.get("credentialId").and_then(Value::as_str)
                                 == Some(cred.credential_id.as_str())
                         })
+                        .or_else(|| old_raw_creds.get(idx).and_then(Value::as_object))
                         .cloned()
                         .unwrap_or_default();
-                    co.insert(
-                        "credentialId".to_string(),
-                        Value::String(cred.credential_id.clone()),
-                    );
-                    co.insert("keyType".to_string(), Value::String(cred.key_type.clone()));
-                    co.insert(
-                        "keyAlgorithm".to_string(),
-                        Value::String(cred.key_algorithm.clone()),
-                    );
-                    co.insert(
-                        "keyCurve".to_string(),
-                        Value::String(cred.key_curve.clone()),
-                    );
+                    let enc_cred_id = encrypt_wire_field(
+                        crypto,
+                        cred.credential_id.as_bytes(),
+                        ctx,
+                        &format!("login.fido2Credentials.{idx}.credentialId"),
+                        sigs,
+                    )?;
+                    co.insert("credentialId".to_string(), Value::String(enc_cred_id));
+                    let enc_key_type = encrypt_wire_field(
+                        crypto,
+                        cred.key_type.as_bytes(),
+                        ctx,
+                        &format!("login.fido2Credentials.{idx}.keyType"),
+                        sigs,
+                    )?;
+                    co.insert("keyType".to_string(), Value::String(enc_key_type));
+                    let enc_key_alg = encrypt_wire_field(
+                        crypto,
+                        cred.key_algorithm.as_bytes(),
+                        ctx,
+                        &format!("login.fido2Credentials.{idx}.keyAlgorithm"),
+                        sigs,
+                    )?;
+                    co.insert("keyAlgorithm".to_string(), Value::String(enc_key_alg));
+                    let enc_key_curve = encrypt_wire_field(
+                        crypto,
+                        cred.key_curve.as_bytes(),
+                        ctx,
+                        &format!("login.fido2Credentials.{idx}.keyCurve"),
+                        sigs,
+                    )?;
+                    co.insert("keyCurve".to_string(), Value::String(enc_key_curve));
                     let enc_kv = encrypt_wire_field(
                         crypto,
                         cred.key_value.as_bytes(),
@@ -2261,14 +2375,31 @@ fn encode_item_into_raw(
                         sigs,
                     )?;
                     co.insert("keyValue".to_string(), Value::String(enc_kv));
-                    co.insert("rpId".to_string(), Value::String(cred.rp_id.clone()));
-                    if let Some(ref rn) = cred.rp_name {
-                        co.insert("rpName".to_string(), Value::String(rn.clone()));
-                    }
-                    co.insert(
-                        "userHandle".to_string(),
-                        Value::String(cred.user_handle.clone()),
-                    );
+                    let enc_rp_id = encrypt_wire_field(
+                        crypto,
+                        cred.rp_id.as_bytes(),
+                        ctx,
+                        &format!("login.fido2Credentials.{idx}.rpId"),
+                        sigs,
+                    )?;
+                    co.insert("rpId".to_string(), Value::String(enc_rp_id));
+                    set_opt_enc_field(
+                        crypto,
+                        &mut co,
+                        "rpName",
+                        cred.rp_name.as_deref(),
+                        ctx,
+                        &format!("login.fido2Credentials.{idx}.rpName"),
+                        sigs,
+                    )?;
+                    let enc_user_handle = encrypt_wire_field(
+                        crypto,
+                        cred.user_handle.as_bytes(),
+                        ctx,
+                        &format!("login.fido2Credentials.{idx}.userHandle"),
+                        sigs,
+                    )?;
+                    co.insert("userHandle".to_string(), Value::String(enc_user_handle));
                     set_opt_enc_field(
                         crypto,
                         &mut co,
@@ -2287,8 +2418,22 @@ fn encode_item_into_raw(
                         &format!("login.fido2Credentials.{idx}.userDisplayName"),
                         sigs,
                     )?;
-                    co.insert("counter".to_string(), Value::from(cred.counter));
-                    co.insert("discoverable".to_string(), Value::from(cred.discoverable));
+                    let enc_counter = encrypt_wire_field(
+                        crypto,
+                        cred.counter.to_string().as_bytes(),
+                        ctx,
+                        &format!("login.fido2Credentials.{idx}.counter"),
+                        sigs,
+                    )?;
+                    co.insert("counter".to_string(), Value::String(enc_counter));
+                    let enc_discoverable = encrypt_wire_field(
+                        crypto,
+                        if cred.discoverable { "true" } else { "false" }.as_bytes(),
+                        ctx,
+                        &format!("login.fido2Credentials.{idx}.discoverable"),
+                        sigs,
+                    )?;
+                    co.insert("discoverable".to_string(), Value::String(enc_discoverable));
                     co.insert(
                         "creationDate".to_string(),
                         Value::String(cred.creation_date.clone()),
@@ -2763,6 +2908,46 @@ fn build_signed_blob(raw: &str, field_path: &str, sig_meta: &Map<String, Value>)
     EncryptedBlob(raw.to_string())
 }
 
+fn looks_like_enc_string(raw: &str) -> bool {
+    if let Some(rest) = raw.strip_prefix("2.") {
+        return rest.split('|').count() == 3;
+    }
+    if let Some(rest) = raw.strip_prefix("0.") {
+        return rest.split('|').count() == 2;
+    }
+    if let Some(rest) = raw.strip_prefix("7.") {
+        return !rest.contains('.') && rest.len() >= 16;
+    }
+    false
+}
+
+fn decrypt_fido2_compat_field(
+    crypto: &dyn CryptoEngine,
+    raw_value: Option<&str>,
+    field_path: &str,
+    sig_meta: &Map<String, Value>,
+    ctx: &DecryptContext<'_>,
+    agg_sig: &mut SignatureStatus,
+    detected_profile: &mut EncryptionProfile,
+) -> Result<Option<String>, CoreError> {
+    let Some(raw) = raw_value else {
+        return Ok(None);
+    };
+    if looks_like_enc_string(raw) {
+        decrypt_opt_field(
+            crypto,
+            Some(raw),
+            field_path,
+            sig_meta,
+            ctx,
+            agg_sig,
+            detected_profile,
+        )
+    } else {
+        Ok(Some(raw.to_string()))
+    }
+}
+
 fn decrypt_opt_field(
     crypto: &dyn CryptoEngine,
     raw_value: Option<&str>,
@@ -2887,6 +3072,44 @@ fn resolve_signing_key<'a>(
         return None;
     }
     session.signing_key.as_ref()
+}
+
+pub(crate) fn check_item_writable_for_update(
+    session: &UnlockedSession,
+    cipher_id: &str,
+) -> Result<(), CoreError> {
+    let existing = session.items.get(cipher_id).ok_or(CoreError::NotFound)?;
+    let original_raw = session
+        .raw_ciphers
+        .get(cipher_id)
+        .ok_or(CoreError::NotFound)?;
+
+    if raw_cipher_blob_str(original_raw).is_none() && has_partial_data(original_raw) {
+        return Err(CoreError::Crypto(
+            CryptoError::UnsupportedEncryptionVersion("partial-data".into()),
+        ));
+    }
+    if matches!(existing.signature, SignatureStatus::Invalid(_)) {
+        return Err(CoreError::SignatureInvalid);
+    }
+    check_collections_writable(
+        session,
+        existing.organization_id.as_deref(),
+        &existing.collection_ids,
+    )?;
+    let (_, container_profile) = resolve_container(session, existing.organization_id.as_deref())?;
+    if let EncryptionProfile::Unknown(tag) = &existing.profile {
+        return Err(CoreError::Crypto(
+            CryptoError::UnsupportedEncryptionVersion(tag.clone()),
+        ));
+    }
+    if existing.profile == EncryptionProfile::V2 && container_profile == EncryptionProfile::V1 {
+        return Err(CoreError::DowngradeConfirmationRequired {
+            from: EncryptionProfile::V2,
+            to: EncryptionProfile::V1,
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn check_collections_writable(

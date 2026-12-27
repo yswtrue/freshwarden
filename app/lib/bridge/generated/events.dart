@@ -31,6 +31,10 @@ sealed class VaultUiEvent with _$VaultUiEvent {
     required String rpId,
     required String origin,
     required String action,
+    String? userName,
+    String? persistMode,
+    String? targetItemName,
+    required bool uvRequired,
   }) = VaultUiEvent_PasskeyUvRequested;
   const factory VaultUiEvent.desktopUnlockRequested({required String reason}) =
       VaultUiEvent_DesktopUnlockRequested;

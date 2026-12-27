@@ -25,7 +25,8 @@ pub use models::{
     UriMatchType, VaultItem, VaultItemData, VaultItemSummary,
 };
 pub use passkey::{
-    PasskeyAssertionRequest, PasskeyAssertionResponse, PasskeyCreateRequest, PasskeyCreateResponse,
+    PasskeyAssertionRequest, PasskeyAssertionResponse, PasskeyCreateCandidate,
+    PasskeyCreateContext, PasskeyCreateRequest, PasskeyCreateResponse, PasskeySummary,
 };
 pub use readonly_unlock::ReadOnlyVaultSession;
 pub use session::VaultCore;

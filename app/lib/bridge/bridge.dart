@@ -168,6 +168,7 @@ abstract class FreshWardenBridge {
     required String requestId,
     required bool approved,
     required bool uvVerified,
+    String? masterPassword,
   });
 
   /// Exports the unlocked vault after re-verifying the user's master password.

@@ -414,7 +414,11 @@ void main() {
               requestId: 'uv1',
               rpId: 'example.com',
               origin: 'https://example.com',
-              action: 'get',
+              action: 'create',
+              userName: 'alice@example.com',
+              persistMode: 'create_new',
+              targetItemName: 'Example Account',
+              uvRequired: false,
             ),
           ),
         ),
@@ -422,6 +426,10 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Passkey 验证请求'), findsOneWidget);
       expect(find.text('依赖方 (RP)'), findsOneWidget);
+      expect(find.text('账号'), findsOneWidget);
+      expect(find.text('保存位置'), findsOneWidget);
+      expect(find.text('新建登录条目：Example Account'), findsOneWidget);
+      expect(find.text('确认保存'), findsOneWidget);
 
       await tester.pumpWidget(wrapZh(container, const FolderDialog()));
       await tester.pumpAndSettle();

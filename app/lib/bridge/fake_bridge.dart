@@ -101,6 +101,8 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
   final List<int> autoLockTimeoutUpdates = [];
   final List<({String requestId, bool approved, bool uvVerified})>
       passkeyUvResponses = [];
+  final List<String?> passkeyUvMasterPasswords = [];
+  String? passkeyUvExpectedMasterPassword;
   int biometricAuthCalls = 0;
 
   void _seedData() {
@@ -1123,6 +1125,7 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
     required String requestId,
     required bool approved,
     required bool uvVerified,
+    String? masterPassword,
   }) async {
     if (requestId.trim().isEmpty) {
       throw const FreshWardenException(
@@ -1130,11 +1133,21 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
         message: 'requestId must not be empty',
       );
     }
+    if (approved &&
+        masterPassword != null &&
+        passkeyUvExpectedMasterPassword != null &&
+        masterPassword != passkeyUvExpectedMasterPassword) {
+      throw const FreshWardenException(
+        code: FreshWardenErrorCode.unauthorized,
+        message: 'master password is incorrect',
+      );
+    }
     passkeyUvResponses.add((
       requestId: requestId,
       approved: approved,
-      uvVerified: approved && uvVerified,
+      uvVerified: approved && (uvVerified || masterPassword != null),
     ));
+    passkeyUvMasterPasswords.add(approved ? masterPassword : null);
   }
 
   /// Optional test hook allowing widget tests to simulate account-action failures.

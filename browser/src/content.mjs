@@ -6,6 +6,7 @@
 
 export const WEBAUTHN_CHANNEL = "freshwarden-webauthn";
 const UNLOCK_PROMPT_ID = "freshwarden-unlock-prompt";
+const PASSKEY_OVERLAY_ID = "freshwarden-passkey-overlay";
 const SAVE_BAR_ID = "freshwarden-save-update-bar";
 const INLINE_AUTOFILL_ID = "freshwarden-inline-autofill";
 const TOTP_SELECTOR =
@@ -1354,6 +1355,445 @@ export function createContentController({
     });
   }
 
+  function makePasskeyPanel(titleText, onEscape) {
+    const { host, root } = mountOverlayContainer(doc, PASSKEY_OVERLAY_ID);
+    const panel = doc.createElement("div");
+    panel.style.cssText =
+      "width:340px;max-width:calc(100vw - 24px);display:flex;flex-direction:column;gap:8px;padding:12px;background:#f8fafc;color:#0f172a;border:1px solid #cbd5e1;border-radius:12px;box-shadow:0 12px 32px rgba(15,23,42,0.22);font-size:13px;";
+    const header = doc.createElement("div");
+    header.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;";
+    const title = doc.createElement("strong");
+    title.textContent = titleText;
+    title.style.cssText = "font-size:13px;font-weight:700;";
+    header.appendChild(title);
+    const closeBtn = makeButton(doc, "×", () => {
+      onEscape?.();
+    });
+    closeBtn.setAttribute("aria-label", "关闭");
+    header.appendChild(closeBtn);
+    panel.appendChild(header);
+
+    const body = doc.createElement("div");
+    body.style.cssText = "display:flex;flex-direction:column;gap:8px;";
+    panel.appendChild(body);
+    root.appendChild(panel);
+
+    const keyHandler = (evt) => {
+      if (evt?.key === "Escape") {
+        evt?.preventDefault?.();
+        onEscape?.();
+      }
+    };
+    doc.addEventListener?.("keydown", keyHandler);
+
+    return {
+      host,
+      body,
+      dismiss() {
+        doc.removeEventListener?.("keydown", keyHandler);
+        host.remove();
+      },
+    };
+  }
+
+  function passkeyErrorMessage(error) {
+    const code = error?.code || "";
+    if (code === "NO_APPROVER") return "请先打开 FreshWarden 桌面端以确认本次通行密钥操作。";
+    if (code === "UV_TIMEOUT") return "等待 FreshWarden 桌面端验证超时。";
+    if (code === "UV_REQUIRED") return "未完成用户验证，通行密钥请求已拒绝。";
+    if (code === "NETWORK_REQUIRED") return "当前处于离线模式，无法将新通行密钥保存到密码库。";
+    if (code === "CREDENTIAL_EXCLUDED") return "FreshWarden 中已存在此站点的该通行密钥。";
+    if (code === "READ_ONLY_COLLECTION") return "目标条目位于只读集合，无法绑定通行密钥。";
+    if (code === "SIGNATURE_INVALID") return "目标条目签名验证失败，已阻止操作。";
+    if (code === "USER_CANCELLED") return "已取消本次通行密钥操作。";
+    return error?.message || "通行密钥操作失败。";
+  }
+
+  function clearChildren(node) {
+    if (typeof node.replaceChildren === "function") {
+      node.replaceChildren();
+    } else if (Array.isArray(node.children)) {
+      node.children.length = 0;
+    }
+  }
+
+  function showPasskeyTerminalError(panel, message, onFallback, onClose) {
+    clearChildren(panel.body);
+    const msg = doc.createElement("div");
+    msg.textContent = message;
+    msg.style.cssText = "font-size:12px;color:#991b1b;background:#fee2e2;padding:8px;border-radius:8px;";
+    panel.body.appendChild(msg);
+    const actions = doc.createElement("div");
+    actions.style.cssText = "display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;";
+    actions.appendChild(makeButton(doc, "改用浏览器/硬件密钥", () => {
+      panel.dismiss();
+      onFallback();
+    }));
+    actions.appendChild(makeButton(doc, "关闭", () => {
+      panel.dismiss();
+      onClose();
+    }));
+    panel.body.appendChild(actions);
+  }
+
+  function showPasskeyLockedOverlay(action, pageOrigin, onRetry, onFallback, onCancel) {
+    const panel = makePasskeyPanel("FreshWarden 已锁定", () => {
+      panel.dismiss();
+      onCancel();
+    });
+    const text = doc.createElement("div");
+    text.textContent = "FreshWarden 保险库已锁定，解锁后可继续使用通行密钥，或改用浏览器/硬件密钥。";
+    text.style.cssText = "font-size:12px;color:#334155;";
+    panel.body.appendChild(text);
+
+    const actions = doc.createElement("div");
+    actions.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;";
+    const unlockBtn = makeButton(doc, "解锁 FreshWarden", () => {
+      unlockBtn.disabled = true;
+      void sendToBackground({
+        type: "freshwarden:request-desktop-unlock",
+        reason: `passkey_${action}:${pageOrigin}`,
+      }).then((resp) => {
+        if (resp?.ok === false) {
+          unlockBtn.disabled = false;
+          text.textContent = resp.error?.message || "解锁请求失败，请检查桌面端。";
+        } else {
+          text.textContent = "已发送解锁请求，在桌面端解锁后点击“已解锁，重试”。";
+        }
+      });
+    }, true);
+    actions.appendChild(unlockBtn);
+    actions.appendChild(makeButton(doc, "已解锁，重试", () => {
+      panel.dismiss();
+      onRetry();
+    }));
+    actions.appendChild(makeButton(doc, "改用浏览器/硬件密钥", () => {
+      panel.dismiss();
+      onFallback();
+    }));
+    actions.appendChild(makeButton(doc, "取消", () => {
+      panel.dismiss();
+      onCancel();
+    }));
+    panel.body.appendChild(actions);
+  }
+
+  function handlePasskeyAssertFlow(req, pageOrigin) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (response) => {
+        if (!settled) {
+          settled = true;
+          resolve(response);
+        }
+      };
+      const fallback = () => finish({ ok: false, fallback: true });
+      const cancel = (code = "USER_CANCELLED", message = "passkey request cancelled") =>
+        finish({ ok: false, error: { code, message } });
+
+      const runList = () => {
+        void sendToBackground({
+          type: "freshwarden:passkey-list",
+          req: {
+            rp_id: req.rp_id,
+            origin: pageOrigin,
+            allow_credential_ids: Array.isArray(req.allow_credential_ids)
+              ? req.allow_credential_ids
+              : [],
+          },
+        }).then((listResp) => {
+          if (!listResp?.ok) {
+            const code = listResp?.error?.code;
+            if (code === "NATIVE_HOST_UNAVAILABLE" || code === "FORBIDDEN_SCOPE") {
+              fallback();
+              return;
+            }
+            if (code === "LOCKED") {
+              showPasskeyLockedOverlay("assert", pageOrigin, runList, fallback, () =>
+                cancel("LOCKED", "vault is locked"),
+              );
+              return;
+            }
+            const panel = makePasskeyPanel("通行密钥登录", () => {
+              panel.dismiss();
+              finish(listResp);
+            });
+            showPasskeyTerminalError(
+              panel,
+              passkeyErrorMessage(listResp?.error),
+              fallback,
+              () => finish(listResp),
+            );
+            return;
+          }
+
+          const credentials = Array.isArray(listResp.data?.credentials)
+            ? listResp.data.credentials
+            : [];
+          if (credentials.length === 0) {
+            fallback();
+            return;
+          }
+
+          const panel = makePasskeyPanel(`选择通行密钥 (${req.rp_id})`, () => {
+            panel.dismiss();
+            cancel();
+          });
+          const listWrap = doc.createElement("div");
+          listWrap.style.cssText = "display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;";
+          for (const cred of credentials) {
+            const primaryLabel = cred.item_name || cred.rp_name || cred.rp_id || "Passkey";
+            const secondaryLabel = cred.user_name || cred.user_display_name || "";
+            const label = secondaryLabel ? `${primaryLabel} · ${secondaryLabel}` : primaryLabel;
+            const btn = makeButton(doc, cred.item_id ? label : `${label} (临时)`, () => {
+              clearChildren(panel.body);
+              const waiting = doc.createElement("div");
+              waiting.textContent = "正在等待 FreshWarden 桌面端验证…";
+              waiting.style.cssText = "font-size:12px;color:#334155;";
+              panel.body.appendChild(waiting);
+              const authoritativeReq = {
+                ...req,
+                origin: pageOrigin,
+                credential_id: cred.credential_id,
+              };
+              void sendToBackground({
+                type: "freshwarden:passkey-assert",
+                req: authoritativeReq,
+              }).then((assertResp) => {
+                if (assertResp?.ok) {
+                  panel.dismiss();
+                  finish(assertResp);
+                  return;
+                }
+                showPasskeyTerminalError(
+                  panel,
+                  passkeyErrorMessage(assertResp?.error),
+                  fallback,
+                  () => finish(assertResp),
+                );
+              });
+            });
+            btn.style.cssText =
+              "width:100%;text-align:left;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;background:#ffffff;color:#0f172a;font-size:12px;cursor:pointer;";
+            listWrap.appendChild(btn);
+          }
+          panel.body.appendChild(listWrap);
+
+          const footer = doc.createElement("div");
+          footer.style.cssText = "display:flex;gap:8px;justify-content:space-between;";
+          footer.appendChild(makeButton(doc, "改用浏览器/硬件密钥", () => {
+            panel.dismiss();
+            fallback();
+          }));
+          footer.appendChild(makeButton(doc, "取消", () => {
+            panel.dismiss();
+            cancel();
+          }));
+          panel.body.appendChild(footer);
+        });
+      };
+
+      runList();
+    });
+  }
+
+  function handlePasskeyCreateFlow(req, pageOrigin) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (response) => {
+        if (!settled) {
+          settled = true;
+          resolve(response);
+        }
+      };
+      const fallback = () => finish({ ok: false, fallback: true });
+      const cancel = (code = "USER_CANCELLED", message = "passkey request cancelled") =>
+        finish({ ok: false, error: { code, message } });
+
+      const runContext = () => {
+        void sendToBackground({
+          type: "freshwarden:passkey-create-context",
+          req: {
+            rp_id: req.rp_id,
+            origin: pageOrigin,
+            exclude_credential_ids: Array.isArray(req.exclude_credential_ids)
+              ? req.exclude_credential_ids
+              : [],
+          },
+        }).then((ctxResp) => {
+          if (!ctxResp?.ok) {
+            const code = ctxResp?.error?.code;
+            if (code === "NATIVE_HOST_UNAVAILABLE") {
+              fallback();
+              return;
+            }
+            if (code === "LOCKED") {
+              showPasskeyLockedOverlay("create", pageOrigin, runContext, fallback, () =>
+                cancel("LOCKED", "vault is locked"),
+              );
+              return;
+            }
+            const panel = makePasskeyPanel("保存通行密钥", () => {
+              panel.dismiss();
+              finish(ctxResp);
+            });
+            showPasskeyTerminalError(
+              panel,
+              passkeyErrorMessage(ctxResp?.error),
+              fallback,
+              () => finish(ctxResp),
+            );
+            return;
+          }
+
+          if (ctxResp.data?.excluded_match === true) {
+            const panel = makePasskeyPanel("通行密钥已存在", () => {
+              panel.dismiss();
+              cancel("CREDENTIAL_EXCLUDED", "passkey already exists in FreshWarden");
+            });
+            showPasskeyTerminalError(
+              panel,
+              "FreshWarden 中已存在此站点的该通行密钥。",
+              fallback,
+              () => cancel("CREDENTIAL_EXCLUDED", "passkey already exists in FreshWarden"),
+            );
+            return;
+          }
+
+          if (ctxResp.data?.online === false) {
+            const panel = makePasskeyPanel("当前处于离线模式", () => {
+              panel.dismiss();
+              cancel("NETWORK_REQUIRED", "network connection required to save passkey");
+            });
+            showPasskeyTerminalError(
+              panel,
+              "当前处于离线模式，无法将新通行密钥保存到密码库。",
+              fallback,
+              () => cancel("NETWORK_REQUIRED", "network connection required to save passkey"),
+            );
+            return;
+          }
+
+          const candidates = Array.isArray(ctxResp.data?.candidates)
+            ? ctxResp.data.candidates
+            : [];
+          const defaultItemName = req.rp_name || req.rp_id || "Passkey";
+          let selectedMode = "create_new";
+          let selectedCipherId = null;
+
+          const panel = makePasskeyPanel("保存通行密钥到 FreshWarden", () => {
+            panel.dismiss();
+            cancel();
+          });
+          const meta = doc.createElement("div");
+          meta.textContent = `${req.rp_name || req.rp_id}${req.user_name ? ` · ${req.user_name}` : ""}`;
+          meta.style.cssText = "font-size:12px;color:#475569;";
+          panel.body.appendChild(meta);
+
+          const nameInput = doc.createElement("input");
+          nameInput.setAttribute("type", "text");
+          nameInput.value = defaultItemName;
+          nameInput.style.cssText =
+            "width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;color:#0f172a;font-size:12px;";
+
+          const optionButtons = [];
+          const refreshSelection = () => {
+            for (const entry of optionButtons) {
+              const active =
+                entry.mode === selectedMode && entry.cipherId === selectedCipherId;
+              entry.btn.setAttribute("data-selected", active ? "true" : "false");
+              entry.btn.style.borderColor = active ? "#1d4ed8" : "#cbd5e1";
+              entry.btn.style.background = active ? "#eff6ff" : "#ffffff";
+            }
+            nameInput.disabled = selectedMode !== "create_new";
+          };
+
+          const newBtn = makeButton(doc, "新建登录条目", () => {
+            selectedMode = "create_new";
+            selectedCipherId = null;
+            refreshSelection();
+          });
+          newBtn.setAttribute("data-persist-mode", "create_new");
+          newBtn.style.cssText =
+            "width:100%;text-align:left;padding:7px 10px;border:1px solid #1d4ed8;border-radius:8px;background:#eff6ff;color:#0f172a;font-size:12px;cursor:pointer;";
+          optionButtons.push({ mode: "create_new", cipherId: null, btn: newBtn });
+          panel.body.appendChild(newBtn);
+          panel.body.appendChild(nameInput);
+
+          for (const cand of candidates) {
+            const labelBase = cand.username ? `${cand.name} (${cand.username})` : cand.name;
+            const suffix = cand.writable ? "" : cand.reason === "read_only" ? " [只读]" : " [不可写]";
+            const candBtn = makeButton(doc, `绑定到：${labelBase}${suffix}`, () => {
+              if (!cand.writable) return;
+              selectedMode = "attach_existing";
+              selectedCipherId = cand.id;
+              refreshSelection();
+            });
+            candBtn.setAttribute("data-persist-mode", "attach_existing");
+            candBtn.setAttribute("data-cipher-id", String(cand.id));
+            if (!cand.writable) {
+              candBtn.disabled = true;
+              candBtn.setAttribute("disabled", "");
+            }
+            candBtn.style.cssText = cand.writable
+              ? "width:100%;text-align:left;padding:7px 10px;border:1px solid #cbd5e1;border-radius:8px;background:#ffffff;color:#0f172a;font-size:12px;cursor:pointer;"
+              : "width:100%;text-align:left;padding:7px 10px;border:1px solid #e2e8f0;border-radius:8px;background:#f1f5f9;color:#94a3b8;font-size:12px;cursor:not-allowed;";
+            optionButtons.push({ mode: "attach_existing", cipherId: cand.id, btn: candBtn });
+            panel.body.appendChild(candBtn);
+          }
+
+          refreshSelection();
+
+          const actions = doc.createElement("div");
+          actions.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;";
+          actions.appendChild(makeButton(doc, "改用浏览器/硬件密钥", () => {
+            panel.dismiss();
+            fallback();
+          }));
+          actions.appendChild(makeButton(doc, "取消", () => {
+            panel.dismiss();
+            cancel();
+          }));
+          const saveBtn = makeButton(doc, "保存通行密钥", () => {
+            const payload = {
+              ...req,
+              origin: pageOrigin,
+              persist_mode: selectedMode,
+              ...(selectedMode === "create_new"
+                ? { item_name: (nameInput.value || defaultItemName).trim() }
+                : { cipher_id: selectedCipherId }),
+            };
+            clearChildren(panel.body);
+            const waiting = doc.createElement("div");
+            waiting.textContent = "请在 FreshWarden 桌面端确认保存…";
+            waiting.style.cssText = "font-size:12px;color:#334155;";
+            panel.body.appendChild(waiting);
+            void sendToBackground({
+              type: "freshwarden:passkey-create",
+              req: payload,
+            }).then((createResp) => {
+              if (createResp?.ok) {
+                panel.dismiss();
+                finish(createResp);
+                return;
+              }
+              showPasskeyTerminalError(
+                panel,
+                passkeyErrorMessage(createResp?.error),
+                fallback,
+                () => finish(createResp),
+              );
+            });
+          }, true);
+          actions.appendChild(saveBtn);
+          panel.body.appendChild(actions);
+        });
+      };
+
+      runContext();
+    });
+  }
+
   function handleWindowMessage(event) {
     const pageOrigin = win.location.origin;
     if (!isUsableHttpOrigin(pageOrigin)) return;
@@ -1371,30 +1811,17 @@ export function createContentController({
     if (typeof data.req !== "object" || data.req === null || Array.isArray(data.req)) {
       return;
     }
-    const msgType =
-      data.action === "create"
-        ? "freshwarden:passkey-create"
-        : data.action === "assert"
-          ? "freshwarden:passkey-assert"
-          : null;
-    if (!msgType) return;
-
     // Never trust origin supplied by MAIN-world page JS; always overwrite from window.location.origin.
     const authoritativeReq = { ...data.req, origin: pageOrigin };
+    const flowPromise =
+      data.action === "create"
+        ? handlePasskeyCreateFlow(authoritativeReq, pageOrigin)
+        : data.action === "assert"
+          ? handlePasskeyAssertFlow(authoritativeReq, pageOrigin)
+          : null;
+    if (!flowPromise) return;
 
-    void sendToBackground({ type: msgType, req: authoritativeReq }).then((response) => {
-      if (response?.error?.code === "LOCKED") {
-        // Render non-focus-stealing unlock trigger instead of auto-requesting desktop unlock.
-        renderLockedUnlockPrompt({
-          doc,
-          reason: `passkey_${data.action}:${pageOrigin}`,
-          onUnlock: (reason) =>
-            sendToBackground({
-              type: "freshwarden:request-desktop-unlock",
-              reason,
-            }),
-        });
-      }
+    void flowPromise.then((response) => {
       win.postMessage(
         {
           channel: WEBAUTHN_CHANNEL,

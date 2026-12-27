@@ -35,6 +35,7 @@ pub struct PasskeyCreateRequest {
     pub origin: String,
     pub cipher_id: Option<String>,
     pub uv_verified: bool,
+    pub exclude_credential_ids: Vec<String>,
 }
 
 /// Output produced by [`create_passkey`].
@@ -67,6 +68,38 @@ pub struct PasskeyAssertionRequest {
     pub origin: String,
     pub credential_id: Option<String>,
     pub uv_verified: bool,
+    pub allow_credential_ids: Vec<String>,
+}
+
+/// Non-secret metadata describing a matching passkey available in the vault or session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasskeySummary {
+    pub credential_id: String,
+    pub rp_id: String,
+    pub rp_name: Option<String>,
+    pub user_name: Option<String>,
+    pub user_display_name: Option<String>,
+    pub item_id: Option<String>,
+    pub item_name: Option<String>,
+    pub creation_date: String,
+}
+
+/// Candidate Login item returned for browser Passkey registration targeting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasskeyCreateCandidate {
+    pub id: String,
+    pub name: String,
+    pub username: Option<String>,
+    pub writable: bool,
+    pub reason: Option<String>,
+}
+
+/// Pre-creation context returned to browser extensions before asking the user where to save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasskeyCreateContext {
+    pub online: bool,
+    pub excluded_match: bool,
+    pub candidates: Vec<PasskeyCreateCandidate>,
 }
 
 /// WebAuthn assertion output returned by [`sign_assertion`].

@@ -624,10 +624,12 @@ pub async fn respond_passkey_uv(
     request_id: String,
     approved: bool,
     uv_verified: bool,
+    master_password: Option<String>,
 ) -> Result<(), FrbError> {
+    let secret = master_password.map(zeroize::Zeroizing::new);
     get_client()
         .await?
-        .respond_passkey_uv(&request_id, approved, uv_verified)
+        .respond_passkey_uv(&request_id, approved, uv_verified, secret)
         .await
 }
 

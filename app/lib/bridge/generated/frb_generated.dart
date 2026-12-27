@@ -220,6 +220,7 @@ abstract class RustLibApi extends BaseApi {
     required String requestId,
     required bool approved,
     required bool uvVerified,
+    String? masterPassword,
   });
 
   Future<void> crateApiRespondSshApproval({
@@ -1567,6 +1568,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required String requestId,
     required bool approved,
     required bool uvVerified,
+    String? masterPassword,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -1575,6 +1577,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_String(requestId, serializer);
           sse_encode_bool(approved, serializer);
           sse_encode_bool(uvVerified, serializer);
+          sse_encode_opt_String(masterPassword, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -1587,7 +1590,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_frb_error,
         ),
         constMeta: kCrateApiRespondPasskeyUvConstMeta,
-        argValues: [requestId, approved, uvVerified],
+        argValues: [requestId, approved, uvVerified, masterPassword],
         apiImpl: this,
       ),
     );
@@ -1595,7 +1598,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   TaskConstMeta get kCrateApiRespondPasskeyUvConstMeta => const TaskConstMeta(
     debugName: "respond_passkey_uv",
-    argNames: ["requestId", "approved", "uvVerified"],
+    argNames: ["requestId", "approved", "uvVerified", "masterPassword"],
   );
 
   @override
@@ -3261,6 +3264,10 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           rpId: dco_decode_String(raw[2]),
           origin: dco_decode_String(raw[3]),
           action: dco_decode_String(raw[4]),
+          userName: dco_decode_opt_String(raw[5]),
+          persistMode: dco_decode_opt_String(raw[6]),
+          targetItemName: dco_decode_opt_String(raw[7]),
+          uvRequired: dco_decode_bool(raw[8]),
         );
       case 7:
         return VaultUiEvent_DesktopUnlockRequested(
@@ -4703,11 +4710,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         var var_rpId = sse_decode_String(deserializer);
         var var_origin = sse_decode_String(deserializer);
         var var_action = sse_decode_String(deserializer);
+        var var_userName = sse_decode_opt_String(deserializer);
+        var var_persistMode = sse_decode_opt_String(deserializer);
+        var var_targetItemName = sse_decode_opt_String(deserializer);
+        var var_uvRequired = sse_decode_bool(deserializer);
         return VaultUiEvent_PasskeyUvRequested(
           requestId: var_requestId,
           rpId: var_rpId,
           origin: var_origin,
           action: var_action,
+          userName: var_userName,
+          persistMode: var_persistMode,
+          targetItemName: var_targetItemName,
+          uvRequired: var_uvRequired,
         );
       case 7:
         var var_reason = sse_decode_String(deserializer);
@@ -5887,12 +5902,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         rpId: final rpId,
         origin: final origin,
         action: final action,
+        userName: final userName,
+        persistMode: final persistMode,
+        targetItemName: final targetItemName,
+        uvRequired: final uvRequired,
       ):
         sse_encode_i_32(6, serializer);
         sse_encode_String(requestId, serializer);
         sse_encode_String(rpId, serializer);
         sse_encode_String(origin, serializer);
         sse_encode_String(action, serializer);
+        sse_encode_opt_String(userName, serializer);
+        sse_encode_opt_String(persistMode, serializer);
+        sse_encode_opt_String(targetItemName, serializer);
+        sse_encode_bool(uvRequired, serializer);
       case VaultUiEvent_DesktopUnlockRequested(reason: final reason):
         sse_encode_i_32(7, serializer);
         sse_encode_String(reason, serializer);

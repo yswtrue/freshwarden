@@ -1206,6 +1206,7 @@ fn test_passkey_create_and_assertion_signature_verifies() {
             origin: "https://example.com".to_string(),
             cipher_id: None,
             uv_verified: false,
+            exclude_credential_ids: vec![],
         })
         .expect("passkey_create");
     assert_eq!(created.authenticator_data[32], 0x41);
@@ -1227,6 +1228,7 @@ fn test_passkey_create_and_assertion_signature_verifies() {
             origin: "https://example.com".to_string(),
             credential_id: Some(created.credential_id.clone()),
             uv_verified: true,
+            allow_credential_ids: vec![],
         })
         .expect("passkey_get_assertion");
     assert_eq!(assertion.authenticator_data[32], 0x05);
@@ -1919,6 +1921,7 @@ fn test_passkey_rejects_mismatched_origin_and_lowercases_rp_id_hash() {
             origin: "https://evil.com".to_string(),
             cipher_id: None,
             uv_verified: false,
+            exclude_credential_ids: vec![],
         }),
         Err(CoreError::InvalidInput(_))
     ));
@@ -1935,6 +1938,7 @@ fn test_passkey_rejects_mismatched_origin_and_lowercases_rp_id_hash() {
             origin: "https://app.example.com".to_string(),
             cipher_id: None,
             uv_verified: true,
+            exclude_credential_ids: vec![],
         })
         .unwrap();
     let expected_hash = digest::digest(&digest::SHA256, b"example.com");
@@ -1948,6 +1952,7 @@ fn test_passkey_rejects_mismatched_origin_and_lowercases_rp_id_hash() {
             origin: "https://example.com".to_string(),
             credential_id: Some(created.credential_id),
             uv_verified: false,
+            allow_credential_ids: vec![],
         })
         .unwrap();
     assert_eq!(&assertion.authenticator_data[..32], expected_hash.as_ref());
@@ -2044,6 +2049,7 @@ fn test_passkey_create_enforces_locked_signature_and_readonly_guards() {
         origin: "https://example.com".to_string(),
         cipher_id: Some(cid.to_string()),
         uv_verified: false,
+        exclude_credential_ids: vec![],
     };
 
     assert_eq!(
@@ -2152,6 +2158,7 @@ fn test_passkey_assert_rejects_tampered_signature_before_uv_and_on_assertion() {
         origin: "https://example.com".to_string(),
         credential_id: Some(cred_id),
         uv_verified: true,
+        allow_credential_ids: vec![],
     };
 
     assert_eq!(
@@ -5736,4 +5743,682 @@ async fn test_record_item_use_persists_offline_and_ranks_match_uris() {
     assert_eq!(ro_matches[1].last_used_utc, Some(ts_b));
 
     let _ = std::fs::remove_file(&temp_db);
+}
+
+#[tokio::test]
+async fn test_legacy_fido2_credentials_full_encstring_roundtrip_and_plaintext_compat() {
+    let server = MockServer::start().await;
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let mk = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .unwrap();
+    let user_key = UserKey::new(vec![0x71u8; 64]);
+    let wrapped_user_key = engine.wrap_user_key(&mk, &user_key).unwrap();
+    let account_id = AccountId("acct-fido2-enc-compat".to_string());
+
+    let enc_v1 = |plain: &str| {
+        engine
+            .encrypt_v1(plain.as_bytes(), user_key.as_bytes())
+            .unwrap()
+            .0
+    };
+
+    let sync_body = json!({
+        "profile": {
+            "id": account_id.0,
+            "email": TEST_EMAIL,
+            "key": wrapped_user_key.0,
+            "encryptionProfileHint": "v1"
+        },
+        "ciphers": [
+            {
+                "id": "legacy-plain-fido2",
+                "type": 1,
+                "name": enc_v1("Plain Fido2"),
+                "favorite": false,
+                "collectionIds": [],
+                "login": {
+                    "username": enc_v1("plain-alice"),
+                    "uris": [{ "uri": enc_v1("https://123.com") }],
+                    "fido2Credentials": [{
+                        "credentialId": "legacy-cred-1",
+                        "keyType": "public-key",
+                        "keyAlgorithm": "ECDSA",
+                        "keyCurve": "P-256",
+                        "keyValue": enc_v1("legacy-key-b64"),
+                        "rpId": "123.com",
+                        "rpName": "123 Site",
+                        "userHandle": "dXNlci1oYW5kbGU",
+                        "userName": enc_v1("plain-alice"),
+                        "userDisplayName": enc_v1("Plain Alice"),
+                        "counter": 7,
+                        "discoverable": false,
+                        "creationDate": "2026-12-01T00:00:00.000Z",
+                        "unknownVendorField": "preserve-me"
+                    }]
+                }
+            },
+            {
+                "id": "official-enc-fido2",
+                "type": 1,
+                "name": enc_v1("Official Enc Fido2"),
+                "favorite": false,
+                "collectionIds": [],
+                "login": {
+                    "username": enc_v1("enc-bob"),
+                    "uris": [{ "uri": enc_v1("https://example.org") }],
+                    "fido2Credentials": [{
+                        "credentialId": enc_v1("official-cred-2"),
+                        "keyType": enc_v1("public-key"),
+                        "keyAlgorithm": enc_v1("ECDSA"),
+                        "keyCurve": enc_v1("P-256"),
+                        "keyValue": enc_v1("official-key-b64"),
+                        "rpId": enc_v1("example.org"),
+                        "rpName": enc_v1("Example Org"),
+                        "userHandle": enc_v1("Ym9iLWhhbmRsZQ"),
+                        "userName": enc_v1("enc-bob"),
+                        "userDisplayName": enc_v1("Enc Bob"),
+                        "counter": enc_v1("42"),
+                        "discoverable": enc_v1("true"),
+                        "creationDate": "2026-12-02T00:00:00.000Z"
+                    }]
+                }
+            }
+        ],
+        "folders": [],
+        "collections": [],
+        "organizations": []
+    });
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0, "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-fido2-compat",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "Key": wrapped_user_key.0
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sync_body))
+        .mount(&server)
+        .await;
+
+    let captured_put = Arc::new(Mutex::new(Vec::new()));
+    let captured_put_clone = Arc::clone(&captured_put);
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/legacy-plain-fido2"))
+        .respond_with(move |req: &Request| {
+            let mut body: Value = serde_json::from_slice(&req.body).unwrap();
+            captured_put_clone.lock().unwrap().push(body.clone());
+            body["revisionDate"] = json!("2026-12-27T00:00:00.000Z");
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .mount(&server)
+        .await;
+
+    let endpoints = ServerEndpoints::self_hosted(&server.uri(), None).unwrap();
+    let store = VaultStore::open(Path::new(":memory:")).unwrap();
+    let mut core = make_core(
+        endpoints,
+        store,
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+
+    // Verify both legacy plaintext (including numeric-prefix domain `123.com`) and official EncString decode properly.
+    let plain_item = core.get_item("legacy-plain-fido2").unwrap();
+    if let VaultItemData::Login(login) = &plain_item.data {
+        let c = &login.fido2_credentials[0];
+        assert_eq!(c.credential_id, "legacy-cred-1");
+        assert_eq!(c.rp_id, "123.com");
+        assert_eq!(c.rp_name.as_deref(), Some("123 Site"));
+        assert_eq!(c.counter, 7);
+        assert!(!c.discoverable);
+    } else {
+        panic!("expected Login item");
+    }
+
+    let official_item = core.get_item("official-enc-fido2").unwrap();
+    if let VaultItemData::Login(login) = &official_item.data {
+        let c = &login.fido2_credentials[0];
+        assert_eq!(c.credential_id, "official-cred-2");
+        assert_eq!(c.rp_id, "example.org");
+        assert_eq!(c.rp_name.as_deref(), Some("Example Org"));
+        assert_eq!(c.counter, 42);
+        assert!(c.discoverable);
+    } else {
+        panic!("expected Login item");
+    }
+
+    // Re-save the legacy item and assert every fido2Credentials field except creationDate is encrypted 2. EncString on wire.
+    let updated = core
+        .update_item("legacy-plain-fido2", plain_item)
+        .await
+        .unwrap();
+    let wire_bodies = captured_put.lock().unwrap();
+    assert_eq!(wire_bodies.len(), 1);
+    let wire_cred = wire_bodies[0]["login"]["fido2Credentials"][0]
+        .as_object()
+        .unwrap();
+    for field in [
+        "credentialId",
+        "keyType",
+        "keyAlgorithm",
+        "keyCurve",
+        "keyValue",
+        "rpId",
+        "rpName",
+        "userHandle",
+        "userName",
+        "userDisplayName",
+        "counter",
+        "discoverable",
+    ] {
+        let val = wire_cred[field]
+            .as_str()
+            .unwrap_or_else(|| panic!("{field} must be EncString"));
+        assert!(
+            val.starts_with("2."),
+            "expected {field} to be V1 EncString (2.*), got {val}"
+        );
+    }
+    assert_eq!(
+        wire_cred["creationDate"].as_str(),
+        Some("2026-12-01T00:00:00.000Z")
+    );
+    assert_eq!(
+        wire_cred["unknownVendorField"].as_str(),
+        Some("preserve-me")
+    );
+    if let VaultItemData::Login(login) = &updated.data {
+        assert_eq!(login.fido2_credentials[0].rp_id, "123.com");
+        assert_eq!(login.fido2_credentials[0].counter, 7);
+        assert!(!login.fido2_credentials[0].discoverable);
+    } else {
+        panic!("expected Login item");
+    }
+}
+
+#[test]
+fn test_passkey_list_allow_credentials_and_signature_guard() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ring::rand::SystemRandom;
+    use ring::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+
+    let fixtures = V2TestFixtures::new();
+    let (sk, vk) = generate_signing_keypair();
+    let account_id = AccountId("acct-pk-list".to_string());
+    let mut store = VaultStore::open(Path::new(":memory:")).unwrap();
+
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new())
+        .unwrap();
+    let kv = URL_SAFE_NO_PAD.encode(pkcs8.as_ref());
+    let cred1 = "cred-alice-0001".to_string();
+    let cred2 = "cred-bob-0002".to_string();
+    let cred_bad = "cred-bad-0003".to_string();
+
+    let signed_name = fixtures.enc_v2_signed("BadSigItem", Some(&sk));
+    let (base, sig_b64) = signed_name.split_once('|').unwrap();
+    let mut sig_bytes = STANDARD.decode(sig_b64).unwrap();
+    let last = sig_bytes.len() - 1;
+    sig_bytes[last] ^= 0x01;
+    let bad_sig = STANDARD.encode(sig_bytes);
+
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: account_id.clone(),
+                server_url: "http://127.0.0.1:9".to_string(),
+                identity_url: "http://127.0.0.1:9/identity".to_string(),
+                email: TEST_EMAIL.to_string(),
+                kdf_json: fixtures.kdf_json.clone(),
+                encrypted_profile_key: fixtures.enc_user_key.clone(),
+                encrypted_private_key: Some(fixtures.enc_private_key.clone()),
+                user_decryption_options_json: Some(
+                    json!({ "verifyingKey": STANDARD.encode(vk.as_bytes()) }).to_string(),
+                ),
+                account_revision: None,
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: None,
+            },
+            ciphers: vec![
+                (
+                    "pk-alice".to_string(),
+                    json!({
+                        "id": "pk-alice",
+                        "type": 1,
+                        "name": fixtures.enc_v2("Alice Login"),
+                        "favorite": false,
+                        "collectionIds": [],
+                        "login": {
+                            "username": fixtures.enc_v2("alice"),
+                            "uris": [{ "uri": fixtures.enc_v2("https://example.com") }],
+                            "fido2Credentials": [{
+                                "credentialId": cred1,
+                                "keyType": "public-key",
+                                "keyAlgorithm": "ECDSA",
+                                "keyCurve": "P-256",
+                                "keyValue": fixtures.enc_v2(&kv),
+                                "rpId": "example.com",
+                                "userHandle": "YWxpY2U",
+                                "userName": fixtures.enc_v2("alice"),
+                                "counter": 0,
+                                "discoverable": true,
+                                "creationDate": "2026-12-01T00:00:00.000Z"
+                            }]
+                        }
+                    })
+                    .to_string(),
+                ),
+                (
+                    "pk-bob".to_string(),
+                    json!({
+                        "id": "pk-bob",
+                        "type": 1,
+                        "name": fixtures.enc_v2("Bob Login"),
+                        "favorite": false,
+                        "collectionIds": [],
+                        "login": {
+                            "username": fixtures.enc_v2("bob"),
+                            "uris": [{ "uri": fixtures.enc_v2("https://example.com") }],
+                            "fido2Credentials": [{
+                                "credentialId": cred2,
+                                "keyType": "public-key",
+                                "keyAlgorithm": "ECDSA",
+                                "keyCurve": "P-256",
+                                "keyValue": fixtures.enc_v2(&kv),
+                                "rpId": "example.com",
+                                "userHandle": "Ym9i",
+                                "userName": fixtures.enc_v2("bob"),
+                                "counter": 0,
+                                "discoverable": true,
+                                "creationDate": "2026-12-10T00:00:00.000Z"
+                            }]
+                        }
+                    })
+                    .to_string(),
+                ),
+                (
+                    "pk-bad".to_string(),
+                    json!({
+                        "id": "pk-bad",
+                        "type": 1,
+                        "name": base,
+                        "favorite": false,
+                        "collectionIds": [],
+                        "fwSignatures": { "name": bad_sig },
+                        "login": {
+                            "username": fixtures.enc_v2("mallory"),
+                            "uris": [{ "uri": fixtures.enc_v2("https://bad.example.net") }],
+                            "fido2Credentials": [{
+                                "credentialId": cred_bad,
+                                "keyType": "public-key",
+                                "keyAlgorithm": "ECDSA",
+                                "keyCurve": "P-256",
+                                "keyValue": fixtures.enc_v2(&kv),
+                                "rpId": "bad.example.net",
+                                "userHandle": "bWFsbG9yeQ",
+                                "counter": 0,
+                                "discoverable": true,
+                                "creationDate": "2026-12-11T00:00:00.000Z"
+                            }]
+                        }
+                    })
+                    .to_string(),
+                ),
+            ],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .unwrap();
+
+    let mut core = make_core(
+        ServerEndpoints::self_hosted("http://127.0.0.1:9", None).unwrap(),
+        store,
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.unlock_with_password(&account_id, TEST_PASSWORD)
+        .unwrap();
+
+    let all = core
+        .list_matching_passkeys("example.com", "https://example.com", &[])
+        .unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].credential_id, cred2);
+    assert_eq!(all[1].credential_id, cred1);
+
+    let filtered = core
+        .list_matching_passkeys(
+            "example.com",
+            "https://example.com",
+            &["nonexistent".to_string(), cred1.clone()],
+        )
+        .unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].credential_id, cred1);
+
+    // Assertion honors full allow_credential_ids list when credential_id is None.
+    let assertion = core
+        .passkey_get_assertion(PasskeyAssertionRequest {
+            rp_id: "example.com".to_string(),
+            challenge: b"allow-list-challenge".to_vec(),
+            origin: "https://example.com".to_string(),
+            credential_id: None,
+            uv_verified: false,
+            allow_credential_ids: vec!["other-cred".to_string(), cred1.clone()],
+        })
+        .unwrap();
+    assert_eq!(assertion.credential_id, cred1);
+
+    // Matching a tampered item fails closed with SignatureInvalid.
+    assert_eq!(
+        core.list_matching_passkeys("bad.example.net", "https://bad.example.net", &[])
+            .unwrap_err(),
+        CoreError::SignatureInvalid
+    );
+}
+
+#[tokio::test]
+async fn test_passkey_create_context_and_atomic_persist_new_and_attach() {
+    let fixtures = V2TestFixtures::new();
+    let server = MockServer::start().await;
+    let account_id = AccountId("acct-pk-persist".to_string());
+    let ro_org_id = "org-ro-pk";
+    let ro_col_id = "col-ro-pk";
+    let existing_id = "existing-login-pk";
+    let ro_id = "ro-login-pk";
+
+    let sync_body = json!({
+        "profile": {
+            "id": account_id.0,
+            "email": TEST_EMAIL,
+            "key": fixtures.enc_user_key,
+            "privateKey": fixtures.enc_private_key,
+            "encryptionProfileHint": "v2",
+            "organizations": [{
+                "id": ro_org_id,
+                "name": "ReadOnly Org",
+                "key": TEST_RSA_OAEP_SHA1_TYPE4
+            }]
+        },
+        "ciphers": [
+            {
+                "id": existing_id,
+                "type": 1,
+                "name": fixtures.enc_v2("Example Existing"),
+                "favorite": false,
+                "collectionIds": [],
+                "login": {
+                    "username": fixtures.enc_v2("alice"),
+                    "uris": [{ "uri": fixtures.enc_v2("https://example.com") }]
+                }
+            },
+            {
+                "id": ro_id,
+                "type": 1,
+                "name": fixtures.enc_v1_org("Example ReadOnly"),
+                "organizationId": ro_org_id,
+                "favorite": false,
+                "collectionIds": [ro_col_id],
+                "login": {
+                    "username": fixtures.enc_v1_org("org-alice"),
+                    "uris": [{ "uri": fixtures.enc_v1_org("https://example.com") }]
+                }
+            }
+        ],
+        "folders": [],
+        "collections": [{
+            "id": ro_col_id,
+            "organizationId": ro_org_id,
+            "name": fixtures.enc_v1_org("RO Collection"),
+            "readOnly": true
+        }],
+        "organizations": [{
+            "id": ro_org_id,
+            "name": "ReadOnly Org",
+            "key": TEST_RSA_OAEP_SHA1_TYPE4
+        }]
+    });
+    mount_auth_and_sync(&server, &fixtures, sync_body).await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/ciphers"))
+        .respond_with(move |req: &Request| {
+            let mut body: Value = serde_json::from_slice(&req.body).unwrap();
+            body["id"] = json!("new-pk-cipher-1");
+            body["revisionDate"] = json!("2026-12-27T01:00:00.000Z");
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .mount(&server)
+        .await;
+
+    let fail_put = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_put_clone = Arc::clone(&fail_put);
+    Mock::given(method("PUT"))
+        .and(path(format!("/api/ciphers/{existing_id}")))
+        .respond_with(move |req: &Request| {
+            if fail_put_clone.load(std::sync::atomic::Ordering::SeqCst) {
+                return ResponseTemplate::new(500);
+            }
+            let mut body: Value = serde_json::from_slice(&req.body).unwrap();
+            body["revisionDate"] = json!("2026-12-27T02:00:00.000Z");
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .mount(&server)
+        .await;
+
+    let endpoints = ServerEndpoints::self_hosted(&server.uri(), None).unwrap();
+    let store = VaultStore::open(Path::new(":memory:")).unwrap();
+    let mut core = make_core(
+        endpoints,
+        store,
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+
+    // Verify passkey_create_context marks existing writable and org item read_only.
+    let ctx = core
+        .passkey_create_context("example.com", "https://example.com", &[])
+        .unwrap();
+    assert!(ctx.online);
+    assert!(!ctx.excluded_match);
+    let existing_cand = ctx.candidates.iter().find(|c| c.id == existing_id).unwrap();
+    assert!(existing_cand.writable);
+    let ro_cand = ctx.candidates.iter().find(|c| c.id == ro_id).unwrap();
+    assert!(!ro_cand.writable);
+    assert_eq!(ro_cand.reason.as_deref(), Some("read_only"));
+
+    // Create new Login item with persisted passkey.
+    let req_new = PasskeyCreateRequest {
+        rp_id: "example.com".to_string(),
+        rp_name: "Example".to_string(),
+        user_id: b"user-new".to_vec(),
+        user_name: "new@example.com".to_string(),
+        user_display_name: "New User".to_string(),
+        challenge: b"chal-new".to_vec(),
+        origin: "https://example.com".to_string(),
+        cipher_id: None,
+        uv_verified: true,
+        exclude_credential_ids: vec![],
+    };
+    let (created_pk, created_item) = core
+        .passkey_create_and_persist_new(req_new, Some("My Example Passkey".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(created_item.name, "My Example Passkey");
+    if let VaultItemData::Login(login) = &created_item.data {
+        assert_eq!(login.fido2_credentials.len(), 1);
+        assert_eq!(
+            login.fido2_credentials[0].credential_id,
+            created_pk.credential_id
+        );
+    } else {
+        panic!("expected Login item");
+    }
+
+    // exclude_credential_ids detects newly persisted passkey.
+    let ctx_excl = core
+        .passkey_create_context(
+            "example.com",
+            "https://example.com",
+            std::slice::from_ref(&created_pk.credential_id),
+        )
+        .unwrap();
+    assert!(ctx_excl.excluded_match);
+    let excl_req = PasskeyCreateRequest {
+        rp_id: "example.com".to_string(),
+        rp_name: "Example".to_string(),
+        user_id: b"user-dup".to_vec(),
+        user_name: "dup".to_string(),
+        user_display_name: "Dup".to_string(),
+        challenge: b"chal-dup".to_vec(),
+        origin: "https://example.com".to_string(),
+        cipher_id: None,
+        uv_verified: false,
+        exclude_credential_ids: vec![created_pk.credential_id.clone()],
+    };
+    assert_eq!(
+        core.check_passkey_create_preconditions(&excl_req)
+            .unwrap_err(),
+        CoreError::CredentialExcluded
+    );
+
+    // Failed attach must NOT mutate in-memory item.
+    fail_put.store(true, std::sync::atomic::Ordering::SeqCst);
+    let attach_req = PasskeyCreateRequest {
+        rp_id: "example.com".to_string(),
+        rp_name: "Example".to_string(),
+        user_id: b"user-att".to_vec(),
+        user_name: "alice".to_string(),
+        user_display_name: "Alice".to_string(),
+        challenge: b"chal-att".to_vec(),
+        origin: "https://example.com".to_string(),
+        cipher_id: Some(existing_id.to_string()),
+        uv_verified: false,
+        exclude_credential_ids: vec![],
+    };
+    assert!(core
+        .passkey_create_and_attach(attach_req.clone(), existing_id)
+        .await
+        .is_err());
+    if let VaultItemData::Login(login) = &core.get_item(existing_id).unwrap().data {
+        assert!(
+            login.fido2_credentials.is_empty(),
+            "failed attach must not leave mutated credential in memory"
+        );
+    }
+
+    // Successful attach persists cleanly.
+    fail_put.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (attached_pk, attached_item) = core
+        .passkey_create_and_attach(attach_req, existing_id)
+        .await
+        .unwrap();
+    if let VaultItemData::Login(login) = &attached_item.data {
+        assert_eq!(login.fido2_credentials.len(), 1);
+        assert_eq!(
+            login.fido2_credentials[0].credential_id,
+            attached_pk.credential_id
+        );
+    }
+
+    // Offline mode rejects persistent create preconditions with NetworkRequired.
+    core.lock();
+    core.unlock_with_password(&account_id, TEST_PASSWORD)
+        .unwrap();
+    assert!(!core.is_online());
+    let offline_ctx = core
+        .passkey_create_context("example.com", "https://example.com", &[])
+        .unwrap();
+    assert!(!offline_ctx.online);
+    assert_eq!(
+        core.check_passkey_create_persist_preconditions(
+            &PasskeyCreateRequest {
+                rp_id: "example.com".to_string(),
+                rp_name: "Example".to_string(),
+                user_id: b"u".to_vec(),
+                user_name: "a".to_string(),
+                user_display_name: "A".to_string(),
+                challenge: b"c".to_vec(),
+                origin: "https://example.com".to_string(),
+                cipher_id: None,
+                uv_verified: false,
+                exclude_credential_ids: vec![],
+            },
+            None,
+        )
+        .unwrap_err(),
+        CoreError::NetworkRequired
+    );
+}
+
+#[test]
+fn test_verify_master_password_for_passkey_uv() {
+    let fixtures = V2TestFixtures::new();
+    let account_id = AccountId("acct-verify-mp".to_string());
+    let mut store = VaultStore::open(Path::new(":memory:")).unwrap();
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: account_id.clone(),
+                server_url: "http://127.0.0.1:9".to_string(),
+                identity_url: "http://127.0.0.1:9/identity".to_string(),
+                email: TEST_EMAIL.to_string(),
+                kdf_json: fixtures.kdf_json.clone(),
+                encrypted_profile_key: fixtures.enc_user_key.clone(),
+                encrypted_private_key: Some(fixtures.enc_private_key.clone()),
+                user_decryption_options_json: None,
+                account_revision: None,
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: None,
+            },
+            ciphers: vec![],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .unwrap();
+
+    let mut core = make_core(
+        ServerEndpoints::self_hosted("http://127.0.0.1:9", None).unwrap(),
+        store,
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    assert_eq!(
+        core.verify_master_password(TEST_PASSWORD).unwrap_err(),
+        CoreError::Locked
+    );
+    core.unlock_with_password(&account_id, TEST_PASSWORD)
+        .unwrap();
+    assert_eq!(core.verify_master_password(TEST_PASSWORD), Ok(()));
+    assert!(matches!(
+        core.verify_master_password("wrong-password"),
+        Err(CoreError::Crypto(_))
+    ));
 }

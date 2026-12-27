@@ -653,6 +653,7 @@ impl CoreClient for MockBiometricClient {
         _request_id: &str,
         _approved: bool,
         _uv_verified: bool,
+        _master_password: Option<zeroize::Zeroizing<String>>,
     ) -> Result<(), FrbError> {
         unimplemented!()
     }

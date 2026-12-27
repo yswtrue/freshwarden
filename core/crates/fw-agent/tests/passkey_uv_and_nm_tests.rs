@@ -234,6 +234,7 @@ async fn test_passkey_uv_required_blocks_without_approval_and_locked_returns_imm
             request_id: "r1".into(),
             approved: true,
             uv_verified: true,
+            master_password: None,
         }
     ));
     assert!(is_request_allowed(
@@ -249,6 +250,10 @@ async fn test_passkey_uv_required_blocks_without_approval_and_locked_returns_imm
             rp_id: "example.com".into(),
             origin: "https://example.com".into(),
             action: "create".into(),
+            user_name: None,
+            persist_mode: None,
+            target_item_name: None,
+            uv_required: true,
         }
     ));
     assert!(!is_event_allowed(
@@ -391,6 +396,7 @@ async fn test_passkey_uv_required_blocks_without_approval_and_locked_returns_imm
             rp_id,
             origin,
             action,
+            ..
         } => {
             assert_eq!(rp_id, "example.com");
             assert_eq!(origin, "https://example.com");
@@ -409,6 +415,7 @@ async fn test_passkey_uv_required_blocks_without_approval_and_locked_returns_imm
             request_id: req_id.clone(),
             approved: true,
             uv_verified: true,
+            master_password: None,
         })
         .await
         .expect("nm respond uv");
@@ -428,6 +435,7 @@ async fn test_passkey_uv_required_blocks_without_approval_and_locked_returns_imm
                 request_id: req_id,
                 approved: true,
                 uv_verified: true,
+                master_password: None,
             })
             .await
             .expect("primary approve uv"),
@@ -476,6 +484,7 @@ async fn test_passkey_uv_required_blocks_without_approval_and_locked_returns_imm
             request_id: req_id,
             approved: false,
             uv_verified: false,
+            master_password: None,
         })
         .await
         .expect("cancel");
@@ -511,6 +520,7 @@ async fn test_passkey_uv_required_blocks_without_approval_and_locked_returns_imm
             request_id: req_id,
             approved: true,
             uv_verified: false,
+            master_password: None,
         })
         .await
         .expect("unverified");
@@ -553,6 +563,7 @@ async fn test_passkey_uv_required_blocks_without_approval_and_locked_returns_imm
             request_id: req_id,
             approved: true,
             uv_verified: true,
+            master_password: None,
         })
         .await
         .expect("approve assert");
@@ -863,6 +874,7 @@ async fn test_passkey_uv_disconnect_releases_pending_slots_and_draft_size_is_cap
                 request_id: req_id.clone(),
                 approved: false,
                 uv_verified: false,
+                master_password: None,
             })
             .await
             .expect("probe stale uv");
@@ -894,6 +906,7 @@ async fn test_passkey_uv_disconnect_releases_pending_slots_and_draft_size_is_cap
             request_id: req_id,
             approved: true,
             uv_verified: true,
+            master_password: None,
         })
         .await
         .expect("approve 17th");
@@ -1142,6 +1155,356 @@ async fn test_nm_record_item_use_and_fill_emit_item_used_event() {
         matches!(ev2, AgentEvent::ItemUsed { ref id, .. } if id == "cipher-1"),
         "expected ItemUsed after GetFillCredentials, got {ev2:?}"
     );
+
+    server.shutdown();
+    handle.await.expect("server join");
+}
+
+#[tokio::test]
+async fn test_nm_persistent_passkey_create_approval_and_master_password_retry() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    let mock_http = MockServer::start().await;
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let mk = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .unwrap();
+    let user_key = UserKey::new(vec![0x55u8; 64]);
+    let enc_user_key = engine.wrap_user_key(&mk, &user_key).unwrap().0;
+    let account_id = AccountId("acct-nm-persist-pk".to_string());
+    let sync_body = json!({
+        "profile": {
+            "id": account_id.0,
+            "email": TEST_EMAIL,
+            "key": enc_user_key,
+            "encryptionProfileHint": "v1"
+        },
+        "ciphers": [],
+        "folders": [],
+        "collections": [],
+        "organizations": []
+    });
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0, "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&mock_http)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-nm-persist",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "Key": enc_user_key
+        })))
+        .mount(&mock_http)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sync_body))
+        .mount(&mock_http)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/ciphers"))
+        .respond_with(|req: &Request| {
+            let mut body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            body["id"] = json!("persisted-nm-pk-1");
+            body["revisionDate"] = json!("2026-12-27T03:00:00.000Z");
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .mount(&mock_http)
+        .await;
+
+    let dir = TempEndpointDir::new("nm-persist-pk");
+    let store = VaultStore::open(std::path::Path::new(":memory:")).unwrap();
+    let endpoints = ServerEndpoints::self_hosted(&mock_http.uri(), None).unwrap();
+    let api = BitwardenApiClient::new(
+        endpoints,
+        "dev-agent-persist".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .unwrap();
+    let core = Arc::new(Mutex::new(VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        store,
+        Arc::new(InMemorySecretStore::new()),
+        api,
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    )));
+    let server = Arc::new(
+        AgentServer::bind(
+            AgentConfig {
+                primary_endpoint: dir.primary(),
+                nm_endpoint: dir.nm(),
+                lock_check_interval_ms: 100,
+            },
+            core,
+        )
+        .expect("bind agent"),
+    );
+    let handle = tokio::spawn({
+        let server = server.clone();
+        async move {
+            server.run().await.expect("agent server run");
+        }
+    });
+
+    let mut primary = AgentClient::connect(&dir.primary()).await.unwrap();
+    let mut nm = AgentClient::connect(&dir.nm()).await.unwrap();
+
+    // Verify nm_scope allows PasskeyList, PasskeyCreateContext, create_new, attach_existing.
+    assert!(is_request_allowed(
+        EndpointKind::RestrictedNativeMessaging,
+        &AgentRequest::PasskeyList {
+            rp_id: "example.com".into(),
+            origin: "https://example.com".into(),
+            allow_credential_ids: vec![],
+        }
+    ));
+    assert!(is_request_allowed(
+        EndpointKind::RestrictedNativeMessaging,
+        &AgentRequest::PasskeyCreateContext {
+            rp_id: "example.com".into(),
+            origin: "https://example.com".into(),
+            exclude_credential_ids: vec![],
+        }
+    ));
+    assert!(is_request_allowed(
+        EndpointKind::RestrictedNativeMessaging,
+        &AgentRequest::PasskeyCreate {
+            req: json!({
+                "persist_mode": "attach_existing",
+                "cipher_id": "abc"
+            })
+        }
+    ));
+    assert!(!is_request_allowed(
+        EndpointKind::RestrictedNativeMessaging,
+        &AgentRequest::PasskeyCreate {
+            req: json!({
+                "persist_mode": "bogus",
+                "cipher_id": null
+            })
+        }
+    ));
+
+    // Online login so persistent writes are allowed.
+    assert!(matches!(
+        primary
+            .call(AgentRequest::LoginPassword {
+                server_url: mock_http.uri(),
+                custom_ca_pem: None,
+                email: TEST_EMAIL.to_string(),
+                password: zeroize::Zeroizing::new(TEST_PASSWORD.to_string()),
+                two_factor: None,
+                new_device_otp: None,
+            })
+            .await
+            .unwrap(),
+        AgentResponse::Ok(_)
+    ));
+
+    // 1. Without a connected primary subscriber, persistent create_new MUST fail closed with NO_APPROVER.
+    let create_req = |uv: &str| AgentRequest::PasskeyCreate {
+        req: json!({
+            "rp_id": "example.com",
+            "rp_name": "Example",
+            "user_id": URL_SAFE_NO_PAD.encode(b"alice-id"),
+            "user_name": "alice@example.com",
+            "user_display_name": "Alice",
+            "challenge": URL_SAFE_NO_PAD.encode(b"chal-persist"),
+            "origin": "https://example.com",
+            "persist_mode": "create_new",
+            "item_name": "Example Passkey",
+            "user_verification": uv
+        }),
+    };
+    let no_approver = nm.call(create_req("preferred")).await.unwrap();
+    assert!(
+        matches!(no_approver, AgentResponse::Err { ref code, .. } if code == "NO_APPROVER"),
+        "expected NO_APPROVER without primary subscriber, got {no_approver:?}"
+    );
+
+    // 2. Subscribe primary client; preferred create_new accepts approved=true, uv_verified=false (FLAGS_UP only = 0x41).
+    let events_client = AgentClient::connect(&dir.primary()).await.unwrap();
+    let mut primary_events = events_client.subscribe_events().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let nm_ep = dir.nm();
+    let create_task = tokio::spawn(async move {
+        let mut c = AgentClient::connect(&nm_ep).await.unwrap();
+        c.call(create_req("preferred")).await.unwrap()
+    });
+    let (req_id, uv_required, persist_mode, target_item_name, user_name) =
+        match timeout(Duration::from_secs(2), primary_events.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        {
+            AgentEvent::PasskeyUvRequested {
+                request_id,
+                uv_required,
+                persist_mode,
+                target_item_name,
+                user_name,
+                ..
+            } => (
+                request_id,
+                uv_required,
+                persist_mode,
+                target_item_name,
+                user_name,
+            ),
+            other => panic!("expected PasskeyUvRequested, got {other:?}"),
+        };
+    assert!(!uv_required);
+    assert_eq!(persist_mode.as_deref(), Some("create_new"));
+    assert_eq!(target_item_name.as_deref(), Some("Example Passkey"));
+    assert_eq!(user_name.as_deref(), Some("alice@example.com"));
+
+    assert!(matches!(
+        primary
+            .call(AgentRequest::RespondPasskeyUv {
+                request_id: req_id,
+                approved: true,
+                uv_verified: false,
+                master_password: None,
+            })
+            .await
+            .unwrap(),
+        AgentResponse::Ok(_)
+    ));
+    let created_cred_id = match timeout(Duration::from_secs(2), create_task)
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        AgentResponse::Ok(v) => {
+            let auth_data = URL_SAFE_NO_PAD
+                .decode(v["authenticator_data"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(auth_data[32], 0x41, "expected UP+AT without UV");
+            v["credential_id"].as_str().unwrap().to_string()
+        }
+        other => panic!("expected Ok persisted passkey, got {other:?}"),
+    };
+
+    // Drain SyncCompleted event emitted after persistence.
+    let sync_ev = timeout(Duration::from_secs(2), primary_events.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(sync_ev, AgentEvent::SyncCompleted));
+
+    // PasskeyList now returns the persisted credential with item_id.
+    let listed = nm
+        .call(AgentRequest::PasskeyList {
+            rp_id: "example.com".into(),
+            origin: "https://example.com".into(),
+            allow_credential_ids: vec![created_cred_id.clone()],
+        })
+        .await
+        .unwrap();
+    match listed {
+        AgentResponse::Ok(v) => {
+            let creds = v["credentials"].as_array().unwrap();
+            assert_eq!(creds.len(), 1);
+            assert_eq!(creds[0]["credential_id"], json!(created_cred_id));
+            assert_eq!(creds[0]["item_id"], json!("persisted-nm-pk-1"));
+        }
+        other => panic!("expected Ok PasskeyList, got {other:?}"),
+    }
+
+    // 3. UV=required assert with wrong master_password returns INVALID_MASTER_PASSWORD and stays pending;
+    // retrying with the right master_password completes with FLAGS_UV (0x05).
+    let nm_ep = dir.nm();
+    let assert_cred = created_cred_id.clone();
+    let assert_task = tokio::spawn(async move {
+        let mut c = AgentClient::connect(&nm_ep).await.unwrap();
+        c.call(AgentRequest::PasskeyAssert {
+            req: json!({
+                "rp_id": "example.com",
+                "challenge": URL_SAFE_NO_PAD.encode(b"assert-mp-uv"),
+                "origin": "https://example.com",
+                "credential_id": assert_cred,
+                "user_verification": "required"
+            }),
+        })
+        .await
+        .unwrap()
+    });
+    let req_id = match timeout(Duration::from_secs(2), primary_events.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    {
+        AgentEvent::PasskeyUvRequested {
+            request_id,
+            uv_required,
+            ..
+        } => {
+            assert!(uv_required);
+            request_id
+        }
+        other => panic!("expected PasskeyUvRequested for assert, got {other:?}"),
+    };
+
+    let bad_pw = primary
+        .call(AgentRequest::RespondPasskeyUv {
+            request_id: req_id.clone(),
+            approved: true,
+            uv_verified: false,
+            master_password: Some(zeroize::Zeroizing::new("wrong-master-pw".to_string())),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(bad_pw, AgentResponse::Err { ref code, .. } if code == "INVALID_MASTER_PASSWORD"),
+        "expected INVALID_MASTER_PASSWORD, got {bad_pw:?}"
+    );
+    assert!(
+        !assert_task.is_finished(),
+        "pending request must remain alive for retry"
+    );
+
+    assert!(matches!(
+        primary
+            .call(AgentRequest::RespondPasskeyUv {
+                request_id: req_id,
+                approved: true,
+                uv_verified: false,
+                master_password: Some(zeroize::Zeroizing::new(TEST_PASSWORD.to_string())),
+            })
+            .await
+            .unwrap(),
+        AgentResponse::Ok(_)
+    ));
+    match timeout(Duration::from_secs(2), assert_task)
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        AgentResponse::Ok(v) => {
+            let auth_data = URL_SAFE_NO_PAD
+                .decode(v["authenticator_data"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(
+                auth_data[32], 0x05,
+                "expected UP+UV after master password verification"
+            );
+        }
+        other => panic!("expected Ok assertion after retry, got {other:?}"),
+    }
 
     server.shutdown();
     handle.await.expect("server join");

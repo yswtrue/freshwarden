@@ -877,12 +877,14 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
     required String requestId,
     required bool approved,
     required bool uvVerified,
+    String? masterPassword,
   }) =>
       _guard(
         () => ffi_api.respondPasskeyUv(
           requestId: requestId,
           approved: approved,
-          uvVerified: approved && uvVerified,
+          uvVerified: approved && (uvVerified || masterPassword != null),
+          masterPassword: approved ? masterPassword : null,
         ),
       );
 
@@ -1458,12 +1460,20 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
           :final rpId,
           :final origin,
           :final action,
+          :final userName,
+          :final persistMode,
+          :final targetItemName,
+          :final uvRequired,
         ) =>
           VaultUiEvent.passkeyUvRequested(
             requestId: requestId,
             rpId: rpId,
             origin: origin,
             action: action,
+            userName: userName,
+            persistMode: persistMode,
+            targetItemName: targetItemName,
+            uvRequired: uvRequired,
           ),
         ffi_events.VaultUiEvent_DesktopUnlockRequested(:final reason) =>
           VaultUiEvent.desktopUnlockRequested(reason: reason),

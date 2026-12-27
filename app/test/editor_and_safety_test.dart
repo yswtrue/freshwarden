@@ -300,11 +300,13 @@ class _SpyBridge implements FreshWardenBridge {
     required String requestId,
     required bool approved,
     required bool uvVerified,
+    String? masterPassword,
   }) =>
       inner.respondPasskeyUv(
         requestId: requestId,
         approved: approved,
         uvVerified: uvVerified,
+        masterPassword: masterPassword,
       );
 
   @override

@@ -19,6 +19,8 @@ pub enum CoreError {
     ReadOnlyCollection,
     #[error("item signature is invalid")]
     SignatureInvalid,
+    #[error("credential already exists in excluded list")]
+    CredentialExcluded,
     #[error("revision conflict")]
     Conflict,
     #[error("item not found")]

@@ -84,7 +84,9 @@ impl FrbError {
             "SIGNATURE_INVALID" => Self::SignatureInvalid { message },
             "TWO_FACTOR_REQUIRED" => Self::TwoFactorRequired { message },
             "NEW_DEVICE_OTP_REQUIRED" => Self::NewDeviceVerificationRequired { message },
-            "UNAUTHORIZED" | "AUTH_REQUIRED" => Self::Unauthorized { message },
+            "UNAUTHORIZED" | "AUTH_REQUIRED" | "INVALID_MASTER_PASSWORD" => {
+                Self::Unauthorized { message }
+            }
             "API_ERROR" if message.trim().eq_ignore_ascii_case("unauthorized") => {
                 Self::Unauthorized { message }
             }

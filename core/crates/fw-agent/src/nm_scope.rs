@@ -12,15 +12,31 @@ pub fn is_request_allowed(endpoint: EndpointKind, req: &AgentRequest) -> bool {
             | AgentRequest::CheckCredentialSave { .. }
             | AgentRequest::Totp { .. }
             | AgentRequest::GeneratePassword { .. }
+            | AgentRequest::PasskeyList { .. }
+            | AgentRequest::PasskeyCreateContext { .. }
             | AgentRequest::PasskeyAssert { .. }
             | AgentRequest::RequestDesktopEdit { .. }
             | AgentRequest::RequestDesktopUnlock { .. }
             | AgentRequest::SubscribeEvents => true,
-            // NM callers may only create ephemeral passkeys (`cipher_id` absent or `null`);
-            // attaching a passkey to an existing item requires desktop confirmation.
-            AgentRequest::PasskeyCreate { req } => {
-                req.get("cipher_id").is_none_or(serde_json::Value::is_null)
-            }
+            // Legacy/ephemeral NM creates (`persist_mode` absent or `"ephemeral"`) may only create
+            // ephemeral passkeys (`cipher_id` absent or `null`). Persistent creates require an
+            // explicit `persist_mode` and are always gated by desktop confirmation in `server.rs`.
+            AgentRequest::PasskeyCreate { req } => match req.get("persist_mode") {
+                None | Some(serde_json::Value::Null) => {
+                    req.get("cipher_id").is_none_or(serde_json::Value::is_null)
+                }
+                Some(serde_json::Value::String(mode)) => match mode.as_str() {
+                    "ephemeral" | "create_new" => {
+                        req.get("cipher_id").is_none_or(serde_json::Value::is_null)
+                    }
+                    "attach_existing" => req
+                        .get("cipher_id")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty()),
+                    _ => false,
+                },
+                Some(_) => false,
+            },
             _ => false,
         },
     }

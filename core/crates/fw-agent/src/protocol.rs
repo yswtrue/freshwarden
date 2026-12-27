@@ -7,9 +7,9 @@ use fw_core::{
     AttachmentMeta, BankAccountData, BiometricStatus, CardData, CipherType, CollectionSummary,
     CoreError, CustomField, DriversLicenseData, Fido2Credential, FolderItem, IdentityData,
     LoginData, LoginUri, NewVaultItem, OrganizationSummary, PasskeyAssertionRequest,
-    PasskeyAssertionResponse, PasskeyCreateRequest, PasskeyCreateResponse, PassportData,
-    PasswordGenOptions, SecureNoteData, SshKeyData, TotpCode, UriMatchType, VaultItem,
-    VaultItemData, VaultItemSummary,
+    PasskeyAssertionResponse, PasskeyCreateContext, PasskeyCreateRequest, PasskeyCreateResponse,
+    PasskeySummary, PassportData, PasswordGenOptions, SecureNoteData, SshKeyData, TotpCode,
+    UriMatchType, VaultItem, VaultItemData, VaultItemSummary,
 };
 use fw_crypto::{EncryptionProfile, SignatureStatus};
 use serde::de::DeserializeOwned;
@@ -192,6 +192,18 @@ pub enum AgentRequest {
     GeneratePassword {
         opts: Value,
     },
+    PasskeyList {
+        rp_id: String,
+        origin: String,
+        #[serde(default)]
+        allow_credential_ids: Vec<String>,
+    },
+    PasskeyCreateContext {
+        rp_id: String,
+        origin: String,
+        #[serde(default)]
+        exclude_credential_ids: Vec<String>,
+    },
     PasskeyCreate {
         req: Value,
     },
@@ -208,6 +220,8 @@ pub enum AgentRequest {
         request_id: String,
         approved: bool,
         uv_verified: bool,
+        #[serde(default)]
+        master_password: Option<Zeroizing<String>>,
     },
     RespondSshApproval {
         request_id: String,
@@ -284,6 +298,8 @@ impl AgentRequest {
             Self::UnlockWithBiometrics { .. } => "UnlockWithBiometrics",
             Self::Totp { .. } => "Totp",
             Self::GeneratePassword { .. } => "GeneratePassword",
+            Self::PasskeyList { .. } => "PasskeyList",
+            Self::PasskeyCreateContext { .. } => "PasskeyCreateContext",
             Self::PasskeyCreate { .. } => "PasskeyCreate",
             Self::PasskeyAssert { .. } => "PasskeyAssert",
             Self::RequestDesktopEdit { .. } => "RequestDesktopEdit",
@@ -485,6 +501,26 @@ impl fmt::Debug for AgentRequest {
                 .debug_struct("GeneratePassword")
                 .field("opts", opts)
                 .finish(),
+            Self::PasskeyList {
+                rp_id,
+                origin,
+                allow_credential_ids,
+            } => f
+                .debug_struct("PasskeyList")
+                .field("rp_id", rp_id)
+                .field("origin", origin)
+                .field("allow_credential_ids_len", &allow_credential_ids.len())
+                .finish(),
+            Self::PasskeyCreateContext {
+                rp_id,
+                origin,
+                exclude_credential_ids,
+            } => f
+                .debug_struct("PasskeyCreateContext")
+                .field("rp_id", rp_id)
+                .field("origin", origin)
+                .field("exclude_credential_ids_len", &exclude_credential_ids.len())
+                .finish(),
             Self::PasskeyCreate { .. } => f
                 .debug_struct("PasskeyCreate")
                 .field("req", &"[REDACTED]")
@@ -505,11 +541,16 @@ impl fmt::Debug for AgentRequest {
                 request_id,
                 approved,
                 uv_verified,
+                master_password,
             } => f
                 .debug_struct("RespondPasskeyUv")
                 .field("request_id", request_id)
                 .field("approved", approved)
                 .field("uv_verified", uv_verified)
+                .field(
+                    "master_password",
+                    &master_password.as_ref().map(|_| "[REDACTED]"),
+                )
                 .finish(),
             Self::RespondSshApproval {
                 request_id,
@@ -582,6 +623,14 @@ pub enum AgentEvent {
         rp_id: String,
         origin: String,
         action: String,
+        #[serde(default)]
+        user_name: Option<String>,
+        #[serde(default)]
+        persist_mode: Option<String>,
+        #[serde(default)]
+        target_item_name: Option<String>,
+        #[serde(default = "default_true")]
+        uv_required: bool,
     },
     DesktopUnlockRequested {
         reason: String,
@@ -618,12 +667,20 @@ impl fmt::Debug for AgentEvent {
                 rp_id,
                 origin,
                 action,
+                user_name,
+                persist_mode,
+                target_item_name,
+                uv_required,
             } => f
                 .debug_struct("PasskeyUvRequested")
                 .field("request_id", request_id)
                 .field("rp_id", rp_id)
                 .field("origin", origin)
                 .field("action", action)
+                .field("user_name", user_name)
+                .field("persist_mode", persist_mode)
+                .field("target_item_name", target_item_name)
+                .field("uv_required", uv_required)
                 .finish(),
             Self::DesktopUnlockRequested { reason } => f
                 .debug_struct("DesktopUnlockRequested")
@@ -639,7 +696,7 @@ pub enum AgentResponse {
     Ok(Value),
     Err { code: String, message: String },
     VersionMismatch { expected: u32, got: u32 },
-    Event(AgentEvent),
+    Event(Box<AgentEvent>),
 }
 
 impl fmt::Debug for AgentResponse {
@@ -759,6 +816,10 @@ pub fn core_error_to_response(err: CoreError) -> AgentResponse {
         CoreError::SignatureInvalid => {
             ("SIGNATURE_INVALID", "item signature is invalid".to_string())
         }
+        CoreError::CredentialExcluded => (
+            "CREDENTIAL_EXCLUDED",
+            "passkey credential already exists in excluded list".to_string(),
+        ),
         CoreError::Conflict => ("CONFLICT", "revision conflict".to_string()),
         CoreError::NotFound => ("NOT_FOUND", "item not found".to_string()),
         CoreError::InvalidInput(msg) => ("INVALID_INPUT", msg),
@@ -1104,6 +1165,35 @@ pub(crate) fn vault_item_to_json(item: &VaultItem) -> Value {
         "data": data,
         "profile": profile_to_json(&item.profile),
         "signature": signature_to_json(&item.signature),
+    })
+}
+
+pub(crate) fn passkey_summary_to_json(summary: &PasskeySummary) -> Value {
+    json!({
+        "credential_id": summary.credential_id,
+        "rp_id": summary.rp_id,
+        "rp_name": summary.rp_name,
+        "user_name": summary.user_name,
+        "user_display_name": summary.user_display_name,
+        "item_id": summary.item_id,
+        "item_name": summary.item_name,
+        "creation_date": summary.creation_date,
+    })
+}
+
+pub(crate) fn passkey_create_context_to_json(ctx: &PasskeyCreateContext) -> Value {
+    json!({
+        "online": ctx.online,
+        "excluded_match": ctx.excluded_match,
+        "candidates": ctx.candidates.iter().map(|c| {
+            json!({
+                "id": c.id,
+                "name": c.name,
+                "username": c.username,
+                "writable": c.writable,
+                "reason": c.reason,
+            })
+        }).collect::<Vec<_>>(),
     })
 }
 
@@ -1711,6 +1801,10 @@ pub(crate) fn parse_password_gen_options(value: Value) -> Result<PasswordGenOpti
     Ok(opts)
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PasskeyCreateRequestDto {
@@ -1727,11 +1821,28 @@ struct PasskeyCreateRequestDto {
     user_verification: Option<String>,
     #[serde(default)]
     uv_verified: bool,
+    #[serde(default)]
+    persist_mode: Option<String>,
+    #[serde(default)]
+    item_name: Option<String>,
+    #[serde(default)]
+    exclude_credential_ids: Vec<String>,
 }
 
 pub(crate) struct ParsedPasskeyCreateRequest {
     pub(crate) request: PasskeyCreateRequest,
     pub(crate) user_verification: Option<String>,
+    pub(crate) persist_mode: Option<String>,
+    pub(crate) item_name: Option<String>,
+}
+
+fn validate_persist_mode(mode: Option<&str>) -> Result<(), CoreError> {
+    match mode {
+        None | Some("ephemeral") | Some("create_new") | Some("attach_existing") => Ok(()),
+        Some(other) => Err(CoreError::InvalidInput(format!(
+            "invalid persist_mode value `{other}` (expected ephemeral, create_new, or attach_existing)"
+        ))),
+    }
 }
 
 fn validate_user_verification(uv: Option<&str>) -> Result<(), CoreError> {
@@ -1756,6 +1867,7 @@ pub(crate) fn parse_passkey_create_request(
     let dto: PasskeyCreateRequestDto = serde_json::from_value(value)
         .map_err(|e| CoreError::InvalidInput(format!("invalid passkey create request: {e}")))?;
     validate_user_verification(dto.user_verification.as_deref())?;
+    validate_persist_mode(dto.persist_mode.as_deref())?;
     Ok(ParsedPasskeyCreateRequest {
         request: PasskeyCreateRequest {
             rp_id: dto.rp_id,
@@ -1767,8 +1879,11 @@ pub(crate) fn parse_passkey_create_request(
             origin: dto.origin,
             cipher_id: dto.cipher_id,
             uv_verified: dto.uv_verified,
+            exclude_credential_ids: dto.exclude_credential_ids,
         },
         user_verification: dto.user_verification,
+        persist_mode: dto.persist_mode,
+        item_name: dto.item_name,
     })
 }
 
@@ -1784,6 +1899,8 @@ struct PasskeyAssertionRequestDto {
     user_verification: Option<String>,
     #[serde(default)]
     uv_verified: bool,
+    #[serde(default)]
+    allow_credential_ids: Vec<String>,
 }
 
 pub(crate) struct ParsedPasskeyAssertionRequest {
@@ -1804,6 +1921,7 @@ pub(crate) fn parse_passkey_assertion_request(
             origin: dto.origin,
             credential_id: dto.credential_id,
             uv_verified: dto.uv_verified,
+            allow_credential_ids: dto.allow_credential_ids,
         },
         user_verification: dto.user_verification,
     })
