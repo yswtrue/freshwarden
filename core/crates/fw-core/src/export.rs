@@ -44,8 +44,8 @@ impl ExportFormat {
 }
 
 pub(crate) fn render_export(
-    folders: &[FolderItem],
-    items: &[VaultItem],
+    folders: &[&FolderItem],
+    items: &[&VaultItem],
     format: ExportFormat,
     export_password: Option<&str>,
 ) -> Result<Zeroizing<String>, CoreError> {
@@ -70,8 +70,8 @@ pub(crate) fn render_export(
 }
 
 fn render_json(
-    folders: &[FolderItem],
-    items: &[VaultItem],
+    folders: &[&FolderItem],
+    items: &[&VaultItem],
 ) -> Result<Zeroizing<String>, CoreError> {
     let folders_json: Vec<Value> = folders
         .iter()
@@ -83,7 +83,7 @@ fn render_json(
         })
         .collect();
 
-    let items_json: Vec<Value> = items.iter().map(item_to_json).collect();
+    let items_json: Vec<Value> = items.iter().copied().map(item_to_json).collect();
 
     let root = json!({
         "encrypted": false,
@@ -281,7 +281,10 @@ fn item_to_json(item: &VaultItem) -> Value {
     Value::Object(obj)
 }
 
-fn render_csv(folders: &[FolderItem], items: &[VaultItem]) -> Result<Zeroizing<String>, CoreError> {
+fn render_csv(
+    folders: &[&FolderItem],
+    items: &[&VaultItem],
+) -> Result<Zeroizing<String>, CoreError> {
     let folder_names: HashMap<&str, &str> = folders
         .iter()
         .map(|f| (f.id.as_str(), f.name.as_str()))

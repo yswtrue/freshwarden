@@ -60,6 +60,31 @@ pub(crate) fn sign_detached_payload(
     Ok(STANDARD.encode(sig.to_cose().as_ref()))
 }
 
+/// Verifies an optional detached base64-encoded COSE `CoseSign1` signature over
+/// `domain || payload`.
+///
+/// Returns [`SignatureStatus::Missing`] when `sig_opt` is `None`. When
+/// `require_if_present` is `true`, an invalid signature fails closed with
+/// [`CryptoError::InvalidSignature`].
+pub(crate) fn verify_detached_if_present(
+    domain: &str,
+    payload: &str,
+    sig_opt: Option<&str>,
+    verifying_key: Option<&VerifyingKeyHandle>,
+    require_if_present: bool,
+) -> Result<SignatureStatus, CryptoError> {
+    let Some(sig_b64) = sig_opt else {
+        return Ok(SignatureStatus::Missing);
+    };
+    let status = verify_detached_payload(domain, payload, sig_b64, verifying_key);
+    if require_if_present {
+        if let SignatureStatus::Invalid(reason) = status {
+            return Err(CryptoError::InvalidSignature(reason));
+        }
+    }
+    Ok(status)
+}
+
 /// Verifies a detached base64-encoded COSE `CoseSign1` signature over `domain || payload`.
 pub(crate) fn verify_detached_payload(
     domain: &str,

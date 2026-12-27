@@ -87,6 +87,117 @@ const BUILTIN_EQUIVALENT_DOMAINS: &[&[&str]] = &[
     &["wikipedia.org", "wikimedia.org", "wiktionary.org"],
 ];
 
+/// Pre-parsed target URI for amortizing URL and eTLD+1 parsing across all saved vault URIs.
+pub(crate) struct TargetUri<'a> {
+    trimmed: &'a str,
+    parsed_url: Option<Url>,
+    base_domain: Option<String>,
+}
+
+impl<'a> TargetUri<'a> {
+    /// Parses `target_url` once for repeated matching against saved login URIs.
+    pub(crate) fn parse(target_url: &'a str) -> Self {
+        let trimmed = target_url.trim();
+        if trimmed.is_empty() {
+            return Self {
+                trimmed,
+                parsed_url: None,
+                base_domain: None,
+            };
+        }
+        let parsed_url = parse_url_lenient(trimmed);
+        let base_domain = parsed_url
+            .as_ref()
+            .and_then(|u| u.host_str().and_then(extract_base_domain_from_host));
+        Self {
+            trimmed,
+            parsed_url,
+            base_domain,
+        }
+    }
+
+    /// Evaluates whether `saved_uri` matches this pre-parsed target URI.
+    pub(crate) fn matches(
+        &self,
+        saved_uri: &str,
+        match_type: Option<UriMatchType>,
+        extra_equivalent_domains: &[Vec<String>],
+    ) -> bool {
+        let saved = saved_uri.trim();
+        if self.trimmed.is_empty() || saved.is_empty() {
+            return false;
+        }
+
+        match match_type.unwrap_or(UriMatchType::BaseDomain) {
+            UriMatchType::Never => false,
+            UriMatchType::Exact => self.match_exact(saved),
+            UriMatchType::StartsWith => self.trimmed.starts_with(saved),
+            UriMatchType::Regex => Regex::new(saved).is_ok_and(|re| re.is_match(self.trimmed)),
+            UriMatchType::Host => self.match_host(saved),
+            UriMatchType::BaseDomain => self.match_base_domain(saved, extra_equivalent_domains),
+        }
+    }
+
+    fn match_exact(&self, saved: &str) -> bool {
+        if self.trimmed == saved {
+            return true;
+        }
+        match (&self.parsed_url, parse_url_lenient(saved)) {
+            (Some(t), Some(s)) => t.as_str() == s.as_str(),
+            _ => false,
+        }
+    }
+
+    fn match_host(&self, saved: &str) -> bool {
+        let (Some(t_url), Some(s_url)) = (&self.parsed_url, parse_url_lenient(saved)) else {
+            return false;
+        };
+        let (Some(t_host), Some(s_host)) = (t_url.host_str(), s_url.host_str()) else {
+            return false;
+        };
+        if !t_host.eq_ignore_ascii_case(s_host) {
+            return false;
+        }
+
+        let saved_has_scheme = parse_with_scheme(saved).is_some();
+        if !saved_has_scheme && !has_explicit_port(saved) {
+            // When the saved URI omits both scheme and explicit port (e.g., `example.com` or
+            // `localhost`), ignore default scheme ports (`http` 80 / `https` 443) while still
+            // requiring non-default explicit ports on the target to match.
+            return t_url.port().is_none();
+        }
+
+        t_url.port_or_known_default() == s_url.port_or_known_default()
+    }
+
+    fn match_base_domain(&self, saved: &str, extra_equivalent_domains: &[Vec<String>]) -> bool {
+        let (Some(t_base), Some(s_base)) =
+            (self.base_domain.as_deref(), extract_base_domain(saved))
+        else {
+            return false;
+        };
+        if t_base == s_base {
+            return true;
+        }
+
+        for group in BUILTIN_EQUIVALENT_DOMAINS {
+            if group.contains(&t_base) && group.contains(&s_base.as_str()) {
+                return true;
+            }
+        }
+
+        for group in extra_equivalent_domains {
+            let has_t = group.iter().any(|d| d.eq_ignore_ascii_case(t_base));
+            let has_s = group.iter().any(|d| d.eq_ignore_ascii_case(&s_base));
+            if has_t && has_s {
+                return true;
+            }
+        }
+
+        false
+    }
+}
+
 /// Evaluates whether a saved login URI matches `target_url` under Bitwarden's match rules.
 pub fn uris_match(
     target_url: &str,
@@ -94,25 +205,17 @@ pub fn uris_match(
     match_type: Option<UriMatchType>,
     extra_equivalent_domains: &[Vec<String>],
 ) -> bool {
-    let target = target_url.trim();
-    let saved = saved_uri.trim();
-    if target.is_empty() || saved.is_empty() {
-        return false;
-    }
-
-    match match_type.unwrap_or(UriMatchType::BaseDomain) {
-        UriMatchType::Never => false,
-        UriMatchType::Exact => match_exact(target, saved),
-        UriMatchType::StartsWith => target.starts_with(saved),
-        UriMatchType::Regex => Regex::new(saved).is_ok_and(|re| re.is_match(target)),
-        UriMatchType::Host => match_host(target, saved),
-        UriMatchType::BaseDomain => match_base_domain(target, saved, extra_equivalent_domains),
-    }
+    TargetUri::parse(target_url).matches(saved_uri, match_type, extra_equivalent_domains)
 }
 
 /// Extracts the registrable base domain (eTLD+1) from a URL or bare host string.
 pub fn extract_base_domain(input: &str) -> Option<String> {
-    let host = extract_host(input)?;
+    let parsed = parse_url_lenient(input)?;
+    let host = parsed.host_str()?;
+    extract_base_domain_from_host(host)
+}
+
+fn extract_base_domain_from_host(host: &str) -> Option<String> {
     let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
     if host_lower.is_empty() {
         return None;
@@ -140,68 +243,6 @@ pub fn extract_base_domain(input: &str) -> Option<String> {
     }
 
     Some(tail_two)
-}
-
-fn match_exact(target: &str, saved: &str) -> bool {
-    if target == saved {
-        return true;
-    }
-    match (parse_url_lenient(target), parse_url_lenient(saved)) {
-        (Some(t), Some(s)) => t.as_str() == s.as_str(),
-        _ => false,
-    }
-}
-
-fn match_host(target: &str, saved: &str) -> bool {
-    let (Some(t_url), Some(s_url)) = (parse_url_lenient(target), parse_url_lenient(saved)) else {
-        return false;
-    };
-    let (Some(t_host), Some(s_host)) = (t_url.host_str(), s_url.host_str()) else {
-        return false;
-    };
-    if !t_host.eq_ignore_ascii_case(s_host) {
-        return false;
-    }
-
-    let saved_has_scheme = parse_with_scheme(saved).is_some();
-    if !saved_has_scheme && !has_explicit_port(saved) {
-        // When the saved URI omits both scheme and explicit port (e.g., `example.com` or
-        // `localhost`), ignore default scheme ports (`http` 80 / `https` 443) while still
-        // requiring non-default explicit ports on the target to match.
-        return t_url.port().is_none();
-    }
-
-    t_url.port_or_known_default() == s_url.port_or_known_default()
-}
-
-fn match_base_domain(target: &str, saved: &str, extra_equivalent_domains: &[Vec<String>]) -> bool {
-    let (Some(t_base), Some(s_base)) = (extract_base_domain(target), extract_base_domain(saved))
-    else {
-        return false;
-    };
-    if t_base == s_base {
-        return true;
-    }
-
-    for group in BUILTIN_EQUIVALENT_DOMAINS {
-        if group.contains(&t_base.as_str()) && group.contains(&s_base.as_str()) {
-            return true;
-        }
-    }
-
-    for group in extra_equivalent_domains {
-        let has_t = group.iter().any(|d| d.eq_ignore_ascii_case(&t_base));
-        let has_s = group.iter().any(|d| d.eq_ignore_ascii_case(&s_base));
-        if has_t && has_s {
-            return true;
-        }
-    }
-
-    false
-}
-
-fn extract_host(input: &str) -> Option<String> {
-    parse_url_lenient(input).and_then(|u| u.host_str().map(ToOwned::to_owned))
 }
 
 fn parse_with_scheme(input: &str) -> Option<Url> {

@@ -1,6 +1,7 @@
 use crate::ciphers::RawCipherJson;
 use crate::config::BitwardenApiClient;
 use crate::error::{map_reqwest_error, map_status_error, ApiError};
+use bytes::Bytes;
 use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
 use serde_json::json;
@@ -35,13 +36,15 @@ impl BitwardenApiClient {
         cipher_id: &str,
         file_name_enc: &str,
         key_enc: &str,
-        encrypted_bytes: Vec<u8>,
+        encrypted_bytes: impl Into<Bytes>,
     ) -> Result<RawCipherJson, ApiError> {
+        let encrypted_bytes: Bytes = encrypted_bytes.into();
+        let file_size = encrypted_bytes.len();
         let init_url = self.api_url_for(&["ciphers", cipher_id, "attachment", "v2"])?;
         let init_body = json!({
             "fileName": file_name_enc,
             "key": key_enc,
-            "fileSize": encrypted_bytes.len(),
+            "fileSize": file_size,
         });
 
         let init: AttachmentUploadResponse = self
@@ -57,7 +60,8 @@ impl BitwardenApiClient {
 
         match init.file_upload_type {
             FILE_UPLOAD_DIRECT => {
-                let part = Part::bytes(encrypted_bytes).file_name(file_name_enc.to_string());
+                let part = Part::stream_with_length(encrypted_bytes, file_size as u64)
+                    .file_name(file_name_enc.to_string());
                 let form = Form::new().part("data", part);
                 let mut req = self.http.post(target_url.clone()).multipart(form);
                 if self.is_same_origin_as_api(&target_url) {

@@ -6,30 +6,47 @@
 
 use std::collections::HashMap;
 
-use fw_crypto::{
-    ContainerKey, CryptoEngine, CryptoError, DecryptContext, EncryptedBlob, EncryptionProfile,
-    SignatureStatus, UserKey,
-};
+use fw_crypto::{CryptoEngine, CryptoError, EncryptionProfile, SignatureStatus, UserKey};
 use fw_storage::{AccountId, VaultStore};
+use zeroize::Zeroize;
 
 use crate::error::CoreError;
+#[cfg(test)]
+use crate::models::{CollectionSummary, FolderItem, OrganizationSummary};
 use crate::models::{VaultItem, VaultItemData, VaultItemSummary};
 use crate::passkey::{self, PasskeyAssertionRequest, PasskeyAssertionResponse, PasskeySummary};
 use crate::session::{
-    build_session_from_snapshot, compare_match_summaries, finalize_user_profile,
-    find_matching_passkey, find_matching_passkey_by_rp, load_verifying_key_from_options,
-    validate_outer_envelope_profile, UnlockedSession,
+    build_session_from_snapshot, compare_match_summaries, decrypt_private_key,
+    finalize_user_profile, find_matching_passkey, find_matching_passkey_by_rp,
+    load_verifying_key_from_options, validate_outer_envelope_profile,
 };
 use crate::uri_match;
 
 /// Read-only in-memory vault view decrypted from a Keychain-wrapped `UserKey`.
 ///
-/// Dropping this value zeroizes all decrypted item fields and key material via
-/// [`UnlockedSession`]'s `Drop` implementation.
+/// Dropping this value zeroizes all decrypted item fields.
 pub struct ReadOnlyVaultSession {
     account_id: AccountId,
-    session: UnlockedSession,
+    user_profile: EncryptionProfile,
+    #[cfg(test)]
+    organizations: HashMap<String, OrganizationSummary>,
+    #[cfg(test)]
+    collections: HashMap<String, CollectionSummary>,
+    #[cfg(test)]
+    folders: HashMap<String, FolderItem>,
+    items: HashMap<String, VaultItem>,
+    item_usage: HashMap<String, i64>,
     extra_equivalent_domains: Vec<Vec<String>>,
+}
+
+impl Drop for ReadOnlyVaultSession {
+    fn drop(&mut self) {
+        for item in self.items.values_mut() {
+            item.zeroize();
+        }
+        self.items.clear();
+        self.item_usage.clear();
+    }
 }
 
 impl ReadOnlyVaultSession {
@@ -62,67 +79,47 @@ impl ReadOnlyVaultSession {
         let verifying_key =
             load_verifying_key_from_options(profile.user_decryption_options_json.as_deref())?;
 
-        let private_key = if let Some(ref enc_priv) = profile.encrypted_private_key {
-            let dec = crypto.decrypt_auto(
-                &EncryptedBlob(enc_priv.clone()),
-                &DecryptContext {
-                    container_key: ContainerKey::User(&user_key),
-                    cipher_key: None,
-                    verifying_key: verifying_key.as_ref(),
-                    require_signature_if_present: false,
-                },
-            )?;
-            if matches!(dec.signature, SignatureStatus::Invalid(_)) {
-                return Err(CoreError::SignatureInvalid);
-            }
-            Some(dec.plaintext)
-        } else {
-            None
-        };
-
-        let mut session = UnlockedSession {
-            account_id: account_id.clone(),
-            user_key,
-            user_profile,
-            private_key,
-            signing_key: None,
-            verifying_key,
-            org_keys: HashMap::new(),
-            org_profiles: HashMap::new(),
-            org_verifying_keys: HashMap::new(),
-            organizations: HashMap::new(),
-            collections: HashMap::new(),
-            folders: HashMap::new(),
-            access_token: None,
-            refresh_token: None,
-            online: false,
-            raw_ciphers: HashMap::new(),
-            items: HashMap::new(),
-            item_usage: store.list_cipher_usage(account_id)?,
-            ephemeral_passkeys: Vec::new(),
-        };
+        let private_key = decrypt_private_key(
+            crypto,
+            &user_key,
+            verifying_key.as_ref(),
+            profile.encrypted_private_key.as_deref(),
+        )?;
 
         let raw_orgs = store.list_raw_organizations(account_id)?;
         let raw_cols = store.list_raw_collections(account_id)?;
         let raw_folders = store.list_raw_folders(account_id)?;
         let raw_ciphers = store.list_raw_ciphers(account_id)?;
+        let item_usage = store.list_cipher_usage(account_id)?;
 
         let staged = build_session_from_snapshot(
             crypto,
-            &session,
+            &user_key,
+            &user_profile,
+            private_key.as_deref().map(Vec::as_slice),
+            verifying_key.as_ref(),
             raw_orgs.iter().map(String::as_str),
             raw_cols.iter().map(String::as_str),
             raw_folders.iter().map(String::as_str),
             raw_ciphers.iter().map(String::as_str),
         )?;
-        staged.apply_to(&mut session);
-        // Read-only extensions never edit/re-encode ciphers, so drop redundant raw JSON copies.
-        session.raw_ciphers.clear();
-        session.raw_ciphers.shrink_to_fit();
+        // Drop UserKey, private key, org keys, and redundant raw JSON copies immediately after hydration.
+        #[cfg(test)]
+        let (organizations, collections, folders, items) = staged.into_readonly_parts();
+        #[cfg(not(test))]
+        let (_organizations, _collections, _folders, items) = staged.into_readonly_parts();
 
         Ok(Self {
             account_id: account_id.clone(),
-            session,
+            user_profile,
+            #[cfg(test)]
+            organizations,
+            #[cfg(test)]
+            collections,
+            #[cfg(test)]
+            folders,
+            items,
+            item_usage,
             extra_equivalent_domains: Vec::new(),
         })
     }
@@ -134,13 +131,12 @@ impl ReadOnlyVaultSession {
 
     /// Returns the account's detected [`EncryptionProfile`].
     pub fn user_profile(&self) -> &EncryptionProfile {
-        &self.session.user_profile
+        &self.user_profile
     }
 
     /// Returns the number of active (non-deleted) decrypted items in this session.
     pub fn item_count(&self) -> usize {
-        self.session
-            .items
+        self.items
             .values()
             .filter(|item| item.deleted_date.is_none())
             .count()
@@ -156,19 +152,21 @@ impl ReadOnlyVaultSession {
     /// Items whose signature failed verification are excluded so extensions never offer
     /// tampered credentials for autofill.
     pub fn match_uris(&self, url: &str) -> Vec<VaultItemSummary> {
+        let target = uri_match::TargetUri::parse(url);
         let mut matches = Vec::new();
-        for item in self.session.items.values() {
+        for item in self.items.values() {
             if item.deleted_date.is_some() || matches!(item.signature, SignatureStatus::Invalid(_))
             {
                 continue;
             }
             if let VaultItemData::Login(login) = &item.data {
-                if login.uris.iter().any(|u| {
-                    uri_match::uris_match(url, &u.uri, u.match_type, &self.extra_equivalent_domains)
-                }) {
-                    matches.push(
-                        item.to_summary_with_usage(self.session.item_usage.get(&item.id).copied()),
-                    );
+                if login
+                    .uris
+                    .iter()
+                    .any(|u| target.matches(&u.uri, u.match_type, &self.extra_equivalent_domains))
+                {
+                    matches
+                        .push(item.to_summary_with_usage(self.item_usage.get(&item.id).copied()));
                 }
             }
         }
@@ -180,11 +178,7 @@ impl ReadOnlyVaultSession {
     ///
     /// Returns [`CoreError::SignatureInvalid`] if the item's signature failed verification.
     pub fn get_credential(&self, cipher_id: &str) -> Result<VaultItem, CoreError> {
-        let item = self
-            .session
-            .items
-            .get(cipher_id)
-            .ok_or(CoreError::NotFound)?;
+        let item = self.items.get(cipher_id).ok_or(CoreError::NotFound)?;
         if item.deleted_date.is_some() {
             return Err(CoreError::NotFound);
         }
@@ -204,7 +198,7 @@ impl ReadOnlyVaultSession {
             return Vec::new();
         };
         let mut results = Vec::new();
-        for item in self.session.items.values() {
+        for item in self.items.values() {
             if item.deleted_date.is_some() || matches!(item.signature, SignatureStatus::Invalid(_))
             {
                 continue;
@@ -244,7 +238,7 @@ impl ReadOnlyVaultSession {
         req: &PasskeyAssertionRequest,
     ) -> Result<PasskeyAssertionResponse, CoreError> {
         passkey::validate_rp_and_origin(&req.rp_id, &req.origin)?;
-        let (cred, matched_item) = find_matching_passkey(&self.session, req)?;
+        let (cred, matched_item) = find_matching_passkey(&self.items, &[], req)?;
         if let Some(item) = matched_item {
             if matches!(item.signature, SignatureStatus::Invalid(_)) {
                 return Err(CoreError::SignatureInvalid);
@@ -267,7 +261,7 @@ impl ReadOnlyVaultSession {
     ) -> Result<PasskeyAssertionResponse, CoreError> {
         let rp_id = passkey::validate_rp_id(rp_id)?;
         let (cred, matched_item) =
-            find_matching_passkey_by_rp(&self.session, &rp_id, credential_id)?;
+            find_matching_passkey_by_rp(&self.items, &[], &rp_id, credential_id)?;
         if let Some(item) = matched_item {
             if matches!(item.signature, SignatureStatus::Invalid(_)) {
                 return Err(CoreError::SignatureInvalid);
@@ -286,7 +280,7 @@ mod tests {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use fw_crypto::{
         generate_signing_keypair, generate_xaes256_gcm_key, wrap_org_key_v2, wrap_user_key_v2,
-        DefaultCryptoEngine, EncryptContext, MasterKey, OrgKey,
+        ContainerKey, DefaultCryptoEngine, EncryptContext, MasterKey, OrgKey,
     };
     use fw_storage::{StoredAccountProfile, SyncSnapshot};
     use serde_json::json;
@@ -456,12 +450,11 @@ mod tests {
         .expect("unlock v2 read-only");
         assert_eq!(session.user_profile(), &EncryptionProfile::V2);
         assert_eq!(session.item_count(), 1);
-        assert_eq!(session.session.organizations.len(), 1);
-        assert_eq!(session.session.collections.len(), 1);
-        assert_eq!(session.session.collections["col-v2"].name, "Engineering");
-        assert!(session.session.collections["col-v2"].read_only);
-        assert_eq!(session.session.folders["folder-v2"].name, "Work");
-        assert!(session.session.raw_ciphers.is_empty());
+        assert_eq!(session.organizations.len(), 1);
+        assert_eq!(session.collections.len(), 1);
+        assert_eq!(session.collections["col-v2"].name, "Engineering");
+        assert!(session.collections["col-v2"].read_only);
+        assert_eq!(session.folders["folder-v2"].name, "Work");
 
         let matched = session.match_uris("https://app.example.org/login");
         assert_eq!(matched.len(), 1);

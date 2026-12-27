@@ -1,7 +1,9 @@
 use crate::error::StorageError;
 use crate::migrations::run_migrations;
 use crate::models::{AccountId, StoredAccountProfile, SyncSnapshot};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -249,11 +251,13 @@ impl VaultStore {
     /// Atomically deletes a single cipher record and its dependent usage/attachment rows
     /// scoped to `account_id`.
     pub fn delete_raw_cipher(
-        &self,
+        &mut self,
         account_id: &AccountId,
         cipher_id: &str,
     ) -> Result<(), StorageError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "DELETE FROM encrypted_attachments WHERE account_id = ?1 AND cipher_id = ?2",
             params![account_id.0, cipher_id],
@@ -300,20 +304,18 @@ impl VaultStore {
         &self,
         account_id: &AccountId,
     ) -> Result<HashMap<String, i64>, StorageError> {
-        let has_table: Option<i64> = self
+        let mut stmt = match self
             .conn
-            .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cipher_usage'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if has_table.is_none() {
-            return Ok(HashMap::new());
-        }
-        let mut stmt = self
-            .conn
-            .prepare("SELECT cipher_id, last_used_utc FROM cipher_usage WHERE account_id = ?1")?;
+            .prepare("SELECT cipher_id, last_used_utc FROM cipher_usage WHERE account_id = ?1")
+        {
+            Ok(stmt) => stmt,
+            Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                if msg.contains("no such table") =>
+            {
+                return Ok(HashMap::new());
+            }
+            Err(err) => return Err(err.into()),
+        };
         let rows = stmt.query_map(params![account_id.0], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })?;
@@ -396,6 +398,35 @@ impl VaultStore {
             "DELETE FROM folders WHERE account_id = ?1 AND folder_id = ?2",
             params![account_id.0, folder_id],
         )?;
+        Ok(())
+    }
+
+    /// Atomically deletes a folder and updates affected cipher records within a single
+    /// `IMMEDIATE` SQLite transaction.
+    pub fn delete_raw_folder_and_update_ciphers(
+        &mut self,
+        account_id: &AccountId,
+        folder_id: &str,
+        updated_ciphers: &[(String, String)],
+    ) -> Result<(), StorageError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM folders WHERE account_id = ?1 AND folder_id = ?2",
+            params![account_id.0, folder_id],
+        )?;
+        if !updated_ciphers.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT INTO ciphers (account_id, cipher_id, raw_json)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(account_id, cipher_id) DO UPDATE SET raw_json = excluded.raw_json",
+            )?;
+            for (cipher_id, raw_json) in updated_ciphers {
+                stmt.execute(params![account_id.0, cipher_id, raw_json])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 

@@ -6,7 +6,9 @@ use zeroize::Zeroizing;
 use crate::{
     blob,
     error::CryptoError,
-    signing::{sign_detached_payload, split_signed_blob, verify_detached_payload, DOMAIN_ENC_DATA},
+    signing::{
+        sign_detached_payload, split_signed_blob, verify_detached_if_present, DOMAIN_ENC_DATA,
+    },
     types::{
         CipherKey, DecryptContext, DecryptedPayload, EncryptContext, EncryptedBlob,
         EncryptionProfile, SignatureStatus,
@@ -116,19 +118,13 @@ pub(crate) fn decrypt_auto<E: CryptoEngine>(
         }
         EncryptionProfile::V2 => {
             let plaintext = v2::decrypt_v2(&EncryptedBlob(base.to_string()), key)?;
-            let signature = match sig_opt {
-                Some(sig_b64) => {
-                    let status =
-                        verify_detached_payload(DOMAIN_ENC_DATA, base, sig_b64, ctx.verifying_key);
-                    if ctx.require_signature_if_present {
-                        if let SignatureStatus::Invalid(reason) = status {
-                            return Err(CryptoError::InvalidSignature(reason));
-                        }
-                    }
-                    status
-                }
-                None => SignatureStatus::Missing,
-            };
+            let signature = verify_detached_if_present(
+                DOMAIN_ENC_DATA,
+                base,
+                sig_opt,
+                ctx.verifying_key,
+                ctx.require_signature_if_present,
+            )?;
             Ok(DecryptedPayload {
                 plaintext,
                 profile: EncryptionProfile::V2,
@@ -197,23 +193,27 @@ pub(crate) fn decrypt_attachment_auto<E: CryptoEngine>(
     profile: &EncryptionProfile,
     ctx: &DecryptContext<'_>,
 ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
-    let key = select_decrypt_key(ctx);
+    if let EncryptionProfile::Unknown(tag) = profile {
+        return Err(CryptoError::UnsupportedEncryptionVersion(tag.clone()));
+    }
 
-    match profile {
-        EncryptionProfile::Unknown(tag) => {
-            Err(CryptoError::UnsupportedEncryptionVersion(tag.clone()))
-        }
-        EncryptionProfile::V1 => {
-            if data.first() != Some(&0x02) {
-                return match data.first() {
-                    Some(&disc) => Err(CryptoError::UnsupportedEncryptionVersion(format!(
-                        "0x{disc:02x}"
-                    ))),
-                    None => Err(CryptoError::DecryptionFailed),
-                };
+    let key = select_decrypt_key(ctx);
+    let Some(&discriminator) = data.first() else {
+        return Err(CryptoError::DecryptionFailed);
+    };
+
+    match discriminator {
+        0x02 => {
+            if *profile == EncryptionProfile::V2
+                || v2::classify_symmetric_key(key) == EncryptionProfile::V2
+            {
+                return Err(CryptoError::DowngradeBlocked);
             }
             engine.decrypt_attachment_v1(data, key)
         }
-        EncryptionProfile::V2 => v2::decrypt_attachment_v2(data, key),
+        v2::V2_ATTACHMENT_DISCRIMINATOR => v2::decrypt_attachment_v2(data, key),
+        other => Err(CryptoError::UnsupportedEncryptionVersion(format!(
+            "0x{other:02x}"
+        ))),
     }
 }

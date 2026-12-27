@@ -14,7 +14,7 @@ use crate::{
     error::CryptoError,
     router::detect_profile,
     signing::{
-        sign_detached_payload, split_signed_blob, verify_detached_payload, DOMAIN_ORG_KEY,
+        sign_detached_payload, split_signed_blob, verify_detached_if_present, DOMAIN_ORG_KEY,
         DOMAIN_USER_KEY,
     },
     types::{
@@ -307,12 +307,8 @@ pub(crate) fn unwrap_user_key_v2(
                     .map_err(|_| CryptoError::DecryptionFailed)?,
             );
             let sym_key = symmetric_key_from_any_bytes(raw_key_bytes.as_slice())?;
-            let sig_status = match sig_opt {
-                Some(sig_b64) => {
-                    verify_detached_payload(DOMAIN_USER_KEY, base, sig_b64, verifying_key)
-                }
-                None => SignatureStatus::Missing,
-            };
+            let sig_status =
+                verify_detached_if_present(DOMAIN_USER_KEY, base, sig_opt, verifying_key, false)?;
             Ok((
                 UserKey::new(sym_key.to_encoded().as_ref().to_vec()),
                 sig_status,
@@ -402,12 +398,8 @@ pub(crate) fn unwrap_org_key_v2(
                 decapsulate_org_key_asymmetric(user_key, private_key_bytes, base)?
             };
 
-            let sig_status = match sig_opt {
-                Some(sig_b64) => {
-                    verify_detached_payload(DOMAIN_ORG_KEY, base, sig_b64, verifying_key)
-                }
-                None => SignatureStatus::Missing,
-            };
+            let sig_status =
+                verify_detached_if_present(DOMAIN_ORG_KEY, base, sig_opt, verifying_key, false)?;
             Ok((org_key, sig_status))
         }
     }

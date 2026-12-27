@@ -3,7 +3,7 @@ use crate::error::{map_reqwest_error, sanitize_error_body, ApiError, TwoFactorPr
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fmt;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const DEFAULT_CLIENT_ID: &str = "desktop";
 /// Bitwarden `DeviceType::LinuxDesktop`.
@@ -197,28 +197,34 @@ impl BitwardenApiClient {
         two_factor: Option<TwoFactorSubmission>,
         new_device_otp: Option<&str>,
     ) -> Result<AuthTokens, ApiError> {
-        let mut form: Vec<(&str, String)> = vec![
-            ("grant_type", "password".to_string()),
-            ("username", email.to_string()),
-            ("password", password_hash.to_string()),
-            ("scope", "api offline_access".to_string()),
-            ("client_id", DEFAULT_CLIENT_ID.to_string()),
-            ("deviceType", DEFAULT_DEVICE_TYPE.to_string()),
-            ("deviceIdentifier", self.device_id.clone()),
-            ("deviceName", self.device_name.clone()),
+        let mut form: Vec<(&str, Zeroizing<String>)> = vec![
+            ("grant_type", Zeroizing::new("password".to_string())),
+            ("username", Zeroizing::new(email.to_string())),
+            ("password", Zeroizing::new(password_hash.to_string())),
+            ("scope", Zeroizing::new("api offline_access".to_string())),
+            ("client_id", Zeroizing::new(DEFAULT_CLIENT_ID.to_string())),
+            (
+                "deviceType",
+                Zeroizing::new(DEFAULT_DEVICE_TYPE.to_string()),
+            ),
+            ("deviceIdentifier", Zeroizing::new(self.device_id.clone())),
+            ("deviceName", Zeroizing::new(self.device_name.clone())),
         ];
 
         if let Some(tf) = two_factor {
-            form.push(("twoFactorProvider", (tf.provider as u8).to_string()));
-            form.push(("twoFactorToken", tf.token.clone()));
+            form.push((
+                "twoFactorProvider",
+                Zeroizing::new((tf.provider as u8).to_string()),
+            ));
+            form.push(("twoFactorToken", Zeroizing::new(tf.token.clone())));
             form.push((
                 "twoFactorRemember",
-                if tf.remember { "1" } else { "0" }.to_string(),
+                Zeroizing::new(if tf.remember { "1" } else { "0" }.to_string()),
             ));
         }
 
         if let Some(otp) = new_device_otp {
-            form.push(("newDeviceOtp", otp.to_string()));
+            form.push(("newDeviceOtp", Zeroizing::new(otp.to_string())));
         }
 
         self.post_token_form(&form).await
@@ -230,14 +236,20 @@ impl BitwardenApiClient {
         client_id: &str,
         client_secret: &str,
     ) -> Result<AuthTokens, ApiError> {
-        let form: Vec<(&str, String)> = vec![
-            ("grant_type", "client_credentials".to_string()),
-            ("scope", "api".to_string()),
-            ("client_id", client_id.to_string()),
-            ("client_secret", client_secret.to_string()),
-            ("deviceType", DEFAULT_DEVICE_TYPE.to_string()),
-            ("deviceIdentifier", self.device_id.clone()),
-            ("deviceName", self.device_name.clone()),
+        let form: Vec<(&str, Zeroizing<String>)> = vec![
+            (
+                "grant_type",
+                Zeroizing::new("client_credentials".to_string()),
+            ),
+            ("scope", Zeroizing::new("api".to_string())),
+            ("client_id", Zeroizing::new(client_id.to_string())),
+            ("client_secret", Zeroizing::new(client_secret.to_string())),
+            (
+                "deviceType",
+                Zeroizing::new(DEFAULT_DEVICE_TYPE.to_string()),
+            ),
+            ("deviceIdentifier", Zeroizing::new(self.device_id.clone())),
+            ("deviceName", Zeroizing::new(self.device_name.clone())),
         ];
 
         self.post_token_form(&form).await
@@ -245,16 +257,19 @@ impl BitwardenApiClient {
 
     /// Exchanges a refresh token for a fresh access token.
     pub async fn refresh_token(&self, refresh_token: &str) -> Result<AuthTokens, ApiError> {
-        let form: Vec<(&str, String)> = vec![
-            ("grant_type", "refresh_token".to_string()),
-            ("refresh_token", refresh_token.to_string()),
-            ("client_id", DEFAULT_CLIENT_ID.to_string()),
+        let form: Vec<(&str, Zeroizing<String>)> = vec![
+            ("grant_type", Zeroizing::new("refresh_token".to_string())),
+            ("refresh_token", Zeroizing::new(refresh_token.to_string())),
+            ("client_id", Zeroizing::new(DEFAULT_CLIENT_ID.to_string())),
         ];
 
         self.post_token_form(&form).await
     }
 
-    async fn post_token_form(&self, form: &[(&str, String)]) -> Result<AuthTokens, ApiError> {
+    async fn post_token_form(
+        &self,
+        form: &[(&str, Zeroizing<String>)],
+    ) -> Result<AuthTokens, ApiError> {
         let url = self.identity_url_for(&["connect", "token"])?;
         let path = url.path().to_string();
         let start = std::time::Instant::now();
@@ -264,23 +279,30 @@ impl BitwardenApiClient {
             .map(|(_, v)| v.as_str())
             .unwrap_or("unknown");
         tracing::debug!(method = "POST", path = %path, grant_type = grant, "token request start");
-        let resp = self.http.post(url).form(form).send().await.map_err(|err| {
-            tracing::warn!(
-                method = "POST",
-                path = %path,
-                grant_type = grant,
-                elapsed_ms = start.elapsed().as_millis() as u64,
-                error = %err,
-                "token request failed"
-            );
-            map_reqwest_error(err)
-        })?;
+        let form_refs: Vec<(&str, &str)> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let resp = self
+            .http
+            .post(url)
+            .form(&form_refs)
+            .send()
+            .await
+            .map_err(|err| {
+                tracing::warn!(
+                    method = "POST",
+                    path = %path,
+                    grant_type = grant,
+                    elapsed_ms = start.elapsed().as_millis() as u64,
+                    error = %err,
+                    "token request failed"
+                );
+                map_reqwest_error(err)
+            })?;
         let status = resp.status();
-        let body = resp.text().await.map_err(map_reqwest_error)?;
+        let body = Zeroizing::new(resp.text().await.map_err(map_reqwest_error)?);
         let elapsed_ms = start.elapsed().as_millis() as u64;
 
         if !status.is_success() {
-            let mapped = parse_token_error(status.as_u16(), &body);
+            let mapped = parse_token_error(status.as_u16(), body.as_str());
             tracing::warn!(
                 method = "POST",
                 path = %path,
@@ -301,7 +323,7 @@ impl BitwardenApiClient {
             elapsed_ms,
             "token request ok"
         );
-        parse_auth_tokens(&body)
+        parse_auth_tokens(body.as_str())
     }
 }
 
@@ -351,8 +373,11 @@ fn parse_auth_tokens(body: &str) -> Result<AuthTokens, ApiError> {
             kdf_map.insert(key.to_string(), v.clone());
         }
     }
-    let has_kdf_params =
-        kdf_map.contains_key("KdfIterations") || kdf_map.contains_key("kdfIterations");
+    let has_kdf_params = kdf_map
+        .get("KdfIterations")
+        .or_else(|| kdf_map.get("kdfIterations"))
+        .and_then(Value::as_u64)
+        .is_some_and(|v| v > 0 && u32::try_from(v).is_ok());
     let kdf_json = if !has_kdf_params {
         None
     } else {
@@ -479,4 +504,28 @@ fn get_str(obj: &Map<String, Value>, keys: &[&str]) -> Option<String> {
     keys.iter()
         .find_map(|key| obj.get(*key).and_then(Value::as_str))
         .map(ToOwned::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_auth_tokens_requires_positive_integer_kdf_iterations() {
+        let with_null = r#"{"access_token":"tok","expires_in":3600,"KdfIterations":null}"#;
+        assert_eq!(parse_auth_tokens(with_null).unwrap().kdf_json, None);
+
+        let with_zero = r#"{"access_token":"tok","expires_in":3600,"KdfIterations":0}"#;
+        assert_eq!(parse_auth_tokens(with_zero).unwrap().kdf_json, None);
+
+        let with_overflow =
+            r#"{"access_token":"tok","expires_in":3600,"KdfIterations":4294967296}"#;
+        assert_eq!(parse_auth_tokens(with_overflow).unwrap().kdf_json, None);
+
+        let with_string = r#"{"access_token":"tok","expires_in":3600,"KdfIterations":"600000"}"#;
+        assert_eq!(parse_auth_tokens(with_string).unwrap().kdf_json, None);
+
+        let valid = r#"{"access_token":"tok","expires_in":3600,"Kdf":0,"KdfIterations":600000}"#;
+        assert!(parse_auth_tokens(valid).unwrap().kdf_json.is_some());
+    }
 }

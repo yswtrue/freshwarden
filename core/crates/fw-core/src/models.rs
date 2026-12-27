@@ -839,3 +839,22 @@ pub struct BiometricStatus {
     pub enabled_by_user: bool,
     pub account_id: Option<String>,
 }
+
+/// Non-secret metadata for the active or sole local account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountMetadata {
+    pub account_id: String,
+    pub email: String,
+    pub server_url: String,
+    pub encryption_profile_hint: String,
+    pub last_sync_utc: Option<i64>,
+}
+
+/// Snapshot of `VaultCore` lock status and dual-clock idle activity timestamps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VaultActivityState {
+    pub unlocked: bool,
+    pub idle_timeout_secs: u64,
+    pub last_monotonic: Option<std::time::Instant>,
+    pub last_wall: Option<i64>,
+}

@@ -31,6 +31,16 @@ impl LockPolicy {
         self.idle_timeout_secs = idle_timeout_secs;
     }
 
+    /// Returns the monotonic timestamp of the last recorded session activity, if unlocked.
+    pub fn last_monotonic(&self) -> Option<Instant> {
+        self.last_monotonic
+    }
+
+    /// Returns the wall-clock Unix timestamp (seconds) of the last recorded session activity, if unlocked.
+    pub fn last_wall(&self) -> Option<i64> {
+        self.last_wall
+    }
+
     /// Records user/session activity across both clocks.
     pub fn touch(&mut self, clock: &dyn Clock) {
         self.last_monotonic = Some(clock.monotonic_now());

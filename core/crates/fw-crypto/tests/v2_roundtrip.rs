@@ -324,11 +324,34 @@ fn test_v2_attachment_roundtrip() {
         CryptoError::DecryptionFailed
     );
 
-    // Mismatched profile / discriminator must fail closed.
-    assert!(matches!(
-        engine.decrypt_attachment_auto(&ciphertext, &EncryptionProfile::V1, &dec_ctx),
-        Err(CryptoError::UnsupportedEncryptionVersion(_))
-    ));
+    // Downgrade (V2 profile or V2 key paired with 0x02 V1 attachment) must fail closed.
+    let v1_key = make_v1_user_key();
+    let v1_att_ct = engine
+        .encrypt_attachment_v1(&attachment_data, v1_key.as_bytes())
+        .expect("v1 attachment encrypt");
+    assert_eq!(v1_att_ct.first().copied(), Some(0x02));
+    assert_eq!(
+        engine
+            .decrypt_attachment_auto(&v1_att_ct, &EncryptionProfile::V2, &dec_ctx)
+            .unwrap_err(),
+        CryptoError::DowngradeBlocked
+    );
+    assert_eq!(
+        engine
+            .decrypt_attachment_auto(&v1_att_ct, &EncryptionProfile::V1, &dec_ctx)
+            .unwrap_err(),
+        CryptoError::DowngradeBlocked
+    );
+
+    // Unknown discriminator or unknown profile must fail closed.
+    let mut bad_disc = ciphertext.clone();
+    bad_disc[0] = 0x99;
+    assert_eq!(
+        engine
+            .decrypt_attachment_auto(&bad_disc, &EncryptionProfile::V2, &dec_ctx)
+            .unwrap_err(),
+        CryptoError::UnsupportedEncryptionVersion("0x99".to_string())
+    );
     assert_eq!(
         engine
             .decrypt_attachment_auto(
@@ -339,6 +362,30 @@ fn test_v2_attachment_roundtrip() {
             .unwrap_err(),
         CryptoError::UnsupportedEncryptionVersion("99.".to_string())
     );
+
+    // 0x07 COSE attachment encrypted with an Aes256CbcHmac (V1) key must dispatch on 0x07 and succeed.
+    const OFFICIAL_AES256_CBC_HMAC_COSE_ENCRYPT0: &[u8] = &[
+        131, 88, 28, 163, 1, 58, 0, 1, 17, 122, 3, 24, 42, 4, 80, 172, 78, 207, 251, 46, 8, 122,
+        89, 24, 13, 29, 209, 153, 80, 184, 233, 161, 5, 80, 55, 75, 115, 189, 172, 49, 197, 173,
+        86, 194, 208, 7, 37, 220, 26, 141, 88, 64, 126, 139, 170, 11, 45, 71, 157, 51, 11, 88, 143,
+        209, 55, 20, 233, 101, 18, 59, 6, 218, 67, 253, 125, 84, 62, 121, 185, 250, 218, 33, 162,
+        128, 77, 180, 157, 50, 13, 17, 9, 106, 214, 220, 241, 165, 121, 26, 202, 211, 185, 2, 17,
+        180, 133, 229, 38, 180, 249, 13, 113, 124, 67, 36, 112, 254,
+    ];
+    let mut cose_v1_att = Vec::with_capacity(1 + OFFICIAL_AES256_CBC_HMAC_COSE_ENCRYPT0.len());
+    cose_v1_att.push(0x07);
+    cose_v1_att.extend_from_slice(OFFICIAL_AES256_CBC_HMAC_COSE_ENCRYPT0);
+    let official_v1_key = UserKey::new((0u8..64).collect());
+    let official_v1_ctx = DecryptContext {
+        container_key: ContainerKey::User(&official_v1_key),
+        cipher_key: None,
+        verifying_key: None,
+        require_signature_if_present: false,
+    };
+    let dec_cose_v1 = engine
+        .decrypt_attachment_auto(&cose_v1_att, &EncryptionProfile::V1, &official_v1_ctx)
+        .expect("0x07 COSE attachment with Aes256CbcHmac key must succeed");
+    assert_eq!(dec_cose_v1.as_slice(), b"Message test vector");
 
     // Requesting a signature on a v2 attachment write must fail closed rather than dropping it.
     let (signing_key, _verifying_key) = generate_signing_keypair();

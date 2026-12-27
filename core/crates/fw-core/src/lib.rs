@@ -16,13 +16,14 @@ mod uri_match;
 pub use clock::{Clock, MockClock, SystemClock};
 pub use error::CoreError;
 pub use export::ExportFormat;
+pub use fw_storage::write_atomic_0600;
 pub use generator::{PassphraseGenOptions, PasswordGenOptions, UsernameGenOptions, WORDLIST};
 pub use lock_policy::LockPolicy;
 pub use models::{
-    AttachmentMeta, BankAccountData, BiometricStatus, CardData, CipherType, CollectionSummary,
-    CustomField, DriversLicenseData, Fido2Credential, FolderItem, IdentityData, LoginData,
-    LoginUri, NewVaultItem, OrganizationSummary, PassportData, SecureNoteData, SshKeyData,
-    UriMatchType, VaultItem, VaultItemData, VaultItemSummary,
+    AccountMetadata, AttachmentMeta, BankAccountData, BiometricStatus, CardData, CipherType,
+    CollectionSummary, CustomField, DriversLicenseData, Fido2Credential, FolderItem, IdentityData,
+    LoginData, LoginUri, NewVaultItem, OrganizationSummary, PassportData, SecureNoteData,
+    SshKeyData, UriMatchType, VaultActivityState, VaultItem, VaultItemData, VaultItemSummary,
 };
 pub use passkey::{
     PasskeyAssertionRequest, PasskeyAssertionResponse, PasskeyCreateCandidate,

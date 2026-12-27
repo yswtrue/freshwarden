@@ -8,7 +8,7 @@ use zeroize::Zeroizing;
 use crate::{
     error::CryptoError,
     router::detect_profile,
-    signing::{split_signed_blob, verify_detached_payload, DOMAIN_ENC_DATA},
+    signing::{split_signed_blob, verify_detached_if_present, DOMAIN_ENC_DATA},
     types::{CipherKey, DecryptContext, EncryptedBlob, EncryptionProfile, SignatureStatus},
     v1::KeyStoreIds,
     v2,
@@ -20,10 +20,20 @@ const SUPPORTED_BLOB_CONTENT_VERSION: &str = "1";
 /// Returns `true` when `raw` is a JSON object carrying a top-level `format_version` key
 /// (matching Vaultwarden `is_data_blob_encrypted` and Bitwarden `SealedCipherBlob`).
 pub fn is_cipher_blob(raw: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(raw)
-        .ok()
-        .and_then(|v| v.as_object().map(|o| o.contains_key("format_version")))
-        .unwrap_or(false)
+    let trimmed = raw.trim_start();
+    if !trimmed.starts_with('{')
+        || (!trimmed.contains("format_version") && !trimmed.contains("\\u"))
+    {
+        return false;
+    }
+
+    #[derive(Deserialize)]
+    struct FormatVersionProbe {
+        #[allow(dead_code)]
+        format_version: serde::de::IgnoredAny,
+    }
+
+    serde_json::from_str::<FormatVersionProbe>(trimmed).is_ok()
 }
 
 /// Extracts the encryption profile of a sealed cipher blob's `wrapped_cek` field, if present.
@@ -194,19 +204,13 @@ pub(crate) fn try_unwrap_cipher_key(
     let cipher_key = CipherKey::new(sym.to_encoded().as_ref().to_vec());
 
     let signature = if base.starts_with("7.") {
-        match sig_opt {
-            Some(sig_b64) => {
-                let status =
-                    verify_detached_payload(DOMAIN_ENC_DATA, base, sig_b64, ctx.verifying_key);
-                if ctx.require_signature_if_present {
-                    if let SignatureStatus::Invalid(reason) = status {
-                        return Err(CryptoError::InvalidSignature(reason));
-                    }
-                }
-                status
-            }
-            None => SignatureStatus::Missing,
-        }
+        verify_detached_if_present(
+            DOMAIN_ENC_DATA,
+            base,
+            sig_opt,
+            ctx.verifying_key,
+            ctx.require_signature_if_present,
+        )?
     } else {
         SignatureStatus::Missing
     };

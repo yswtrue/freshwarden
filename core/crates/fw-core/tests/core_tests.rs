@@ -7972,3 +7972,677 @@ async fn test_delete_folder_clears_raw_cipher_folder_id_in_sqlite() {
     );
     let _ = std::fs::remove_file(&temp_db);
 }
+
+#[tokio::test]
+async fn test_p0_5_download_attachment_0x07_cose_with_aes256_cbc_hmac_key() {
+    const OFFICIAL_AES256_CBC_HMAC_COSE_ENCRYPT0: &[u8] = &[
+        131, 88, 28, 163, 1, 58, 0, 1, 17, 122, 3, 24, 42, 4, 80, 172, 78, 207, 251, 46, 8, 122,
+        89, 24, 13, 29, 209, 153, 80, 184, 233, 161, 5, 80, 55, 75, 115, 189, 172, 49, 197, 173,
+        86, 194, 208, 7, 37, 220, 26, 141, 88, 64, 126, 139, 170, 11, 45, 71, 157, 51, 11, 88, 143,
+        209, 55, 20, 233, 101, 18, 59, 6, 218, 67, 253, 125, 84, 62, 121, 185, 250, 218, 33, 162,
+        128, 77, 180, 157, 50, 13, 17, 9, 106, 214, 220, 241, 165, 121, 26, 202, 211, 185, 2, 17,
+        180, 133, 229, 38, 180, 249, 13, 113, 124, 67, 36, 112, 254,
+    ];
+
+    let fixtures = V2TestFixtures::new();
+    let server = MockServer::start().await;
+    let account_id = AccountId("acct-cose-v1-att".to_string());
+    let cipher_id = "cipher-cose-v1-att";
+    let att_id = "att-cose-v1";
+
+    // Attachment key is a legacy 64-byte Aes256CbcHmac key wrapped under the user's v2 key.
+    let v1_att_key_bytes: Vec<u8> = (0u8..64).collect();
+    let wrapped_att_key = DefaultCryptoEngine
+        .encrypt_for_container(
+            &v1_att_key_bytes,
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::User(&fixtures.user_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap()
+        .0;
+
+    let mut cose_att_bytes = Vec::with_capacity(1 + OFFICIAL_AES256_CBC_HMAC_COSE_ENCRYPT0.len());
+    cose_att_bytes.push(0x07);
+    cose_att_bytes.extend_from_slice(OFFICIAL_AES256_CBC_HMAC_COSE_ENCRYPT0);
+
+    let sync_body = json!({
+        "profile": {
+            "id": account_id.0,
+            "email": TEST_EMAIL,
+            "key": fixtures.enc_user_key,
+            "privateKey": fixtures.enc_private_key,
+            "encryptionProfileHint": "v2"
+        },
+        "ciphers": [{
+            "id": cipher_id,
+            "type": 2,
+            "name": fixtures.enc_v2("COSE V1-Key Attachment Note"),
+            "favorite": false,
+            "collectionIds": [],
+            "secureNote": { "type": 0 },
+            "attachments": [{
+                "id": att_id,
+                "fileName": fixtures.enc_v2("vector.bin"),
+                "key": wrapped_att_key,
+                "size": cose_att_bytes.len()
+            }]
+        }],
+        "folders": [],
+        "collections": [],
+        "organizations": []
+    });
+    mount_auth_and_sync(&server, &fixtures, sync_body).await;
+
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/ciphers/{cipher_id}/attachment/{att_id}"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "url": format!("{}/download/{att_id}", server.uri())
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/download/{att_id}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(cose_att_bytes))
+        .mount(&server)
+        .await;
+
+    let mut core = make_core(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        VaultStore::open(Path::new(":memory:")).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+
+    let plaintext = core
+        .download_attachment(cipher_id, att_id)
+        .await
+        .expect("0x07 COSE attachment with Aes256CbcHmac key must download and decrypt");
+    assert_eq!(plaintext.as_slice(), b"Message test vector");
+}
+
+#[tokio::test]
+async fn test_p0_6_change_master_password_and_delete_account_persist_rotated_refresh_token() {
+    let fixtures = V2TestFixtures::new();
+    let server = MockServer::start().await;
+    let account_id = AccountId("acct-p0-6-refresh".to_string());
+
+    let sync_body = json!({
+        "profile": {
+            "id": account_id.0,
+            "email": TEST_EMAIL,
+            "key": fixtures.enc_user_key,
+            "privateKey": fixtures.enc_private_key,
+            "encryptionProfileHint": "v2"
+        },
+        "ciphers": [],
+        "folders": [],
+        "collections": [],
+        "organizations": []
+    });
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&server)
+        .await;
+
+    // Login returns initial access + refresh token; refresh grant returns rotated single-use refresh token.
+    let enc_uk = fixtures.enc_user_key.clone();
+    let enc_pk = fixtures.enc_private_key.clone();
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(move |req: &Request| {
+            let body_str = String::from_utf8_lossy(&req.body);
+            if body_str.contains("grant_type=refresh_token") {
+                if body_str.contains("refresh_token=ref-initial") {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "access_token": "tok-rotated-1",
+                        "refresh_token": "ref-rotated-1",
+                        "expires_in": 3600
+                    }))
+                } else if body_str.contains("refresh_token=ref-rotated-1") {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "access_token": "tok-rotated-2",
+                        "refresh_token": "ref-rotated-2",
+                        "expires_in": 3600
+                    }))
+                } else {
+                    ResponseTemplate::new(401)
+                }
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "access_token": "tok-initial",
+                    "refresh_token": "ref-initial",
+                    "expires_in": 3600,
+                    "Key": enc_uk,
+                    "PrivateKey": enc_pk,
+                    "Kdf": 0,
+                    "KdfIterations": TEST_KDF_ITERATIONS
+                }))
+            }
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sync_body))
+        .mount(&server)
+        .await;
+
+    // change_master_password returns 401 on initial token, then 500 on retried rotated token
+    // so we can verify rotated refresh token WAS persisted in SecretStore even when retry fails.
+    Mock::given(method("POST"))
+        .and(path("/api/accounts/password"))
+        .respond_with(|req: &Request| {
+            let auth = req
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth == "Bearer tok-initial" {
+                ResponseTemplate::new(401)
+            } else {
+                ResponseTemplate::new(500)
+            }
+        })
+        .mount(&server)
+        .await;
+
+    // delete_account returns 401 on tok-rotated-1, then 200 on tok-rotated-2.
+    Mock::given(method("POST"))
+        .and(path("/api/accounts/delete"))
+        .respond_with(|req: &Request| {
+            let auth = req
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth == "Bearer tok-rotated-2" {
+                ResponseTemplate::new(200)
+            } else {
+                ResponseTemplate::new(401)
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+    let mut core = make_core(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        VaultStore::open(Path::new(":memory:")).unwrap(),
+        Arc::clone(&secrets),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+
+    // 1. change_master_password hits 401 -> refreshes -> persists ref-rotated-1 -> retry hits 500.
+    assert!(core
+        .change_master_password(TEST_PASSWORD, "New-Master-Pass-123!", None)
+        .await
+        .is_err());
+    assert_eq!(
+        secrets.get_secret(&account_id, "refresh_token").unwrap(),
+        Some(b"ref-rotated-1".to_vec()),
+        "rotated single-use refresh token must be persisted by change_master_password"
+    );
+    assert_eq!(
+        secrets.get_secret(&account_id, "access_token").unwrap(),
+        Some(b"tok-rotated-1".to_vec())
+    );
+
+    // 2. delete_account hits 401 on tok-rotated-1 -> uses ref-rotated-1 -> retries with tok-rotated-2 -> succeeds.
+    core.delete_account(TEST_PASSWORD)
+        .await
+        .expect("delete_account must succeed after refreshing rotated token");
+    assert!(!core.is_unlocked());
+    assert_eq!(
+        secrets.get_secret(&account_id, "refresh_token").unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn test_p0_fido2_credentials_edit_preserves_unknown_fields_by_decrypted_credential_id() {
+    let fixtures = V2TestFixtures::new();
+    let server = MockServer::start().await;
+    let account_id = AccountId("acct-fido2-match".to_string());
+    let cipher_id = "cipher-fido2-match";
+
+    let cred_a_id = "11111111-1111-4111-8111-111111111111";
+    let cred_b_id = "22222222-2222-4222-8222-222222222222";
+
+    let sync_body = json!({
+        "profile": {
+            "id": account_id.0,
+            "email": TEST_EMAIL,
+            "key": fixtures.enc_user_key,
+            "privateKey": fixtures.enc_private_key,
+            "encryptionProfileHint": "v2"
+        },
+        "ciphers": [{
+            "id": cipher_id,
+            "type": 1,
+            "name": fixtures.enc_v2("Passkey Login"),
+            "favorite": false,
+            "collectionIds": [],
+            "login": {
+                "username": fixtures.enc_v2("alice"),
+                "uris": [],
+                "fido2Credentials": [
+                    {
+                        "credentialId": fixtures.enc_v2(cred_a_id),
+                        "keyType": fixtures.enc_v2("public-key"),
+                        "keyAlgorithm": fixtures.enc_v2("ECDSA"),
+                        "keyCurve": fixtures.enc_v2("P-256"),
+                        "keyValue": fixtures.enc_v2("key-a"),
+                        "rpId": fixtures.enc_v2("example.com"),
+                        "userHandle": fixtures.enc_v2("user-a"),
+                        "counter": fixtures.enc_v2("1"),
+                        "discoverable": fixtures.enc_v2("true"),
+                        "creationDate": "2026-12-01T00:00:00.000Z",
+                        "unknownField": "belongs-to-A"
+                    },
+                    {
+                        "credentialId": fixtures.enc_v2(cred_b_id),
+                        "keyType": fixtures.enc_v2("public-key"),
+                        "keyAlgorithm": fixtures.enc_v2("ECDSA"),
+                        "keyCurve": fixtures.enc_v2("P-256"),
+                        "keyValue": fixtures.enc_v2("key-b"),
+                        "rpId": fixtures.enc_v2("example.com"),
+                        "userHandle": fixtures.enc_v2("user-b"),
+                        "counter": fixtures.enc_v2("2"),
+                        "discoverable": fixtures.enc_v2("true"),
+                        "creationDate": "2026-12-02T00:00:00.000Z",
+                        "unknownField": "belongs-to-B"
+                    }
+                ]
+            }
+        }],
+        "folders": [],
+        "collections": [],
+        "organizations": []
+    });
+    mount_auth_and_sync(&server, &fixtures, sync_body).await;
+
+    let captured_put = Arc::new(std::sync::Mutex::new(None::<Value>));
+    let captured_clone = Arc::clone(&captured_put);
+    Mock::given(method("PUT"))
+        .and(path(format!("/api/ciphers/{cipher_id}")))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            *captured_clone.lock().unwrap() = Some(body.clone());
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .mount(&server)
+        .await;
+
+    let mut core = make_core(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        VaultStore::open(Path::new(":memory:")).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+
+    // Remove credential A, keeping only credential B.
+    let mut item = core.get_item(cipher_id).unwrap();
+    if let VaultItemData::Login(ref mut login) = item.data {
+        assert_eq!(login.fido2_credentials.len(), 2);
+        login.fido2_credentials.remove(0);
+        assert_eq!(login.fido2_credentials[0].credential_id, cred_b_id);
+    } else {
+        panic!("expected login item");
+    }
+
+    let updated = core.update_item(cipher_id, item).await.unwrap();
+    if let VaultItemData::Login(login) = &updated.data {
+        assert_eq!(login.fido2_credentials.len(), 1);
+        assert_eq!(login.fido2_credentials[0].credential_id, cred_b_id);
+    }
+
+    let put_body = captured_put.lock().unwrap().clone().expect("PUT captured");
+    let creds = put_body["login"]["fido2Credentials"].as_array().unwrap();
+    assert_eq!(creds.len(), 1);
+    assert_eq!(
+        creds[0]["unknownField"],
+        json!("belongs-to-B"),
+        "removing credential 0 must match credential 1 by decrypted credential_id and preserve its unknown fields"
+    );
+}
+
+struct CountingKdfCryptoEngine {
+    inner: DefaultCryptoEngine,
+    kdf_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CryptoEngine for CountingKdfCryptoEngine {
+    fn derive_master_key(
+        &self,
+        email: &str,
+        password: &str,
+        kdf: &fw_crypto::KdfConfig,
+    ) -> Result<fw_crypto::MasterKey, CryptoError> {
+        self.kdf_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.derive_master_key(email, password, kdf)
+    }
+
+    fn hash_master_password(
+        &self,
+        password: &str,
+        master_key: &fw_crypto::MasterKey,
+    ) -> Result<String, CryptoError> {
+        self.inner.hash_master_password(password, master_key)
+    }
+
+    fn unwrap_user_key(
+        &self,
+        master_key: &fw_crypto::MasterKey,
+        encrypted_key: &EncryptedBlob,
+    ) -> Result<UserKey, CryptoError> {
+        self.inner.unwrap_user_key(master_key, encrypted_key)
+    }
+
+    fn wrap_user_key(
+        &self,
+        master_key: &fw_crypto::MasterKey,
+        user_key: &UserKey,
+    ) -> Result<EncryptedBlob, CryptoError> {
+        self.inner.wrap_user_key(master_key, user_key)
+    }
+
+    fn unwrap_org_key_rsa(
+        &self,
+        private_key_der: &[u8],
+        encrypted_org_key: &EncryptedBlob,
+    ) -> Result<OrgKey, CryptoError> {
+        self.inner
+            .unwrap_org_key_rsa(private_key_der, encrypted_org_key)
+    }
+
+    fn encrypt_v1(&self, plaintext: &[u8], key: &[u8]) -> Result<EncryptedBlob, CryptoError> {
+        self.inner.encrypt_v1(plaintext, key)
+    }
+
+    fn decrypt_v1(
+        &self,
+        blob: &EncryptedBlob,
+        key: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
+        self.inner.decrypt_v1(blob, key)
+    }
+
+    fn encrypt_attachment_v1(&self, data: &[u8], key: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        self.inner.encrypt_attachment_v1(data, key)
+    }
+
+    fn decrypt_attachment_v1(
+        &self,
+        data: &[u8],
+        key: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
+        self.inner.decrypt_attachment_v1(data, key)
+    }
+
+    fn unwrap_user_key_v2(
+        &self,
+        master_key: &fw_crypto::MasterKey,
+        encrypted_key: &EncryptedBlob,
+        verifying_key: Option<&fw_crypto::VerifyingKeyHandle>,
+    ) -> Result<(UserKey, fw_crypto::SignatureStatus), CryptoError> {
+        self.inner
+            .unwrap_user_key_v2(master_key, encrypted_key, verifying_key)
+    }
+
+    fn unwrap_org_key_v2(
+        &self,
+        user_key: &UserKey,
+        private_key_bytes: &[u8],
+        encrypted_org_key: &EncryptedBlob,
+        verifying_key: Option<&fw_crypto::VerifyingKeyHandle>,
+    ) -> Result<(OrgKey, fw_crypto::SignatureStatus), CryptoError> {
+        self.inner.unwrap_org_key_v2(
+            user_key,
+            private_key_bytes,
+            encrypted_org_key,
+            verifying_key,
+        )
+    }
+
+    fn generate_cipher_key(
+        &self,
+        profile: &EncryptionProfile,
+    ) -> Result<fw_crypto::CipherKey, CryptoError> {
+        self.inner.generate_cipher_key(profile)
+    }
+
+    fn encrypt_for_container(
+        &self,
+        plaintext: &[u8],
+        ctx: &EncryptContext<'_>,
+    ) -> Result<EncryptedBlob, CryptoError> {
+        self.inner.encrypt_for_container(plaintext, ctx)
+    }
+
+    fn decrypt_auto(
+        &self,
+        blob: &EncryptedBlob,
+        ctx: &fw_crypto::DecryptContext<'_>,
+    ) -> Result<fw_crypto::DecryptedPayload, CryptoError> {
+        self.inner.decrypt_auto(blob, ctx)
+    }
+
+    fn unwrap_cipher_key(
+        &self,
+        blob: &EncryptedBlob,
+        ctx: &fw_crypto::DecryptContext<'_>,
+    ) -> Result<(fw_crypto::CipherKey, fw_crypto::SignatureStatus), CryptoError> {
+        self.inner.unwrap_cipher_key(blob, ctx)
+    }
+
+    fn unseal_cipher_blob(
+        &self,
+        opaque_blob: &str,
+        ctx: &fw_crypto::DecryptContext<'_>,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
+        self.inner.unseal_cipher_blob(opaque_blob, ctx)
+    }
+
+    fn seal_cipher_blob(
+        &self,
+        content_json: &[u8],
+        ctx: &EncryptContext<'_>,
+    ) -> Result<String, CryptoError> {
+        self.inner.seal_cipher_blob(content_json, ctx)
+    }
+
+    fn encrypt_attachment_auto(
+        &self,
+        data: &[u8],
+        ctx: &EncryptContext<'_>,
+    ) -> Result<Vec<u8>, CryptoError> {
+        self.inner.encrypt_attachment_auto(data, ctx)
+    }
+
+    fn decrypt_attachment_auto(
+        &self,
+        data: &[u8],
+        profile: &EncryptionProfile,
+        ctx: &fw_crypto::DecryptContext<'_>,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
+        self.inner.decrypt_attachment_auto(data, profile, ctx)
+    }
+}
+
+#[tokio::test]
+async fn test_unlock_with_password_and_reconnect_reuses_derived_master_key() {
+    let fixtures = V2TestFixtures::new();
+    let server = MockServer::start().await;
+    let account_id = AccountId("acct-single-kdf".to_string());
+
+    let sync_body = json!({
+        "profile": {
+            "id": account_id.0,
+            "email": TEST_EMAIL,
+            "key": fixtures.enc_user_key,
+            "privateKey": fixtures.enc_private_key,
+            "encryptionProfileHint": "v2"
+        },
+        "ciphers": [],
+        "folders": [],
+        "collections": [],
+        "organizations": []
+    });
+    mount_auth_and_sync(&server, &fixtures, sync_body).await;
+
+    let mut store = VaultStore::open(Path::new(":memory:")).unwrap();
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: account_id.clone(),
+                server_url: format!("{}/api", server.uri()),
+                identity_url: format!("{}/identity", server.uri()),
+                email: TEST_EMAIL.to_string(),
+                kdf_json: fixtures.kdf_json.clone(),
+                encrypted_profile_key: fixtures.enc_user_key.clone(),
+                encrypted_private_key: Some(fixtures.enc_private_key.clone()),
+                user_decryption_options_json: None,
+                account_revision: None,
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: Some(1_700_000_000),
+            },
+            ciphers: vec![],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .unwrap();
+
+    let kdf_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let crypto = Arc::new(CountingKdfCryptoEngine {
+        inner: DefaultCryptoEngine,
+        kdf_calls: Arc::clone(&kdf_calls),
+    });
+    let endpoints = ServerEndpoints::self_hosted(&server.uri(), None).unwrap();
+    let api =
+        BitwardenApiClient::new(endpoints, "dev-id".to_string(), "dev-name".to_string()).unwrap();
+    // Empty SecretStore forces try_reconnect_online() to fail and fall through to silent re-auth.
+    let mut core = VaultCore::new(
+        crypto,
+        store,
+        Arc::new(InMemorySecretStore::new()),
+        api,
+        Arc::new(MockClock::new(1_700_000_123)),
+        300,
+    );
+
+    core.unlock_with_password_and_reconnect(&account_id, TEST_PASSWORD)
+        .await
+        .unwrap();
+    assert!(core.is_unlocked());
+    assert!(core.is_online());
+    assert_eq!(
+        kdf_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "unlock_with_password_and_reconnect must derive MasterKey only once"
+    );
+}
+
+#[test]
+fn test_active_account_metadata_and_activity_state() {
+    let fixtures = V2TestFixtures::new();
+    let account_id = AccountId("acct-meta-activity".to_string());
+    let mut store = VaultStore::open(Path::new(":memory:")).unwrap();
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: account_id.clone(),
+                server_url: "https://vault.example.test/api".to_string(),
+                identity_url: "https://vault.example.test/identity".to_string(),
+                email: TEST_EMAIL.to_string(),
+                kdf_json: fixtures.kdf_json.clone(),
+                encrypted_profile_key: fixtures.enc_user_key.clone(),
+                encrypted_private_key: Some(fixtures.enc_private_key.clone()),
+                user_decryption_options_json: None,
+                account_revision: None,
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: Some(1_766_570_123),
+            },
+            ciphers: vec![],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .unwrap();
+
+    let clock = Arc::new(MockClock::new(1_766_570_500));
+    let mut core = make_core(
+        ServerEndpoints::self_hosted("https://vault.example.test", None).unwrap(),
+        store,
+        Arc::new(InMemorySecretStore::new()),
+        Arc::clone(&clock),
+        600,
+    );
+
+    // Locked state: metadata is available from open SQLite handle; activity timestamps are None.
+    let meta = core
+        .active_account_metadata()
+        .expect("metadata available when locked");
+    assert_eq!(meta.account_id, account_id.0);
+    assert_eq!(meta.email, TEST_EMAIL);
+    assert_eq!(meta.server_url, "https://vault.example.test");
+    assert_eq!(meta.encryption_profile_hint, "v2");
+    assert_eq!(meta.last_sync_utc, Some(1_766_570_123));
+
+    let locked_state = core.activity_state();
+    assert!(!locked_state.unlocked);
+    assert_eq!(locked_state.idle_timeout_secs, 600);
+    assert!(locked_state.last_monotonic.is_none());
+    assert!(locked_state.last_wall.is_none());
+
+    // Unlock updates both timestamps.
+    core.unlock_with_password(&account_id, TEST_PASSWORD)
+        .unwrap();
+    let unlocked_state = core.activity_state();
+    assert!(unlocked_state.unlocked);
+    assert_eq!(unlocked_state.idle_timeout_secs, 600);
+    assert!(unlocked_state.last_monotonic.is_some());
+    assert_eq!(unlocked_state.last_wall, Some(1_766_570_500));
+
+    // Updating idle timeout updates both timeout and timestamps.
+    clock.advance_both(Duration::from_secs(42));
+    core.set_idle_timeout_secs(900);
+    let updated_state = core.activity_state();
+    assert!(updated_state.unlocked);
+    assert_eq!(updated_state.idle_timeout_secs, 900);
+    assert_eq!(updated_state.last_wall, Some(1_766_570_542));
+
+    // Lock clears activity timestamps.
+    core.lock();
+    let relocked_state = core.activity_state();
+    assert!(!relocked_state.unlocked);
+    assert!(relocked_state.last_monotonic.is_none());
+    assert!(relocked_state.last_wall.is_none());
+}
