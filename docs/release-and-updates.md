@@ -67,7 +67,7 @@ FreshWarden defines three logical channels (`stable`, `beta`, `nightly`) and int
 | **macOS `.dmg`** | Signed & notarized drag-to-Applications image (Homebrew Cask / Sparkle feed planned) | `stable` / `beta` tags |
 | **Windows MSI** | WiX v4 `MajorUpgrade` in-place installer (WinGet manifest planned) | `stable` / `beta` tags |
 | **Windows MSIX** | Packaged Windows 10/11 identity using `packaging/windows/AppxManifest.xml` (App Installer `.appinstaller` / Store feed planned) | `stable` tags |
-| **Browser Extension** | `browser/dist/{chrome,firefox}` via Chrome Web Store, Edge Add-ons, and Firefox AMO | Tracks desktop `BROWSER_PROTOCOL_VERSION = 1` |
+| **Browser Extension** | `browser/dist/{chrome,firefox}` via Chrome Web Store, Edge Add-ons, and Firefox AMO (see [browser-store-publishing.md](browser-store-publishing.md)) | Tracks desktop `BROWSER_PROTOCOL_VERSION = 1` |
 
 When the browser extension and desktop `fw-agent` evolve, `BROWSER_PROTOCOL_VERSION` is strictly negotiated at connection time so mismatched clients fail closed rather than silently corrupting requests.
 
@@ -104,6 +104,11 @@ All signing and notarization steps in `.github/workflows/release.yml` and `packa
 | `APPIMAGETOOL_URL` / `APPIMAGETOOL_SHA256` (repo vars) | Optional pinned `appimagetool` release URL and required SHA-256 digest when `appimagetool` is not preinstalled |
 | `APPLE_RUNNER` (repo var) | Optional GitHub-hosted macOS runner label for `build-apple` (default: `macos-15`) |
 | `CACHIX_AUTH_TOKEN` | Optional Cachix write token used by `.github/workflows/nix-cache.yml` to push built Nix store paths (read-only when unset) |
+| `CHROME_EXTENSION_ID` / `CHROME_CLIENT_ID` / `CHROME_CLIENT_SECRET` / `CHROME_REFRESH_TOKEN` | Optional Chrome Web Store API v1.1 OAuth2 credentials used by `publish-browser` on stable tags (skipped when unset) |
+| `CHROME_PUBLISH_TARGET` (repo var) | Optional Chrome Web Store publish target (`default` or `trustedTesters`; default: `default`) |
+| `EDGE_PRODUCT_ID` / `EDGE_CLIENT_ID` / `EDGE_API_KEY` | Optional Microsoft Edge Add-ons Publish API v1.1 credentials used by `publish-browser` on stable tags (skipped when unset) |
+| `AMO_JWT_ISSUER` / `AMO_JWT_SECRET` | Optional Firefox AMO API v5 JWT credentials passed to `web-ext@8 sign` by `publish-browser` (skipped when unset) |
+| `AMO_CHANNEL` (repo var) | Optional Firefox AMO channel (`listed` or `unlisted`; default: `listed`, passes `--approval-timeout 0`) |
 
 ### Configuring `APPIMAGETOOL_URL` and `APPIMAGETOOL_SHA256`
 

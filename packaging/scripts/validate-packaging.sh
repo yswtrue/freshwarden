@@ -44,12 +44,16 @@ REQUIRED_FILES=(
   "packaging/windows/AppxManifest.xml"
   "packaging/scripts/validate-packaging.sh"
   "docs/compatibility-matrix.md"
+  "docs/browser-store-publishing.md"
   "docs/linux-flatpak-sandbox.md"
   "docs/release-and-updates.md"
+  "PRIVACY.md"
   "core/bitwarden-protocol.json"
   "scripts/audit-bitwarden-protocols.py"
   "scripts/sync-bitwarden-sdk.py"
   "scripts/test_bitwarden_tools.py"
+  "scripts/publish-browser-extension.py"
+  "scripts/test_publish_browser_extension.py"
   ".github/workflows/ci.yml"
   ".github/workflows/release.yml"
   "browser/manifest.chrome.json"
@@ -493,6 +497,10 @@ for wf_name in ("ci.yml", "release.yml"):
             "build-android",
             "build-apple",
             "publish-apple",
+            "publish-browser",
+            "CHROME_EXTENSION_ID",
+            "EDGE_PRODUCT_ID",
+            "AMO_JWT_ISSUER",
             "aarch64-apple-darwin",
             "build-ios",
             "APPLE_CODESIGN_IDENTITY",
@@ -547,6 +555,22 @@ for wf_name in ("ci.yml", "release.yml"):
             fail(f"release.yml: inline needs.validate.outputs.version inside run: at lines {inline_exprs}")
         else:
             ok("release.yml: version passed via env: instead of inline run: interpolation")
+
+# Firefox manifest publishing checks
+ff_manifest_path = root / "browser" / "manifest.firefox.json"
+if ff_manifest_path.is_file():
+    ff_manifest = json.loads(ff_manifest_path.read_text(encoding="utf-8"))
+    gecko = ff_manifest.get("browser_specific_settings", {}).get("gecko", {})
+    gecko_id = gecko.get("id", "")
+    data_req = gecko.get("data_collection_permissions", {}).get("required")
+    if not isinstance(gecko_id, str) or not gecko_id or gecko_id.endswith(".local"):
+        fail(f"browser/manifest.firefox.json: invalid or placeholder gecko.id {gecko_id!r}")
+    else:
+        ok(f"browser/manifest.firefox.json: gecko.id is {gecko_id}")
+    if data_req != ["none"]:
+        fail(f"browser/manifest.firefox.json: data_collection_permissions.required must be ['none'], got {data_req!r}")
+    else:
+        ok("browser/manifest.firefox.json: data_collection_permissions.required == ['none']")
 
 # Compatibility matrix version parity & test traceability check
 matrix_path = root / "docs" / "compatibility-matrix.md"
@@ -640,6 +664,12 @@ if python3 -m unittest "${REPO_ROOT}/scripts/test_bitwarden_tools.py"; then
   ok "scripts/test_bitwarden_tools.py unit tests"
 else
   fail "scripts/test_bitwarden_tools.py failed"
+fi
+
+if python3 -m unittest "${REPO_ROOT}/scripts/test_publish_browser_extension.py"; then
+  ok "scripts/test_publish_browser_extension.py unit tests"
+else
+  fail "scripts/test_publish_browser_extension.py failed"
 fi
 
 if [[ "${ERRORS}" -gt 0 ]]; then

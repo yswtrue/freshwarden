@@ -51,8 +51,22 @@ function assertManifestValid(target, manifest) {
     if (!Array.isArray(manifest.background?.scripts) || manifest.background.scripts.length === 0) {
       throw new Error("firefox: background.scripts must be a non-empty array");
     }
-    if (typeof manifest.browser_specific_settings?.gecko?.id !== "string") {
-      throw new Error("firefox: browser_specific_settings.gecko.id must be a string");
+    const gecko = manifest.browser_specific_settings?.gecko;
+    if (typeof gecko?.id !== "string" || gecko.id.length === 0) {
+      throw new Error("firefox: browser_specific_settings.gecko.id must be a non-empty string");
+    }
+    if (gecko.id.endsWith(".local")) {
+      throw new Error(`firefox: browser_specific_settings.gecko.id must not use placeholder .local domain (${gecko.id})`);
+    }
+    const requiredDataPerms = gecko.data_collection_permissions?.required;
+    if (
+      !Array.isArray(requiredDataPerms) ||
+      requiredDataPerms.length !== 1 ||
+      requiredDataPerms[0] !== "none"
+    ) {
+      throw new Error(
+        'firefox: browser_specific_settings.gecko.data_collection_permissions.required must be ["none"]',
+      );
     }
   }
 }

@@ -103,7 +103,14 @@ test("test_extension_is_strictly_stateless_and_handles_version_mismatch", () => 
     Array.isArray(firefoxManifest.background?.scripts) &&
       firefoxManifest.background.scripts.length > 0,
   );
-  assert.equal(typeof firefoxManifest.browser_specific_settings?.gecko?.id, "string");
+  assert.equal(
+    firefoxManifest.browser_specific_settings?.gecko?.id,
+    "freshwarden@yswtrue.github.io",
+  );
+  assert.deepEqual(
+    firefoxManifest.browser_specific_settings?.gecko?.data_collection_permissions?.required,
+    ["none"],
+  );
 
   // Confirm protocol parser reports version mismatch distinctly rather than silently failing
   const mismatch = parseResponse({

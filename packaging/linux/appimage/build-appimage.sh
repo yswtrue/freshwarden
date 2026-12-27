@@ -171,7 +171,7 @@ AppImage mounts under an ephemeral directory at runtime. For persistent browser
 Native Messaging host registration, prefer the native `.deb` package, or extract
 the AppImage (`--appimage-extract`) into a stable directory before running:
   fw native-messaging install-manifest --browser chrome --extension-id <CHROME_EXTENSION_ID>
-  fw native-messaging install-manifest --browser firefox --extension-id freshwarden@freshwarden.local
+  fw native-messaging install-manifest --browser firefox --extension-id freshwarden@yswtrue.github.io
 
 Built-in SSH Agent:
   eval "$(fw ssh-agent env)"

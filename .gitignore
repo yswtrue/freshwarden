@@ -12,3 +12,5 @@
 /.direnv/
 /app/build/
 /app/.dart_tool/
+/dist/
+**/__pycache__/

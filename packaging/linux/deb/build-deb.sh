@@ -185,9 +185,9 @@ FreshWarden Post-Install Steps
    Load the unpacked MV3 bundle from /usr/share/freshwarden/browser/{chrome,firefox}
    (or install from the browser store), then register the Native Messaging host:
      fw native-messaging install-manifest --browser chrome --extension-id <CHROME_EXTENSION_ID>
-     fw native-messaging install-manifest --browser firefox --extension-id freshwarden@freshwarden.local
+     fw native-messaging install-manifest --browser firefox --extension-id freshwarden@yswtrue.github.io
      # Or register all supported browsers at once:
-     fw native-messaging install-manifest --browser all --extension-id <CHROME_EXTENSION_ID> --firefox-extension-id freshwarden@freshwarden.local
+     fw native-messaging install-manifest --browser all --extension-id <CHROME_EXTENSION_ID> --firefox-extension-id freshwarden@yswtrue.github.io
 
 2. Built-in SSH Agent:
      eval "$(fw ssh-agent env)"
@@ -226,7 +226,7 @@ cat <<'MSG'
 FreshWarden installed.
   * Browser Native Messaging:
       fw native-messaging install-manifest --browser chrome --extension-id <CHROME_EXT_ID>
-      fw native-messaging install-manifest --browser firefox --extension-id freshwarden@freshwarden.local
+      fw native-messaging install-manifest --browser firefox --extension-id freshwarden@yswtrue.github.io
   * Built-in SSH Agent:
       eval "$(fw ssh-agent env)"
 MSG
