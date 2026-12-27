@@ -279,9 +279,9 @@ for name in ("manifest.chrome.json", "manifest.firefox.json"):
     except Exception as exc:
         fail(f"JSON parse error in {rel}: {exc}")
 
-# Cross-layer Native Messaging host name parity (browser JS vs fw-cli Rust)
+# Cross-layer Native Messaging host name parity (browser JS vs fw-agent Rust)
 browser_proto = root / "browser" / "src" / "protocol.mjs"
-rust_nm_manifest = root / "core" / "crates" / "fw-cli" / "src" / "nm_manifest.rs"
+rust_nm_manifest = root / "core" / "crates" / "fw-agent" / "src" / "nm_manifest.rs"
 if browser_proto.is_file() and rust_nm_manifest.is_file():
     js_match = re.search(r'export const NATIVE_HOST_NAME = "([^"]+)";', browser_proto.read_text(encoding="utf-8"))
     rs_host_match = re.search(r'pub const NM_HOST_NAME: &str = "([^"]+)";', rust_nm_manifest.read_text(encoding="utf-8"))
@@ -291,7 +291,7 @@ if browser_proto.is_file() and rust_nm_manifest.is_file():
     elif js_match.group(1) != rs_host_match.group(1):
         fail(
             f"Native Messaging host name mismatch: browser/src/protocol.mjs={js_match.group(1)!r} "
-            f"vs fw-cli/src/nm_manifest.rs={rs_host_match.group(1)!r}"
+            f"vs fw-agent/src/nm_manifest.rs={rs_host_match.group(1)!r}"
         )
     elif rs_file_match.group(1) != f"{rs_host_match.group(1)}.json":
         fail(
