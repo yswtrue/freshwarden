@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
@@ -55,7 +57,8 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
   bool _editorOpen = false;
   VaultItem? _editingItem;
   DesktopEditDraft? _draftSeed;
-  int _editorSessionId = 0;
+  GlobalKey<ItemEditorPaneState> _editorKey = GlobalKey<ItemEditorPaneState>();
+  bool _confirmingEditorDiscard = false;
 
   final _searchController = TextEditingController();
   late final FocusNode _searchFocusNode;
@@ -110,7 +113,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
       return KeyEventResult.handled;
     }
     if (isModifier && event.logicalKey == LogicalKeyboardKey.keyN) {
-      _triggerNewItem();
+      unawaited(_triggerNewItem());
       return KeyEventResult.handled;
     }
     return KeyEventResult.ignored;
@@ -162,7 +165,20 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
     );
   }
 
-  void _triggerNewItem() {
+  Future<bool> _confirmReplaceOpenEditor() async {
+    if (!_editorOpen) return true;
+    final editorState = _editorKey.currentState;
+    if (editorState == null) return true;
+    if (_confirmingEditorDiscard) return false;
+    _confirmingEditorDiscard = true;
+    try {
+      return await editorState.confirmDiscardChanges();
+    } finally {
+      _confirmingEditorDiscard = false;
+    }
+  }
+
+  Future<void> _triggerNewItem() async {
     final l10n = AppLocalizations.of(context);
     if (!ref.read(sessionProvider).online) {
       _showSnackBar(l10n.offlineCreateDisabled);
@@ -172,15 +188,20 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
       widget.onNewItem!();
       return;
     }
+    if (!await _confirmReplaceOpenEditor() || !mounted) return;
+    if (!ref.read(sessionProvider).isUnlocked ||
+        !ref.read(sessionProvider).online) {
+      return;
+    }
     setState(() {
       _editorOpen = true;
       _editingItem = null;
       _draftSeed = null;
-      _editorSessionId++;
+      _editorKey = GlobalKey<ItemEditorPaneState>();
     });
   }
 
-  void _triggerEditItem(VaultItem item) {
+  Future<void> _triggerEditItem(VaultItem item) async {
     final l10n = AppLocalizations.of(context);
     if (!ref.read(sessionProvider).online) {
       _showSnackBar(l10n.offlineEditDisabled);
@@ -199,11 +220,16 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
       widget.onEditItem!(item);
       return;
     }
+    if (!await _confirmReplaceOpenEditor() || !mounted) return;
+    if (!ref.read(sessionProvider).isUnlocked ||
+        !ref.read(sessionProvider).online) {
+      return;
+    }
     setState(() {
       _editorOpen = true;
       _editingItem = item;
       _draftSeed = null;
-      _editorSessionId++;
+      _editorKey = GlobalKey<ItemEditorPaneState>();
     });
   }
 
@@ -225,11 +251,13 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
       case DesktopEditDraftAborted():
         return;
       case DesktopEditDraftReady(:final draft, :final editingItem):
+        if (!await _confirmReplaceOpenEditor() || !mounted) return;
+        if (!ref.read(sessionProvider).isUnlocked) return;
         setState(() {
           _editorOpen = true;
           _editingItem = editingItem;
           _draftSeed = draft;
-          _editorSessionId++;
+          _editorKey = GlobalKey<ItemEditorPaneState>();
         });
     }
   }
@@ -302,10 +330,10 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
             _lockVault,
         const SingleActivator(LogicalKeyboardKey.keyL, meta: true):
             _lockVault,
-        const SingleActivator(LogicalKeyboardKey.keyN, control: true):
-            _triggerNewItem,
-        const SingleActivator(LogicalKeyboardKey.keyN, meta: true):
-            _triggerNewItem,
+        const SingleActivator(LogicalKeyboardKey.keyN, control: true): () =>
+            unawaited(_triggerNewItem()),
+        const SingleActivator(LogicalKeyboardKey.keyN, meta: true): () =>
+            unawaited(_triggerNewItem()),
       },
       child: Focus(
         focusNode: _shellFocusNode,
@@ -417,7 +445,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                             searchController: _searchController,
                             searchFocusNode: _searchFocusNode,
                             scrollController: _listScrollController,
-                            onNewItem: _triggerNewItem,
+                            onNewItem: () => unawaited(_triggerNewItem()),
                           ),
                         ),
                         _PaneResizeHandle(
@@ -434,7 +462,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                         Expanded(
                           child: _editorOpen
                               ? ItemEditorPane(
-                                  key: ValueKey('editor_$_editorSessionId'),
+                                  key: _editorKey,
                                   editingItem: _editingItem,
                                   draft: _draftSeed,
                                   onCancel: _closeEditor,
@@ -443,7 +471,8 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                                   saveAttachmentFile: widget.saveAttachmentFile,
                                 )
                               : ItemDetailPane(
-                                  onEditItem: _triggerEditItem,
+                                  onEditItem: (item) =>
+                                      unawaited(_triggerEditItem(item)),
                                   pickAttachmentFile: widget.pickAttachmentFile,
                                   saveAttachmentFile: widget.saveAttachmentFile,
                                 ),

@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../bridge/bridge.dart';
@@ -108,4 +111,81 @@ class MobileLockOnBackgroundNotifier extends Notifier<bool> {
 final mobileLockOnBackgroundProvider =
     NotifierProvider<MobileLockOnBackgroundNotifier, bool>(
   MobileLockOnBackgroundNotifier.new,
+);
+
+/// Default maximum duration a single background auto-lock suppression lease
+/// (e.g. an external camera QR scanner activity) may remain active.
+final backgroundAutoLockSuppressionTimeoutProvider = Provider<Duration>(
+  (_) => const Duration(minutes: 2),
+);
+
+@immutable
+class BackgroundAutoLockSuppressionState {
+  const BackgroundAutoLockSuppressionState({
+    this.activeCount = 0,
+    this.timeoutSeq = 0,
+  });
+
+  final int activeCount;
+  final int timeoutSeq;
+
+  bool get isSuppressed => activeCount > 0;
+}
+
+/// Temporarily suppresses mobile background auto-lock while an intentional
+/// in-app native activity (such as the camera QR scanner) is active.
+class BackgroundAutoLockSuppressionNotifier
+    extends Notifier<BackgroundAutoLockSuppressionState> {
+  final Map<int, Timer> _timers = <int, Timer>{};
+  int _nextToken = 0;
+  bool _disposed = false;
+
+  @override
+  BackgroundAutoLockSuppressionState build() {
+    _disposed = false;
+    ref.onDispose(() {
+      _disposed = true;
+      for (final timer in _timers.values) {
+        timer.cancel();
+      }
+      _timers.clear();
+    });
+    return const BackgroundAutoLockSuppressionState();
+  }
+
+  /// Acquires a suppression lease and returns an idempotent release callback.
+  VoidCallback acquire({Duration? timeout}) {
+    final Duration effectiveTimeout =
+        timeout ?? ref.read(backgroundAutoLockSuppressionTimeoutProvider);
+    final token = ++_nextToken;
+    var released = false;
+
+    void release({required bool timedOut}) {
+      if (released) return;
+      released = true;
+      final timer = _timers.remove(token);
+      timer?.cancel();
+      if (_disposed) return;
+      final nextCount = state.activeCount > 0 ? state.activeCount - 1 : 0;
+      state = BackgroundAutoLockSuppressionState(
+        activeCount: nextCount,
+        timeoutSeq: timedOut ? state.timeoutSeq + 1 : state.timeoutSeq,
+      );
+    }
+
+    state = BackgroundAutoLockSuppressionState(
+      activeCount: state.activeCount + 1,
+      timeoutSeq: state.timeoutSeq,
+    );
+    _timers[token] = Timer(
+      effectiveTimeout,
+      () => release(timedOut: true),
+    );
+    return () => release(timedOut: false);
+  }
+}
+
+final backgroundAutoLockSuppressionProvider = NotifierProvider<
+    BackgroundAutoLockSuppressionNotifier, BackgroundAutoLockSuppressionState>(
+  BackgroundAutoLockSuppressionNotifier.new,
 );

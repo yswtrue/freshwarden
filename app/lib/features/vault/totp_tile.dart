@@ -101,7 +101,7 @@ class _TotpTileState extends ConsumerState<TotpTile> {
   }
 
   void _onTick() {
-    if (!mounted) return;
+    if (!mounted || _error != null) return;
     final expiresAt = _expiresAt;
     if (_totp == null || expiresAt == null) {
       _fetchTotp();

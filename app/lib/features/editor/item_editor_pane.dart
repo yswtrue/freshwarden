@@ -53,10 +53,10 @@ class ItemEditorPane extends ConsumerStatefulWidget {
   final SaveAttachmentFile? saveAttachmentFile;
 
   @override
-  ConsumerState<ItemEditorPane> createState() => _ItemEditorPaneState();
+  ConsumerState<ItemEditorPane> createState() => ItemEditorPaneState();
 }
 
-class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
+class ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
   late CipherType _cipherType;
   late final TextEditingController _nameController;
   late final TextEditingController _notesController;
@@ -941,12 +941,13 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
     }
   }
 
-  Future<void> _confirmDiscardAndCancel() async {
-    if (_isSaving) return;
-    if (!_isDirty) {
-      widget.onCancel();
-      return;
-    }
+  /// Prompts the user to discard unsaved edits if the editor is currently dirty.
+  ///
+  /// Returns `true` when there are no unsaved edits or the user confirmed
+  /// discard, and `false` while saving or when the user chooses to keep editing.
+  Future<bool> confirmDiscardChanges() async {
+    if (_isSaving) return false;
+    if (!_isDirty) return true;
     final l10n = AppLocalizations.of(context);
     final discard = await showDialog<bool>(
       context: context,
@@ -974,6 +975,13 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
     );
     if (discard == true && mounted) {
       setState(() => _isDirty = false);
+      return true;
+    }
+    return false;
+  }
+
+  Future<void> _confirmDiscardAndCancel() async {
+    if (await confirmDiscardChanges() && mounted) {
       widget.onCancel();
     }
   }

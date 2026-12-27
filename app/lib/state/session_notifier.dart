@@ -125,6 +125,7 @@ class SessionNotifier extends Notifier<SessionState> {
   StreamSubscription<VaultUiEvent>? _eventSub;
   bool _disposed = false;
   int _epoch = 0;
+  int _stateActionSeq = 0;
 
   FreshWardenBridge get _bridge => ref.read(bridgeProvider);
 
@@ -162,6 +163,7 @@ class SessionNotifier extends Notifier<SessionState> {
         );
       case VaultUnlockedEvent():
         if (!state.isLoggedOut) {
+          _stateActionSeq++;
           final shouldHydrate = !state.isUnlocked && !state.isBusy;
           state = state.copyWith(
             authState: SessionAuthState.unlocked,
@@ -171,8 +173,7 @@ class SessionNotifier extends Notifier<SessionState> {
             clearError: true,
           );
           if (shouldHydrate) {
-            unawaited(refreshStatus());
-            unawaited(ref.read(vaultProvider.notifier).loadAll());
+            unawaited(_hydrateExternalUnlock());
           }
         }
       case VaultSyncCompletedEvent():
@@ -240,6 +241,13 @@ class SessionNotifier extends Notifier<SessionState> {
     }
   }
 
+  Future<void> _hydrateExternalUnlock() async {
+    final startEpoch = _epoch;
+    await refreshStatus();
+    if (_disposed || _epoch != startEpoch || !state.isUnlocked) return;
+    await ref.read(vaultProvider.notifier).loadAll();
+  }
+
   Future<void> loginPassword({
     required String serverUrl,
     String? customCaPem,
@@ -248,6 +256,7 @@ class SessionNotifier extends Notifier<SessionState> {
     TwoFactorSubmission? twoFactor,
     String? newDeviceOtp,
   }) async {
+    _stateActionSeq++;
     final startEpoch = _epoch;
     state = state.copyWith(isBusy: true, clearError: true);
     try {
@@ -278,6 +287,7 @@ class SessionNotifier extends Notifier<SessionState> {
     required String clientId,
     required String clientSecret,
   }) async {
+    _stateActionSeq++;
     final startEpoch = _epoch;
     state = state.copyWith(isBusy: true, clearError: true);
     try {
@@ -308,6 +318,7 @@ class SessionNotifier extends Notifier<SessionState> {
     required String accountId,
     required String password,
   }) async {
+    _stateActionSeq++;
     final startEpoch = _epoch;
     state = state.copyWith(isBusy: true, clearError: true);
     try {
@@ -322,13 +333,19 @@ class SessionNotifier extends Notifier<SessionState> {
       await ref.read(vaultProvider.notifier).loadAll();
     } on FreshWardenException catch (e) {
       if (!_disposed && _epoch == startEpoch) {
-        state = state.copyWith(isBusy: false, error: e);
+        if (state.isUnlocked) {
+          state = state.copyWith(isBusy: false, clearError: true);
+          await _hydrateExternalUnlock();
+        } else {
+          state = state.copyWith(isBusy: false, error: e);
+        }
       }
       rethrow;
     }
   }
 
   Future<void> unlockWithBiometrics({required String accountId}) async {
+    _stateActionSeq++;
     final startEpoch = _epoch;
     state = state.copyWith(isBusy: true, clearError: true);
     try {
@@ -340,13 +357,19 @@ class SessionNotifier extends Notifier<SessionState> {
       await ref.read(vaultProvider.notifier).loadAll();
     } on FreshWardenException catch (e) {
       if (!_disposed && _epoch == startEpoch) {
-        state = state.copyWith(isBusy: false, error: e);
+        if (state.isUnlocked) {
+          state = state.copyWith(isBusy: false, clearError: true);
+          await _hydrateExternalUnlock();
+        } else {
+          state = state.copyWith(isBusy: false, error: e);
+        }
       }
       rethrow;
     }
   }
 
   Future<void> lock({bool manual = false}) async {
+    final actionSeq = ++_stateActionSeq;
     _epoch++;
     ref.read(vaultProvider.notifier).clear();
     state = state.copyWith(
@@ -366,7 +389,10 @@ class SessionNotifier extends Notifier<SessionState> {
     } catch (_) {
       // Fail-closed: vault state is already cleared and locked locally even if IPC fails.
     } finally {
-      if (!_disposed && !state.isUnlocked) {
+      if (!_disposed &&
+          !state.isUnlocked &&
+          !state.isBusy &&
+          _stateActionSeq == actionSeq) {
         ref.read(vaultProvider.notifier).clear();
         state = state.copyWith(
           authState: state.isLoggedOut
@@ -388,6 +414,7 @@ class SessionNotifier extends Notifier<SessionState> {
   /// opted in (on foreground resume or explicit external unlock request).
   void requestSystemAuthAutoPrompt({bool force = false}) {
     if (_disposed || !state.isLocked) return;
+    _stateActionSeq++;
     state = state.copyWith(
       suppressAutoPromptOnLock: false,
       systemAuthPromptForce: force,
@@ -395,7 +422,70 @@ class SessionNotifier extends Notifier<SessionState> {
     );
   }
 
+  Future<void> changeMasterPassword({
+    required String currentPassword,
+    required String newPassword,
+    String? newHint,
+  }) async {
+    _stateActionSeq++;
+    state = state.copyWith(suppressAutoPromptOnLock: true);
+    try {
+      await _bridge.changeMasterPassword(
+        currentPassword: currentPassword,
+        newPassword: newPassword,
+        newHint: newHint,
+      );
+    } catch (_) {
+      if (!_disposed && state.isUnlocked) {
+        state = state.copyWith(suppressAutoPromptOnLock: false);
+      }
+      rethrow;
+    }
+    if (_disposed) return;
+    _stateActionSeq++;
+    _epoch++;
+    ref.read(vaultProvider.notifier).clear();
+    ref.read(settingsProvider.notifier).resetBiometricUnlockEnabled();
+    state = state.copyWith(
+      authState: state.isLoggedOut
+          ? SessionAuthState.loggedOut
+          : SessionAuthState.locked,
+      isBusy: false,
+      clearBiometricCapability: true,
+      suppressAutoPromptOnLock: true,
+      systemAuthPromptForce: false,
+      clearError: true,
+      clearPendingDesktopEdit: true,
+      clearPendingSshApproval: true,
+      clearPendingPasskeyUv: true,
+    );
+    await refreshStatus();
+  }
+
+  Future<void> deleteAccount({
+    required String masterPassword,
+  }) async {
+    _stateActionSeq++;
+    state = state.copyWith(suppressAutoPromptOnLock: true);
+    try {
+      await _bridge.deleteAccount(masterPassword: masterPassword);
+    } catch (_) {
+      if (!_disposed && state.isUnlocked) {
+        state = state.copyWith(suppressAutoPromptOnLock: false);
+      }
+      rethrow;
+    }
+    if (_disposed) return;
+    _stateActionSeq++;
+    _epoch++;
+    ref.read(vaultProvider.notifier).clear();
+    ref.read(settingsProvider.notifier).resetBiometricUnlockEnabled();
+    state = const SessionState(authState: SessionAuthState.loggedOut);
+    await refreshStatus();
+  }
+
   Future<void> logout() async {
+    _stateActionSeq++;
     final prevAccountId = state.accountId;
     _epoch++;
     ref.read(vaultProvider.notifier).clear();

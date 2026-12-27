@@ -69,10 +69,11 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
   }
 
   Future<void> _submit() async {
+    final l10n = AppLocalizations.of(context);
     final serverUrl = _resolvedServerUrl();
     if (serverUrl.isEmpty) {
       setState(() {
-        _validationError = 'Please enter a server URL.';
+        _validationError = l10n.enterServerUrlError;
       });
       return;
     }
@@ -106,7 +107,8 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
 
     if (email.isEmpty || password.isEmpty) {
       setState(() {
-        _validationError = 'Email and master password are required.';
+        _validationError =
+            AppLocalizations.of(context).emailAndMasterPasswordRequiredError;
       });
       return;
     }
@@ -207,7 +209,8 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
 
     if (clientId.isEmpty || clientSecret.isEmpty) {
       setState(() {
-        _validationError = 'Client ID and client secret are required.';
+        _validationError =
+            AppLocalizations.of(context).clientIdAndSecretRequiredError;
       });
       return;
     }
@@ -333,7 +336,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                                 suffixIcon: _customCaController.text.isEmpty
                                     ? null
                                     : IconButton(
-                                        tooltip: 'Clear CA PEM',
+                                        tooltip: l10n.clearCaPemTooltip,
                                         onPressed: () {
                                           setState(() {
                                             _customCaController.clear();

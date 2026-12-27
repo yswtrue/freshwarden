@@ -75,16 +75,17 @@ class _LockScreenState extends ConsumerState<LockScreen> {
     // Clear master password controller immediately upon submission.
     _passwordController.clear();
 
+    final l10n = AppLocalizations.of(context);
     if (accountId == null || accountId.isEmpty) {
       setState(() {
-        _validationError = 'No active account is available to unlock.';
+        _validationError = l10n.noActiveAccountToUnlockError;
       });
       return;
     }
 
     if (password.isEmpty) {
       setState(() {
-        _validationError = 'Please enter your master password.';
+        _validationError = l10n.enterMasterPasswordError;
       });
       return;
     }
@@ -236,7 +237,9 @@ class _LockScreenState extends ConsumerState<LockScreen> {
                                   const SizedBox(width: 8),
                                   Expanded(
                                     child: Text(
-                                      'Unlock requested: ${session.pendingDesktopUnlockReason!}',
+                                      l10n.unlockRequestedBanner(
+                                        session.pendingDesktopUnlockReason!,
+                                      ),
                                       style: Theme.of(context)
                                           .textTheme
                                           .bodySmall

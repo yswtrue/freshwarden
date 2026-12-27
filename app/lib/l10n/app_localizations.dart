@@ -163,6 +163,21 @@ class AppLocalizations {
       _t('Please enter your email address.', '请输入邮箱地址。');
   String get enterServerUrlError =>
       _t('Please enter a valid server URL.', '请输入有效的服务器地址。');
+  String get emailAndMasterPasswordRequiredError => _t(
+        'Email and master password are required.',
+        '请输入邮箱和主密码。',
+      );
+  String get clientIdAndSecretRequiredError => _t(
+        'Client ID and client secret are required.',
+        '请输入客户端 ID 和客户端密钥。',
+      );
+  String get clearCaPemTooltip => _t('Clear CA PEM', '清除 CA 证书');
+  String get noActiveAccountToUnlockError => _t(
+        'No active account is available to unlock.',
+        '没有可解锁的活动账户。',
+      );
+  String unlockRequestedBanner(String reason) =>
+      _t('Unlock requested: $reason', '请求解锁：$reason');
 
   // ---------- Offline Banner ----------
   String get offlineBannerTitle =>

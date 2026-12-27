@@ -1,25 +1,24 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../../../bridge/bridge.dart';
 import '../../../bridge/models.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../../state/providers.dart';
 
 /// Modal dialog for exporting the vault to JSON, CSV, or encrypted JSON.
-class ExportVaultDialog extends StatefulWidget {
+class ExportVaultDialog extends ConsumerStatefulWidget {
   const ExportVaultDialog({
     super.key,
-    required this.bridge,
     required this.clipboardClearDuration,
   });
 
-  final FreshWardenBridge bridge;
   final Duration clipboardClearDuration;
 
   @override
-  State<ExportVaultDialog> createState() => _ExportVaultDialogState();
+  ConsumerState<ExportVaultDialog> createState() => _ExportVaultDialogState();
 }
 
-class _ExportVaultDialogState extends State<ExportVaultDialog> {
+class _ExportVaultDialogState extends ConsumerState<ExportVaultDialog> {
   final _masterCtrl = TextEditingController();
   final _exportPwCtrl = TextEditingController();
   final _confirmExportPwCtrl = TextEditingController();
@@ -61,10 +60,11 @@ class _ExportVaultDialogState extends State<ExportVaultDialog> {
       _dialogError = null;
     });
     try {
+      final bridge = ref.read(bridgeProvider);
       final outPath = _outputPathCtrl.text.trim();
       String msg;
       if (outPath.isNotEmpty) {
-        final savedFormat = await widget.bridge.exportVaultToFile(
+        final savedFormat = await bridge.exportVaultToFile(
           masterPassword: masterPw,
           format: _format,
           exportPassword: exportPw,
@@ -72,12 +72,18 @@ class _ExportVaultDialogState extends State<ExportVaultDialog> {
         );
         msg = l10n.exportSavedStatus(savedFormat, outPath);
       } else {
-        final exported = await widget.bridge.exportVault(
+        final exported = await bridge.exportVault(
           masterPassword: masterPw,
           format: _format,
           exportPassword: exportPw,
         );
-        await widget.bridge.copySensitive(
+        if (!mounted || !ref.read(sessionProvider).isUnlocked) {
+          if (mounted) {
+            Navigator.of(context).pop();
+          }
+          return;
+        }
+        await bridge.copySensitive(
           exported.data,
           autoClearAfter: widget.clipboardClearDuration,
         );
@@ -215,19 +221,15 @@ class _ExportVaultDialogState extends State<ExportVaultDialog> {
 }
 
 /// Modal dialog for rotating the account master password.
-class ChangePasswordDialog extends StatefulWidget {
-  const ChangePasswordDialog({
-    super.key,
-    required this.bridge,
-  });
-
-  final FreshWardenBridge bridge;
+class ChangePasswordDialog extends ConsumerStatefulWidget {
+  const ChangePasswordDialog({super.key});
 
   @override
-  State<ChangePasswordDialog> createState() => _ChangePasswordDialogState();
+  ConsumerState<ChangePasswordDialog> createState() =>
+      _ChangePasswordDialogState();
 }
 
-class _ChangePasswordDialogState extends State<ChangePasswordDialog> {
+class _ChangePasswordDialogState extends ConsumerState<ChangePasswordDialog> {
   final _currentCtrl = TextEditingController();
   final _newCtrl = TextEditingController();
   final _confirmCtrl = TextEditingController();
@@ -262,11 +264,11 @@ class _ChangePasswordDialogState extends State<ChangePasswordDialog> {
     });
     try {
       final hint = _hintCtrl.text.trim();
-      await widget.bridge.changeMasterPassword(
-        currentPassword: cur,
-        newPassword: next,
-        newHint: hint.isEmpty ? null : hint,
-      );
+      await ref.read(sessionProvider.notifier).changeMasterPassword(
+            currentPassword: cur,
+            newPassword: next,
+            newHint: hint.isEmpty ? null : hint,
+          );
       if (mounted) {
         Navigator.of(context).pop(true);
       }
@@ -356,19 +358,15 @@ class _ChangePasswordDialogState extends State<ChangePasswordDialog> {
 }
 
 /// Modal dialog for permanently deleting the active account.
-class DeleteAccountDialog extends StatefulWidget {
-  const DeleteAccountDialog({
-    super.key,
-    required this.bridge,
-  });
-
-  final FreshWardenBridge bridge;
+class DeleteAccountDialog extends ConsumerStatefulWidget {
+  const DeleteAccountDialog({super.key});
 
   @override
-  State<DeleteAccountDialog> createState() => _DeleteAccountDialogState();
+  ConsumerState<DeleteAccountDialog> createState() =>
+      _DeleteAccountDialogState();
 }
 
-class _DeleteAccountDialogState extends State<DeleteAccountDialog> {
+class _DeleteAccountDialogState extends ConsumerState<DeleteAccountDialog> {
   final _passwordCtrl = TextEditingController();
   final _confirmCtrl = TextEditingController();
   String? _dialogError;
@@ -396,7 +394,9 @@ class _DeleteAccountDialogState extends State<DeleteAccountDialog> {
       _dialogError = null;
     });
     try {
-      await widget.bridge.deleteAccount(masterPassword: _passwordCtrl.text);
+      await ref
+          .read(sessionProvider.notifier)
+          .deleteAccount(masterPassword: _passwordCtrl.text);
       if (mounted) {
         Navigator.of(context).pop(true);
       }

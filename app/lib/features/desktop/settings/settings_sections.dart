@@ -714,7 +714,6 @@ class AccountActionsSection extends ConsumerWidget {
     final result = await showDialog<String>(
       context: context,
       builder: (_) => ExportVaultDialog(
-        bridge: ref.read(bridgeProvider),
         clipboardClearDuration: clearAfter,
       ),
     );
@@ -726,16 +725,11 @@ class AccountActionsSection extends ConsumerWidget {
     BuildContext context,
     WidgetRef ref,
   ) async {
-    final settingsNotifier = ref.read(settingsProvider.notifier);
-    final sessionNotifier = ref.read(sessionProvider.notifier);
     final changed = await showDialog<bool>(
       context: context,
-      builder: (_) => ChangePasswordDialog(bridge: ref.read(bridgeProvider)),
+      builder: (_) => const ChangePasswordDialog(),
     );
-    if (changed != true) return;
-    settingsNotifier.resetBiometricUnlockEnabled();
-    await sessionNotifier.refreshStatus();
-    if (!context.mounted) return;
+    if (!context.mounted || changed != true) return;
     final l10n = AppLocalizations.of(context);
     onFeedback(status: l10n.changePasswordSuccess);
   }
@@ -746,11 +740,9 @@ class AccountActionsSection extends ConsumerWidget {
   ) async {
     final deleted = await showDialog<bool>(
       context: context,
-      builder: (_) => DeleteAccountDialog(bridge: ref.read(bridgeProvider)),
+      builder: (_) => const DeleteAccountDialog(),
     );
     if (!context.mounted || deleted != true) return;
-    await ref.read(sessionProvider.notifier).refreshStatus();
-    if (!context.mounted) return;
     final l10n = AppLocalizations.of(context);
     onFeedback(status: l10n.deleteAccountSuccess);
   }

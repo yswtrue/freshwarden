@@ -25,11 +25,13 @@ class MobileShell extends ConsumerStatefulWidget {
     this.pickAttachmentFile,
     this.saveAttachmentFile,
     this.onHotkeyChanged,
+    this.forceMobileMode,
   });
 
   final PickAttachmentFile? pickAttachmentFile;
   final SaveAttachmentFile? saveAttachmentFile;
   final ValueChanged<String>? onHotkeyChanged;
+  final bool? forceMobileMode;
 
   @override
   ConsumerState<MobileShell> createState() => _MobileShellState();
@@ -135,7 +137,7 @@ class _MobileShellState extends ConsumerState<MobileShell> {
           body: ItemEditorPane(
             editingItem: editingItem,
             draft: draft,
-            isMobile: isMobilePlatform,
+            isMobile: widget.forceMobileMode ?? isMobilePlatform,
             onCancel: () => Navigator.of(editorContext).pop(),
             onSaved: (_) => Navigator.of(editorContext).pop(),
             pickAttachmentFile: widget.pickAttachmentFile,

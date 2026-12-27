@@ -439,16 +439,26 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
         }
         return;
       }
-      final postCollections = container.read(vaultProvider).collections;
-      if (isItemPasswordsHidden(
-            organizationId: item.organizationId,
-            collectionIds: item.collectionIds,
-            collections: postCollections,
-          ) ||
+      final postVault = container.read(vaultProvider);
+      final liveSummary = postVault.items
+          .where((entry) => entry.id == summary.id)
+          .firstOrNull;
+      if (liveSummary == null || liveSummary.isTrashed || item.isTrashed) {
+        if (mounted) {
+          setState(() => _busy = false);
+        }
+        return;
+      }
+      final postSafety = VaultItemSafety.evaluate(
+        item,
+        postVault.collections,
+        summary: liveSummary,
+      );
+      if (postSafety.isPasswordsHidden ||
           isItemPasswordsHidden(
             organizationId: summary.organizationId,
             collectionIds: summary.collectionIds,
-            collections: postCollections,
+            collections: postVault.collections,
           )) {
         if (mounted) {
           setState(() => _busy = false);

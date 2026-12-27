@@ -182,6 +182,9 @@ class _MobileQrScannerSheetState extends ConsumerState<MobileQrScannerSheet> {
       _isScanning = true;
       _errorText = null;
     });
+    final releaseAutoLockSuppression = ref
+        .read(backgroundAutoLockSuppressionProvider.notifier)
+        .acquire();
     try {
       final scanned = await ref.read(mobilePlatformHostProvider).scanQrCode();
       if (!mounted) return;
@@ -204,6 +207,7 @@ class _MobileQrScannerSheetState extends ConsumerState<MobileQrScannerSheet> {
       if (!mounted) return;
       setState(() => _errorText = e.message);
     } finally {
+      releaseAutoLockSuppression();
       if (mounted) {
         setState(() => _isScanning = false);
       }

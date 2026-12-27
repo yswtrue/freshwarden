@@ -76,6 +76,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
   bool _desktopUnlockDialogOpen = false;
   Route<void>? _desktopUnlockDialogRoute;
   bool _wasBackgrounded = false;
+  AppLifecycleState? _lastLifecycleState;
 
   bool get _hasDesktopHosts =>
       widget.enableDesktopHosts ||
@@ -114,10 +115,18 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    final prevState = _lastLifecycleState;
+    _lastLifecycleState = state;
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
+      final returningFromPaused = prevState == AppLifecycleState.paused &&
+          state == AppLifecycleState.hidden;
       _wasBackgrounded = true;
-      if (_isMobilePlatformMode &&
+      final suppressAutoLock =
+          ref.read(backgroundAutoLockSuppressionProvider).isSuppressed;
+      if (!returningFromPaused &&
+          _isMobilePlatformMode &&
+          !suppressAutoLock &&
           !ref.read(settingsProvider).autoLockOnExitOnly &&
           ref.read(mobileLockOnBackgroundProvider) &&
           ref.read(sessionProvider).isUnlocked) {
@@ -600,6 +609,21 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
       }
     });
 
+    ref.listen<BackgroundAutoLockSuppressionState>(
+      backgroundAutoLockSuppressionProvider,
+      (prev, next) {
+        if (next.timeoutSeq != (prev?.timeoutSeq ?? 0) &&
+            !next.isSuppressed &&
+            _wasBackgrounded &&
+            _isMobilePlatformMode &&
+            !ref.read(settingsProvider).autoLockOnExitOnly &&
+            ref.read(mobileLockOnBackgroundProvider) &&
+            ref.read(sessionProvider).isUnlocked) {
+          unawaited(ref.read(sessionProvider.notifier).lock(manual: true));
+        }
+      },
+    );
+
     ref.listen<SessionState>(sessionProvider, (prev, next) {
       if (next.isUnlocked && !(prev?.isUnlocked ?? false)) {
         final unlockRoute = _desktopUnlockDialogRoute;
@@ -711,6 +735,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
                   if (isMobilePlatform ||
                       constraints.maxWidth < kMobileBreakpointWidth) {
                     return MobileShell(
+                      forceMobileMode: widget.forceMobileMode,
                       onHotkeyChanged:
                           _shouldInitDesktopHosts ? _onHotkeyChanged : null,
                     );
