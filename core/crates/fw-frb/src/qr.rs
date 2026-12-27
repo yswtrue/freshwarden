@@ -264,16 +264,44 @@ fn build_canonical_otpauth_uri(
         OtpAlgorithmDto::Sha512 => "SHA512",
     };
 
-    let mut uri = format!("otpauth://{otp_type}/{label}?secret={secret_base32}");
-    if let Some(iss) = issuer {
+    use std::fmt::Write as _;
+
+    let encoded_issuer = issuer.map(percent_encode_uri_component);
+    let issuer_param_len = encoded_issuer
+        .as_ref()
+        .map_or(0, |s| "&issuer=".len() + s.len());
+    // Pre-allocate exact upper bound so writing `secret_base32` never reallocates and leaves
+    // an unzeroized copy on the heap.
+    let capacity = "otpauth://".len()
+        + otp_type.len()
+        + 1
+        + label.len()
+        + "?secret=".len()
+        + secret_base32.len()
+        + issuer_param_len
+        + "&algorithm=".len()
+        + algo_str.len()
+        + "&digits=".len()
+        + 10
+        + "&counter=".len()
+        + 20;
+
+    let mut uri = Zeroizing::new(String::with_capacity(capacity));
+    uri.push_str("otpauth://");
+    uri.push_str(otp_type);
+    uri.push('/');
+    uri.push_str(&label);
+    uri.push_str("?secret=");
+    uri.push_str(secret_base32);
+    if let Some(iss) = encoded_issuer.as_deref() {
         uri.push_str("&issuer=");
-        uri.push_str(&percent_encode_uri_component(iss));
+        uri.push_str(iss);
     }
-    uri.push_str(&format!("&algorithm={algo_str}&digits={digits}"));
+    let _ = write!(&mut *uri, "&algorithm={algo_str}&digits={digits}");
     if is_hotp {
-        uri.push_str(&format!("&counter={}", counter.unwrap_or(0)));
+        let _ = write!(&mut *uri, "&counter={}", counter.unwrap_or(0));
     } else {
-        uri.push_str(&format!("&period={period}"));
+        let _ = write!(&mut *uri, "&period={period}");
     }
-    Zeroizing::new(uri)
+    uri
 }

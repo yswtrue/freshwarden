@@ -26,53 +26,36 @@ struct CliArgs {
     debug: bool,
 }
 
-fn default_endpoints_and_db() -> Result<(PathBuf, PathBuf, PathBuf), String> {
+fn default_db_path() -> PathBuf {
     #[cfg(unix)]
     {
-        let runtime_dir = env::var_os("XDG_RUNTIME_DIR")
+        env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+            .or_else(|| {
+                env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".local/share"))
+            })
             .unwrap_or_else(|| PathBuf::from(".freshwarden"))
-            .join("freshwarden");
-        let data_dir = env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-            .unwrap_or_else(|| PathBuf::from(".freshwarden"))
-            .join("freshwarden");
-        Ok((
-            runtime_dir.join("agent.sock"),
-            runtime_dir.join("nm.sock"),
-            data_dir.join("vault.db"),
-        ))
+            .join("freshwarden")
+            .join("vault.db")
     }
     #[cfg(windows)]
     {
-        let sid = fw_agent::transport::current_user_sid()
-            .map_err(|err| format!("failed to determine current user SID: {err}"))?;
-        let sanitized: String = sid
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let data_dir = env::var_os("LOCALAPPDATA")
+        env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."))
-            .join("freshwarden");
-        Ok((
-            PathBuf::from(format!(r"\\.\pipe\freshwarden-agent-{sanitized}")),
-            PathBuf::from(format!(r"\\.\pipe\freshwarden-nm-{sanitized}")),
-            data_dir.join("vault.db"),
-        ))
+            .join("freshwarden")
+            .join("vault.db")
     }
 }
 
 fn parse_args() -> Result<CliArgs, String> {
-    let (mut primary_endpoint, mut nm_endpoint, mut db_path) = default_endpoints_and_db()?;
+    let mut primary_endpoint: Option<PathBuf> = None;
+    let mut nm_endpoint: Option<PathBuf> = None;
+    let mut db_path = default_db_path();
     let mut ssh_socket = None;
     let mut disable_ssh_agent = false;
     let mut server_url = None;
@@ -85,16 +68,16 @@ fn parse_args() -> Result<CliArgs, String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--primary" => {
-                primary_endpoint = PathBuf::from(
+                primary_endpoint = Some(PathBuf::from(
                     args.next()
                         .ok_or_else(|| "--primary requires a path".to_string())?,
-                );
+                ));
             }
             "--nm" => {
-                nm_endpoint = PathBuf::from(
+                nm_endpoint = Some(PathBuf::from(
                     args.next()
                         .ok_or_else(|| "--nm requires a path".to_string())?,
-                );
+                ));
             }
             "--ssh-socket" => {
                 ssh_socket = Some(PathBuf::from(
@@ -156,6 +139,17 @@ fn parse_args() -> Result<CliArgs, String> {
         return Err("--ssh-socket cannot be combined with --disable-ssh-agent".to_string());
     }
 
+    let primary_endpoint = match primary_endpoint {
+        Some(path) => path,
+        None => fw_agent::transport::default_primary_endpoint()
+            .map_err(|err| format!("failed to determine default primary endpoint: {err}"))?,
+    };
+    let nm_endpoint = match nm_endpoint {
+        Some(path) => path,
+        None => fw_agent::transport::default_nm_endpoint()
+            .map_err(|err| format!("failed to determine default NM endpoint: {err}"))?,
+    };
+
     Ok(CliArgs {
         primary_endpoint,
         nm_endpoint,
@@ -193,17 +187,20 @@ async fn wait_for_parent_exit(ppid: u32, cancel: Arc<AtomicBool>) {
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         let _ = cancel;
-        let pid_str = ppid.to_string();
+        let Ok(raw_pid) = libc::pid_t::try_from(ppid) else {
+            return;
+        };
+        if raw_pid <= 0 {
+            return;
+        }
         let mut ticker = tokio::time::interval(std::time::Duration::from_millis(500));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            let alive = std::process::Command::new("kill")
-                .args(["-0", &pid_str])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
+            // SAFETY: `kill(raw_pid, 0)` probes process liveness without delivering a signal.
+            let rc = unsafe { libc::kill(raw_pid, 0) };
+            let alive =
+                rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
             if !alive {
                 return;
             }
@@ -211,25 +208,14 @@ async fn wait_for_parent_exit(ppid: u32, cancel: Arc<AtomicBool>) {
     }
     #[cfg(windows)]
     {
-        use std::ffi::c_void;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        };
 
-        const SYNCHRONIZE: u32 = 0x0010_0000;
-        const WAIT_OBJECT_0: u32 = 0x0000_0000;
-        const WAIT_TIMEOUT: u32 = 0x0000_0102;
         const POLL_MS: u32 = 500;
 
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn OpenProcess(
-                dw_desired_access: u32,
-                b_inherit_handle: i32,
-                dw_process_id: u32,
-            ) -> *mut c_void;
-            fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
-            fn CloseHandle(h_object: *mut c_void) -> i32;
-        }
-
-        struct WinHandle(*mut c_void);
+        struct WinHandle(HANDLE);
         impl Drop for WinHandle {
             fn drop(&mut self) {
                 if !self.0.is_null() {
@@ -242,9 +228,9 @@ async fn wait_for_parent_exit(ppid: u32, cancel: Arc<AtomicBool>) {
         }
 
         let _ = tokio::task::spawn_blocking(move || {
-            // SAFETY: `OpenProcess(SYNCHRONIZE, 0, ppid)` returns a waitable handle or null
-            // if the parent process has already exited or cannot be opened.
-            let raw = unsafe { OpenProcess(SYNCHRONIZE, 0, ppid) };
+            // SAFETY: `OpenProcess(PROCESS_SYNCHRONIZE, 0, ppid)` returns a waitable handle or
+            // null if the parent process has already exited or cannot be opened.
+            let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, ppid) };
             if raw.is_null() {
                 return;
             }
@@ -253,7 +239,7 @@ async fn wait_for_parent_exit(ppid: u32, cancel: Arc<AtomicBool>) {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                // SAFETY: `handle.0` is a valid non-null process handle with `SYNCHRONIZE`.
+                // SAFETY: `handle.0` is a valid non-null process handle with `PROCESS_SYNCHRONIZE`.
                 let status = unsafe { WaitForSingleObject(handle.0, POLL_MS) };
                 if status == WAIT_OBJECT_0 {
                     return;

@@ -78,6 +78,25 @@ pub(crate) struct SshApprovalDecision {
     pub(crate) until_lock: bool,
 }
 
+/// Cached non-secret SSH identity metadata derived from unlocked vault SSH key items.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedSshIdentity {
+    pub(crate) item_id: String,
+    pub(crate) key_name: String,
+    pub(crate) comment: String,
+    pub(crate) blob: Vec<u8>,
+    pub(crate) grace_key: String,
+    pub(crate) is_rsa: bool,
+}
+
+/// Per-session cache of parsed SSH public identities keyed by `(session_epoch, summary_fingerprint)`.
+#[derive(Debug, Clone)]
+pub(crate) struct SshIdentityCache {
+    session_epoch: u64,
+    summary_fingerprint: Vec<(String, String, Option<String>)>,
+    identities: Vec<CachedSshIdentity>,
+}
+
 /// Non-secret summary of an SSH identity exposed by the agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshIdentitySummary {
@@ -192,15 +211,24 @@ fn parse_public_key_for_item(
     None
 }
 
-fn collect_identities(core: &VaultCore) -> Vec<(Vec<u8>, String)> {
-    let Ok(summaries) = core.list_items() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
+fn build_ssh_identity_cache(core: &VaultCore, session_epoch: u64) -> Option<SshIdentityCache> {
+    let summaries = core.list_items().ok()?;
+    let mut ssh_summaries = Vec::new();
+    let mut summary_fingerprint = Vec::new();
     for summary in summaries {
         if summary.deleted_date.is_some() || summary.cipher_type != CipherType::SshKey {
             continue;
         }
+        summary_fingerprint.push((
+            summary.id.clone(),
+            summary.name.clone(),
+            summary.revision_date.clone(),
+        ));
+        ssh_summaries.push(summary);
+    }
+
+    let mut identities = Vec::with_capacity(ssh_summaries.len());
+    for summary in ssh_summaries {
         let Ok(item) = core.get_item(&summary.id) else {
             continue;
         };
@@ -218,22 +246,84 @@ fn collect_identities(core: &VaultCore) -> Vec<(Vec<u8>, String)> {
         if !can_sign_item_with_flags(ssh.private_key.as_deref(), &blob, SUPPORTED_SIGN_FLAGS) {
             continue;
         }
+        let fingerprint = pk.fingerprint(HashAlg::Sha256).to_string();
         let comment = if !item.name.is_empty() {
             item.name.clone()
         } else {
             pk.comment().to_string()
         };
-        out.push((blob, comment));
+        let key_name = if !item.name.is_empty() {
+            item.name.clone()
+        } else if !pk.comment().is_empty() {
+            pk.comment().to_string()
+        } else {
+            fingerprint.clone()
+        };
+        let grace_key = format!("{}:{fingerprint}", item.id);
+        let is_rsa = matches!(pk.algorithm(), Algorithm::Rsa { .. });
+        identities.push(CachedSshIdentity {
+            item_id: item.id.clone(),
+            key_name,
+            comment,
+            blob,
+            grace_key,
+            is_rsa,
+        });
     }
-    out
+
+    Some(SshIdentityCache {
+        session_epoch,
+        summary_fingerprint,
+        identities,
+    })
 }
 
-/// Counts valid, non-deleted SSH keys available while the vault is unlocked.
-pub(crate) fn count_available_ssh_keys(core: &VaultCore) -> usize {
+fn ensure_ssh_identity_cache<'a>(
+    core: &VaultCore,
+    state: &'a mut SessionGuardState,
+) -> &'a [CachedSshIdentity] {
+    let Ok(summaries) = core.list_items() else {
+        state.ssh_identity_cache = None;
+        return &[];
+    };
+    let fingerprint: Vec<(String, String, Option<String>)> = summaries
+        .into_iter()
+        .filter(|s| s.deleted_date.is_none() && s.cipher_type == CipherType::SshKey)
+        .map(|s| (s.id, s.name, s.revision_date))
+        .collect();
+
+    let cache_valid = state.ssh_identity_cache.as_ref().is_some_and(|cache| {
+        cache.session_epoch == state.session_epoch && cache.summary_fingerprint == fingerprint
+    });
+    if !cache_valid {
+        state.ssh_identity_cache = build_ssh_identity_cache(core, state.session_epoch);
+    }
+    state
+        .ssh_identity_cache
+        .as_ref()
+        .map(|c| c.identities.as_slice())
+        .unwrap_or(&[])
+}
+
+fn collect_identities_cached(
+    core: &VaultCore,
+    state: &mut SessionGuardState,
+) -> Vec<(Vec<u8>, String)> {
+    ensure_ssh_identity_cache(core, state)
+        .iter()
+        .map(|entry| (entry.blob.clone(), entry.comment.clone()))
+        .collect()
+}
+
+/// Counts valid, non-deleted SSH keys available while the vault is unlocked using the session cache.
+pub(crate) fn count_available_ssh_keys_cached(
+    core: &VaultCore,
+    state: &mut SessionGuardState,
+) -> usize {
     if !core.is_unlocked() {
         return 0;
     }
-    collect_identities(core).len()
+    ensure_ssh_identity_cache(core, state).len()
 }
 
 struct MatchedKeyMeta {
@@ -318,52 +408,26 @@ fn can_sign_item_with_flags(private_key_str: Option<&str>, target_blob: &[u8], f
     }
 }
 
-fn find_matching_key_meta(
+fn find_matching_key_meta_cached(
     core: &VaultCore,
+    state: &mut SessionGuardState,
     target_blob: &[u8],
     flags: u32,
 ) -> Option<MatchedKeyMeta> {
-    let summaries = core.list_items().ok()?;
-    for summary in summaries {
-        if summary.deleted_date.is_some() || summary.cipher_type != CipherType::SshKey {
+    let entries = ensure_ssh_identity_cache(core, state);
+    for entry in entries {
+        if entry.blob != target_blob {
             continue;
         }
-        let Ok(item) = core.get_item(&summary.id) else {
+        // Reject legacy SHA-1 `ssh-rsa` signing requests (RSA requires RSA-SHA2 flags).
+        if entry.is_rsa && (flags & SUPPORTED_SIGN_FLAGS) == 0 {
             continue;
-        };
-        let VaultItemData::SshKey(ssh) = &item.data else {
-            continue;
-        };
-        let Some(pk) =
-            parse_public_key_for_item(ssh.public_key.as_deref(), ssh.private_key.as_deref())
-        else {
-            continue;
-        };
-        let Ok(blob) = pk.to_bytes() else {
-            continue;
-        };
-        if blob == target_blob {
-            // Validate private key presence, encryption state, algorithm, modulus bounds,
-            // and sign flags before emitting an approval prompt. If this entry is unsignable
-            // (e.g. public-key-only or encrypted duplicate), keep searching for a signable item.
-            if !can_sign_item_with_flags(ssh.private_key.as_deref(), target_blob, flags) {
-                continue;
-            }
-            let fingerprint = pk.fingerprint(HashAlg::Sha256).to_string();
-            let key_name = if !item.name.is_empty() {
-                item.name.clone()
-            } else if !pk.comment().is_empty() {
-                pk.comment().to_string()
-            } else {
-                fingerprint.clone()
-            };
-            let grace_key = format!("{}:{fingerprint}", item.id);
-            return Some(MatchedKeyMeta {
-                item_id: item.id.clone(),
-                key_name,
-                grace_key,
-            });
         }
+        return Some(MatchedKeyMeta {
+            item_id: entry.item_id.clone(),
+            key_name: entry.key_name.clone(),
+            grace_key: entry.grace_key.clone(),
+        });
     }
     None
 }
@@ -596,8 +660,9 @@ pub(crate) async fn handle_ssh_connection(
                     if newly_locked {
                         state.reset_on_lock();
                     }
+                    state.sync_activity(guard.activity_state());
                     if !newly_locked && guard.is_unlocked() {
-                        (collect_identities(&guard), false, None)
+                        (collect_identities_cached(&guard, &mut state), false, None)
                     } else {
                         let has_account = guard.active_account_id().is_some();
                         let rx = (state.primary_subscribers > 0 && has_account)
@@ -631,13 +696,18 @@ pub(crate) async fn handle_ssh_connection(
                             let (ids, relocked) = {
                                 let mut guard = core.lock().await;
                                 let relocked = guard.check_idle_timeout();
+                                let mut state = session_state.lock().await;
                                 if relocked {
-                                    session_state.lock().await.reset_on_lock();
+                                    state.reset_on_lock();
+                                    state.sync_activity(guard.activity_state());
                                     (Vec::new(), true)
-                                } else if guard.is_unlocked() {
-                                    (collect_identities(&guard), false)
                                 } else {
-                                    (Vec::new(), false)
+                                    state.sync_activity(guard.activity_state());
+                                    if guard.is_unlocked() {
+                                        (collect_identities_cached(&guard, &mut state), false)
+                                    } else {
+                                        (Vec::new(), false)
+                                    }
                                 }
                             };
                             if relocked {
@@ -678,6 +748,7 @@ pub(crate) async fn handle_ssh_connection(
                     let mut state = session_state.lock().await;
                     if newly_locked {
                         state.reset_on_lock();
+                        state.sync_activity(guard.activity_state());
                         maybe_emit_ssh_unlock_request(
                             &mut state,
                             &events_tx,
@@ -685,6 +756,7 @@ pub(crate) async fn handle_ssh_connection(
                         );
                         (None, true)
                     } else if !guard.is_unlocked() {
+                        state.sync_activity(guard.activity_state());
                         maybe_emit_ssh_unlock_request(
                             &mut state,
                             &events_tx,
@@ -692,7 +764,9 @@ pub(crate) async fn handle_ssh_connection(
                         );
                         (None, false)
                     } else {
-                        let meta = find_matching_key_meta(&guard, key_blob, flags);
+                        state.sync_activity(guard.activity_state());
+                        let meta =
+                            find_matching_key_meta_cached(&guard, &mut state, key_blob, flags);
                         let now = Instant::now();
                         state
                             .ssh_grace_grants
@@ -750,10 +824,13 @@ pub(crate) async fn handle_ssh_connection(
                     let mut state = session_state.lock().await;
                     if newly_locked {
                         state.reset_on_lock();
+                        state.sync_activity(guard.activity_state());
                         (None, true)
                     } else if !guard.is_unlocked() || state.session_epoch != captured_epoch {
+                        state.sync_activity(guard.activity_state());
                         (None, false)
                     } else {
+                        state.sync_activity(guard.activity_state());
                         let pem = guard.get_item(&meta.item_id).ok().and_then(|item| {
                             if item.deleted_date.is_some() {
                                 return None;
@@ -787,11 +864,19 @@ pub(crate) async fn handle_ssh_connection(
                     continue;
                 };
 
-                let Some(sig_blob) = sign_with_private_key(&pem, data, flags) else {
+                // Offload OpenSSH PEM parsing and cryptographic signing (especially RSA)
+                // to Tokio's blocking pool so async worker threads are never stalled.
+                let data_owned = data.to_vec();
+                let sig_blob = tokio::task::spawn_blocking(move || {
+                    sign_with_private_key(&pem, &data_owned, flags)
+                })
+                .await
+                .ok()
+                .flatten();
+                let Some(sig_blob) = sig_blob else {
                     write_failure(&mut stream).await?;
                     continue;
                 };
-                drop(pem);
 
                 // Record grace expiry only after signing succeeds and only if the vault stayed
                 // unlocked in the exact same `session_epoch`.
@@ -801,10 +886,13 @@ pub(crate) async fn handle_ssh_connection(
                     let mut state = session_state.lock().await;
                     if newly_locked {
                         state.reset_on_lock();
+                        state.sync_activity(guard.activity_state());
                         (false, true)
                     } else if !guard.is_unlocked() || state.session_epoch != captured_epoch {
+                        state.sync_activity(guard.activity_state());
                         (false, false)
                     } else {
+                        state.sync_activity(guard.activity_state());
                         match granted_policy {
                             SshGrantedPolicy::UntilLock => {
                                 state

@@ -1,6 +1,7 @@
 //! FreshWarden headless dual-endpoint local IPC agent library.
 
 pub mod logging;
+pub mod nm_manifest;
 pub mod nm_scope;
 pub mod protocol;
 pub mod server;

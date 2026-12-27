@@ -1,7 +1,10 @@
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+use crate::protocol::AgentError;
 
 /// Verified peer identity information for an accepted local IPC connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +95,69 @@ pub use self::unix_impl::{bind, connect, current_uid, LocalListener};
 
 #[cfg(windows)]
 pub use self::windows_impl::{bind, connect, current_user_sid, LocalListener};
+
+/// Sanitizes a Windows SID string for safe inclusion in a named pipe path.
+pub fn sanitize_user_sid(sid: &str) -> String {
+    sid.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Returns the sanitized Windows SID of the current process user for named pipe paths.
+#[cfg(windows)]
+pub fn sanitized_user_sid() -> Result<String, AgentError> {
+    let sid = current_user_sid()?;
+    Ok(sanitize_user_sid(&sid))
+}
+
+/// Returns the default user-private runtime directory for local IPC sockets on Unix.
+#[cfg(unix)]
+pub fn default_runtime_dir() -> Result<PathBuf, AgentError> {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local/state"))
+        })
+        .ok_or_else(|| {
+            AgentError::InsecureEndpoint("neither XDG_RUNTIME_DIR nor HOME is set".into())
+        })?;
+    Ok(base.join("freshwarden"))
+}
+
+/// Returns the default user-private primary IPC endpoint matching `fw-agent`.
+pub fn default_primary_endpoint() -> Result<PathBuf, AgentError> {
+    #[cfg(unix)]
+    {
+        Ok(default_runtime_dir()?.join("agent.sock"))
+    }
+    #[cfg(windows)]
+    {
+        let sid = sanitized_user_sid()?;
+        Ok(PathBuf::from(format!(r"\\.\pipe\freshwarden-agent-{sid}")))
+    }
+}
+
+/// Returns the default user-private Native Messaging IPC endpoint matching `fw-agent`.
+pub fn default_nm_endpoint() -> Result<PathBuf, AgentError> {
+    #[cfg(unix)]
+    {
+        Ok(default_runtime_dir()?.join("nm.sock"))
+    }
+    #[cfg(windows)]
+    {
+        let sid = sanitized_user_sid()?;
+        Ok(PathBuf::from(format!(r"\\.\pipe\freshwarden-nm-{sid}")))
+    }
+}
 
 #[cfg(windows)]
 enum WindowsPipeStream {

@@ -302,7 +302,7 @@ async fn test_agent_unlock_search_lock_and_event_stream() {
     let unlock = client
         .call(AgentRequest::Unlock {
             account_id: TEST_ACCOUNT_ID.to_string(),
-            password: TEST_PASSWORD.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
         })
         .await
         .expect("unlock");
@@ -375,7 +375,7 @@ async fn test_restricted_nm_endpoint_rejects_privileged_requests() {
     let unlock = primary
         .call(AgentRequest::Unlock {
             account_id: TEST_ACCOUNT_ID.to_string(),
-            password: TEST_PASSWORD.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
         })
         .await
         .expect("unlock on primary");
@@ -401,17 +401,17 @@ async fn test_restricted_nm_endpoint_rejects_privileged_requests() {
 
     let forbidden = vec![
         AgentRequest::ExportVault {
-            master_password: TEST_PASSWORD.to_string(),
+            master_password: Zeroizing::new(TEST_PASSWORD.to_string()),
             format: "json".to_string(),
             export_password: None,
         },
         AgentRequest::ChangeMasterPassword {
-            current_password: TEST_PASSWORD.to_string(),
-            new_password: "new-password".to_string(),
+            current_password: Zeroizing::new(TEST_PASSWORD.to_string()),
+            new_password: Zeroizing::new("new-password".to_string()),
             new_hint: None,
         },
         AgentRequest::DeleteAccount {
-            master_password: TEST_PASSWORD.to_string(),
+            master_password: Zeroizing::new(TEST_PASSWORD.to_string()),
         },
         AgentRequest::SetDebugMode { enabled: true },
         AgentRequest::GetDebugLogs { limit: Some(10) },
@@ -421,7 +421,7 @@ async fn test_restricted_nm_endpoint_rejects_privileged_requests() {
         },
         AgentRequest::Unlock {
             account_id: TEST_ACCOUNT_ID.to_string(),
-            password: TEST_PASSWORD.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
         },
         AgentRequest::Lock,
         AgentRequest::Sync,
@@ -798,7 +798,7 @@ async fn test_idle_timeout_watcher_broadcasts_locked_event() {
         client
             .call(AgentRequest::Unlock {
                 account_id: TEST_ACCOUNT_ID.to_string(),
-                password: TEST_PASSWORD.to_string(),
+                password: Zeroizing::new(TEST_PASSWORD.to_string()),
             })
             .await
             .expect("unlock"),
@@ -855,7 +855,7 @@ async fn test_set_auto_lock_timeout_zero_disables_idle_lock_and_is_denied_on_nm(
         client
             .call(AgentRequest::Unlock {
                 account_id: TEST_ACCOUNT_ID.to_string(),
-                password: TEST_PASSWORD.to_string(),
+                password: Zeroizing::new(TEST_PASSWORD.to_string()),
             })
             .await
             .expect("unlock"),
@@ -889,7 +889,7 @@ async fn test_set_auto_lock_timeout_zero_disables_idle_lock_and_is_denied_on_nm(
 fn test_sensitive_ipc_types_redact_debug_output() {
     let unlock = AgentRequest::Unlock {
         account_id: TEST_ACCOUNT_ID.to_string(),
-        password: "super-secret-master-password".to_string(),
+        password: Zeroizing::new("super-secret-master-password".to_string()),
     };
     assert!(!format!("{unlock:?}").contains("super-secret-master-password"));
 
@@ -981,7 +981,7 @@ async fn test_nm_ephemeral_passkey_creation_is_capped() {
         primary
             .call(AgentRequest::Unlock {
                 account_id: TEST_ACCOUNT_ID.to_string(),
-                password: TEST_PASSWORD.to_string(),
+                password: Zeroizing::new(TEST_PASSWORD.to_string()),
             })
             .await
             .expect("unlock"),
@@ -1024,7 +1024,7 @@ async fn test_nm_ephemeral_passkey_creation_is_capped() {
         primary
             .call(AgentRequest::Unlock {
                 account_id: TEST_ACCOUNT_ID.to_string(),
-                password: TEST_PASSWORD.to_string(),
+                password: Zeroizing::new(TEST_PASSWORD.to_string()),
             })
             .await
             .expect("re-unlock"),
@@ -1131,7 +1131,7 @@ async fn test_restricted_nm_endpoint_rejects_all_new_privileged_requests() {
         AgentRequest::UploadAttachment {
             cipher_id: TEST_CIPHER_ID.to_string(),
             file_name: "notes.txt".to_string(),
-            bytes_base64: STANDARD.encode(b"hello"),
+            bytes_base64: Zeroizing::new(STANDARD.encode(b"hello")),
         },
         AgentRequest::DownloadAttachment {
             cipher_id: TEST_CIPHER_ID.to_string(),
@@ -1204,7 +1204,7 @@ async fn test_agent_login_logout_folder_and_attachment_ipc() {
         AgentRequest::UploadAttachment {
             cipher_id: TEST_CIPHER_ID.to_string(),
             file_name: "secret.bin".to_string(),
-            bytes_base64: STANDARD.encode(b"top-secret-attachment-bytes"),
+            bytes_base64: Zeroizing::new(STANDARD.encode(b"top-secret-attachment-bytes")),
         }
     );
     assert!(!att_dbg.contains(&STANDARD.encode(b"top-secret-attachment-bytes")));
@@ -1630,7 +1630,7 @@ async fn test_agent_login_logout_folder_and_attachment_ipc() {
         .call(AgentRequest::UploadAttachment {
             cipher_id: TEST_CIPHER_ID.to_string(),
             file_name: "bad.txt".to_string(),
-            bytes_base64: "!!!not-base64!!!".to_string(),
+            bytes_base64: Zeroizing::new("!!!not-base64!!!".to_string()),
         })
         .await
         .expect("invalid base64 upload");
@@ -1643,7 +1643,7 @@ async fn test_agent_login_logout_folder_and_attachment_ipc() {
         .call(AgentRequest::UploadAttachment {
             cipher_id: TEST_CIPHER_ID.to_string(),
             file_name: "huge.bin".to_string(),
-            bytes_base64: "A".repeat(14 * 1024 * 1024),
+            bytes_base64: Zeroizing::new("A".repeat(14 * 1024 * 1024)),
         })
         .await
         .expect("oversized base64 upload");
@@ -1657,7 +1657,7 @@ async fn test_agent_login_logout_folder_and_attachment_ipc() {
         .call(AgentRequest::UploadAttachment {
             cipher_id: TEST_CIPHER_ID.to_string(),
             file_name: "recovery.txt".to_string(),
-            bytes_base64: STANDARD.encode(attachment_plaintext),
+            bytes_base64: Zeroizing::new(STANDARD.encode(attachment_plaintext)),
         })
         .await
         .expect("upload attachment");
@@ -1837,7 +1837,7 @@ async fn test_server_switch_while_unlocked_emits_locked_and_resets_passkey_count
         primary
             .call(AgentRequest::Unlock {
                 account_id: TEST_ACCOUNT_ID.to_string(),
-                password: TEST_PASSWORD.to_string(),
+                password: Zeroizing::new(TEST_PASSWORD.to_string()),
             })
             .await
             .expect("unlock"),
@@ -2005,7 +2005,7 @@ async fn test_primary_ipc_export_and_offline_account_lifecycle_guards() {
     let unlock = primary
         .call(AgentRequest::Unlock {
             account_id: TEST_ACCOUNT_ID.to_string(),
-            password: TEST_PASSWORD.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
         })
         .await
         .expect("unlock offline");
@@ -2013,7 +2013,7 @@ async fn test_primary_ipc_export_and_offline_account_lifecycle_guards() {
 
     let bad_pw = primary
         .call(AgentRequest::ExportVault {
-            master_password: "wrong-password".to_string(),
+            master_password: Zeroizing::new("wrong-password".to_string()),
             format: "json".to_string(),
             export_password: None,
         })
@@ -2026,7 +2026,7 @@ async fn test_primary_ipc_export_and_offline_account_lifecycle_guards() {
 
     let ok_export = primary
         .call(AgentRequest::ExportVault {
-            master_password: TEST_PASSWORD.to_string(),
+            master_password: Zeroizing::new(TEST_PASSWORD.to_string()),
             format: "json".to_string(),
             export_password: None,
         })
@@ -2044,8 +2044,8 @@ async fn test_primary_ipc_export_and_offline_account_lifecycle_guards() {
 
     let change_offline = primary
         .call(AgentRequest::ChangeMasterPassword {
-            current_password: TEST_PASSWORD.to_string(),
-            new_password: "rotated-password".to_string(),
+            current_password: Zeroizing::new(TEST_PASSWORD.to_string()),
+            new_password: Zeroizing::new("rotated-password".to_string()),
             new_hint: None,
         })
         .await
@@ -2057,7 +2057,7 @@ async fn test_primary_ipc_export_and_offline_account_lifecycle_guards() {
 
     let delete_offline = primary
         .call(AgentRequest::DeleteAccount {
-            master_password: TEST_PASSWORD.to_string(),
+            master_password: Zeroizing::new(TEST_PASSWORD.to_string()),
         })
         .await
         .expect("delete account offline");
@@ -2300,7 +2300,7 @@ async fn test_get_item_totp_nm_scoped_and_never_exposes_secret() {
         primary
             .call(AgentRequest::Unlock {
                 account_id: TEST_ACCOUNT_ID.into(),
-                password: TEST_PASSWORD.into(),
+                password: Zeroizing::new(TEST_PASSWORD.to_string()),
             })
             .await
             .expect("unlock"),
@@ -2569,7 +2569,7 @@ async fn test_lock_and_shutdown_cancel_slow_http_sync_promptly() {
         let mut c = AgentClient::connect(&primary_path2).await.expect("cA2");
         c.call(AgentRequest::Unlock {
             account_id: TEST_ACCOUNT_ID.into(),
-            password: TEST_PASSWORD.into(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
         })
         .await
     });
@@ -2589,4 +2589,91 @@ async fn test_lock_and_shutdown_cancel_slow_http_sync_promptly() {
         .expect("server must finish shutdown promptly")
         .expect("server join");
     let _ = server;
+}
+
+#[tokio::test]
+async fn test_status_unlock_metadata_structured_downgrade_details_and_no_spurious_sync_lock() {
+    let dir = TempEndpointDir::new("fw-agent-meta-sync");
+    let (server, handle, _clock) = spawn_server(&dir, 300, 50).await;
+
+    let sub = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect sub");
+    let mut events = sub.subscribe_events().await.expect("subscribe");
+
+    let mut client = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect client");
+
+    // 1. [P0-10] Status includes encryption_profile and last_sync_utc even while locked.
+    match client.call(AgentRequest::Status).await.expect("status") {
+        AgentResponse::Ok(v) => {
+            assert_eq!(v["unlocked"], json!(false));
+            assert_eq!(v["encryption_profile"], json!("v2"));
+            assert_eq!(v["last_sync_utc"], json!(1_700_000_000));
+        }
+        other => panic!("expected Ok status, got {other:?}"),
+    }
+
+    // 2. [P0-11] Calling Sync while already locked must NOT emit a spurious Locked event.
+    let locked_sync = client
+        .call(AgentRequest::Sync)
+        .await
+        .expect("sync while locked");
+    assert!(
+        matches!(locked_sync, AgentResponse::Err { ref code, .. } if code == "LOCKED"),
+        "expected LOCKED error, got {locked_sync:?}"
+    );
+    assert!(
+        timeout(Duration::from_millis(120), events.next())
+            .await
+            .is_err(),
+        "Sync while already locked must not broadcast AgentEvent::Locked"
+    );
+
+    // 3. [P0-10] Unlock response includes encryption_profile, last_sync_utc, email, server_url.
+    match client
+        .call(AgentRequest::Unlock {
+            account_id: TEST_ACCOUNT_ID.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
+        })
+        .await
+        .expect("unlock")
+    {
+        AgentResponse::Ok(v) => {
+            assert_eq!(v["unlocked"], json!(true));
+            assert_eq!(v["email"], json!(TEST_EMAIL));
+            assert_eq!(v["encryption_profile"], json!("v2"));
+            assert_eq!(v["last_sync_utc"], json!(1_700_000_000));
+        }
+        other => panic!("expected Ok unlock, got {other:?}"),
+    }
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("unlocked event")
+            .expect("stream ok")
+            .expect("event"),
+        AgentEvent::Unlocked
+    );
+
+    // 4. Structured downgrade details on AgentResponse::Err.
+    let dg = fw_agent::protocol::core_error_to_response(
+        fw_core::CoreError::DowngradeConfirmationRequired {
+            from: fw_crypto::EncryptionProfile::V2,
+            to: fw_crypto::EncryptionProfile::Unknown("v0".to_string()),
+        },
+    );
+    match dg {
+        AgentResponse::Err { code, details, .. } => {
+            assert_eq!(code, "DOWNGRADE_CONFIRMATION_REQUIRED");
+            let d = details.expect("structured details must be populated");
+            assert_eq!(d["downgrade_from"], json!("v2"));
+            assert_eq!(d["downgrade_to"], json!({ "unknown": "v0" }));
+        }
+        other => panic!("expected Err, got {other:?}"),
+    }
+
+    server.shutdown();
+    handle.await.expect("server join");
 }

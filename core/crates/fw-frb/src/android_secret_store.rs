@@ -9,13 +9,27 @@ use std::sync::Arc;
 use fw_storage::{AccountId, CallbackSecretStore, StorageError};
 use jni::objects::{JByteArray, JClass, JObject, JValue};
 use jni::sys::jboolean;
-use jni::{jni_sig, jni_str, EnvUnowned};
+use jni::{jni_sig, jni_str, Env, EnvUnowned};
 
 struct JniStoreErr(String);
 
 impl From<jni::errors::Error> for JniStoreErr {
     fn from(err: jni::errors::Error) -> Self {
         Self(err.to_string())
+    }
+}
+
+fn zeroize_jbyte_array(env: &mut Env<'_>, byte_array: &JByteArray<'_>, len: usize) {
+    if len == 0 {
+        return;
+    }
+    if env.exception_check() {
+        env.exception_clear();
+    }
+    let zeros = vec![0i8; len];
+    let _ = byte_array.set_region(env, 0, &zeros);
+    if env.exception_check() {
+        env.exception_clear();
     }
 }
 
@@ -63,13 +77,7 @@ pub extern "system" fn Java_com_freshwarden_FreshWardenSecretStoreBridge_nativeR
                         let byte_array = env.cast_local::<JByteArray>(result)?;
                         let len = byte_array.len(env).unwrap_or(0);
                         let bytes_res = env.convert_byte_array(&byte_array);
-                        if len > 0 {
-                            if env.exception_check() {
-                                env.exception_clear();
-                            }
-                            let zeros = vec![0i8; len];
-                            let _ = byte_array.set_region(env, 0, &zeros);
-                        }
+                        zeroize_jbyte_array(env, &byte_array, len);
                         let bytes = bytes_res?;
                         Ok(Some(bytes))
                     })
@@ -91,13 +99,7 @@ pub extern "system" fn Java_com_freshwarden_FreshWardenSecretStoreBridge_nativeR
                                 JValue::Object(&j_value),
                             ],
                         );
-                        if !value.is_empty() {
-                            if env.exception_check() {
-                                env.exception_clear();
-                            }
-                            let zeros = vec![0i8; value.len()];
-                            let _ = j_value.set_region(env, 0, &zeros);
-                        }
+                        zeroize_jbyte_array(env, &j_value, value.len());
                         call_res?;
                         Ok(())
                     })

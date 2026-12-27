@@ -1,14 +1,11 @@
 //! Desktop helper for inspecting and installing browser Native Messaging host manifests.
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+use fw_agent::nm_manifest::{install_manifests_for_exe, NmManifestError, SingleBrowser};
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::dto::NativeMessagingBrowserStatusDto;
 use crate::dto::{FrbError, NativeMessagingStatusDto};
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-const NM_MANIFEST_FILE: &str = "com.freshwarden.nm.json";
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-const SUPPORTED_BROWSERS: &[&str] = &["chromium", "chrome", "brave", "edge", "firefox"];
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn locate_fw_binary() -> Option<std::path::PathBuf> {
@@ -43,64 +40,6 @@ fn locate_fw_binary() -> Option<std::path::PathBuf> {
     None
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn manifest_path_for(browser: &str) -> Option<std::path::PathBuf> {
-    #[cfg(target_os = "linux")]
-    {
-        let home = std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(std::path::PathBuf::from)?;
-        let config = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"));
-        let dir = match browser {
-            "chrome" => config.join("google-chrome/NativeMessagingHosts"),
-            "chromium" => config.join("chromium/NativeMessagingHosts"),
-            "edge" => config.join("microsoft-edge/NativeMessagingHosts"),
-            "brave" => config.join("BraveSoftware/Brave-Browser/NativeMessagingHosts"),
-            "firefox" => home.join(".mozilla/native-messaging-hosts"),
-            _ => return None,
-        };
-        Some(dir.join(NM_MANIFEST_FILE))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
-        let app_support = home.join("Library/Application Support");
-        let dir = match browser {
-            "chrome" => app_support.join("Google/Chrome/NativeMessagingHosts"),
-            "chromium" => app_support.join("Chromium/NativeMessagingHosts"),
-            "edge" => app_support.join("Microsoft Edge/NativeMessagingHosts"),
-            "brave" => app_support.join("BraveSoftware/Brave-Browser/NativeMessagingHosts"),
-            "firefox" => app_support.join("Mozilla/NativeMessagingHosts"),
-            _ => return None,
-        };
-        Some(dir.join(NM_MANIFEST_FILE))
-    }
-    #[cfg(windows)]
-    {
-        let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)?;
-        let roaming = std::env::var_os("APPDATA")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| local.clone());
-        let dir = match browser {
-            "chrome" => local.join(r"FreshWarden\NativeMessagingHosts\chrome"),
-            "chromium" => local.join(r"FreshWarden\NativeMessagingHosts\chromium"),
-            "edge" => local.join(r"FreshWarden\NativeMessagingHosts\edge"),
-            "brave" => local.join(r"FreshWarden\NativeMessagingHosts\brave"),
-            "firefox" => roaming.join(r"FreshWarden\NativeMessagingHosts\firefox"),
-            _ => return None,
-        };
-        Some(dir.join(NM_MANIFEST_FILE))
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        let _ = browser;
-        None
-    }
-}
-
 /// Inspects installed browser Native Messaging manifests on desktop hosts.
 pub fn get_native_messaging_status() -> Result<NativeMessagingStatusDto, FrbError> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -112,10 +51,12 @@ pub fn get_native_messaging_status() -> Result<NativeMessagingStatusDto, FrbErro
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let fw_binary_path = locate_fw_binary().map(|p| p.to_string_lossy().into_owned());
-        let mut browsers = Vec::with_capacity(SUPPORTED_BROWSERS.len());
+        let mut browsers = Vec::with_capacity(SingleBrowser::ALL.len());
 
-        for &browser in SUPPORTED_BROWSERS {
-            let manifest_path = manifest_path_for(browser)
+        for &browser in SingleBrowser::ALL {
+            let manifest_path = browser
+                .default_manifest_path()
+                .ok()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let path = std::path::Path::new(&manifest_path);
@@ -157,7 +98,7 @@ pub fn get_native_messaging_status() -> Result<NativeMessagingStatusDto, FrbErro
             }
 
             browsers.push(NativeMessagingBrowserStatusDto {
-                browser: browser.to_string(),
+                browser: browser.as_str().to_string(),
                 installed,
                 manifest_path,
                 host_path,
@@ -173,7 +114,7 @@ pub fn get_native_messaging_status() -> Result<NativeMessagingStatusDto, FrbErro
     }
 }
 
-/// Invokes the bundled `fw` binary to install or update a browser Native Messaging manifest.
+/// Installs or updates a browser Native Messaging manifest directly via [`fw_agent::nm_manifest`].
 pub async fn install_native_messaging_manifest(
     browser: String,
     extension_id: String,
@@ -188,14 +129,12 @@ pub async fn install_native_messaging_manifest(
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let browser_norm = browser.trim().to_ascii_lowercase();
-        if !SUPPORTED_BROWSERS.contains(&browser_norm.as_str()) {
-            return Err(FrbError::InvalidInput {
-                message: format!(
-                    "unsupported browser '{browser_norm}' (expected chromium, chrome, brave, edge, or firefox)"
-                ),
-            });
-        }
-        let ext_id = extension_id.trim();
+        let target = SingleBrowser::from_name(&browser_norm).ok_or_else(|| FrbError::InvalidInput {
+            message: format!(
+                "unsupported browser '{browser_norm}' (expected chromium, chrome, brave, edge, or firefox)"
+            ),
+        })?;
+        let ext_id = extension_id.trim().to_string();
         if ext_id.is_empty() {
             return Err(FrbError::InvalidInput {
                 message: "extension ID must not be empty".to_string(),
@@ -206,35 +145,30 @@ pub async fn install_native_messaging_manifest(
                 .to_string(),
         })?;
 
-        let output = tokio::process::Command::new(&fw_path)
-            .args([
-                "--json",
-                "native-messaging",
-                "install-manifest",
-                "--browser",
-                &browser_norm,
-                "--extension-id",
-                ext_id,
-            ])
-            .output()
-            .await
-            .map_err(|err| FrbError::PlatformUnavailable {
-                message: format!("failed to run {}: {err}", fw_path.display()),
-            })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(FrbError::InvalidInput {
-                message: if stderr.is_empty() {
-                    format!(
-                        "fw native-messaging install-manifest exited with {}",
-                        output.status
-                    )
-                } else {
-                    stderr
-                },
-            });
-        }
+        let fw_path_for_task = fw_path.clone();
+        tokio::task::spawn_blocking(move || {
+            install_manifests_for_exe(
+                &fw_path_for_task,
+                target.into_target(),
+                &ext_id,
+                None,
+                None,
+                false,
+            )
+        })
+        .await
+        .map_err(|err| FrbError::Internal {
+            message: format!("native messaging manifest install task failed: {err}"),
+        })?
+        .map_err(|err| match err {
+            NmManifestError::InvalidInput(message) => FrbError::InvalidInput { message },
+            NmManifestError::Io(io_err) => FrbError::PlatformUnavailable {
+                message: format!("failed to install native messaging manifest: {io_err}"),
+            },
+            NmManifestError::Json(json_err) => FrbError::Internal {
+                message: format!("failed to serialize native messaging manifest: {json_err}"),
+            },
+        })?;
 
         tracing::info!(
             browser = %browser_norm,

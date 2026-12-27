@@ -326,7 +326,7 @@ async fn unlock_vault(primary: &Path) {
     let resp = client
         .call(AgentRequest::Unlock {
             account_id: TEST_ACCOUNT_ID.to_string(),
-            password: TEST_PASSWORD.to_string(),
+            password: TEST_PASSWORD.to_string().into(),
         })
         .await
         .expect("unlock rpc");

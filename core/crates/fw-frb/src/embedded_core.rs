@@ -165,6 +165,11 @@ impl EmbeddedDebugLogState {
         }
         self.entries.push_back(line);
     }
+
+    fn recent(&self, count: usize) -> Vec<String> {
+        let skip = self.entries.len().saturating_sub(count);
+        self.entries.iter().skip(skip).cloned().collect()
+    }
 }
 
 fn redact_debug_log_line(input: &str) -> String {
@@ -201,7 +206,6 @@ pub struct EmbeddedCoreClient {
     events_tx: broadcast::Sender<VaultUiEvent>,
     shutdown_tx: std::sync::Mutex<Option<watch::Sender<bool>>>,
     idle_check_interval: Duration,
-    meta_store: Option<std::sync::Mutex<VaultStore>>,
     last_sync_utc: std::sync::Mutex<Option<i64>>,
     debug_logs: std::sync::Mutex<EmbeddedDebugLogState>,
 }
@@ -226,9 +230,6 @@ impl EmbeddedCoreClient {
         let store = VaultStore::open(&config.db_path).map_err(|err| FrbError::Internal {
             message: format!("failed to open vault store: {err}"),
         })?;
-        let meta_store = VaultStore::open(&config.db_path)
-            .ok()
-            .map(std::sync::Mutex::new);
         let api = BitwardenApiClient::new(
             ServerEndpoints::official_us(),
             config.device_id,
@@ -250,16 +251,18 @@ impl EmbeddedCoreClient {
             core.configure_server(url, config.custom_ca_pem.as_deref())
                 .map_err(FrbError::from)?;
         }
-        let mut client = Self::from_core(Arc::new(Mutex::new(core)), config.idle_check_interval);
-        client.meta_store = meta_store;
-        Ok(client)
+        Ok(Self::from_core(
+            Arc::new(Mutex::new(core)),
+            config.idle_check_interval,
+        ))
     }
 
-    /// Wraps an existing `Arc<Mutex<VaultCore>>` and starts the background idle-lock watcher.
+    /// Wraps an existing `Arc<Mutex<VaultCore>>` and starts the background idle-lock watcher
+    /// when a Tokio runtime is active.
     pub fn from_core(core: Arc<Mutex<VaultCore>>, idle_check_interval: Duration) -> Self {
         let (events_tx, _) = broadcast::channel(EVENT_BUFFER_CAPACITY);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        spawn_idle_watcher(
+        let spawned = spawn_idle_watcher(
             Arc::clone(&core),
             events_tx.clone(),
             idle_check_interval,
@@ -268,9 +271,8 @@ impl EmbeddedCoreClient {
         Self {
             core,
             events_tx,
-            shutdown_tx: std::sync::Mutex::new(Some(shutdown_tx)),
+            shutdown_tx: std::sync::Mutex::new(spawned.then_some(shutdown_tx)),
             idle_check_interval,
-            meta_store: None,
             last_sync_utc: std::sync::Mutex::new(None),
             debug_logs: std::sync::Mutex::new(EmbeddedDebugLogState::default()),
         }
@@ -284,13 +286,14 @@ impl EmbeddedCoreClient {
             return;
         }
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        spawn_idle_watcher(
+        if spawn_idle_watcher(
             Arc::clone(&self.core),
             self.events_tx.clone(),
             self.idle_check_interval,
             shutdown_rx,
-        );
-        *slot = Some(shutdown_tx);
+        ) {
+            *slot = Some(shutdown_tx);
+        }
     }
 
     fn record_debug_event(&self, message: &str) {
@@ -318,34 +321,26 @@ impl EmbeddedCoreClient {
     }
 
     fn status_snapshot(&self, guard: &VaultCore) -> SessionStatusDto {
-        let summary = guard.active_account_profile_summary();
-        let (account_id, email, server_url) = match summary {
-            Some((id, mail, url)) => (Some(id), Some(mail), Some(url)),
-            None => (guard.active_account_id().map(|id| id.0), None, None),
-        };
-        let mut encryption_profile: Option<EncryptionProfileDto> = None;
-        let mut last_sync_utc: Option<i64> = None;
-
-        if let (Some(ref store_mutex), Some(ref acct_id)) = (&self.meta_store, &account_id) {
-            if let Ok(store) = store_mutex.lock() {
-                if let Ok(Some(profile)) = store.get_account_profile(&AccountId(acct_id.clone())) {
-                    encryption_profile = parse_profile_hint_dto(&profile.encryption_profile_hint);
-                    last_sync_utc = profile.last_sync_utc;
-                }
-            }
-        }
+        let (account_id, email, server_url, encryption_profile, mut last_sync_utc) =
+            match guard.active_account_metadata() {
+                Some(meta) => (
+                    Some(meta.account_id),
+                    Some(meta.email),
+                    Some(meta.server_url),
+                    parse_profile_hint_dto(&meta.encryption_profile_hint),
+                    meta.last_sync_utc,
+                ),
+                None => (
+                    guard.active_account_id().map(|id| id.0),
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            };
         if last_sync_utc.is_none() && account_id.is_some() {
             if let Ok(slot) = self.last_sync_utc.lock() {
                 last_sync_utc = *slot;
-            }
-        }
-        if encryption_profile.is_none() && guard.is_unlocked() {
-            if let Ok(items) = guard.list_items() {
-                if let Some(personal) = items.iter().find(|item| item.organization_id.is_none()) {
-                    encryption_profile = Some(profile_to_dto(personal.profile.clone()));
-                } else if let Some(first) = items.first() {
-                    encryption_profile = Some(profile_to_dto(first.profile.clone()));
-                }
             }
         }
 
@@ -380,6 +375,20 @@ impl EmbeddedCoreClient {
         self.emit_if_locked(newly_locked);
         result
     }
+
+    async fn mutate_with_lock_tracking<T, F>(&self, op: F) -> Result<T, FrbError>
+    where
+        F: AsyncFnOnce(&mut VaultCore) -> Result<T, CoreError>,
+    {
+        let (result, newly_locked) = {
+            let mut guard = self.core.lock().await;
+            let was_unlocked = guard.is_unlocked();
+            let res = op(&mut guard).await;
+            (res, was_unlocked && !guard.is_unlocked())
+        };
+        self.emit_if_locked(newly_locked);
+        result.map_err(FrbError::from)
+    }
 }
 
 impl Drop for EmbeddedCoreClient {
@@ -413,7 +422,7 @@ fn spawn_idle_watcher(
     events_tx: broadcast::Sender<VaultUiEvent>,
     interval: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
-) {
+) -> bool {
     let interval = interval.max(Duration::from_millis(10));
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {
@@ -437,6 +446,9 @@ fn spawn_idle_watcher(
                 }
             }
         });
+        true
+    } else {
+        false
     }
 }
 
@@ -590,14 +602,8 @@ impl CoreClient for EmbeddedCoreClient {
     }
 
     async fn sync(&self) -> Result<(), FrbError> {
-        let (result, newly_locked) = {
-            let mut guard = self.core.lock().await;
-            let was_unlocked = guard.is_unlocked();
-            let res = guard.sync().await;
-            (res, was_unlocked && !guard.is_unlocked())
-        };
-        self.emit_if_locked(newly_locked);
-        result.map_err(FrbError::from)?;
+        self.mutate_with_lock_tracking(async |guard| guard.sync().await)
+            .await?;
         self.set_last_sync_now();
         self.record_debug_event("vault sync completed");
         let _ = self.events_tx.send(VaultUiEvent::SyncCompleted);
@@ -662,27 +668,17 @@ impl CoreClient for EmbeddedCoreClient {
     }
 
     async fn create_item(&self, item: NewVaultItemDto) -> Result<VaultItemDto, FrbError> {
-        let core_item = new_item_from_dto(&item);
-        let (result, newly_locked) = {
-            let mut guard = self.core.lock().await;
-            let was_unlocked = guard.is_unlocked();
-            let res = guard.create_item(core_item).await;
-            (res, was_unlocked && !guard.is_unlocked())
-        };
-        self.emit_if_locked(newly_locked);
-        result.map(item_to_dto).map_err(FrbError::from)
+        let core_item = new_item_from_dto(item);
+        self.mutate_with_lock_tracking(async |guard| guard.create_item(core_item).await)
+            .await
+            .map(item_to_dto)
     }
 
     async fn update_item(&self, id: &str, item: VaultItemDto) -> Result<VaultItemDto, FrbError> {
-        let core_item = item_from_dto(&item);
-        let (result, newly_locked) = {
-            let mut guard = self.core.lock().await;
-            let was_unlocked = guard.is_unlocked();
-            let res = guard.update_item(id, core_item).await;
-            (res, was_unlocked && !guard.is_unlocked())
-        };
-        self.emit_if_locked(newly_locked);
-        result.map(item_to_dto).map_err(FrbError::from)
+        let core_item = item_from_dto(item);
+        self.mutate_with_lock_tracking(async |guard| guard.update_item(id, core_item).await)
+            .await
+            .map(item_to_dto)
     }
 
     async fn move_item_to_org(
@@ -692,49 +688,29 @@ impl CoreClient for EmbeddedCoreClient {
         collection_ids: Vec<String>,
         confirm_v1_downgrade: bool,
     ) -> Result<VaultItemDto, FrbError> {
-        let (result, newly_locked) = {
-            let mut guard = self.core.lock().await;
-            let was_unlocked = guard.is_unlocked();
-            let res = guard
+        self.mutate_with_lock_tracking(async |guard| {
+            guard
                 .move_item_to_org(id, org_id, collection_ids, confirm_v1_downgrade)
-                .await;
-            (res, was_unlocked && !guard.is_unlocked())
-        };
-        self.emit_if_locked(newly_locked);
-        result.map(item_to_dto).map_err(FrbError::from)
+                .await
+        })
+        .await
+        .map(item_to_dto)
     }
 
     async fn trash_item(&self, id: &str) -> Result<(), FrbError> {
-        let (result, newly_locked) = {
-            let mut guard = self.core.lock().await;
-            let was_unlocked = guard.is_unlocked();
-            let res = guard.trash_item(id).await;
-            (res, was_unlocked && !guard.is_unlocked())
-        };
-        self.emit_if_locked(newly_locked);
-        result.map_err(FrbError::from)
+        self.mutate_with_lock_tracking(async |guard| guard.trash_item(id).await)
+            .await
     }
 
     async fn restore_item(&self, id: &str) -> Result<VaultItemDto, FrbError> {
-        let (result, newly_locked) = {
-            let mut guard = self.core.lock().await;
-            let was_unlocked = guard.is_unlocked();
-            let res = guard.restore_item(id).await;
-            (res, was_unlocked && !guard.is_unlocked())
-        };
-        self.emit_if_locked(newly_locked);
-        result.map(item_to_dto).map_err(FrbError::from)
+        self.mutate_with_lock_tracking(async |guard| guard.restore_item(id).await)
+            .await
+            .map(item_to_dto)
     }
 
     async fn delete_item(&self, id: &str) -> Result<(), FrbError> {
-        let (result, newly_locked) = {
-            let mut guard = self.core.lock().await;
-            let was_unlocked = guard.is_unlocked();
-            let res = guard.delete_item(id).await;
-            (res, was_unlocked && !guard.is_unlocked())
-        };
-        self.emit_if_locked(newly_locked);
-        result.map_err(FrbError::from)
+        self.mutate_with_lock_tracking(async |guard| guard.delete_item(id).await)
+            .await
     }
 
     async fn list_folders(&self) -> Result<Vec<FolderDto>, FrbError> {
@@ -749,36 +725,20 @@ impl CoreClient for EmbeddedCoreClient {
     }
 
     async fn create_folder(&self, name: &str) -> Result<FolderDto, FrbError> {
-        let (result, newly_locked) = {
-            let mut guard = self.core.lock().await;
-            let was_unlocked = guard.is_unlocked();
-            let res = guard.create_folder(name).await;
-            (res, was_unlocked && !guard.is_unlocked())
-        };
-        self.emit_if_locked(newly_locked);
-        result.map(folder_to_dto).map_err(FrbError::from)
+        self.mutate_with_lock_tracking(async |guard| guard.create_folder(name).await)
+            .await
+            .map(folder_to_dto)
     }
 
     async fn update_folder(&self, id: &str, name: &str) -> Result<FolderDto, FrbError> {
-        let (result, newly_locked) = {
-            let mut guard = self.core.lock().await;
-            let was_unlocked = guard.is_unlocked();
-            let res = guard.update_folder(id, name).await;
-            (res, was_unlocked && !guard.is_unlocked())
-        };
-        self.emit_if_locked(newly_locked);
-        result.map(folder_to_dto).map_err(FrbError::from)
+        self.mutate_with_lock_tracking(async |guard| guard.update_folder(id, name).await)
+            .await
+            .map(folder_to_dto)
     }
 
     async fn delete_folder(&self, id: &str) -> Result<(), FrbError> {
-        let (result, newly_locked) = {
-            let mut guard = self.core.lock().await;
-            let was_unlocked = guard.is_unlocked();
-            let res = guard.delete_folder(id).await;
-            (res, was_unlocked && !guard.is_unlocked())
-        };
-        self.emit_if_locked(newly_locked);
-        result.map_err(FrbError::from)
+        self.mutate_with_lock_tracking(async |guard| guard.delete_folder(id).await)
+            .await
     }
 
     async fn list_collections(&self) -> Result<Vec<CollectionDto>, FrbError> {
@@ -814,16 +774,13 @@ impl CoreClient for EmbeddedCoreClient {
                 ),
             });
         }
-        let (result, newly_locked) = {
-            let mut guard = self.core.lock().await;
-            let was_unlocked = guard.is_unlocked();
-            let res = guard
+        self.mutate_with_lock_tracking(async |guard| {
+            guard
                 .upload_attachment(&req.cipher_id, &req.file_name, req.bytes.as_slice())
-                .await;
-            (res, was_unlocked && !guard.is_unlocked())
-        };
-        self.emit_if_locked(newly_locked);
-        result.map(item_to_dto).map_err(FrbError::from)
+                .await
+        })
+        .await
+        .map(item_to_dto)
     }
 
     async fn download_attachment(
@@ -831,14 +788,11 @@ impl CoreClient for EmbeddedCoreClient {
         cipher_id: &str,
         attachment_id: &str,
     ) -> Result<DownloadedAttachmentDto, FrbError> {
-        let (result, newly_locked) = {
-            let mut guard = self.core.lock().await;
-            let was_unlocked = guard.is_unlocked();
-            let res = guard.download_attachment(cipher_id, attachment_id).await;
-            (res, was_unlocked && !guard.is_unlocked())
-        };
-        self.emit_if_locked(newly_locked);
-        let bytes = result.map_err(FrbError::from)?;
+        let bytes = self
+            .mutate_with_lock_tracking(async |guard| {
+                guard.download_attachment(cipher_id, attachment_id).await
+            })
+            .await?;
         if bytes.len() > MAX_ATTACHMENT_BYTES {
             return Err(FrbError::InvalidInput {
                 message: format!(
@@ -1094,51 +1048,33 @@ impl CoreClient for EmbeddedCoreClient {
         new_password: Zeroizing<String>,
         new_hint: Option<String>,
     ) -> Result<(), FrbError> {
-        let (res, newly_locked) = {
-            let mut guard = self.core.lock().await;
-            let was_unlocked = guard.is_unlocked();
-            let idle_locked = guard.check_idle_timeout();
-            if idle_locked {
-                (Err(CoreError::Locked), true)
-            } else {
-                let r = guard
-                    .change_master_password(
-                        current_password.as_str(),
-                        new_password.as_str(),
-                        new_hint.as_deref(),
-                    )
-                    .await;
-                (r, was_unlocked && !guard.is_unlocked())
+        self.mutate_with_lock_tracking(async |guard| {
+            if guard.check_idle_timeout() {
+                return Err(CoreError::Locked);
             }
-        };
-        if res.is_ok() || newly_locked {
-            self.record_debug_event("master password changed or idle-locked");
-            let _ = self.events_tx.send(VaultUiEvent::Locked);
-        }
-        res.map_err(FrbError::from)?;
+            guard
+                .change_master_password(
+                    current_password.as_str(),
+                    new_password.as_str(),
+                    new_hint.as_deref(),
+                )
+                .await
+        })
+        .await?;
+        self.record_debug_event("master password changed");
         Ok(())
     }
 
     async fn delete_account(&self, master_password: Zeroizing<String>) -> Result<(), FrbError> {
-        let (res, newly_locked) = {
-            let mut guard = self.core.lock().await;
-            let was_unlocked = guard.is_unlocked();
-            let idle_locked = guard.check_idle_timeout();
-            if idle_locked {
-                (Err(CoreError::Locked), true)
-            } else {
-                let r = guard.delete_account(master_password.as_str()).await;
-                (r, was_unlocked && !guard.is_unlocked())
+        self.mutate_with_lock_tracking(async |guard| {
+            if guard.check_idle_timeout() {
+                return Err(CoreError::Locked);
             }
-        };
-        if res.is_ok() {
-            self.clear_last_sync();
-        }
-        if res.is_ok() || newly_locked {
-            self.record_debug_event("account deleted or idle-locked");
-            let _ = self.events_tx.send(VaultUiEvent::Locked);
-        }
-        res.map_err(FrbError::from)?;
+            guard.delete_account(master_password.as_str()).await
+        })
+        .await?;
+        self.clear_last_sync();
+        self.record_debug_event("account deleted");
         Ok(())
     }
 
@@ -1148,16 +1084,7 @@ impl CoreClient for EmbeddedCoreClient {
         })?;
         logs.debug_mode = enabled;
         logs.push(&format!("embedded debug mode set to {enabled}"));
-        let entries: Vec<String> = logs
-            .entries
-            .iter()
-            .rev()
-            .take(200)
-            .cloned()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
+        let entries = logs.recent(200);
         Ok(DebugLogsDto {
             debug_mode: logs.debug_mode,
             log_file_path: None,
@@ -1170,16 +1097,7 @@ impl CoreClient for EmbeddedCoreClient {
             message: "debug log lock poisoned".to_string(),
         })?;
         let count = (limit as usize).min(MAX_EMBEDDED_DEBUG_LOG_ENTRIES);
-        let entries: Vec<String> = logs
-            .entries
-            .iter()
-            .rev()
-            .take(count)
-            .cloned()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
+        let entries = logs.recent(count);
         Ok(DebugLogsDto {
             debug_mode: logs.debug_mode,
             log_file_path: None,
@@ -1260,11 +1178,11 @@ fn profile_to_dto(profile: EncryptionProfile) -> EncryptionProfileDto {
     }
 }
 
-fn profile_from_dto(profile: &EncryptionProfileDto) -> EncryptionProfile {
+fn profile_from_dto(profile: EncryptionProfileDto) -> EncryptionProfile {
     match profile {
         EncryptionProfileDto::V1 => EncryptionProfile::V1,
         EncryptionProfileDto::V2 => EncryptionProfile::V2,
-        EncryptionProfileDto::Unknown { tag } => EncryptionProfile::Unknown(tag.clone()),
+        EncryptionProfileDto::Unknown { tag } => EncryptionProfile::Unknown(tag),
     }
 }
 
@@ -1276,11 +1194,11 @@ fn signature_to_dto(sig: SignatureStatus) -> SignatureStatusDto {
     }
 }
 
-fn signature_from_dto(sig: &SignatureStatusDto) -> SignatureStatus {
+fn signature_from_dto(sig: SignatureStatusDto) -> SignatureStatus {
     match sig {
         SignatureStatusDto::Verified => SignatureStatus::Verified,
         SignatureStatusDto::Missing => SignatureStatus::Missing,
-        SignatureStatusDto::Invalid { reason } => SignatureStatus::Invalid(reason.clone()),
+        SignatureStatusDto::Invalid { reason } => SignatureStatus::Invalid(reason),
     }
 }
 
@@ -1368,327 +1286,361 @@ fn org_to_dto(o: OrganizationSummary) -> OrganizationDto {
     }
 }
 
-fn custom_field_to_dto(f: &CustomField) -> CustomFieldDto {
+fn custom_field_to_dto(mut f: CustomField) -> CustomFieldDto {
     CustomFieldDto {
         field_type: f.field_type,
-        name: f.name.clone(),
-        value: f.value.clone(),
+        name: f.name.take(),
+        value: f.value.take(),
         linked_id: f.linked_id,
     }
 }
 
-fn custom_field_from_dto(f: &CustomFieldDto) -> CustomField {
+fn custom_field_from_dto(mut f: CustomFieldDto) -> CustomField {
     CustomField {
         field_type: f.field_type,
-        name: f.name.clone(),
-        value: f.value.clone(),
+        name: f.name.take(),
+        value: f.value.take(),
         linked_id: f.linked_id,
     }
 }
 
-fn attachment_to_dto(a: &AttachmentMeta) -> AttachmentMetaDto {
+fn attachment_to_dto(mut a: AttachmentMeta) -> AttachmentMetaDto {
     AttachmentMetaDto {
-        id: a.id.clone(),
-        file_name: a.file_name.clone(),
+        id: std::mem::take(&mut a.id),
+        file_name: std::mem::take(&mut a.file_name),
         size: a.size,
-        key: a.key.clone(),
-        profile: profile_to_dto(a.profile.clone()),
+        key: a.key.take(),
+        profile: profile_to_dto(std::mem::replace(&mut a.profile, EncryptionProfile::V1)),
     }
 }
 
-fn attachment_from_dto(a: &AttachmentMetaDto) -> AttachmentMeta {
+fn attachment_from_dto(mut a: AttachmentMetaDto) -> AttachmentMeta {
     AttachmentMeta {
-        id: a.id.clone(),
-        file_name: a.file_name.clone(),
+        id: std::mem::take(&mut a.id),
+        file_name: std::mem::take(&mut a.file_name),
         size: a.size,
-        key: a.key.clone(),
-        profile: profile_from_dto(&a.profile),
+        key: a.key.take(),
+        profile: profile_from_dto(std::mem::replace(&mut a.profile, EncryptionProfileDto::V1)),
     }
 }
 
-fn data_to_dto(data: &VaultItemData) -> VaultItemDataDto {
+fn data_to_dto(data: VaultItemData) -> VaultItemDataDto {
     match data {
-        VaultItemData::Login(login) => VaultItemDataDto::Login(LoginDataDto {
-            username: login.username.clone(),
-            password: login.password.clone(),
-            totp: login.totp.clone(),
-            uris: login
-                .uris
-                .iter()
+        VaultItemData::Login(mut login) => VaultItemDataDto::Login(LoginDataDto {
+            username: login.username.take(),
+            password: login.password.take(),
+            totp: login.totp.take(),
+            uris: std::mem::take(&mut login.uris)
+                .into_iter()
                 .map(|u| LoginUriDto {
-                    uri: u.uri.clone(),
+                    uri: u.uri,
                     match_type: u.match_type.map(uri_match_to_dto),
                 })
                 .collect(),
-            fido2_credentials: login
-                .fido2_credentials
-                .iter()
-                .map(|c| Fido2CredentialDto {
-                    credential_id: c.credential_id.clone(),
-                    key_type: c.key_type.clone(),
-                    key_algorithm: c.key_algorithm.clone(),
-                    key_curve: c.key_curve.clone(),
-                    key_value: c.key_value.clone(),
-                    rp_id: c.rp_id.clone(),
-                    rp_name: c.rp_name.clone(),
-                    user_handle: c.user_handle.clone(),
-                    user_name: c.user_name.clone(),
-                    user_display_name: c.user_display_name.clone(),
+            fido2_credentials: std::mem::take(&mut login.fido2_credentials)
+                .into_iter()
+                .map(|mut c| Fido2CredentialDto {
+                    credential_id: std::mem::take(&mut c.credential_id),
+                    key_type: std::mem::take(&mut c.key_type),
+                    key_algorithm: std::mem::take(&mut c.key_algorithm),
+                    key_curve: std::mem::take(&mut c.key_curve),
+                    key_value: std::mem::take(&mut c.key_value),
+                    rp_id: std::mem::take(&mut c.rp_id),
+                    rp_name: c.rp_name.take(),
+                    user_handle: std::mem::take(&mut c.user_handle),
+                    user_name: c.user_name.take(),
+                    user_display_name: c.user_display_name.take(),
                     counter: c.counter,
                     discoverable: c.discoverable,
-                    creation_date: c.creation_date.clone(),
+                    creation_date: std::mem::take(&mut c.creation_date),
                 })
                 .collect(),
         }),
         VaultItemData::SecureNote(note) => VaultItemDataDto::SecureNote(SecureNoteDataDto {
             note_type: note.note_type,
         }),
-        VaultItemData::Card(card) => VaultItemDataDto::Card(CardDataDto {
-            cardholder_name: card.cardholder_name.clone(),
-            brand: card.brand.clone(),
-            number: card.number.clone(),
-            exp_month: card.exp_month.clone(),
-            exp_year: card.exp_year.clone(),
-            code: card.code.clone(),
+        VaultItemData::Card(mut card) => VaultItemDataDto::Card(CardDataDto {
+            cardholder_name: card.cardholder_name.take(),
+            brand: card.brand.take(),
+            number: card.number.take(),
+            exp_month: card.exp_month.take(),
+            exp_year: card.exp_year.take(),
+            code: card.code.take(),
         }),
-        VaultItemData::Identity(id) => VaultItemDataDto::Identity(IdentityDataDto {
-            title: id.title.clone(),
-            first_name: id.first_name.clone(),
-            middle_name: id.middle_name.clone(),
-            last_name: id.last_name.clone(),
-            address1: id.address1.clone(),
-            address2: id.address2.clone(),
-            address3: id.address3.clone(),
-            city: id.city.clone(),
-            state: id.state.clone(),
-            postal_code: id.postal_code.clone(),
-            country: id.country.clone(),
-            company: id.company.clone(),
-            email: id.email.clone(),
-            phone: id.phone.clone(),
-            ssn: id.ssn.clone(),
-            username: id.username.clone(),
-            passport_number: id.passport_number.clone(),
-            license_number: id.license_number.clone(),
+        VaultItemData::Identity(mut id) => VaultItemDataDto::Identity(IdentityDataDto {
+            title: id.title.take(),
+            first_name: id.first_name.take(),
+            middle_name: id.middle_name.take(),
+            last_name: id.last_name.take(),
+            address1: id.address1.take(),
+            address2: id.address2.take(),
+            address3: id.address3.take(),
+            city: id.city.take(),
+            state: id.state.take(),
+            postal_code: id.postal_code.take(),
+            country: id.country.take(),
+            company: id.company.take(),
+            email: id.email.take(),
+            phone: id.phone.take(),
+            ssn: id.ssn.take(),
+            username: id.username.take(),
+            passport_number: id.passport_number.take(),
+            license_number: id.license_number.take(),
         }),
-        VaultItemData::SshKey(ssh) => VaultItemDataDto::SshKey(SshKeyDataDto {
-            private_key: ssh.private_key.clone(),
-            public_key: ssh.public_key.clone(),
-            key_fingerprint: ssh.key_fingerprint.clone(),
+        VaultItemData::SshKey(mut ssh) => VaultItemDataDto::SshKey(SshKeyDataDto {
+            private_key: ssh.private_key.take(),
+            public_key: ssh.public_key.take(),
+            key_fingerprint: ssh.key_fingerprint.take(),
         }),
-        VaultItemData::BankAccount(bank) => VaultItemDataDto::BankAccount(BankAccountDataDto {
-            bank_name: bank.bank_name.clone(),
-            name_on_account: bank.name_on_account.clone(),
-            account_type: bank.account_type.clone(),
-            account_number: bank.account_number.clone(),
-            routing_number: bank.routing_number.clone(),
-            branch_number: bank.branch_number.clone(),
-            pin: bank.pin.clone(),
-            swift_code: bank.swift_code.clone(),
-            iban: bank.iban.clone(),
-            bank_contact_phone: bank.bank_contact_phone.clone(),
+        VaultItemData::BankAccount(mut bank) => VaultItemDataDto::BankAccount(BankAccountDataDto {
+            bank_name: bank.bank_name.take(),
+            name_on_account: bank.name_on_account.take(),
+            account_type: bank.account_type.take(),
+            account_number: bank.account_number.take(),
+            routing_number: bank.routing_number.take(),
+            branch_number: bank.branch_number.take(),
+            pin: bank.pin.take(),
+            swift_code: bank.swift_code.take(),
+            iban: bank.iban.take(),
+            bank_contact_phone: bank.bank_contact_phone.take(),
         }),
-        VaultItemData::DriversLicense(dl) => {
+        VaultItemData::DriversLicense(mut dl) => {
             VaultItemDataDto::DriversLicense(DriversLicenseDataDto {
-                first_name: dl.first_name.clone(),
-                middle_name: dl.middle_name.clone(),
-                last_name: dl.last_name.clone(),
-                date_of_birth: dl.date_of_birth.clone(),
-                license_number: dl.license_number.clone(),
-                issuing_country: dl.issuing_country.clone(),
-                issuing_state: dl.issuing_state.clone(),
-                issue_date: dl.issue_date.clone(),
-                expiration_date: dl.expiration_date.clone(),
-                issuing_authority: dl.issuing_authority.clone(),
-                license_class: dl.license_class.clone(),
+                first_name: dl.first_name.take(),
+                middle_name: dl.middle_name.take(),
+                last_name: dl.last_name.take(),
+                date_of_birth: dl.date_of_birth.take(),
+                license_number: dl.license_number.take(),
+                issuing_country: dl.issuing_country.take(),
+                issuing_state: dl.issuing_state.take(),
+                issue_date: dl.issue_date.take(),
+                expiration_date: dl.expiration_date.take(),
+                issuing_authority: dl.issuing_authority.take(),
+                license_class: dl.license_class.take(),
             })
         }
-        VaultItemData::Passport(passport) => VaultItemDataDto::Passport(PassportDataDto {
-            surname: passport.surname.clone(),
-            given_name: passport.given_name.clone(),
-            date_of_birth: passport.date_of_birth.clone(),
-            sex: passport.sex.clone(),
-            birth_place: passport.birth_place.clone(),
-            nationality: passport.nationality.clone(),
-            issuing_country: passport.issuing_country.clone(),
-            passport_number: passport.passport_number.clone(),
-            passport_type: passport.passport_type.clone(),
-            national_identification_number: passport.national_identification_number.clone(),
-            issuing_authority: passport.issuing_authority.clone(),
-            issue_date: passport.issue_date.clone(),
-            expiration_date: passport.expiration_date.clone(),
+        VaultItemData::Passport(mut passport) => VaultItemDataDto::Passport(PassportDataDto {
+            surname: passport.surname.take(),
+            given_name: passport.given_name.take(),
+            date_of_birth: passport.date_of_birth.take(),
+            sex: passport.sex.take(),
+            birth_place: passport.birth_place.take(),
+            nationality: passport.nationality.take(),
+            issuing_country: passport.issuing_country.take(),
+            passport_number: passport.passport_number.take(),
+            passport_type: passport.passport_type.take(),
+            national_identification_number: passport.national_identification_number.take(),
+            issuing_authority: passport.issuing_authority.take(),
+            issue_date: passport.issue_date.take(),
+            expiration_date: passport.expiration_date.take(),
         }),
     }
 }
 
-fn data_from_dto(data: &VaultItemDataDto) -> VaultItemData {
+fn data_from_dto(data: VaultItemDataDto) -> VaultItemData {
     match data {
-        VaultItemDataDto::Login(login) => VaultItemData::Login(LoginData {
-            username: login.username.clone(),
-            password: login.password.clone(),
-            totp: login.totp.clone(),
-            uris: login
-                .uris
-                .iter()
+        VaultItemDataDto::Login(mut login) => VaultItemData::Login(LoginData {
+            username: login.username.take(),
+            password: login.password.take(),
+            totp: login.totp.take(),
+            uris: std::mem::take(&mut login.uris)
+                .into_iter()
                 .map(|u| LoginUri {
-                    uri: u.uri.clone(),
+                    uri: u.uri,
                     match_type: u.match_type.map(uri_match_from_dto),
                 })
                 .collect(),
-            fido2_credentials: login
-                .fido2_credentials
-                .iter()
-                .map(|c| Fido2Credential {
-                    credential_id: c.credential_id.clone(),
-                    key_type: c.key_type.clone(),
-                    key_algorithm: c.key_algorithm.clone(),
-                    key_curve: c.key_curve.clone(),
-                    key_value: c.key_value.clone(),
-                    rp_id: c.rp_id.clone(),
-                    rp_name: c.rp_name.clone(),
-                    user_handle: c.user_handle.clone(),
-                    user_name: c.user_name.clone(),
-                    user_display_name: c.user_display_name.clone(),
+            fido2_credentials: std::mem::take(&mut login.fido2_credentials)
+                .into_iter()
+                .map(|mut c| Fido2Credential {
+                    credential_id: std::mem::take(&mut c.credential_id),
+                    key_type: std::mem::take(&mut c.key_type),
+                    key_algorithm: std::mem::take(&mut c.key_algorithm),
+                    key_curve: std::mem::take(&mut c.key_curve),
+                    key_value: std::mem::take(&mut c.key_value),
+                    rp_id: std::mem::take(&mut c.rp_id),
+                    rp_name: c.rp_name.take(),
+                    user_handle: std::mem::take(&mut c.user_handle),
+                    user_name: c.user_name.take(),
+                    user_display_name: c.user_display_name.take(),
                     counter: c.counter,
                     discoverable: c.discoverable,
-                    creation_date: c.creation_date.clone(),
+                    creation_date: std::mem::take(&mut c.creation_date),
                 })
                 .collect(),
         }),
         VaultItemDataDto::SecureNote(note) => VaultItemData::SecureNote(SecureNoteData {
             note_type: note.note_type,
         }),
-        VaultItemDataDto::Card(card) => VaultItemData::Card(CardData {
-            cardholder_name: card.cardholder_name.clone(),
-            brand: card.brand.clone(),
-            number: card.number.clone(),
-            exp_month: card.exp_month.clone(),
-            exp_year: card.exp_year.clone(),
-            code: card.code.clone(),
+        VaultItemDataDto::Card(mut card) => VaultItemData::Card(CardData {
+            cardholder_name: card.cardholder_name.take(),
+            brand: card.brand.take(),
+            number: card.number.take(),
+            exp_month: card.exp_month.take(),
+            exp_year: card.exp_year.take(),
+            code: card.code.take(),
         }),
-        VaultItemDataDto::Identity(id) => VaultItemData::Identity(Box::new(IdentityData {
-            title: id.title.clone(),
-            first_name: id.first_name.clone(),
-            middle_name: id.middle_name.clone(),
-            last_name: id.last_name.clone(),
-            address1: id.address1.clone(),
-            address2: id.address2.clone(),
-            address3: id.address3.clone(),
-            city: id.city.clone(),
-            state: id.state.clone(),
-            postal_code: id.postal_code.clone(),
-            country: id.country.clone(),
-            company: id.company.clone(),
-            email: id.email.clone(),
-            phone: id.phone.clone(),
-            ssn: id.ssn.clone(),
-            username: id.username.clone(),
-            passport_number: id.passport_number.clone(),
-            license_number: id.license_number.clone(),
+        VaultItemDataDto::Identity(mut id) => VaultItemData::Identity(Box::new(IdentityData {
+            title: id.title.take(),
+            first_name: id.first_name.take(),
+            middle_name: id.middle_name.take(),
+            last_name: id.last_name.take(),
+            address1: id.address1.take(),
+            address2: id.address2.take(),
+            address3: id.address3.take(),
+            city: id.city.take(),
+            state: id.state.take(),
+            postal_code: id.postal_code.take(),
+            country: id.country.take(),
+            company: id.company.take(),
+            email: id.email.take(),
+            phone: id.phone.take(),
+            ssn: id.ssn.take(),
+            username: id.username.take(),
+            passport_number: id.passport_number.take(),
+            license_number: id.license_number.take(),
         })),
-        VaultItemDataDto::SshKey(ssh) => VaultItemData::SshKey(SshKeyData {
-            private_key: ssh.private_key.clone(),
-            public_key: ssh.public_key.clone(),
-            key_fingerprint: ssh.key_fingerprint.clone(),
+        VaultItemDataDto::SshKey(mut ssh) => VaultItemData::SshKey(SshKeyData {
+            private_key: ssh.private_key.take(),
+            public_key: ssh.public_key.take(),
+            key_fingerprint: ssh.key_fingerprint.take(),
         }),
-        VaultItemDataDto::BankAccount(bank) => {
+        VaultItemDataDto::BankAccount(mut bank) => {
             VaultItemData::BankAccount(Box::new(BankAccountData {
-                bank_name: bank.bank_name.clone(),
-                name_on_account: bank.name_on_account.clone(),
-                account_type: bank.account_type.clone(),
-                account_number: bank.account_number.clone(),
-                routing_number: bank.routing_number.clone(),
-                branch_number: bank.branch_number.clone(),
-                pin: bank.pin.clone(),
-                swift_code: bank.swift_code.clone(),
-                iban: bank.iban.clone(),
-                bank_contact_phone: bank.bank_contact_phone.clone(),
+                bank_name: bank.bank_name.take(),
+                name_on_account: bank.name_on_account.take(),
+                account_type: bank.account_type.take(),
+                account_number: bank.account_number.take(),
+                routing_number: bank.routing_number.take(),
+                branch_number: bank.branch_number.take(),
+                pin: bank.pin.take(),
+                swift_code: bank.swift_code.take(),
+                iban: bank.iban.take(),
+                bank_contact_phone: bank.bank_contact_phone.take(),
             }))
         }
-        VaultItemDataDto::DriversLicense(dl) => {
+        VaultItemDataDto::DriversLicense(mut dl) => {
             VaultItemData::DriversLicense(Box::new(DriversLicenseData {
-                first_name: dl.first_name.clone(),
-                middle_name: dl.middle_name.clone(),
-                last_name: dl.last_name.clone(),
-                date_of_birth: dl.date_of_birth.clone(),
-                license_number: dl.license_number.clone(),
-                issuing_country: dl.issuing_country.clone(),
-                issuing_state: dl.issuing_state.clone(),
-                issue_date: dl.issue_date.clone(),
-                expiration_date: dl.expiration_date.clone(),
-                issuing_authority: dl.issuing_authority.clone(),
-                license_class: dl.license_class.clone(),
+                first_name: dl.first_name.take(),
+                middle_name: dl.middle_name.take(),
+                last_name: dl.last_name.take(),
+                date_of_birth: dl.date_of_birth.take(),
+                license_number: dl.license_number.take(),
+                issuing_country: dl.issuing_country.take(),
+                issuing_state: dl.issuing_state.take(),
+                issue_date: dl.issue_date.take(),
+                expiration_date: dl.expiration_date.take(),
+                issuing_authority: dl.issuing_authority.take(),
+                license_class: dl.license_class.take(),
             }))
         }
-        VaultItemDataDto::Passport(passport) => VaultItemData::Passport(Box::new(PassportData {
-            surname: passport.surname.clone(),
-            given_name: passport.given_name.clone(),
-            date_of_birth: passport.date_of_birth.clone(),
-            sex: passport.sex.clone(),
-            birth_place: passport.birth_place.clone(),
-            nationality: passport.nationality.clone(),
-            issuing_country: passport.issuing_country.clone(),
-            passport_number: passport.passport_number.clone(),
-            passport_type: passport.passport_type.clone(),
-            national_identification_number: passport.national_identification_number.clone(),
-            issuing_authority: passport.issuing_authority.clone(),
-            issue_date: passport.issue_date.clone(),
-            expiration_date: passport.expiration_date.clone(),
-        })),
+        VaultItemDataDto::Passport(mut passport) => {
+            VaultItemData::Passport(Box::new(PassportData {
+                surname: passport.surname.take(),
+                given_name: passport.given_name.take(),
+                date_of_birth: passport.date_of_birth.take(),
+                sex: passport.sex.take(),
+                birth_place: passport.birth_place.take(),
+                nationality: passport.nationality.take(),
+                issuing_country: passport.issuing_country.take(),
+                passport_number: passport.passport_number.take(),
+                passport_type: passport.passport_type.take(),
+                national_identification_number: passport.national_identification_number.take(),
+                issuing_authority: passport.issuing_authority.take(),
+                issue_date: passport.issue_date.take(),
+                expiration_date: passport.expiration_date.take(),
+            }))
+        }
     }
 }
 
-fn item_to_dto(item: VaultItem) -> VaultItemDto {
+fn item_to_dto(mut item: VaultItem) -> VaultItemDto {
+    let data = std::mem::replace(
+        &mut item.data,
+        VaultItemData::SecureNote(SecureNoteData::default()),
+    );
     VaultItemDto {
-        id: item.id.clone(),
-        name: item.name.clone(),
-        notes: item.notes.clone(),
-        folder_id: item.folder_id.clone(),
-        organization_id: item.organization_id.clone(),
-        collection_ids: item.collection_ids.clone(),
+        id: std::mem::take(&mut item.id),
+        name: std::mem::take(&mut item.name),
+        notes: item.notes.take(),
+        folder_id: item.folder_id.take(),
+        organization_id: item.organization_id.take(),
+        collection_ids: std::mem::take(&mut item.collection_ids),
         favorite: item.favorite,
         reprompt: item.reprompt,
-        revision_date: item.revision_date.clone(),
-        deleted_date: item.deleted_date.clone(),
-        fields: item.fields.iter().map(custom_field_to_dto).collect(),
-        attachments: item.attachments.iter().map(attachment_to_dto).collect(),
-        data: data_to_dto(&item.data),
-        profile: profile_to_dto(item.profile.clone()),
-        signature: signature_to_dto(item.signature.clone()),
+        revision_date: item.revision_date.take(),
+        deleted_date: item.deleted_date.take(),
+        fields: std::mem::take(&mut item.fields)
+            .into_iter()
+            .map(custom_field_to_dto)
+            .collect(),
+        attachments: std::mem::take(&mut item.attachments)
+            .into_iter()
+            .map(attachment_to_dto)
+            .collect(),
+        data: data_to_dto(data),
+        profile: profile_to_dto(std::mem::replace(&mut item.profile, EncryptionProfile::V1)),
+        signature: signature_to_dto(std::mem::replace(
+            &mut item.signature,
+            SignatureStatus::Missing,
+        )),
     }
 }
 
-fn new_item_from_dto(item: &NewVaultItemDto) -> NewVaultItem {
+fn new_item_from_dto(mut item: NewVaultItemDto) -> NewVaultItem {
+    let data = std::mem::replace(
+        &mut item.data,
+        VaultItemDataDto::SecureNote(SecureNoteDataDto::default()),
+    );
     NewVaultItem {
-        name: item.name.clone(),
-        notes: item.notes.clone(),
-        folder_id: item.folder_id.clone(),
-        organization_id: item.organization_id.clone(),
-        collection_ids: item.collection_ids.clone(),
+        name: std::mem::take(&mut item.name),
+        notes: item.notes.take(),
+        folder_id: item.folder_id.take(),
+        organization_id: item.organization_id.take(),
+        collection_ids: std::mem::take(&mut item.collection_ids),
         favorite: item.favorite,
         reprompt: item.reprompt,
-        fields: item.fields.iter().map(custom_field_from_dto).collect(),
-        data: data_from_dto(&item.data),
+        fields: std::mem::take(&mut item.fields)
+            .into_iter()
+            .map(custom_field_from_dto)
+            .collect(),
+        data: data_from_dto(data),
     }
 }
 
-fn item_from_dto(item: &VaultItemDto) -> VaultItem {
+fn item_from_dto(mut item: VaultItemDto) -> VaultItem {
+    let data = std::mem::replace(
+        &mut item.data,
+        VaultItemDataDto::SecureNote(SecureNoteDataDto::default()),
+    );
     VaultItem {
-        id: item.id.clone(),
-        name: item.name.clone(),
-        notes: item.notes.clone(),
-        folder_id: item.folder_id.clone(),
-        organization_id: item.organization_id.clone(),
-        collection_ids: item.collection_ids.clone(),
+        id: std::mem::take(&mut item.id),
+        name: std::mem::take(&mut item.name),
+        notes: item.notes.take(),
+        folder_id: item.folder_id.take(),
+        organization_id: item.organization_id.take(),
+        collection_ids: std::mem::take(&mut item.collection_ids),
         favorite: item.favorite,
         reprompt: item.reprompt,
-        revision_date: item.revision_date.clone(),
-        deleted_date: item.deleted_date.clone(),
-        fields: item.fields.iter().map(custom_field_from_dto).collect(),
-        attachments: item.attachments.iter().map(attachment_from_dto).collect(),
-        data: data_from_dto(&item.data),
-        profile: profile_from_dto(&item.profile),
-        signature: signature_from_dto(&item.signature),
+        revision_date: item.revision_date.take(),
+        deleted_date: item.deleted_date.take(),
+        fields: std::mem::take(&mut item.fields)
+            .into_iter()
+            .map(custom_field_from_dto)
+            .collect(),
+        attachments: std::mem::take(&mut item.attachments)
+            .into_iter()
+            .map(attachment_from_dto)
+            .collect(),
+        data: data_from_dto(data),
+        profile: profile_from_dto(std::mem::replace(
+            &mut item.profile,
+            EncryptionProfileDto::V1,
+        )),
+        signature: signature_from_dto(std::mem::replace(
+            &mut item.signature,
+            SignatureStatusDto::Missing,
+        )),
     }
 }
 

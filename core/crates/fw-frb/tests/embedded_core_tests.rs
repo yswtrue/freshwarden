@@ -832,4 +832,126 @@ fn test_frb_error_not_found_conflict_and_downgrade_profiles() {
         "explicit confirmation required to downgrade encryption from V2 to V1".to_string(),
     );
     assert_eq!(dg_wire, dg_core);
+
+    let dg_structured = FrbError::from_agent_error_with_details(
+        "DOWNGRADE_CONFIRMATION_REQUIRED",
+        "custom opaque message without profile text".to_string(),
+        Some(&json!({
+            "downgrade_from": "v2",
+            "downgrade_to": { "unknown": "v0" },
+        })),
+    );
+    assert_eq!(
+        dg_structured,
+        FrbError::DowngradeConfirmationRequired {
+            message: "custom opaque message without profile text".to_string(),
+            downgrade_from: Some(EncryptionProfileDto::V2),
+            downgrade_to: Some(EncryptionProfileDto::Unknown {
+                tag: "v0".to_string(),
+            }),
+        }
+    );
+}
+
+#[test]
+fn test_embedded_core_from_core_outside_runtime_spawns_idle_watcher_on_unlock() {
+    use fw_api::{BitwardenApiClient, ServerEndpoints};
+    use fw_core::VaultCore;
+    use fw_crypto::{
+        generate_xaes256_gcm_key, wrap_user_key_v2, CryptoEngine as _, DefaultCryptoEngine,
+        KdfConfig, UserKey,
+    };
+    use fw_frb::EncryptionProfileDto;
+    use fw_storage::{AccountId, StoredAccountProfile, SyncSnapshot, VaultStore};
+
+    let dir = TempDir::new("fw-emb-no-rt");
+    let clock = Arc::new(MockClock::new(1_700_000_000));
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let master_key = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .expect("derive master key");
+    let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let enc_user_key = wrap_user_key_v2(&master_key, &user_key, None)
+        .expect("wrap user key v2")
+        .0;
+
+    let mut store = VaultStore::open(&dir.db_path()).expect("open store");
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: AccountId(TEST_ACCOUNT_ID.to_string()),
+                server_url: "https://vault.example.test/api".to_string(),
+                identity_url: "https://vault.example.test/identity".to_string(),
+                email: TEST_EMAIL.to_string(),
+                kdf_json: json!({
+                    "kdf": 0,
+                    "kdfIterations": TEST_KDF_ITERATIONS
+                })
+                .to_string(),
+                encrypted_profile_key: enc_user_key,
+                encrypted_private_key: None,
+                user_decryption_options_json: None,
+                account_revision: Some("2026-12-24T00:00:00.000Z".to_string()),
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: Some(1_700_000_000),
+            },
+            ciphers: vec![],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .expect("seed snapshot");
+
+    let api = BitwardenApiClient::new(
+        ServerEndpoints::self_hosted("https://vault.example.test", None).expect("endpoints"),
+        "emb-no-rt".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .expect("api");
+    let core = Arc::new(tokio::sync::Mutex::new(VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        store,
+        Arc::new(InMemorySecretStore::new()),
+        api,
+        clock.clone(),
+        60,
+    )));
+    // Construct outside any Tokio runtime: `spawn_idle_watcher` returns false so `shutdown_tx`
+    // remains `None` and is lazily armed on first unlock inside the runtime.
+    let client = EmbeddedCoreClient::from_core(core, Duration::from_millis(20));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build runtime");
+    rt.block_on(async move {
+        let mut events = client.subscribe_events().await.expect("subscribe");
+        let status = client.status().await.expect("status");
+        assert_eq!(status.encryption_profile, Some(EncryptionProfileDto::V2));
+        assert_eq!(status.last_sync_utc, Some(1_700_000_000));
+
+        client
+            .unlock(UnlockRequest {
+                account_id: TEST_ACCOUNT_ID.to_string(),
+                password: Zeroizing::new(TEST_PASSWORD.to_string()),
+            })
+            .await
+            .expect("unlock arms idle watcher");
+        assert_eq!(
+            timeout(Duration::from_secs(2), events.next())
+                .await
+                .expect("unlocked"),
+            Some(VaultUiEvent::Unlocked)
+        );
+        clock.advance_both(Duration::from_secs(61));
+        assert_eq!(
+            timeout(Duration::from_secs(2), events.next())
+                .await
+                .expect("idle watcher must have been spawned after unlock"),
+            Some(VaultUiEvent::Locked)
+        );
+    });
 }

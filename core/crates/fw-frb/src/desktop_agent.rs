@@ -18,9 +18,9 @@ use crate::client::{
 };
 use crate::dto::{
     biometric_status_from_wire, collection_from_wire, folder_from_wire, item_from_wire,
-    item_to_wire, new_item_to_wire, organization_from_wire, ssh_agent_status_from_wire,
-    summary_from_wire, totp_from_wire, BiometricStatusDto, CollectionDto, DebugLogsDto,
-    DownloadedAttachmentDto, EncryptionProfileDto, ExportFormatDto, ExportVaultResultDto,
+    item_to_wire, new_item_to_wire, organization_from_wire, profile_from_wire,
+    ssh_agent_status_from_wire, summary_from_wire, totp_from_wire, BiometricStatusDto,
+    CollectionDto, DebugLogsDto, DownloadedAttachmentDto, ExportFormatDto, ExportVaultResultDto,
     FolderDto, FrbError, LoginApiKeyRequest, LoginPasswordRequest, NewVaultItemDto,
     OrganizationDto, PasskeyAssertionRequestDto, PasskeyAssertionResponseDto,
     PasskeyCreateRequestDto, PasskeyCreateResponseDto, PassphraseGenOptionsDto,
@@ -63,53 +63,16 @@ impl DesktopAgentConfig {
 
 /// Returns the default user-private primary IPC endpoint matching `fw-agent`.
 pub fn default_primary_endpoint() -> Result<PathBuf, FrbError> {
-    default_endpoint("agent.sock", "freshwarden-agent")
+    fw_agent::transport::default_primary_endpoint().map_err(|err| FrbError::PlatformUnavailable {
+        message: err.to_string(),
+    })
 }
 
 /// Returns the default user-private Native Messaging IPC endpoint matching `fw-agent`.
 pub fn default_nm_endpoint() -> Result<PathBuf, FrbError> {
-    default_endpoint("nm.sock", "freshwarden-nm")
-}
-
-fn default_endpoint(unix_file: &str, windows_prefix: &str) -> Result<PathBuf, FrbError> {
-    #[cfg(unix)]
-    {
-        let _ = windows_prefix;
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(|h| PathBuf::from(h).join(".local/state"))
-            })
-            .ok_or_else(|| FrbError::PlatformUnavailable {
-                message: "neither XDG_RUNTIME_DIR nor HOME is set".to_string(),
-            })?;
-        Ok(base.join("freshwarden").join(unix_file))
-    }
-    #[cfg(windows)]
-    {
-        let _ = unix_file;
-        let sid = fw_agent::transport::current_user_sid().map_err(|err| {
-            FrbError::PlatformUnavailable {
-                message: format!("failed to determine current user SID: {err}"),
-            }
-        })?;
-        let sanitized: String = sid
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        Ok(PathBuf::from(format!(
-            r"\\.\pipe\{windows_prefix}-{sanitized}"
-        )))
-    }
+    fw_agent::transport::default_nm_endpoint().map_err(|err| FrbError::PlatformUnavailable {
+        message: err.to_string(),
+    })
 }
 
 /// [`CoreClient`] implementation talking to the local `fw-agent` primary user endpoint.
@@ -319,27 +282,37 @@ impl DesktopAgentClient {
         };
         drop(guard);
 
-        match resp {
-            AgentResponse::Ok(val) => Ok(val),
-            AgentResponse::Err { code, message } => {
-                Err(FrbError::from_agent_error_code(&code, message))
-            }
-            AgentResponse::VersionMismatch { expected, got } => Err(FrbError::VersionMismatch {
-                message: format!("protocol version mismatch: expected {expected}, got {got}"),
-            }),
-            AgentResponse::Event(_) => Err(FrbError::Internal {
-                message: "unexpected event frame received on RPC channel".to_string(),
-            }),
-        }
+        decode_agent_response(resp)
     }
 
-    async fn status_from_value(
+    /// Sends a control request (`Lock`, `Logout`, `RespondSshApproval`, `RespondPasskeyUv`,
+    /// `Shutdown`) over a dedicated short-lived IPC connection so it never blocks behind a slow
+    /// in-flight RPC holding `self.rpc`.
+    async fn control_request(
         &self,
+        req: AgentRequest,
+        allow_spawn_if_idle: bool,
+    ) -> Result<Value, FrbError> {
+        let mut client = match AgentClient::connect(&self.config.primary_endpoint).await {
+            Ok(client) => client,
+            Err(err)
+                if allow_spawn_if_idle
+                    && self.config.agent_binary.is_some()
+                    && is_endpoint_missing_or_refused(&err) =>
+            {
+                self.connect_raw().await?
+            }
+            Err(err) => return Err(FrbError::from(err)),
+        };
+        let resp = client.call(req).await.map_err(FrbError::from)?;
+        decode_agent_response(resp)
+    }
+
+    fn status_from_value(
         val: Value,
         fallback_account_id: Option<String>,
         fallback_email: Option<String>,
         fallback_server_url: Option<String>,
-        enrich_from_status: bool,
     ) -> Result<SessionStatusDto, FrbError> {
         let unlocked = val
             .get("unlocked")
@@ -357,48 +330,21 @@ impl DesktopAgentClient {
             .and_then(Value::as_str)
             .map(ToString::to_string)
             .or(fallback_account_id);
-        let mut email = val
+        let email = val
             .get("email")
             .and_then(Value::as_str)
             .map(ToString::to_string)
             .or(fallback_email);
-        let mut server_url = val
+        let server_url = val
             .get("server_url")
             .and_then(Value::as_str)
             .map(ToString::to_string)
             .or(fallback_server_url);
-        let mut encryption_profile = parse_profile_json_field(val.get("encryption_profile"));
-        let mut last_sync_utc = val.get("last_sync_utc").and_then(Value::as_i64);
-
-        if enrich_from_status
-            && account_id.is_some()
-            && (email.is_none()
-                || server_url.is_none()
-                || encryption_profile.is_none()
-                || last_sync_utc.is_none())
-        {
-            if let Ok(status_val) = self.request(AgentRequest::Status).await {
-                if email.is_none() {
-                    email = status_val
-                        .get("email")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string);
-                }
-                if server_url.is_none() {
-                    server_url = status_val
-                        .get("server_url")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string);
-                }
-                if encryption_profile.is_none() {
-                    encryption_profile =
-                        parse_profile_json_field(status_val.get("encryption_profile"));
-                }
-                if last_sync_utc.is_none() {
-                    last_sync_utc = status_val.get("last_sync_utc").and_then(Value::as_i64);
-                }
-            }
-        }
+        let encryption_profile = val
+            .get("encryption_profile")
+            .filter(|v| !v.is_null())
+            .and_then(|v| profile_from_wire(v).ok());
+        let last_sync_utc = val.get("last_sync_utc").and_then(Value::as_i64);
 
         Ok(SessionStatusDto {
             unlocked,
@@ -413,31 +359,25 @@ impl DesktopAgentClient {
     }
 }
 
-fn parse_profile_json_field(val: Option<&Value>) -> Option<EncryptionProfileDto> {
-    let v = val?;
-    if let Some(s) = v.as_str() {
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        return if trimmed.eq_ignore_ascii_case("v1") {
-            Some(EncryptionProfileDto::V1)
-        } else if trimmed.eq_ignore_ascii_case("v2") {
-            Some(EncryptionProfileDto::V2)
-        } else {
-            Some(EncryptionProfileDto::Unknown {
-                tag: trimmed.to_string(),
-            })
-        };
+fn decode_agent_response(resp: AgentResponse) -> Result<Value, FrbError> {
+    match resp {
+        AgentResponse::Ok(val) => Ok(val),
+        AgentResponse::Err {
+            code,
+            message,
+            details,
+        } => Err(FrbError::from_agent_error_with_details(
+            &code,
+            message,
+            details.as_ref(),
+        )),
+        AgentResponse::VersionMismatch { expected, got } => Err(FrbError::VersionMismatch {
+            message: format!("protocol version mismatch: expected {expected}, got {got}"),
+        }),
+        AgentResponse::Event(_) => Err(FrbError::Internal {
+            message: "unexpected event frame received on RPC channel".to_string(),
+        }),
     }
-    if let Some(obj) = v.as_object() {
-        if let Some(tag) = obj.get("Unknown").and_then(Value::as_str) {
-            return Some(EncryptionProfileDto::Unknown {
-                tag: tag.to_string(),
-            });
-        }
-    }
-    None
 }
 
 fn is_endpoint_missing_or_refused(err: &AgentError) -> bool {
@@ -486,7 +426,7 @@ fn parse_summary_list(val: Value) -> Result<Vec<VaultItemSummaryDto>, FrbError> 
 impl CoreClient for DesktopAgentClient {
     async fn status(&self) -> Result<SessionStatusDto, FrbError> {
         let val = self.request(AgentRequest::Status).await?;
-        self.status_from_value(val, None, None, None, false).await
+        Self::status_from_value(val, None, None, None)
     }
 
     async fn login_password(
@@ -512,8 +452,7 @@ impl CoreClient for DesktopAgentClient {
                     .map(|otp| otp.as_str().to_string()),
             })
             .await?;
-        self.status_from_value(val, None, email_fallback, server_url_fallback, true)
-            .await
+        Self::status_from_value(val, None, email_fallback, server_url_fallback)
     }
 
     async fn login_api_key(&self, req: LoginApiKeyRequest) -> Result<SessionStatusDto, FrbError> {
@@ -526,12 +465,11 @@ impl CoreClient for DesktopAgentClient {
                 client_secret: req.client_secret.clone(),
             })
             .await?;
-        self.status_from_value(val, None, None, server_url_fallback, true)
-            .await
+        Self::status_from_value(val, None, None, server_url_fallback)
     }
 
     async fn logout(&self) -> Result<(), FrbError> {
-        self.request(AgentRequest::Logout).await?;
+        self.control_request(AgentRequest::Logout, true).await?;
         Ok(())
     }
 
@@ -540,11 +478,10 @@ impl CoreClient for DesktopAgentClient {
         let val = self
             .request(AgentRequest::Unlock {
                 account_id: account_id.clone(),
-                password: req.password.as_str().to_string(),
+                password: req.password,
             })
             .await?;
-        self.status_from_value(val, Some(account_id), None, None, true)
-            .await
+        Self::status_from_value(val, Some(account_id), None, None)
     }
 
     async fn unlock_with_biometrics(&self, account_id: &str) -> Result<SessionStatusDto, FrbError> {
@@ -553,36 +490,28 @@ impl CoreClient for DesktopAgentClient {
                 account_id: account_id.to_string(),
             })
             .await?;
-        self.status_from_value(val, Some(account_id.to_string()), None, None, true)
-            .await
+        Self::status_from_value(val, Some(account_id.to_string()), None, None)
     }
 
     async fn lock(&self) -> Result<(), FrbError> {
-        self.request(AgentRequest::Lock).await?;
+        self.control_request(AgentRequest::Lock, true).await?;
         Ok(())
     }
 
     async fn shutdown_agent(&self) -> Result<(), FrbError> {
-        let mut rpc_guard = self.rpc.lock().await;
-        let existing = rpc_guard.take();
-        drop(rpc_guard);
-
-        let mut client = match existing {
-            Some(c) => Some(c),
-            None => match tokio::time::timeout(
-                Duration::from_secs(1),
-                AgentClient::connect(&self.config.primary_endpoint),
-            )
-            .await
-            {
-                Ok(Ok(c)) => Some(c),
-                _ => None,
-            },
-        };
-
-        if let Some(mut c) = client.take() {
+        // Send Shutdown over a dedicated short-lived control connection without waiting on
+        // `self.rpc` so an in-flight slow RPC never blocks graceful daemon shutdown.
+        if let Ok(Ok(mut c)) = tokio::time::timeout(
+            Duration::from_secs(1),
+            AgentClient::connect(&self.config.primary_endpoint),
+        )
+        .await
+        {
             let _ =
                 tokio::time::timeout(Duration::from_secs(2), c.call(AgentRequest::Shutdown)).await;
+        }
+        if let Ok(mut rpc_guard) = self.rpc.try_lock() {
+            rpc_guard.take();
         }
 
         let spawned = self.spawned_child.lock().await.take();
@@ -768,7 +697,7 @@ impl CoreClient for DesktopAgentClient {
             .request(AgentRequest::UploadAttachment {
                 cipher_id: req.cipher_id,
                 file_name: req.file_name,
-                bytes_base64: encoded.as_str().to_string(),
+                bytes_base64: encoded,
             })
             .await?;
         item_from_wire(&val)
@@ -913,16 +842,19 @@ impl CoreClient for DesktopAgentClient {
                 message: "request_id must not be empty".to_string(),
             });
         }
-        self.request(AgentRequest::RespondSshApproval {
-            request_id: request_id.to_string(),
-            approved,
-            grace_seconds: if approved && !until_lock {
-                grace_seconds
-            } else {
-                0
+        self.control_request(
+            AgentRequest::RespondSshApproval {
+                request_id: request_id.to_string(),
+                approved,
+                grace_seconds: if approved && !until_lock {
+                    grace_seconds
+                } else {
+                    0
+                },
+                until_lock: approved && until_lock,
             },
-            until_lock: approved && until_lock,
-        })
+            false,
+        )
         .await?;
         Ok(())
     }
@@ -945,12 +877,15 @@ impl CoreClient for DesktopAgentClient {
                 message: "request_id must not be empty".to_string(),
             });
         }
-        self.request(AgentRequest::RespondPasskeyUv {
-            request_id: request_id.to_string(),
-            approved,
-            uv_verified: approved && (uv_verified || master_password.is_some()),
-            master_password: if approved { master_password } else { None },
-        })
+        self.control_request(
+            AgentRequest::RespondPasskeyUv {
+                request_id: request_id.to_string(),
+                approved,
+                uv_verified: approved && (uv_verified || master_password.is_some()),
+                master_password: if approved { master_password } else { None },
+            },
+            false,
+        )
         .await?;
         Ok(())
     }
@@ -963,9 +898,9 @@ impl CoreClient for DesktopAgentClient {
     ) -> Result<ExportVaultResultDto, FrbError> {
         let val = self
             .request(AgentRequest::ExportVault {
-                master_password: master_password.as_str().to_string(),
+                master_password,
                 format: format.as_str().to_string(),
-                export_password: export_password.as_ref().map(|p| p.as_str().to_string()),
+                export_password,
             })
             .await?;
         let data = val
@@ -1011,8 +946,8 @@ impl CoreClient for DesktopAgentClient {
         new_hint: Option<String>,
     ) -> Result<(), FrbError> {
         self.request(AgentRequest::ChangeMasterPassword {
-            current_password: current_password.as_str().to_string(),
-            new_password: new_password.as_str().to_string(),
+            current_password,
+            new_password,
             new_hint,
         })
         .await?;
@@ -1020,10 +955,8 @@ impl CoreClient for DesktopAgentClient {
     }
 
     async fn delete_account(&self, master_password: Zeroizing<String>) -> Result<(), FrbError> {
-        self.request(AgentRequest::DeleteAccount {
-            master_password: master_password.as_str().to_string(),
-        })
-        .await?;
+        self.request(AgentRequest::DeleteAccount { master_password })
+            .await?;
         Ok(())
     }
 

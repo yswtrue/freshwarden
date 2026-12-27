@@ -340,7 +340,7 @@ async fn test_passkey_uv_required_blocks_without_approval_and_locked_returns_imm
         primary
             .call(AgentRequest::Unlock {
                 account_id: TEST_ACCOUNT_ID.to_string(),
-                password: TEST_PASSWORD.to_string(),
+                password: zeroize::Zeroizing::new(TEST_PASSWORD.to_string()),
             })
             .await
             .expect("unlock"),
@@ -666,7 +666,7 @@ async fn test_pending_desktop_edit_replayed_to_first_primary_subscriber() {
         primary
             .call(AgentRequest::Unlock {
                 account_id: TEST_ACCOUNT_ID.to_string(),
-                password: TEST_PASSWORD.to_string(),
+                password: zeroize::Zeroizing::new(TEST_PASSWORD.to_string()),
             })
             .await
             .expect("unlock"),
@@ -697,7 +697,7 @@ async fn test_passkey_uv_fast_fails_without_approver_and_validates_preconditions
         primary
             .call(AgentRequest::Unlock {
                 account_id: TEST_ACCOUNT_ID.to_string(),
-                password: TEST_PASSWORD.to_string(),
+                password: zeroize::Zeroizing::new(TEST_PASSWORD.to_string()),
             })
             .await
             .expect("unlock"),
@@ -819,7 +819,7 @@ async fn test_passkey_uv_disconnect_releases_pending_slots_and_draft_size_is_cap
         primary
             .call(AgentRequest::Unlock {
                 account_id: TEST_ACCOUNT_ID.to_string(),
-                password: TEST_PASSWORD.to_string(),
+                password: zeroize::Zeroizing::new(TEST_PASSWORD.to_string()),
             })
             .await
             .expect("unlock"),

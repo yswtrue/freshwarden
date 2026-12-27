@@ -43,21 +43,21 @@ impl fmt::Debug for Fido2CredentialFfi {
 }
 
 impl From<Fido2CredentialDto> for Fido2CredentialFfi {
-    fn from(d: Fido2CredentialDto) -> Self {
+    fn from(mut d: Fido2CredentialDto) -> Self {
         Self {
-            credential_id: d.credential_id.clone(),
-            key_type: d.key_type.clone(),
-            key_algorithm: d.key_algorithm.clone(),
-            key_curve: d.key_curve.clone(),
-            key_value: d.key_value.clone(),
-            rp_id: d.rp_id.clone(),
-            rp_name: d.rp_name.clone(),
-            user_handle: d.user_handle.clone(),
-            user_name: d.user_name.clone(),
-            user_display_name: d.user_display_name.clone(),
+            credential_id: std::mem::take(&mut d.credential_id),
+            key_type: std::mem::take(&mut d.key_type),
+            key_algorithm: std::mem::take(&mut d.key_algorithm),
+            key_curve: std::mem::take(&mut d.key_curve),
+            key_value: std::mem::take(&mut d.key_value),
+            rp_id: std::mem::take(&mut d.rp_id),
+            rp_name: d.rp_name.take(),
+            user_handle: std::mem::take(&mut d.user_handle),
+            user_name: d.user_name.take(),
+            user_display_name: d.user_display_name.take(),
             counter: d.counter,
             discoverable: d.discoverable,
-            creation_date: d.creation_date.clone(),
+            creation_date: std::mem::take(&mut d.creation_date),
         }
     }
 }
@@ -105,16 +105,14 @@ impl fmt::Debug for LoginDataFfi {
 }
 
 impl From<LoginDataDto> for LoginDataFfi {
-    fn from(d: LoginDataDto) -> Self {
+    fn from(mut d: LoginDataDto) -> Self {
         Self {
-            username: d.username.clone(),
-            password: d.password.clone(),
-            totp: d.totp.clone(),
-            uris: d.uris.clone(),
-            fido2_credentials: d
-                .fido2_credentials
-                .iter()
-                .cloned()
+            username: d.username.take(),
+            password: d.password.take(),
+            totp: d.totp.take(),
+            uris: std::mem::take(&mut d.uris),
+            fido2_credentials: std::mem::take(&mut d.fido2_credentials)
+                .into_iter()
                 .map(Fido2CredentialFfi::from)
                 .collect(),
         }
@@ -159,14 +157,14 @@ impl fmt::Debug for CardDataFfi {
 }
 
 impl From<CardDataDto> for CardDataFfi {
-    fn from(d: CardDataDto) -> Self {
+    fn from(mut d: CardDataDto) -> Self {
         Self {
-            cardholder_name: d.cardholder_name.clone(),
-            brand: d.brand.clone(),
-            number: d.number.clone(),
-            exp_month: d.exp_month.clone(),
-            exp_year: d.exp_year.clone(),
-            code: d.code.clone(),
+            cardholder_name: d.cardholder_name.take(),
+            brand: d.brand.take(),
+            number: d.number.take(),
+            exp_month: d.exp_month.take(),
+            exp_year: d.exp_year.take(),
+            code: d.code.take(),
         }
     }
 }
@@ -224,26 +222,26 @@ impl fmt::Debug for IdentityDataFfi {
 }
 
 impl From<IdentityDataDto> for IdentityDataFfi {
-    fn from(d: IdentityDataDto) -> Self {
+    fn from(mut d: IdentityDataDto) -> Self {
         Self {
-            title: d.title.clone(),
-            first_name: d.first_name.clone(),
-            middle_name: d.middle_name.clone(),
-            last_name: d.last_name.clone(),
-            address1: d.address1.clone(),
-            address2: d.address2.clone(),
-            address3: d.address3.clone(),
-            city: d.city.clone(),
-            state: d.state.clone(),
-            postal_code: d.postal_code.clone(),
-            country: d.country.clone(),
-            company: d.company.clone(),
-            email: d.email.clone(),
-            phone: d.phone.clone(),
-            ssn: d.ssn.clone(),
-            username: d.username.clone(),
-            passport_number: d.passport_number.clone(),
-            license_number: d.license_number.clone(),
+            title: d.title.take(),
+            first_name: d.first_name.take(),
+            middle_name: d.middle_name.take(),
+            last_name: d.last_name.take(),
+            address1: d.address1.take(),
+            address2: d.address2.take(),
+            address3: d.address3.take(),
+            city: d.city.take(),
+            state: d.state.take(),
+            postal_code: d.postal_code.take(),
+            country: d.country.take(),
+            company: d.company.take(),
+            email: d.email.take(),
+            phone: d.phone.take(),
+            ssn: d.ssn.take(),
+            username: d.username.take(),
+            passport_number: d.passport_number.take(),
+            license_number: d.license_number.take(),
         }
     }
 }
@@ -294,11 +292,11 @@ impl fmt::Debug for SshKeyDataFfi {
 }
 
 impl From<SshKeyDataDto> for SshKeyDataFfi {
-    fn from(d: SshKeyDataDto) -> Self {
+    fn from(mut d: SshKeyDataDto) -> Self {
         Self {
-            private_key: d.private_key.clone(),
-            public_key: d.public_key.clone(),
-            key_fingerprint: d.key_fingerprint.clone(),
+            private_key: d.private_key.take(),
+            public_key: d.public_key.take(),
+            key_fingerprint: d.key_fingerprint.take(),
         }
     }
 }
@@ -349,18 +347,18 @@ impl fmt::Debug for BankAccountDataFfi {
 }
 
 impl From<BankAccountDataDto> for BankAccountDataFfi {
-    fn from(d: BankAccountDataDto) -> Self {
+    fn from(mut d: BankAccountDataDto) -> Self {
         Self {
-            bank_name: d.bank_name.clone(),
-            name_on_account: d.name_on_account.clone(),
-            account_type: d.account_type.clone(),
-            account_number: d.account_number.clone(),
-            routing_number: d.routing_number.clone(),
-            branch_number: d.branch_number.clone(),
-            pin: d.pin.clone(),
-            swift_code: d.swift_code.clone(),
-            iban: d.iban.clone(),
-            bank_contact_phone: d.bank_contact_phone.clone(),
+            bank_name: d.bank_name.take(),
+            name_on_account: d.name_on_account.take(),
+            account_type: d.account_type.take(),
+            account_number: d.account_number.take(),
+            routing_number: d.routing_number.take(),
+            branch_number: d.branch_number.take(),
+            pin: d.pin.take(),
+            swift_code: d.swift_code.take(),
+            iban: d.iban.take(),
+            bank_contact_phone: d.bank_contact_phone.take(),
         }
     }
 }
@@ -414,19 +412,19 @@ impl fmt::Debug for DriversLicenseDataFfi {
 }
 
 impl From<DriversLicenseDataDto> for DriversLicenseDataFfi {
-    fn from(d: DriversLicenseDataDto) -> Self {
+    fn from(mut d: DriversLicenseDataDto) -> Self {
         Self {
-            first_name: d.first_name.clone(),
-            middle_name: d.middle_name.clone(),
-            last_name: d.last_name.clone(),
-            date_of_birth: d.date_of_birth.clone(),
-            license_number: d.license_number.clone(),
-            issuing_country: d.issuing_country.clone(),
-            issuing_state: d.issuing_state.clone(),
-            issue_date: d.issue_date.clone(),
-            expiration_date: d.expiration_date.clone(),
-            issuing_authority: d.issuing_authority.clone(),
-            license_class: d.license_class.clone(),
+            first_name: d.first_name.take(),
+            middle_name: d.middle_name.take(),
+            last_name: d.last_name.take(),
+            date_of_birth: d.date_of_birth.take(),
+            license_number: d.license_number.take(),
+            issuing_country: d.issuing_country.take(),
+            issuing_state: d.issuing_state.take(),
+            issue_date: d.issue_date.take(),
+            expiration_date: d.expiration_date.take(),
+            issuing_authority: d.issuing_authority.take(),
+            license_class: d.license_class.take(),
         }
     }
 }
@@ -489,21 +487,21 @@ impl fmt::Debug for PassportDataFfi {
 }
 
 impl From<PassportDataDto> for PassportDataFfi {
-    fn from(d: PassportDataDto) -> Self {
+    fn from(mut d: PassportDataDto) -> Self {
         Self {
-            surname: d.surname.clone(),
-            given_name: d.given_name.clone(),
-            date_of_birth: d.date_of_birth.clone(),
-            sex: d.sex.clone(),
-            birth_place: d.birth_place.clone(),
-            nationality: d.nationality.clone(),
-            issuing_country: d.issuing_country.clone(),
-            passport_number: d.passport_number.clone(),
-            passport_type: d.passport_type.clone(),
-            national_identification_number: d.national_identification_number.clone(),
-            issuing_authority: d.issuing_authority.clone(),
-            issue_date: d.issue_date.clone(),
-            expiration_date: d.expiration_date.clone(),
+            surname: d.surname.take(),
+            given_name: d.given_name.take(),
+            date_of_birth: d.date_of_birth.take(),
+            sex: d.sex.take(),
+            birth_place: d.birth_place.take(),
+            nationality: d.nationality.take(),
+            issuing_country: d.issuing_country.take(),
+            passport_number: d.passport_number.take(),
+            passport_type: d.passport_type.take(),
+            national_identification_number: d.national_identification_number.take(),
+            issuing_authority: d.issuing_authority.take(),
+            issue_date: d.issue_date.take(),
+            expiration_date: d.expiration_date.take(),
         }
     }
 }
@@ -548,11 +546,11 @@ impl fmt::Debug for CustomFieldFfi {
 }
 
 impl From<CustomFieldDto> for CustomFieldFfi {
-    fn from(d: CustomFieldDto) -> Self {
+    fn from(mut d: CustomFieldDto) -> Self {
         Self {
             field_type: d.field_type,
-            name: d.name.clone(),
-            value: d.value.clone(),
+            name: d.name.take(),
+            value: d.value.take(),
             linked_id: d.linked_id,
         }
     }
@@ -592,13 +590,13 @@ impl fmt::Debug for AttachmentMetaFfi {
 }
 
 impl From<AttachmentMetaDto> for AttachmentMetaFfi {
-    fn from(d: AttachmentMetaDto) -> Self {
+    fn from(mut d: AttachmentMetaDto) -> Self {
         Self {
-            id: d.id.clone(),
-            file_name: d.file_name.clone(),
+            id: std::mem::take(&mut d.id),
+            file_name: std::mem::take(&mut d.file_name),
             size: d.size,
-            key: d.key.clone(),
-            profile: d.profile.clone(),
+            key: d.key.take(),
+            profile: std::mem::replace(&mut d.profile, EncryptionProfileDto::V1),
         }
     }
 }
@@ -696,28 +694,33 @@ impl fmt::Debug for VaultItemFfi {
 }
 
 impl From<VaultItemDto> for VaultItemFfi {
-    fn from(d: VaultItemDto) -> Self {
+    fn from(mut d: VaultItemDto) -> Self {
+        let data = std::mem::replace(
+            &mut d.data,
+            VaultItemDataDto::SecureNote(SecureNoteDataDto::default()),
+        );
         Self {
-            id: d.id.clone(),
-            name: d.name.clone(),
-            notes: d.notes.clone(),
-            folder_id: d.folder_id.clone(),
-            organization_id: d.organization_id.clone(),
-            collection_ids: d.collection_ids.clone(),
+            id: std::mem::take(&mut d.id),
+            name: std::mem::take(&mut d.name),
+            notes: d.notes.take(),
+            folder_id: d.folder_id.take(),
+            organization_id: d.organization_id.take(),
+            collection_ids: std::mem::take(&mut d.collection_ids),
             favorite: d.favorite,
             reprompt: d.reprompt,
-            revision_date: d.revision_date.clone(),
-            deleted_date: d.deleted_date.clone(),
-            fields: d.fields.iter().cloned().map(CustomFieldFfi::from).collect(),
-            attachments: d
-                .attachments
-                .iter()
-                .cloned()
+            revision_date: d.revision_date.take(),
+            deleted_date: d.deleted_date.take(),
+            fields: std::mem::take(&mut d.fields)
+                .into_iter()
+                .map(CustomFieldFfi::from)
+                .collect(),
+            attachments: std::mem::take(&mut d.attachments)
+                .into_iter()
                 .map(AttachmentMetaFfi::from)
                 .collect(),
-            data: VaultItemDataFfi::from(d.data.clone()),
-            profile: d.profile.clone(),
-            signature: d.signature.clone(),
+            data: VaultItemDataFfi::from(data),
+            profile: std::mem::replace(&mut d.profile, EncryptionProfileDto::V1),
+            signature: std::mem::replace(&mut d.signature, SignatureStatusDto::Missing),
         }
     }
 }

@@ -296,7 +296,7 @@ fn agent_response_to_nm_json(request_id: Value, resp: AgentResponse) -> Value {
             "ok": true,
             "data": data,
         }),
-        AgentResponse::Err { code, message } => error_envelope(request_id, &code, &message),
+        AgentResponse::Err { code, message, .. } => error_envelope(request_id, &code, &message),
         AgentResponse::VersionMismatch { expected, got } => json!({
             "version": BROWSER_PROTOCOL_VERSION,
             "request_id": request_id,

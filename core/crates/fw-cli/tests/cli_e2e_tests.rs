@@ -1658,7 +1658,7 @@ async fn test_cli_native_messaging_passkey_does_not_block_status() {
         primary
             .call(AgentRequest::Unlock {
                 account_id: TEST_ACCOUNT_ID.to_string(),
-                password: TEST_PASSWORD.to_string(),
+                password: TEST_PASSWORD.to_string().into(),
             })
             .await
             .unwrap(),
@@ -1772,7 +1772,7 @@ async fn test_cli_native_messaging_eof_aborts_pending_passkey_immediately() {
         primary
             .call(AgentRequest::Unlock {
                 account_id: TEST_ACCOUNT_ID.to_string(),
-                password: TEST_PASSWORD.to_string(),
+                password: TEST_PASSWORD.to_string().into(),
             })
             .await
             .unwrap(),

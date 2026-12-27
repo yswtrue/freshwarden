@@ -1,5 +1,3 @@
-#[cfg(unix)]
-use std::env;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -40,12 +38,7 @@ pub struct SshEndpointInfo {
 /// Returns the default Unix domain socket path for `fw-agent`'s SSH agent.
 #[cfg(unix)]
 pub fn default_ssh_socket_path() -> Result<PathBuf, AgentError> {
-    let runtime_dir = env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-        .unwrap_or_else(|| PathBuf::from(".freshwarden"))
-        .join("freshwarden");
-    Ok(runtime_dir.join("ssh-agent.sock"))
+    Ok(transport::default_runtime_dir()?.join("ssh-agent.sock"))
 }
 
 /// Returns the default primary Windows named pipe path (OpenSSH standard pipe).
@@ -57,17 +50,7 @@ pub fn default_ssh_socket_path() -> Result<PathBuf, AgentError> {
 /// Returns the per-user fallback Windows named pipe path used when the OpenSSH pipe is occupied.
 #[cfg(windows)]
 pub fn default_ssh_fallback_pipe_path() -> Result<PathBuf, AgentError> {
-    let sid = transport::current_user_sid()?;
-    let sanitized: String = sid
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    let sanitized = transport::sanitized_user_sid()?;
     Ok(PathBuf::from(format!(
         r"\\.\pipe\freshwarden-ssh-agent-{sanitized}"
     )))

@@ -1210,3 +1210,183 @@ async fn test_offline_generators_and_missing_endpoint_error() {
     assert!(plus_email.starts_with("alice+"));
     assert!(plus_email.ends_with("@example.com"));
 }
+
+#[tokio::test]
+async fn test_desktop_agent_control_connection_locks_promptly_during_slow_sync() {
+    let dir = TempEndpointDir::new("fw-frb-ctrl-conn");
+    let mock = MockServer::start().await;
+    let mock_url = mock.uri();
+
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let master_key = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .expect("derive master key");
+    let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let enc_user_key = wrap_user_key_v2(&master_key, &user_key, None)
+        .expect("wrap user key v2")
+        .0;
+
+    // Online login mocks + slow sync endpoint (15s) to prove Lock on the same DesktopAgentClient
+    // bypasses `self.rpc` via the dedicated control connection.
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "ctrl-access",
+            "refresh_token": "ctrl-refresh",
+            "expires_in": 3600,
+            "Key": enc_user_key,
+            "Kdf": 0,
+            "KdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&mock)
+        .await;
+    // First sync during login returns immediately; second sync hangs 15s to prove Lock on the
+    // same DesktopAgentClient bypasses `self.rpc` via the dedicated control connection.
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": TEST_ACCOUNT_ID,
+                "email": TEST_EMAIL,
+                "key": enc_user_key,
+            },
+            "folders": [],
+            "collections": [],
+            "ciphers": []
+        })))
+        .up_to_n_times(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(15))
+                .set_body_json(json!({
+                    "profile": {
+                        "id": TEST_ACCOUNT_ID,
+                        "email": TEST_EMAIL,
+                        "key": enc_user_key,
+                    },
+                    "folders": [],
+                    "collections": [],
+                    "ciphers": []
+                })),
+        )
+        .mount(&mock)
+        .await;
+
+    let mut store = VaultStore::open(Path::new(":memory:")).expect("open store");
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: AccountId(TEST_ACCOUNT_ID.to_string()),
+                server_url: format!("{mock_url}/api"),
+                identity_url: format!("{mock_url}/identity"),
+                email: TEST_EMAIL.to_string(),
+                kdf_json: json!({
+                    "kdf": 0,
+                    "kdfIterations": TEST_KDF_ITERATIONS
+                })
+                .to_string(),
+                encrypted_profile_key: enc_user_key,
+                encrypted_private_key: None,
+                user_decryption_options_json: None,
+                account_revision: Some("2026-12-24T00:00:00.000Z".to_string()),
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: Some(1_700_000_000),
+            },
+            ciphers: vec![],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .expect("seed snapshot");
+
+    let endpoints = ServerEndpoints::self_hosted(&mock_url, None).expect("endpoints");
+    let api = BitwardenApiClient::new(
+        endpoints,
+        "frb-ctrl-dev".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .expect("api");
+    let core = Arc::new(Mutex::new(VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        store,
+        Arc::new(InMemorySecretStore::new()),
+        api,
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    )));
+    let server = Arc::new(
+        AgentServer::bind(
+            AgentConfig {
+                primary_endpoint: dir.primary(),
+                nm_endpoint: dir.nm(),
+                lock_check_interval_ms: 50,
+            },
+            core,
+        )
+        .expect("bind"),
+    );
+    let handle = tokio::spawn({
+        let server = server.clone();
+        async move {
+            let _ = server.run().await;
+        }
+    });
+
+    let client = Arc::new(DesktopAgentClient::with_endpoint(dir.primary()));
+    let unlocked = client
+        .login_password(LoginPasswordRequest {
+            server_url: mock_url,
+            custom_ca_pem: None,
+            email: TEST_EMAIL.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
+            two_factor: None,
+            new_device_otp: None,
+        })
+        .await
+        .expect("online login");
+    assert!(unlocked.unlocked);
+    assert!(unlocked.online);
+    assert_eq!(unlocked.encryption_profile, Some(EncryptionProfileDto::V2));
+    assert_eq!(unlocked.last_sync_utc, Some(1_700_000_000));
+
+    // Start slow sync holding `client.rpc` mutex.
+    let sync_task = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { client.sync().await }
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Lock on the SAME DesktopAgentClient must use the dedicated control connection and finish
+    // promptly instead of deadlocking behind the 15s sync RPC.
+    timeout(Duration::from_secs(2), client.lock())
+        .await
+        .expect("lock must bypass busy rpc mutex via control connection")
+        .expect("lock ok");
+
+    let sync_res = timeout(Duration::from_secs(2), sync_task)
+        .await
+        .expect("sync must cancel promptly after lock")
+        .expect("join");
+    assert!(
+        matches!(sync_res, Err(FrbError::Locked { .. })),
+        "expected cancelled sync to return Locked, got {sync_res:?}"
+    );
+
+    server.shutdown();
+    let _ = handle.await;
+}

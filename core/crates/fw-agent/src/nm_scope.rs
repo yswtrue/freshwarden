@@ -51,13 +51,13 @@ pub fn check_request_scope(
     if is_request_allowed(endpoint, req) {
         return Ok(());
     }
-    Err(AgentResponse::Err {
-        code: "FORBIDDEN_SCOPE".to_string(),
-        message: format!(
+    Err(AgentResponse::err(
+        "FORBIDDEN_SCOPE",
+        format!(
             "request `{}` is not permitted on the restricted native messaging endpoint",
             req.kind_name()
         ),
-    })
+    ))
 }
 
 /// Filters broadcast events so sensitive desktop drafts and SSH prompts never reach NM clients.
