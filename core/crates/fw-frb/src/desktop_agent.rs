@@ -281,6 +281,13 @@ impl DesktopAgentClient {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            // `tokio::process::Command::creation_flags` is an inherent Windows method
+            // (unlike `std::process::Command`, which requires `CommandExt`).
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         let child = cmd.spawn().map_err(|err| FrbError::PlatformUnavailable {
             message: format!("failed to spawn fw-agent ({}): {err}", binary.display()),
         })?;

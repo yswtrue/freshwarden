@@ -217,6 +217,40 @@ where
     }
 }
 
+/// Completes a Windows named-pipe `accept()` transition on `slot`.
+///
+/// If `connect_result` failed (e.g. `ERROR_NO_DATA` / `ERROR_BROKEN_PIPE` from an early client
+/// disconnect), resets `slot` via `disconnect()` — falling back to creating a fresh pipe instance
+/// if `disconnect()` fails — so subsequent `ConnectNamedPipe` calls do not spin on a closing handle.
+/// If `connect_result` succeeded but allocating the replacement instance fails, disconnects `slot`
+/// before propagating the error so it does not remain bound to the already-connected client.
+#[cfg(any(windows, test))]
+fn finish_pipe_accept<S, FDisconnect, FCreate>(
+    slot: &mut S,
+    connect_result: std::io::Result<()>,
+    disconnect: FDisconnect,
+    create_replacement: FCreate,
+) -> Result<S, AgentError>
+where
+    FDisconnect: FnOnce(&S) -> std::io::Result<()>,
+    FCreate: FnOnce() -> Result<S, AgentError>,
+{
+    if let Err(err) = connect_result {
+        if disconnect(slot).is_err() {
+            *slot = create_replacement()?;
+        }
+        return Err(AgentError::Io(err));
+    }
+    let replacement = match create_replacement() {
+        Ok(replacement) => replacement,
+        Err(err) => {
+            let _ = disconnect(slot);
+            return Err(err);
+        }
+    };
+    Ok(std::mem::replace(slot, replacement))
+}
+
 #[cfg(windows)]
 enum WindowsPipeStream {
     Server(tokio::net::windows::named_pipe::NamedPipeServer),
@@ -538,9 +572,13 @@ mod windows_impl {
     impl LocalListener {
         pub async fn accept(&self) -> Result<(LocalStream, PeerCredentials), AgentError> {
             let mut guard = self.next_server.lock().await;
-            guard.connect().await?;
-            let replacement = create_secured_pipe(&self.pipe_name, false)?;
-            let connected = std::mem::replace(&mut *guard, replacement);
+            let connect_result = guard.connect().await;
+            let connected = super::finish_pipe_accept(
+                &mut *guard,
+                connect_result,
+                NamedPipeServer::disconnect,
+                || create_secured_pipe(&self.pipe_name, false),
+            )?;
             Ok((
                 LocalStream {
                     inner: WindowsPipeStream::Server(connected),
@@ -774,6 +812,135 @@ mod tests {
                 assert_eq!(io_err.raw_os_error(), Some(WINDOWS_ERROR_PIPE_BUSY))
             }
             other => panic!("expected IO ERROR_PIPE_BUSY, got {other:?}"),
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct FakePipe {
+        id: u32,
+    }
+
+    #[test]
+    fn test_finish_pipe_accept_replaces_slot_on_connect_success() {
+        let mut slot = FakePipe { id: 1 };
+        let mut disconnected = false;
+        let connected = finish_pipe_accept(
+            &mut slot,
+            Ok(()),
+            |_| {
+                disconnected = true;
+                Ok(())
+            },
+            || Ok(FakePipe { id: 2 }),
+        )
+        .expect("accept should succeed");
+        assert_eq!(connected, FakePipe { id: 1 });
+        assert_eq!(slot, FakePipe { id: 2 });
+        assert!(!disconnected, "must not disconnect on happy path");
+    }
+
+    #[test]
+    fn test_finish_pipe_accept_disconnects_slot_when_replacement_creation_fails() {
+        let mut slot = FakePipe { id: 1 };
+        let mut disconnected_id = None;
+        let err = finish_pipe_accept(
+            &mut slot,
+            Ok(()),
+            |pipe| {
+                disconnected_id = Some(pipe.id);
+                Ok(())
+            },
+            || {
+                Err(AgentError::Io(std::io::Error::new(
+                    std::io::ErrorKind::OutOfMemory,
+                    "pipe creation failed",
+                )))
+            },
+        )
+        .expect_err("replacement failure must return error");
+        assert_eq!(disconnected_id, Some(1));
+        assert_eq!(slot, FakePipe { id: 1 });
+        match err {
+            AgentError::Io(io_err) => assert_eq!(io_err.kind(), std::io::ErrorKind::OutOfMemory),
+            other => panic!("expected IO OutOfMemory error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_finish_pipe_accept_disconnects_slot_on_early_client_disconnect() {
+        const ERROR_NO_DATA: i32 = 232;
+        let mut slot = FakePipe { id: 1 };
+        let mut disconnected_id = None;
+        let mut create_called = false;
+        let err = finish_pipe_accept(
+            &mut slot,
+            Err(std::io::Error::from_raw_os_error(ERROR_NO_DATA)),
+            |pipe| {
+                disconnected_id = Some(pipe.id);
+                Ok(())
+            },
+            || {
+                create_called = true;
+                Ok(FakePipe { id: 2 })
+            },
+        )
+        .expect_err("connect failure must return error");
+        assert_eq!(disconnected_id, Some(1));
+        assert!(
+            !create_called,
+            "should reuse disconnected pipe when disconnect succeeds"
+        );
+        assert_eq!(slot, FakePipe { id: 1 });
+        match err {
+            AgentError::Io(io_err) => assert_eq!(io_err.raw_os_error(), Some(ERROR_NO_DATA)),
+            other => panic!("expected IO ERROR_NO_DATA, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_finish_pipe_accept_recreates_slot_when_disconnect_fails() {
+        const ERROR_BROKEN_PIPE: i32 = 109;
+        let mut slot = FakePipe { id: 1 };
+        let mut disconnected_id = None;
+        let err = finish_pipe_accept(
+            &mut slot,
+            Err(std::io::Error::from_raw_os_error(ERROR_BROKEN_PIPE)),
+            |pipe| {
+                disconnected_id = Some(pipe.id);
+                Err(std::io::Error::other("disconnect failed"))
+            },
+            || Ok(FakePipe { id: 2 }),
+        )
+        .expect_err("connect failure must return original error after slot replacement");
+        assert_eq!(disconnected_id, Some(1));
+        assert_eq!(slot, FakePipe { id: 2 });
+        match err {
+            AgentError::Io(io_err) => assert_eq!(io_err.raw_os_error(), Some(ERROR_BROKEN_PIPE)),
+            other => panic!("expected IO ERROR_BROKEN_PIPE, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_finish_pipe_accept_propagates_create_error_when_disconnect_and_recreate_fail() {
+        let mut slot = FakePipe { id: 1 };
+        let err = finish_pipe_accept(
+            &mut slot,
+            Err(std::io::Error::from_raw_os_error(232)),
+            |_| Err(std::io::Error::other("disconnect failed")),
+            || {
+                Err(AgentError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "recreate failed",
+                )))
+            },
+        )
+        .expect_err("recreate failure must propagate");
+        assert_eq!(slot, FakePipe { id: 1 });
+        match err {
+            AgentError::Io(io_err) => {
+                assert_eq!(io_err.kind(), std::io::ErrorKind::PermissionDenied)
+            }
+            other => panic!("expected IO PermissionDenied, got {other:?}"),
         }
     }
 }
