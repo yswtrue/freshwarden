@@ -425,7 +425,7 @@ jobs:
           bash packaging/ios/build-ios.sh --dry-run --team-id ABCDE12345
           OUT_DIR="$(mktemp -d)"
           trap 'rm -rf "${OUT_DIR}"' EXIT
-          bash packaging/ios/build-ios.sh --expand-entitlements "${OUT_DIR}" --team-id ABCDE12345
+          bash packaging/ios/build-ios.sh --expand-entitlements "${OUT_DIR}" --team-id ABCDE12345 --bundle-id com.freshwarden.app
           plutil -lint "${OUT_DIR}/Runner.entitlements"
           plutil -lint "${OUT_DIR}/AutoFillExtension.entitlements"
 
