@@ -61,14 +61,14 @@ pub extern "system" fn Java_com_freshwarden_FreshWardenSecretStoreBridge_nativeR
                             return Ok(None);
                         }
                         let byte_array = env.cast_local::<JByteArray>(result)?;
-                        let len = env.get_array_length(&byte_array).unwrap_or(0);
+                        let len = byte_array.len(env).unwrap_or(0);
                         let bytes_res = env.convert_byte_array(&byte_array);
                         if len > 0 {
                             if env.exception_check() {
                                 env.exception_clear();
                             }
-                            let zeros = vec![0i8; len as usize];
-                            let _ = env.set_byte_array_region(&byte_array, 0, &zeros);
+                            let zeros = vec![0i8; len];
+                            let _ = byte_array.set_region(env, 0, &zeros);
                         }
                         let bytes = bytes_res?;
                         Ok(Some(bytes))
@@ -96,7 +96,7 @@ pub extern "system" fn Java_com_freshwarden_FreshWardenSecretStoreBridge_nativeR
                                 env.exception_clear();
                             }
                             let zeros = vec![0i8; value.len()];
-                            let _ = env.set_byte_array_region(&j_value, 0, &zeros);
+                            let _ = j_value.set_region(env, 0, &zeros);
                         }
                         call_res?;
                         Ok(())
