@@ -511,9 +511,15 @@ impl CoreClient for EmbeddedCoreClient {
             let locked_on_switch = guard
                 .configure_server(&req.server_url, req.custom_ca_pem.as_deref())
                 .map_err(FrbError::from)?;
+            if locked_on_switch {
+                self.clear_last_sync();
+            }
             let res = guard
                 .login_api_key(&req.client_id, req.client_secret.as_str())
                 .await;
+            if res.is_ok() {
+                self.clear_last_sync();
+            }
             (
                 locked_on_switch,
                 was_unlocked,
@@ -1672,5 +1678,101 @@ fn passkey_assertion_to_dto(resp: &PasskeyAssertionResponse) -> PasskeyAssertion
         client_data_json: URL_SAFE_NO_PAD.encode(&resp.client_data_json),
         signature: URL_SAFE_NO_PAD.encode(&resp.signature),
         public_key_sec1: URL_SAFE_NO_PAD.encode(&resp.public_key_sec1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fw_core::MockClock;
+    use fw_crypto::{
+        generate_xaes256_gcm_key, wrap_user_key_v2, CryptoEngine as _, KdfConfig, UserKey,
+    };
+    use fw_storage::InMemorySecretStore;
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn test_login_api_key_clears_cached_last_sync_slot() {
+        let mock = MockServer::start().await;
+        let engine = DefaultCryptoEngine;
+        let kdf = KdfConfig::Pbkdf2Sha256 { iterations: 10_000 };
+        let master_key = engine
+            .derive_master_key("alice@example.com", "pw", &kdf)
+            .expect("derive master key");
+        let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+        let enc_user_key = wrap_user_key_v2(&master_key, &user_key, None)
+            .expect("wrap user key")
+            .0;
+
+        Mock::given(method("POST"))
+            .and(path("/identity/connect/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "apikey-token",
+                "expires_in": 3600,
+                "Key": enc_user_key,
+                "Kdf": 0,
+                "KdfIterations": 10_000
+            })))
+            .mount(&mock)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "profile": {
+                    "id": "00000000-0000-0000-0000-000000000099",
+                    "email": "alice@example.com",
+                    "key": enc_user_key
+                },
+                "ciphers": [],
+                "folders": [],
+                "collections": [],
+                "organizations": []
+            })))
+            .mount(&mock)
+            .await;
+
+        let db_path =
+            std::env::temp_dir().join(format!("fw-emb-unit-apikey-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db_path);
+        let client = EmbeddedCoreClient::open(
+            EmbeddedCoreConfig {
+                db_path: db_path.clone(),
+                server_url: Some(mock.uri()),
+                custom_ca_pem: None,
+                idle_timeout_secs: 300,
+                idle_check_interval: Duration::from_secs(60),
+                device_id: "unit-apikey".to_string(),
+                device_name: "Unit API Key".to_string(),
+            },
+            Arc::new(InMemorySecretStore::new()),
+            Arc::new(MockClock::new(1_700_000_000)),
+        )
+        .expect("open embedded client");
+
+        client.set_last_sync_now();
+        assert!(
+            client.last_sync_utc.lock().expect("lock").is_some(),
+            "precondition: cached last_sync_utc slot must be populated"
+        );
+
+        let status = client
+            .login_api_key(LoginApiKeyRequest {
+                server_url: mock.uri(),
+                custom_ca_pem: None,
+                client_id: "user.00000000-0000-0000-0000-000000000099".to_string(),
+                client_secret: Zeroizing::new("secret-api-key".to_string()),
+            })
+            .await
+            .expect("api key login");
+        assert!(!status.unlocked);
+        assert_eq!(
+            *client.last_sync_utc.lock().expect("lock"),
+            None,
+            "login_api_key must call clear_last_sync() to drop stale in-memory fallback timestamp"
+        );
+        let _ = std::fs::remove_file(&db_path);
     }
 }

@@ -30,6 +30,8 @@ use crate::dto::{
 use crate::events::{VaultEventStream, VaultUiEvent};
 
 const EVENT_BUFFER_CAPACITY: usize = 128;
+const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const CONTROL_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Configuration for [`DesktopAgentClient`].
 #[derive(Debug, Clone)]
@@ -79,6 +81,7 @@ pub fn default_nm_endpoint() -> Result<PathBuf, FrbError> {
 pub struct DesktopAgentClient {
     config: DesktopAgentConfig,
     rpc: Mutex<Option<AgentClient>>,
+    connect_lock: Mutex<()>,
     spawned_child: Mutex<Option<tokio::process::Child>>,
 }
 
@@ -87,6 +90,7 @@ impl DesktopAgentClient {
         Self {
             config,
             rpc: Mutex::new(None),
+            connect_lock: Mutex::new(()),
             spawned_child: Mutex::new(None),
         }
     }
@@ -120,6 +124,7 @@ impl DesktopAgentClient {
     }
 
     async fn connect_raw(&self) -> Result<AgentClient, FrbError> {
+        let _connect_guard = self.connect_lock.lock().await;
         let attempts = self.config.max_connect_attempts.max(1);
         let mut backoff = self.config.initial_backoff;
         let mut spawned = false;
@@ -243,6 +248,24 @@ impl DesktopAgentClient {
     }
 
     async fn spawn_agent(&self, binary: &std::path::Path) -> Result<(), FrbError> {
+        let mut spawned_guard = self.spawned_child.lock().await;
+        if let Some(mut prev) = spawned_guard.take() {
+            match prev.try_wait() {
+                Ok(Some(_status)) => {}
+                Ok(None) => {
+                    if tokio::time::timeout(Duration::from_millis(100), prev.wait())
+                        .await
+                        .is_err()
+                    {
+                        let _ = prev.kill().await;
+                        let _ = tokio::time::timeout(Duration::from_millis(500), prev.wait()).await;
+                    }
+                }
+                Err(_) => {
+                    let _ = tokio::time::timeout(Duration::from_millis(100), prev.wait()).await;
+                }
+            }
+        }
         let mut cmd = Command::new(binary);
         cmd.arg("--primary").arg(&self.config.primary_endpoint);
         if let Some(nm) = &self.config.nm_endpoint {
@@ -261,7 +284,7 @@ impl DesktopAgentClient {
         let child = cmd.spawn().map_err(|err| FrbError::PlatformUnavailable {
             message: format!("failed to spawn fw-agent ({}): {err}", binary.display()),
         })?;
-        *self.spawned_child.lock().await = Some(child);
+        *spawned_guard = Some(child);
         Ok(())
     }
 
@@ -286,25 +309,68 @@ impl DesktopAgentClient {
     }
 
     /// Sends a control request (`Lock`, `Logout`, `RespondSshApproval`, `RespondPasskeyUv`,
-    /// `Shutdown`) over a dedicated short-lived IPC connection so it never blocks behind a slow
-    /// in-flight RPC holding `self.rpc`.
+    /// `Shutdown`) over a dedicated short-lived IPC connection with bounded connect/call timeouts
+    /// so it never blocks behind a slow in-flight RPC holding `self.rpc`.
     async fn control_request(
         &self,
         req: AgentRequest,
         allow_spawn_if_idle: bool,
     ) -> Result<Value, FrbError> {
-        let mut client = match AgentClient::connect(&self.config.primary_endpoint).await {
+        self.control_request_with_timeouts(
+            req,
+            allow_spawn_if_idle,
+            CONTROL_CONNECT_TIMEOUT,
+            CONTROL_CALL_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn control_request_with_timeouts(
+        &self,
+        req: AgentRequest,
+        allow_spawn_if_idle: bool,
+        connect_timeout: Duration,
+        call_timeout: Duration,
+    ) -> Result<Value, FrbError> {
+        let connect_res = tokio::time::timeout(
+            connect_timeout,
+            AgentClient::connect(&self.config.primary_endpoint),
+        )
+        .await
+        .map_err(|_| FrbError::PlatformUnavailable {
+            message: format!(
+                "timed out connecting to fw-agent control channel after {}ms",
+                connect_timeout.as_millis()
+            ),
+        })?;
+
+        let mut client = match connect_res {
             Ok(client) => client,
             Err(err)
                 if allow_spawn_if_idle
                     && self.config.agent_binary.is_some()
                     && is_endpoint_missing_or_refused(&err) =>
             {
-                self.connect_raw().await?
+                tokio::time::timeout(connect_timeout, self.connect_raw())
+                    .await
+                    .map_err(|_| FrbError::PlatformUnavailable {
+                        message: format!(
+                            "timed out starting fw-agent for control channel after {}ms",
+                            connect_timeout.as_millis()
+                        ),
+                    })??
             }
             Err(err) => return Err(FrbError::from(err)),
         };
-        let resp = client.call(req).await.map_err(FrbError::from)?;
+        let resp = tokio::time::timeout(call_timeout, client.call(req))
+            .await
+            .map_err(|_| FrbError::PlatformUnavailable {
+                message: format!(
+                    "fw-agent control request timed out after {}ms",
+                    call_timeout.as_millis()
+                ),
+            })?
+            .map_err(FrbError::from)?;
         decode_agent_response(resp)
     }
 
@@ -494,7 +560,7 @@ impl CoreClient for DesktopAgentClient {
     }
 
     async fn lock(&self) -> Result<(), FrbError> {
-        self.control_request(AgentRequest::Lock, true).await?;
+        self.control_request(AgentRequest::Lock, false).await?;
         Ok(())
     }
 
@@ -1037,5 +1103,193 @@ impl CoreClient for DesktopAgentClient {
         });
 
         Ok(VaultEventStream::new(rx))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn unique_test_dir(prefix: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "fw-frb-desktop-agent-{prefix}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 test dir");
+        dir
+    }
+
+    #[tokio::test]
+    async fn test_lock_does_not_spawn_agent_when_idle() {
+        let dir = unique_test_dir("lock-no-spawn");
+        let endpoint = dir.join("missing.sock");
+        let marker = dir.join("spawned.txt");
+        let script = dir.join("fake-agent.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho spawned >> '{}'\n", marker.display()),
+        )
+        .expect("write fake agent script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod script");
+
+        let client = DesktopAgentClient::new(DesktopAgentConfig {
+            primary_endpoint: endpoint,
+            nm_endpoint: None,
+            agent_binary: Some(script),
+            db_path: None,
+            server_url: None,
+            max_connect_attempts: 2,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(20),
+        });
+
+        let err = client
+            .lock()
+            .await
+            .expect_err("lock against missing endpoint must fail without spawning");
+        assert!(
+            matches!(
+                err,
+                FrbError::PlatformUnavailable { .. } | FrbError::Internal { .. }
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "lock() must pass allow_spawn_if_idle = false and never spawn fw-agent"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_control_request_times_out_on_stalled_peer() {
+        let dir = unique_test_dir("control-timeout");
+        let endpoint = dir.join("stalled.sock");
+        let listener = tokio::net::UnixListener::bind(&endpoint).expect("bind stalled socket");
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600 stalled socket");
+
+        // Accept the connection and never reply to force a call timeout.
+        let accept_task = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.expect("accept client");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = DesktopAgentClient::with_endpoint(&endpoint);
+        let start = tokio::time::Instant::now();
+        let err = client
+            .control_request_with_timeouts(
+                AgentRequest::Lock,
+                false,
+                Duration::from_millis(200),
+                Duration::from_millis(80),
+            )
+            .await
+            .expect_err("stalled control request must time out");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "control request timeout took too long: {:?}",
+            start.elapsed()
+        );
+        match err {
+            FrbError::PlatformUnavailable { message } => {
+                assert!(
+                    message.contains("timed out"),
+                    "expected timeout message, got: {message}"
+                );
+            }
+            other => panic!("expected PlatformUnavailable timeout error, got {other:?}"),
+        }
+
+        accept_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_connect_raw_serializes_spawn_and_reaps_prior_child() {
+        let dir = unique_test_dir("serialize-spawn");
+        let endpoint = dir.join("agent.sock");
+        let count_file = dir.join("spawn-count.txt");
+        let script = dir.join("fake-agent.sh");
+        // Records each spawn and sleeps briefly before exiting without binding,
+        // so we can verify serialization and prior-child cleanup.
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho 1 >> '{}'\nsleep 0.05\n",
+                count_file.display()
+            ),
+        )
+        .expect("write script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod script");
+
+        let client = Arc::new(DesktopAgentClient::new(DesktopAgentConfig {
+            primary_endpoint: endpoint.clone(),
+            nm_endpoint: None,
+            agent_binary: Some(script.clone()),
+            db_path: None,
+            server_url: None,
+            max_connect_attempts: 2,
+            initial_backoff: Duration::from_millis(15),
+            max_backoff: Duration::from_millis(30),
+        }));
+
+        // First seed a prior exited child so spawn_agent must reap it cleanly before overwriting.
+        let prior_child = Command::new("sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn prior child");
+        *client.spawned_child.lock().await = Some(prior_child);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Spawn two concurrent connect_raw calls: connect_lock must serialize them.
+        // Before the second finishes, bind the socket so the second connects cleanly without
+        // needing to spawn a duplicate agent once the first releases connect_lock.
+        let c1 = Arc::clone(&client);
+        let c2 = Arc::clone(&client);
+        let t1 = tokio::spawn(async move { c1.connect_raw().await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let t2 = tokio::spawn(async move { c2.connect_raw().await });
+
+        // First attempt fails (socket not bound yet) after spawning once and reaping prior child.
+        assert!(t1.await.expect("join t1").is_err());
+
+        // Bind a real listener now so t2 connects on its attempt instead of failing.
+        let listener = tokio::net::UnixListener::bind(&endpoint).expect("bind socket");
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod socket");
+        let accept = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+
+        let _ = t2.await.expect("join t2");
+        accept.abort();
+
+        // Clean up tracked child.
+        client.shutdown_agent().await.expect("shutdown cleanup");
+
+        let lines = std::fs::read_to_string(&count_file)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert!(
+            lines <= 2,
+            "connect_lock serialized spawns; expected at most 2 sequential spawns, got {lines}"
+        );
+        assert!(lines >= 1, "expected at least 1 spawn");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

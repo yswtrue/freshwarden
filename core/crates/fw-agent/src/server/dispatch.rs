@@ -19,7 +19,7 @@ use crate::ssh_agent::{self, SshApprovalDecision};
 use crate::transport::LocalStream;
 
 use super::passkey_uv::{handle_passkey_assert, handle_passkey_create, handle_respond_passkey_uv};
-use super::{run_cancellable, signal_lock_cancel, ServerContext};
+use super::{run_cancellable, signal_lock_cancel, snapshot_lock_cancel, ServerContext};
 
 const MAX_DESKTOP_EDIT_BYTES: usize = 64 * 1024;
 
@@ -126,6 +126,7 @@ async fn dispatch_request_inner(
                 Ok(v) => v,
                 Err(err) => return core_error_to_response(err),
             };
+            let cancel_baseline = snapshot_lock_cancel(lock_cancel_rx);
             let (online, fields, result) = {
                 let mut guard = ctx.core.lock().await;
                 let prev_endpoints = guard.endpoints().clone();
@@ -157,6 +158,7 @@ async fn dispatch_request_inner(
                     guard.login_password(email, password.as_str(), tf, new_device_otp.as_deref()),
                     shutdown_rx,
                     lock_cancel_rx,
+                    cancel_baseline,
                 )
                 .await;
                 {
@@ -197,6 +199,7 @@ async fn dispatch_request_inner(
             client_id,
             client_secret,
         } => {
+            let cancel_baseline = snapshot_lock_cancel(lock_cancel_rx);
             let (was_unlocked, online, fields, result) = {
                 let mut guard = ctx.core.lock().await;
                 let prev_endpoints = guard.endpoints().clone();
@@ -229,6 +232,7 @@ async fn dispatch_request_inner(
                     guard.login_api_key(client_id, client_secret.as_str()),
                     shutdown_rx,
                     lock_cancel_rx,
+                    cancel_baseline,
                 )
                 .await;
                 {
@@ -289,6 +293,7 @@ async fn dispatch_request_inner(
             account_id,
             password,
         } => {
+            let cancel_baseline = snapshot_lock_cancel(lock_cancel_rx);
             let (online, fields, result) = {
                 let mut guard = ctx.core.lock().await;
                 if guard.is_unlocked() {
@@ -303,6 +308,7 @@ async fn dispatch_request_inner(
                     ),
                     shutdown_rx,
                     lock_cancel_rx,
+                    cancel_baseline,
                 )
                 .await;
                 {
@@ -362,7 +368,7 @@ async fn dispatch_request_inner(
             }
         }
         AgentRequest::List => {
-            let result = ctx.with_core_sync(|guard| guard.list_items()).await;
+            let result = ctx.with_core_idle_checked(|guard| guard.list_items()).await;
             match result {
                 Ok(items) => {
                     AgentResponse::Ok(Value::Array(items.iter().map(summary_to_json).collect()))
@@ -371,7 +377,9 @@ async fn dispatch_request_inner(
             }
         }
         AgentRequest::Search { query } => {
-            let result = ctx.with_core_sync(|guard| guard.search_items(query)).await;
+            let result = ctx
+                .with_core_idle_checked(|guard| guard.search_items(query))
+                .await;
             match result {
                 Ok(items) => {
                     AgentResponse::Ok(Value::Array(items.iter().map(summary_to_json).collect()))
@@ -380,7 +388,9 @@ async fn dispatch_request_inner(
             }
         }
         AgentRequest::MatchUris { url } => {
-            let result = ctx.with_core_sync(|guard| guard.match_uris(url)).await;
+            let result = ctx
+                .with_core_idle_checked(|guard| guard.match_uris(url))
+                .await;
             match result {
                 Ok(items) => {
                     AgentResponse::Ok(Value::Array(items.iter().map(summary_to_json).collect()))
@@ -396,7 +406,7 @@ async fn dispatch_request_inner(
                 *used_at_ms
             };
             let result = ctx
-                .with_core_sync(|guard| guard.record_item_use(id, effective_ts))
+                .with_core_idle_checked(|guard| guard.record_item_use(id, effective_ts))
                 .await;
             match result {
                 Ok(last_used_utc) => {
@@ -417,70 +427,62 @@ async fn dispatch_request_inner(
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs() as i64;
-            let (result, recorded_use) = ctx
-                .with_core_sync(|guard| {
-                    let res = match guard.match_uris(url) {
-                        Ok(matched) => {
-                            if !matched.iter().any(|item| item.id == *id) {
-                                Err(None)
-                            } else {
-                                match guard.get_item(id) {
-                                    Ok(item) => {
-                                        if item.deleted_date.is_some() {
-                                            Err(Some(CoreError::NotFound))
-                                        } else {
-                                            match &item.data {
-                                                VaultItemData::Login(login) => {
-                                                    let totp_code = login
-                                                        .totp
-                                                        .as_deref()
-                                                        .filter(|s| !s.is_empty())
-                                                        .and_then(|secret| {
-                                                            guard
-                                                                .compute_totp(secret, now)
-                                                                .ok()
-                                                                .map(|c| c.code.clone())
-                                                        });
-                                                    Ok(json!({
-                                                        "id": item.id,
-                                                        "name": item.name,
-                                                        "username": login.username,
-                                                        "password": login.password,
-                                                        "totp_code": totp_code,
-                                                    }))
-                                                }
-                                                _ => Err(Some(CoreError::InvalidInput(
-                                                    "item is not a login credential".to_string(),
-                                                ))),
-                                            }
-                                        }
-                                    }
-                                    Err(err) => Err(Some(err)),
-                                }
-                            }
+            let result = ctx
+                .with_core_idle_checked(|guard| {
+                    let matched = guard.match_uris(url)?;
+                    if !matched.iter().any(|item| item.id == *id) {
+                        return Ok(Err(()));
+                    }
+                    let item = guard.get_item(id)?;
+                    if item.deleted_date.is_some() {
+                        return Err(CoreError::NotFound);
+                    }
+                    let payload = match &item.data {
+                        VaultItemData::Login(login) => {
+                            let totp_code = match login.totp.as_deref().filter(|s| !s.is_empty()) {
+                                Some(secret) => match guard.compute_totp(secret, now) {
+                                    Ok(c) => Some(c.code.clone()),
+                                    Err(CoreError::Locked) => return Err(CoreError::Locked),
+                                    Err(_) => None,
+                                },
+                                None => None,
+                            };
+                            json!({
+                                "id": item.id,
+                                "name": item.name,
+                                "username": login.username,
+                                "password": login.password,
+                                "totp_code": totp_code,
+                            })
                         }
-                        Err(err) => Err(Some(err)),
+                        _ => {
+                            return Err(CoreError::InvalidInput(
+                                "item is not a login credential".to_string(),
+                            ));
+                        }
                     };
-                    let recorded = if res.is_ok() {
-                        guard.record_item_use(id, None).ok()
-                    } else {
-                        None
+                    let recorded = match guard.record_item_use(id, None) {
+                        Ok(ts) => Some(ts),
+                        Err(CoreError::Locked) => return Err(CoreError::Locked),
+                        Err(_) => None,
                     };
-                    (res, recorded)
+                    Ok(Ok((payload, recorded)))
                 })
                 .await;
-            if let Some(last_used_utc) = recorded_use {
-                let _ = ctx.events_tx.send(AgentEvent::ItemUsed {
-                    id: id.clone(),
-                    last_used_utc,
-                });
-            }
             match result {
-                Ok(payload) => AgentResponse::Ok(payload),
-                Err(None) => {
+                Ok(Ok((payload, recorded_use))) => {
+                    if let Some(last_used_utc) = recorded_use {
+                        let _ = ctx.events_tx.send(AgentEvent::ItemUsed {
+                            id: id.clone(),
+                            last_used_utc,
+                        });
+                    }
+                    AgentResponse::Ok(payload)
+                }
+                Ok(Err(())) => {
                     AgentResponse::err("FORBIDDEN_SCOPE", "item does not match requested url")
                 }
-                Err(Some(err)) => core_error_to_response(err),
+                Err(err) => core_error_to_response(err),
             }
         }
         AgentRequest::GetItemTotp { id, url } => {
@@ -488,68 +490,42 @@ async fn dispatch_request_inner(
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs() as i64;
-            let (result, newly_locked) = {
-                let mut guard = ctx.core.lock().await;
-                let newly_locked = guard.check_idle_timeout();
-                let mut state = ctx.session_state.lock().await;
-                if newly_locked {
-                    state.reset_on_lock();
-                    state.sync_activity(guard.activity_state());
-                    (Err(Some(CoreError::Locked)), true)
-                } else {
-                    let res = match guard.match_uris(url) {
-                        Ok(matched) => {
-                            if !matched.iter().any(|item| item.id == *id) {
-                                Err(None)
-                            } else {
-                                match guard.get_item(id) {
-                                    Ok(item) => {
-                                        if item.deleted_date.is_some() {
-                                            Err(Some(CoreError::NotFound))
-                                        } else {
-                                            match &item.data {
-                                                VaultItemData::Login(login) => {
-                                                    match login
-                                                        .totp
-                                                        .as_deref()
-                                                        .map(str::trim)
-                                                        .filter(|s| !s.is_empty())
-                                                    {
-                                                        Some(secret) => guard
-                                                            .compute_totp(secret, now)
-                                                            .map(|code| totp_to_json(&code))
-                                                            .map_err(Some),
-                                                        None => Err(Some(CoreError::InvalidInput(
-                                                            "item has no TOTP secret configured"
-                                                                .to_string(),
-                                                        ))),
-                                                    }
-                                                }
-                                                _ => Err(Some(CoreError::InvalidInput(
-                                                    "item is not a login credential".to_string(),
-                                                ))),
-                                            }
-                                        }
-                                    }
-                                    Err(err) => Err(Some(err)),
-                                }
-                            }
-                        }
-                        Err(err) => Err(Some(err)),
-                    };
-                    state.sync_activity(guard.activity_state());
-                    (res, false)
-                }
-            };
-            if newly_locked {
-                let _ = ctx.events_tx.send(AgentEvent::Locked);
-            }
+            let result = ctx
+                .with_core_idle_checked(|guard| {
+                    let matched = guard.match_uris(url)?;
+                    if !matched.iter().any(|item| item.id == *id) {
+                        return Ok(Err(()));
+                    }
+                    let item = guard.get_item(id)?;
+                    if item.deleted_date.is_some() {
+                        return Err(CoreError::NotFound);
+                    }
+                    match &item.data {
+                        VaultItemData::Login(login) => match login
+                            .totp
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(secret) => guard
+                                .compute_totp(secret, now)
+                                .map(|code| Ok(totp_to_json(&code))),
+                            None => Err(CoreError::InvalidInput(
+                                "item has no TOTP secret configured".to_string(),
+                            )),
+                        },
+                        _ => Err(CoreError::InvalidInput(
+                            "item is not a login credential".to_string(),
+                        )),
+                    }
+                })
+                .await;
             match result {
-                Ok(payload) => AgentResponse::Ok(payload),
-                Err(None) => {
+                Ok(Ok(payload)) => AgentResponse::Ok(payload),
+                Ok(Err(())) => {
                     AgentResponse::err("FORBIDDEN_SCOPE", "item does not match requested url")
                 }
-                Err(Some(err)) => core_error_to_response(err),
+                Err(err) => core_error_to_response(err),
             }
         }
         AgentRequest::CheckCredentialSave {
@@ -558,12 +534,13 @@ async fn dispatch_request_inner(
             password,
         } => {
             let result = ctx
-                .with_core_sync(|guard| {
-                    guard.match_uris(url).map(|matched| {
-                        let req_user = username.trim().to_ascii_lowercase();
-                        let mut login_items = Vec::new();
-                        for summary in matched {
-                            if let Ok(item) = guard.get_item(&summary.id) {
+                .with_core_idle_checked(|guard| {
+                    let matched = guard.match_uris(url)?;
+                    let req_user = username.trim().to_ascii_lowercase();
+                    let mut login_items = Vec::new();
+                    for summary in matched {
+                        match guard.get_item(&summary.id) {
+                            Ok(item) => {
                                 if item.deleted_date.is_some() {
                                     continue;
                                 }
@@ -576,58 +553,59 @@ async fn dispatch_request_inner(
                                     ));
                                 }
                             }
+                            Err(CoreError::Locked) => return Err(CoreError::Locked),
+                            Err(_) => continue,
                         }
+                    }
 
-                        // 1. Exact unchanged check (same user case-insensitively, or empty user with exact matching password)
-                        for (id, name, existing_user, existing_pw) in &login_items {
-                            let norm_existing = existing_user
-                                .as_deref()
-                                .unwrap_or("")
-                                .trim()
-                                .to_ascii_lowercase();
-                            let user_matches = (!req_user.is_empty() && norm_existing == req_user)
-                                || req_user.is_empty();
-                            if user_matches && existing_pw.as_deref() == Some(password.as_str()) {
-                                return json!({
-                                    "action": "unchanged",
-                                    "item_id": id,
-                                    "item_name": name,
-                                });
-                            }
+                    // 1. Exact unchanged check (same user case-insensitively, or empty user with exact matching password)
+                    for (id, name, existing_user, existing_pw) in &login_items {
+                        let norm_existing = existing_user
+                            .as_deref()
+                            .unwrap_or("")
+                            .trim()
+                            .to_ascii_lowercase();
+                        let user_matches = (!req_user.is_empty() && norm_existing == req_user)
+                            || req_user.is_empty();
+                        if user_matches && existing_pw.as_deref() == Some(password.as_str()) {
+                            return Ok(json!({
+                                "action": "unchanged",
+                                "item_id": id,
+                                "item_name": name,
+                            }));
                         }
+                    }
 
-                        // 2. Update check (same non-empty username, or empty username with exactly 1 login item)
-                        if !req_user.is_empty() {
-                            if let Some((id, name, existing_user, _)) =
-                                login_items.iter().find(|(_, _, u, _)| {
-                                    u.as_deref().unwrap_or("").trim().to_ascii_lowercase()
-                                        == req_user
-                                })
-                            {
-                                return json!({
-                                    "action": "update",
-                                    "item_id": id,
-                                    "item_name": name,
-                                    "existing_username": existing_user,
-                                });
-                            }
-                        } else if login_items.len() == 1 {
-                            let (id, name, existing_user, _) = &login_items[0];
-                            return json!({
+                    // 2. Update check (same non-empty username, or empty username with exactly 1 login item)
+                    if !req_user.is_empty() {
+                        if let Some((id, name, existing_user, _)) =
+                            login_items.iter().find(|(_, _, u, _)| {
+                                u.as_deref().unwrap_or("").trim().to_ascii_lowercase() == req_user
+                            })
+                        {
+                            return Ok(json!({
                                 "action": "update",
                                 "item_id": id,
                                 "item_name": name,
                                 "existing_username": existing_user,
-                            });
+                            }));
                         }
+                    } else if login_items.len() == 1 {
+                        let (id, name, existing_user, _) = &login_items[0];
+                        return Ok(json!({
+                            "action": "update",
+                            "item_id": id,
+                            "item_name": name,
+                            "existing_username": existing_user,
+                        }));
+                    }
 
-                        // 3. Otherwise offer to save a new item
-                        json!({
-                            "action": "save",
-                            "item_id": Value::Null,
-                            "item_name": Value::Null,
-                        })
-                    })
+                    // 3. Otherwise offer to save a new item
+                    Ok(json!({
+                        "action": "save",
+                        "item_id": Value::Null,
+                        "item_name": Value::Null,
+                    }))
                 })
                 .await;
             match result {
@@ -636,7 +614,7 @@ async fn dispatch_request_inner(
             }
         }
         AgentRequest::Get { id } => {
-            let result = ctx.with_core_sync(|guard| guard.get_item(id)).await;
+            let result = ctx.with_core_idle_checked(|guard| guard.get_item(id)).await;
             match result {
                 Ok(item) => AgentResponse::Ok(vault_item_to_json(&item)),
                 Err(err) => core_error_to_response(err),
@@ -724,7 +702,9 @@ async fn dispatch_request_inner(
             }
         }
         AgentRequest::ListFolders => {
-            let result = ctx.with_core_sync(|guard| guard.list_folders()).await;
+            let result = ctx
+                .with_core_idle_checked(|guard| guard.list_folders())
+                .await;
             match result {
                 Ok(folders) => {
                     AgentResponse::Ok(Value::Array(folders.iter().map(folder_to_json).collect()))
@@ -766,7 +746,9 @@ async fn dispatch_request_inner(
             }
         }
         AgentRequest::ListCollections => {
-            let result = ctx.with_core_sync(|guard| guard.list_collections()).await;
+            let result = ctx
+                .with_core_idle_checked(|guard| guard.list_collections())
+                .await;
             match result {
                 Ok(cols) => {
                     AgentResponse::Ok(Value::Array(cols.iter().map(collection_to_json).collect()))
@@ -775,7 +757,9 @@ async fn dispatch_request_inner(
             }
         }
         AgentRequest::ListOrganizations => {
-            let result = ctx.with_core_sync(|guard| guard.list_organizations()).await;
+            let result = ctx
+                .with_core_idle_checked(|guard| guard.list_organizations())
+                .await;
             match result {
                 Ok(orgs) => AgentResponse::Ok(Value::Array(
                     orgs.iter().map(organization_to_json).collect(),
@@ -832,7 +816,7 @@ async fn dispatch_request_inner(
         }
         AgentRequest::SetBiometricUnlock { enabled } => {
             let result = ctx
-                .with_core_sync(|guard| guard.set_biometric_unlock(*enabled))
+                .with_core_idle_checked(|guard| guard.set_biometric_unlock(*enabled))
                 .await;
             match result {
                 Ok(status) => AgentResponse::Ok(biometric_status_to_json(&status)),
@@ -844,6 +828,7 @@ async fn dispatch_request_inner(
             // only and is NOT a standalone OS biometric barrier. Desktop callers (`fw-frb` /
             // Flutter shell) must gate this IPC request behind genuine platform biometric
             // verification (`LocalAuthentication` / Windows Hello / software-gated `fprintd`).
+            let cancel_baseline = snapshot_lock_cancel(lock_cancel_rx);
             let (online, fields, result) = {
                 let mut guard = ctx.core.lock().await;
                 if guard.is_unlocked() {
@@ -855,6 +840,7 @@ async fn dispatch_request_inner(
                     guard.unlock_with_biometrics_and_reconnect(&AccountId(account_id.clone())),
                     shutdown_rx,
                     lock_cancel_rx,
+                    cancel_baseline,
                 )
                 .await;
                 {
@@ -1110,7 +1096,7 @@ async fn dispatch_request_inner(
                 Err(err) => return core_error_to_response(err),
             };
             let result = ctx
-                .with_core_sync(|guard| {
+                .with_core_idle_checked(|guard| {
                     guard.export_vault(
                         master_password.as_str(),
                         parsed_format,
@@ -1131,6 +1117,7 @@ async fn dispatch_request_inner(
             new_password,
             new_hint,
         } => {
+            let cancel_baseline = snapshot_lock_cancel(lock_cancel_rx);
             let result = {
                 let mut guard = ctx.core.lock().await;
                 let was_unlocked = guard.is_unlocked();
@@ -1156,6 +1143,7 @@ async fn dispatch_request_inner(
                     ),
                     shutdown_rx,
                     lock_cancel_rx,
+                    cancel_baseline,
                 )
                 .await;
                 let newly_locked = was_unlocked && !guard.is_unlocked();
@@ -1188,6 +1176,7 @@ async fn dispatch_request_inner(
             }
         }
         AgentRequest::DeleteAccount { master_password } => {
+            let cancel_baseline = snapshot_lock_cancel(lock_cancel_rx);
             let result = {
                 let mut guard = ctx.core.lock().await;
                 let was_unlocked = guard.is_unlocked();
@@ -1209,6 +1198,7 @@ async fn dispatch_request_inner(
                     guard.delete_account(master_password.as_str()),
                     shutdown_rx,
                     lock_cancel_rx,
+                    cancel_baseline,
                 )
                 .await;
                 let newly_locked = was_unlocked && !guard.is_unlocked();

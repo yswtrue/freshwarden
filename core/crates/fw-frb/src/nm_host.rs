@@ -8,6 +8,30 @@ use crate::dto::NativeMessagingBrowserStatusDto;
 use crate::dto::{FrbError, NativeMessagingStatusDto};
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn absolutize_binary_path(candidate: std::path::PathBuf) -> std::path::PathBuf {
+    if candidate.is_absolute() {
+        return candidate;
+    }
+    std::fs::canonicalize(&candidate)
+        .or_else(|_| std::env::current_dir().map(|cwd| cwd.join(&candidate)))
+        .unwrap_or(candidate)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn locate_fw_binary_in_path(
+    path_var: &std::ffi::OsStr,
+    bin_name: &str,
+) -> Option<std::path::PathBuf> {
+    for dir in std::env::split_paths(path_var) {
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() {
+            return Some(absolutize_binary_path(candidate));
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn locate_fw_binary() -> Option<std::path::PathBuf> {
     let bin_name = if cfg!(windows) { "fw.exe" } else { "fw" };
 
@@ -15,14 +39,14 @@ fn locate_fw_binary() -> Option<std::path::PathBuf> {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join(bin_name);
             if sibling.is_file() {
-                return Some(sibling);
+                return Some(absolutize_binary_path(sibling));
             }
             #[cfg(debug_assertions)]
             for ancestor in dir.ancestors().take(7) {
                 for profile in ["debug", "release"] {
                     let candidate = ancestor.join("target").join(profile).join(bin_name);
                     if candidate.is_file() {
-                        return Some(candidate);
+                        return Some(absolutize_binary_path(candidate));
                     }
                 }
             }
@@ -30,12 +54,7 @@ fn locate_fw_binary() -> Option<std::path::PathBuf> {
     }
 
     if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(bin_name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
+        return locate_fw_binary_in_path(&path_var, bin_name);
     }
     None
 }
@@ -176,5 +195,55 @@ pub async fn install_native_messaging_manifest(
             "installed browser native messaging manifest"
         );
         get_native_messaging_status()
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_locate_fw_binary_in_path_absolutizes_relative_entries() {
+        let cwd = std::env::current_dir().expect("current_dir");
+        let unique = format!(
+            "fw-nm-host-rel-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        // Create a temporary directory under `target/` relative to cwd so a relative PATH entry
+        // resolves to a real file without mutating the process-global PATH or cwd.
+        let rel_dir = std::path::PathBuf::from("target").join(&unique);
+        let abs_dir = cwd.join(&rel_dir);
+        std::fs::create_dir_all(&abs_dir).expect("create relative test dir");
+        let bin_name = if cfg!(windows) { "fw.exe" } else { "fw" };
+        let abs_bin = abs_dir.join(bin_name);
+        std::fs::write(&abs_bin, b"#!/bin/sh\n").expect("write dummy fw binary");
+
+        let path_var = std::env::join_paths([rel_dir.as_path()]).expect("join_paths");
+        let found = locate_fw_binary_in_path(&path_var, bin_name)
+            .expect("must locate binary in relative PATH entry");
+
+        let _ = std::fs::remove_dir_all(&abs_dir);
+
+        assert!(
+            found.is_absolute(),
+            "PATH match must be absolutized before writing wrapper script, got: {}",
+            found.display()
+        );
+        assert_eq!(found.file_name().and_then(|n| n.to_str()), Some(bin_name));
+    }
+
+    #[test]
+    fn test_absolutize_binary_path_preserves_already_absolute_paths() {
+        let abs = std::env::temp_dir().join("nonexistent-fw-binary");
+        assert_eq!(absolutize_binary_path(abs.clone()), abs);
+
+        let rel = std::path::PathBuf::from("nonexistent-relative-dir/fw");
+        let resolved = absolutize_binary_path(rel.clone());
+        assert!(resolved.is_absolute());
+        assert!(resolved.ends_with(&rel));
     }
 }

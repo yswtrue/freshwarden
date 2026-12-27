@@ -14,7 +14,7 @@ use crate::protocol::{
 };
 use crate::transport::LocalStream;
 
-use super::{run_cancellable, ServerContext, SessionGuardState};
+use super::{run_cancellable, snapshot_lock_cancel, ServerContext, SessionGuardState};
 
 const MAX_EPHEMERAL_PASSKEYS_PER_SESSION: usize = 64;
 const PASSKEY_UV_TIMEOUT: Duration = Duration::from_secs(90);
@@ -310,6 +310,7 @@ pub(crate) async fn handle_passkey_create(
             }
         }
 
+        let cancel_baseline = snapshot_lock_cancel(lock_cancel_rx);
         let (result, newly_locked) = {
             let mut guard = ctx.core.lock().await;
             let was_unlocked = guard.is_unlocked();
@@ -339,6 +340,7 @@ pub(crate) async fn handle_passkey_create(
                         guard.passkey_create_and_attach(parsed.request, &cid),
                         shutdown_rx,
                         lock_cancel_rx,
+                        cancel_baseline,
                     )
                     .await
                 } else {
@@ -346,6 +348,7 @@ pub(crate) async fn handle_passkey_create(
                         guard.passkey_create_and_persist_new(parsed.request, parsed.item_name),
                         shutdown_rx,
                         lock_cancel_rx,
+                        cancel_baseline,
                     )
                     .await
                 };

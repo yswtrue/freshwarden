@@ -159,6 +159,64 @@ pub fn default_nm_endpoint() -> Result<PathBuf, AgentError> {
     }
 }
 
+#[cfg(any(windows, test))]
+const WINDOWS_ERROR_PIPE_BUSY: i32 = 231;
+
+#[cfg(any(windows, test))]
+const WINDOWS_PIPE_BUSY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[cfg(any(windows, test))]
+fn is_pipe_busy_error(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(WINDOWS_ERROR_PIPE_BUSY)
+}
+
+#[cfg(any(windows, test))]
+fn pipe_busy_backoff(attempt: u32, jitter_seed: u64) -> std::time::Duration {
+    let base_ms: u64 = match attempt {
+        0 => 5,
+        1 => 10,
+        _ => 25,
+    };
+    let mixed = jitter_seed
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(u64::from(attempt).wrapping_mul(1_442_695_040_888_963_407));
+    let jitter_ms = (mixed >> 32) % 6;
+    std::time::Duration::from_millis(base_ms + jitter_ms)
+}
+
+#[cfg(any(windows, test))]
+async fn retry_pipe_busy<T, F>(
+    deadline_duration: std::time::Duration,
+    mut open_fn: F,
+) -> Result<T, AgentError>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    let deadline = tokio::time::Instant::now() + deadline_duration;
+    let mut attempt: u32 = 0;
+    let pid_seed = u64::from(std::process::id());
+    loop {
+        match open_fn() {
+            Ok(val) => return Ok(val),
+            Err(err) if is_pipe_busy_error(&err) => {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Err(AgentError::Io(err));
+                }
+                let time_nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .subsec_nanos();
+                let delay = pipe_busy_backoff(attempt, pid_seed ^ u64::from(time_nanos));
+                let remaining = deadline.saturating_duration_since(now);
+                tokio::time::sleep(delay.min(remaining)).await;
+                attempt = attempt.saturating_add(1);
+            }
+            Err(err) => return Err(AgentError::Io(err)),
+        }
+    }
+}
+
 #[cfg(windows)]
 enum WindowsPipeStream {
     Server(tokio::net::windows::named_pipe::NamedPipeServer),
@@ -507,7 +565,10 @@ mod windows_impl {
 
     pub async fn connect(path: &Path) -> Result<LocalStream, AgentError> {
         let pipe_name = validate_pipe_name(path)?;
-        let client = ClientOptions::new().open(&pipe_name)?;
+        let client = super::retry_pipe_busy(super::WINDOWS_PIPE_BUSY_DEADLINE, || {
+            ClientOptions::new().open(&pipe_name)
+        })
+        .await?;
         verify_pipe_owner_sid(client.as_raw_handle() as HANDLE)?;
         Ok(LocalStream {
             inner: WindowsPipeStream::Client(client),
@@ -616,6 +677,103 @@ mod windows_impl {
                     (&mut sa as *mut SECURITY_ATTRIBUTES).cast(),
                 )
                 .map_err(AgentError::Io)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn test_pipe_busy_backoff_progression_and_jitter_bounds() {
+        assert_eq!(WINDOWS_PIPE_BUSY_DEADLINE, Duration::from_secs(3));
+        for seed in [0u64, 1, 42, u64::MAX, 0xdead_beef_cafe_babe] {
+            let d0 = pipe_busy_backoff(0, seed);
+            let d1 = pipe_busy_backoff(1, seed);
+            let d2 = pipe_busy_backoff(2, seed);
+            let d10 = pipe_busy_backoff(10, seed);
+            assert!(
+                (Duration::from_millis(5)..=Duration::from_millis(10)).contains(&d0),
+                "attempt 0 backoff out of range: {d0:?}"
+            );
+            assert!(
+                (Duration::from_millis(10)..=Duration::from_millis(15)).contains(&d1),
+                "attempt 1 backoff out of range: {d1:?}"
+            );
+            assert!(
+                (Duration::from_millis(25)..=Duration::from_millis(30)).contains(&d2),
+                "attempt 2 backoff out of range: {d2:?}"
+            );
+            assert!(
+                (Duration::from_millis(25)..=Duration::from_millis(30)).contains(&d10),
+                "attempt 10 backoff out of range: {d10:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_retry_pipe_busy_succeeds_after_transient_busy_errors() {
+        let mut attempts = 0u32;
+        let res = retry_pipe_busy(Duration::from_secs(1), || {
+            attempts += 1;
+            if attempts < 4 {
+                Err(std::io::Error::from_raw_os_error(WINDOWS_ERROR_PIPE_BUSY))
+            } else {
+                Ok("connected")
+            }
+        })
+        .await;
+        assert_eq!(res.expect("must succeed after busy retries"), "connected");
+        assert_eq!(attempts, 4);
+    }
+
+    #[tokio::test]
+    async fn test_retry_pipe_busy_fails_immediately_on_non_busy_error() {
+        let mut attempts = 0u32;
+        let start = tokio::time::Instant::now();
+        let err = retry_pipe_busy::<(), _>(Duration::from_secs(1), || {
+            attempts += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "pipe missing",
+            ))
+        })
+        .await
+        .expect_err("non-busy error must fail immediately");
+        assert_eq!(attempts, 1);
+        assert!(start.elapsed() < Duration::from_millis(100));
+        match err {
+            AgentError::Io(io_err) => assert_eq!(io_err.kind(), std::io::ErrorKind::NotFound),
+            other => panic!("expected IO NotFound error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_retry_pipe_busy_respects_deadline_when_permanently_busy() {
+        let mut attempts = 0u32;
+        let start = tokio::time::Instant::now();
+        let err = retry_pipe_busy::<(), _>(Duration::from_millis(60), || {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(WINDOWS_ERROR_PIPE_BUSY))
+        })
+        .await
+        .expect_err("permanently busy pipe must time out at deadline");
+        let elapsed = start.elapsed();
+        assert!(
+            attempts >= 2,
+            "expected retries before deadline, got {attempts}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "retry loop must stay bounded by deadline, took {elapsed:?}"
+        );
+        match err {
+            AgentError::Io(io_err) => {
+                assert_eq!(io_err.raw_os_error(), Some(WINDOWS_ERROR_PIPE_BUSY))
+            }
+            other => panic!("expected IO ERROR_PIPE_BUSY, got {other:?}"),
         }
     }
 }

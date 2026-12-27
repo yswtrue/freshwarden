@@ -2677,3 +2677,139 @@ async fn test_status_unlock_metadata_structured_downgrade_details_and_no_spuriou
     server.shutdown();
     handle.await.expect("server join");
 }
+
+#[tokio::test]
+async fn test_idle_expired_sync_calls_fail_closed_and_broadcast_locked() {
+    let dir = TempEndpointDir::new("fw-agent-idle-sync");
+    // Use a very long background watcher interval so the sync IPC calls themselves must enforce
+    // check_idle_timeout() before touching any decrypted vault data.
+    let (server, handle, clock) = spawn_server(&dir, 60, 60_000).await;
+
+    let sub = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect sub");
+    let mut events = sub.subscribe_events().await.expect("subscribe");
+    let mut primary = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect primary");
+    let mut nm = AgentClient::connect(&dir.nm()).await.expect("connect nm");
+
+    let cases: Vec<(&str, bool, AgentRequest)> = vec![
+        (
+            "GetFillCredentials",
+            true,
+            AgentRequest::GetFillCredentials {
+                id: TEST_CIPHER_ID.to_string(),
+                url: "https://example.com/login".to_string(),
+            },
+        ),
+        ("List", false, AgentRequest::List),
+        (
+            "Search",
+            false,
+            AgentRequest::Search {
+                query: "Example".to_string(),
+            },
+        ),
+        (
+            "MatchUris",
+            true,
+            AgentRequest::MatchUris {
+                url: "https://example.com/login".to_string(),
+            },
+        ),
+        (
+            "Get",
+            false,
+            AgentRequest::Get {
+                id: TEST_CIPHER_ID.to_string(),
+            },
+        ),
+        (
+            "RecordItemUse",
+            false,
+            AgentRequest::RecordItemUse {
+                id: TEST_CIPHER_ID.to_string(),
+                used_at_ms: None,
+            },
+        ),
+        (
+            "CheckCredentialSave",
+            true,
+            AgentRequest::CheckCredentialSave {
+                url: "https://example.com/login".to_string(),
+                username: "alice".to_string(),
+                password: Zeroizing::new("secret".to_string()),
+            },
+        ),
+        ("ListFolders", false, AgentRequest::ListFolders),
+        ("ListCollections", false, AgentRequest::ListCollections),
+        ("ListOrganizations", false, AgentRequest::ListOrganizations),
+        (
+            "SetBiometricUnlock",
+            false,
+            AgentRequest::SetBiometricUnlock { enabled: true },
+        ),
+        (
+            "ExportVault",
+            false,
+            AgentRequest::ExportVault {
+                master_password: Zeroizing::new(TEST_PASSWORD.to_string()),
+                format: "json".to_string(),
+                export_password: None,
+            },
+        ),
+    ];
+
+    for (label, use_nm, req) in cases {
+        assert!(
+            matches!(
+                primary
+                    .call(AgentRequest::Unlock {
+                        account_id: TEST_ACCOUNT_ID.to_string(),
+                        password: Zeroizing::new(TEST_PASSWORD.to_string()),
+                    })
+                    .await
+                    .expect("unlock"),
+                AgentResponse::Ok(_)
+            ),
+            "{label}: unlock failed"
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(2), events.next())
+                .await
+                .expect("unlocked event timeout")
+                .expect("stream ok")
+                .expect("event"),
+            AgentEvent::Unlocked,
+            "{label}: expected Unlocked event"
+        );
+
+        // Expire idle timeout on both monotonic and wall clocks.
+        clock.advance_both(Duration::from_secs(61));
+
+        let resp = if use_nm {
+            nm.call(req).await.expect("nm call")
+        } else {
+            primary.call(req).await.expect("primary call")
+        };
+        assert!(
+            matches!(resp, AgentResponse::Err { ref code, .. } if code == "LOCKED"),
+            "{label}: expired session must fail closed with LOCKED (never leak data), got {resp:?}"
+        );
+
+        let ev = timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("locked event timeout")
+            .expect("stream ok")
+            .expect("event");
+        assert_eq!(
+            ev,
+            AgentEvent::Locked,
+            "{label}: expired sync call must emit AgentEvent::Locked (and never ItemUsed)"
+        );
+    }
+
+    server.shutdown();
+    handle.await.expect("server join");
+}

@@ -106,23 +106,51 @@ pub struct AgentLogController {
 
 static GLOBAL_LOGGER: OnceLock<AgentLogController> = OnceLock::new();
 
+#[cfg(any(unix, test))]
+fn resolve_state_dir_unix(
+    xdg_state_home: Option<std::ffi::OsString>,
+    xdg_data_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    temp_dir: PathBuf,
+) -> PathBuf {
+    xdg_state_home
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| xdg_data_home.filter(|v| !v.is_empty()).map(PathBuf::from))
+        .or_else(|| {
+            home.filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local/state"))
+        })
+        .unwrap_or(temp_dir)
+        .join("freshwarden")
+}
+
+#[cfg(any(windows, test))]
+fn resolve_state_dir_windows(
+    local_app_data: Option<std::ffi::OsString>,
+    temp_dir: PathBuf,
+) -> PathBuf {
+    local_app_data
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or(temp_dir)
+        .join("FreshWarden")
+}
+
 /// Resolves the FreshWarden state directory used for non-secret log files and the debug marker.
 pub fn default_state_dir() -> PathBuf {
     #[cfg(unix)]
     {
-        env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("XDG_DATA_HOME").map(PathBuf::from))
-            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-            .unwrap_or_else(env::temp_dir)
-            .join("freshwarden")
+        resolve_state_dir_unix(
+            env::var_os("XDG_STATE_HOME"),
+            env::var_os("XDG_DATA_HOME"),
+            env::var_os("HOME"),
+            env::temp_dir(),
+        )
     }
     #[cfg(windows)]
     {
-        env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(env::temp_dir)
-            .join("FreshWarden")
+        resolve_state_dir_windows(env::var_os("LOCALAPPDATA"), env::temp_dir())
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -360,5 +388,47 @@ mod tests {
         controller.set_debug_mode(false);
         assert!(!controller.is_debug_mode());
         assert!(!controller.state.buffer.lock().unwrap().write_stderr);
+    }
+
+    #[test]
+    fn test_default_state_dir_ignores_empty_env_vars() {
+        use std::ffi::OsString;
+
+        let tmp = PathBuf::from("/tmp/fallback");
+        assert_eq!(
+            resolve_state_dir_unix(
+                Some(OsString::from("")),
+                Some(OsString::from("/data")),
+                Some(OsString::from("/home/alice")),
+                tmp.clone(),
+            ),
+            PathBuf::from("/data/freshwarden")
+        );
+        assert_eq!(
+            resolve_state_dir_unix(
+                Some(OsString::from("")),
+                Some(OsString::from("")),
+                Some(OsString::from("/home/alice")),
+                tmp.clone(),
+            ),
+            PathBuf::from("/home/alice/.local/state/freshwarden")
+        );
+        assert_eq!(
+            resolve_state_dir_unix(
+                Some(OsString::from("")),
+                Some(OsString::from("")),
+                Some(OsString::from("")),
+                tmp.clone(),
+            ),
+            PathBuf::from("/tmp/fallback/freshwarden")
+        );
+        assert_eq!(
+            resolve_state_dir_windows(Some(OsString::from("")), tmp.clone()),
+            PathBuf::from("/tmp/fallback/FreshWarden")
+        );
+        assert_eq!(
+            resolve_state_dir_windows(Some(OsString::from(r"C:\Users\alice\AppData\Local")), tmp),
+            PathBuf::from(r"C:\Users\alice\AppData\Local").join("FreshWarden")
+        );
     }
 }

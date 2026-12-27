@@ -439,8 +439,16 @@ pub fn build_manifest(browser: SingleBrowser, wrapper_path: &Path, extension_id:
     }
 }
 
+#[cfg(any(windows, test))]
+fn should_register_windows_manifest(dry_run: bool, output_dir: Option<&Path>) -> bool {
+    !dry_run && output_dir.is_none()
+}
+
 /// Generates (and unless `dry_run` is set, writes) Native Messaging host manifests and wrapper
 /// scripts pointing at `fw_exe` for the requested browser(s).
+///
+/// On Windows, HKCU registry keys are only written when `!dry_run && output_dir.is_none()` so
+/// staging builds and tests targeting a custom `output_dir` never mutate live registry state.
 pub fn install_manifests_for_exe(
     fw_exe: &Path,
     target: BrowserTarget,
@@ -514,7 +522,7 @@ pub fn install_manifests_for_exe(
                 fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o644))?;
             }
             #[cfg(windows)]
-            {
+            if should_register_windows_manifest(dry_run, output_dir) {
                 let reg_key = browser.windows_registry_key();
                 register_windows_manifest(&reg_key, &manifest_path)?;
             }
@@ -536,7 +544,7 @@ pub fn install_manifests_for_exe(
             "written": !dry_run,
             "manifest": manifest,
             "registry_key": browser.windows_registry_key(),
-            "registry_written": !dry_run,
+            "registry_written": should_register_windows_manifest(dry_run, output_dir),
         });
         entries.push(entry);
     }
@@ -614,5 +622,19 @@ mod tests {
 
         assert!(build_windows_reg_add_args(&key, Path::new("bad\npath.json")).is_err());
         assert!(build_windows_reg_add_args("", manifest).is_err());
+    }
+
+    #[test]
+    fn test_should_register_windows_manifest_skips_custom_output_dir_and_dry_run() {
+        assert!(should_register_windows_manifest(false, None));
+        assert!(!should_register_windows_manifest(true, None));
+        assert!(!should_register_windows_manifest(
+            false,
+            Some(Path::new("/tmp/staging"))
+        ));
+        assert!(!should_register_windows_manifest(
+            true,
+            Some(Path::new("/tmp/staging"))
+        ));
     }
 }

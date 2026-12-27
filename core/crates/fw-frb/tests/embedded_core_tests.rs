@@ -955,3 +955,127 @@ fn test_embedded_core_from_core_outside_runtime_spawns_idle_watcher_on_unlock() 
         );
     });
 }
+
+#[tokio::test]
+async fn test_embedded_core_login_api_key_clears_last_sync() {
+    use fw_frb::LoginApiKeyRequest;
+
+    let mock = MockServer::start().await;
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let master_key = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .expect("derive master key");
+    let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let enc_user_key = wrap_user_key_v2(&master_key, &user_key, None)
+        .expect("wrap user key v2")
+        .0;
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&mock)
+        .await;
+
+    // First token request: password login for account A.
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "pw-access-token",
+            "refresh_token": "pw-refresh-token",
+            "expires_in": 3600,
+            "Key": enc_user_key,
+            "Kdf": 0,
+            "KdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .up_to_n_times(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": TEST_ACCOUNT_ID,
+                "email": TEST_EMAIL,
+                "key": enc_user_key
+            },
+            "ciphers": [],
+            "folders": [],
+            "collections": [],
+            "organizations": []
+        })))
+        .mount(&mock)
+        .await;
+
+    // Second token request: API key login for a different account B (no sync yet).
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "apikey-access-token",
+            "expires_in": 3600,
+            "Key": enc_user_key,
+            "Kdf": 0,
+            "KdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&mock)
+        .await;
+
+    let dir = TempDir::new("fw-emb-apikey-sync");
+    let clock = Arc::new(MockClock::new(1_700_000_000));
+    let client = EmbeddedCoreClient::open(
+        EmbeddedCoreConfig {
+            db_path: dir.db_path(),
+            server_url: Some(mock.uri()),
+            custom_ca_pem: None,
+            idle_timeout_secs: 300,
+            idle_check_interval: Duration::from_secs(60),
+            device_id: "test-mobile-apikey".to_string(),
+            device_name: "Test Mobile API Key".to_string(),
+        },
+        Arc::new(InMemorySecretStore::new()),
+        clock.clone(),
+    )
+    .expect("open embedded client");
+
+    // Password login sets in-memory last_sync_utc and persists account A's snapshot at 1_700_000_000.
+    let pw_status = client
+        .login_password(LoginPasswordRequest {
+            server_url: mock.uri(),
+            custom_ca_pem: None,
+            email: TEST_EMAIL.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
+            two_factor: None,
+            new_device_otp: None,
+        })
+        .await
+        .expect("password login");
+    assert!(pw_status.unlocked);
+    assert_eq!(pw_status.last_sync_utc, Some(1_700_000_000));
+
+    // Advance mock clock before API key login so the new snapshot has a distinct DB timestamp.
+    clock.advance_both(Duration::from_secs(5_000));
+
+    // API key login must clear the in-memory last_sync_utc fallback and report the new snapshot's
+    // timestamp (not a stale cached timestamp from the prior session).
+    let api_status = client
+        .login_api_key(LoginApiKeyRequest {
+            server_url: mock.uri(),
+            custom_ca_pem: None,
+            client_id: "user.00000000-0000-0000-0000-000000000099".to_string(),
+            client_secret: Zeroizing::new("secret-api-key".to_string()),
+        })
+        .await
+        .expect("api key login");
+    assert!(!api_status.unlocked);
+    assert_eq!(api_status.last_sync_utc, Some(1_700_005_000));
+
+    let follow_up = client.status().await.expect("status after api key login");
+    assert!(!follow_up.unlocked);
+    assert_eq!(follow_up.last_sync_utc, Some(1_700_005_000));
+}

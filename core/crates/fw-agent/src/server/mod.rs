@@ -159,15 +159,25 @@ pub(crate) struct ServerContext {
 }
 
 impl ServerContext {
-    /// Executes a synchronous operation against [`VaultCore`] and syncs dual-clock activity state
-    /// while still holding the `core` mutex.
+    /// Executes a synchronous operation against [`VaultCore`], resetting session state and
+    /// emitting [`AgentEvent::Locked`] if the call transitioned the vault from unlocked to locked,
+    /// and syncs dual-clock activity state while still holding the `core` mutex.
     pub(crate) async fn with_core_sync<T>(&self, f: impl FnOnce(&mut VaultCore) -> T) -> T {
-        let mut guard = self.core.lock().await;
-        let res = f(&mut guard);
-        self.session_state
-            .lock()
-            .await
-            .sync_activity(guard.activity_state());
+        let (res, newly_locked) = {
+            let mut guard = self.core.lock().await;
+            let was_unlocked = guard.is_unlocked();
+            let res = f(&mut guard);
+            let newly_locked = was_unlocked && !guard.is_unlocked();
+            let mut state = self.session_state.lock().await;
+            if newly_locked {
+                state.reset_on_lock();
+            }
+            state.sync_activity(guard.activity_state());
+            (res, newly_locked)
+        };
+        if newly_locked {
+            let _ = self.events_tx.send(AgentEvent::Locked);
+        }
         res
     }
 
@@ -179,16 +189,21 @@ impl ServerContext {
     ) -> Result<T, CoreError> {
         let (res, newly_locked) = {
             let mut guard = self.core.lock().await;
-            let newly_locked = guard.check_idle_timeout();
+            let was_unlocked = guard.is_unlocked();
+            let idle_locked = guard.check_idle_timeout();
             let mut state = self.session_state.lock().await;
-            if newly_locked {
+            if idle_locked {
                 state.reset_on_lock();
                 state.sync_activity(guard.activity_state());
                 (Err(CoreError::Locked), true)
             } else {
                 let res = f(&mut guard);
+                let newly_locked = was_unlocked && !guard.is_unlocked();
+                if newly_locked {
+                    state.reset_on_lock();
+                }
                 state.sync_activity(guard.activity_state());
-                (res, false)
+                (res, newly_locked)
             }
         };
         if newly_locked {
@@ -210,6 +225,7 @@ impl ServerContext {
     where
         F: AsyncFnOnce(&mut VaultCore) -> Result<T, CoreError>,
     {
+        let cancel_baseline = snapshot_lock_cancel(lock_cancel_rx);
         let (res, newly_locked) = {
             let mut guard = self.core.lock().await;
             let was_unlocked = guard.is_unlocked();
@@ -224,7 +240,9 @@ impl ServerContext {
                     state.sync_activity(guard.activity_state());
                     state.mark_active_now();
                 }
-                let res = run_cancellable(op(&mut guard), shutdown_rx, lock_cancel_rx).await;
+                let res =
+                    run_cancellable(op(&mut guard), shutdown_rx, lock_cancel_rx, cancel_baseline)
+                        .await;
                 let newly_locked = was_unlocked && !guard.is_unlocked();
                 let mut state = self.session_state.lock().await;
                 if newly_locked {
@@ -593,15 +611,22 @@ pub(crate) fn signal_lock_cancel(tx: &watch::Sender<u64>) {
     tx.send_modify(|n| *n = n.wrapping_add(1));
 }
 
+pub(crate) fn snapshot_lock_cancel(lock_cancel_rx: &mut watch::Receiver<u64>) -> u64 {
+    *lock_cancel_rx.borrow_and_update()
+}
+
 pub(crate) async fn run_cancellable<T>(
     fut: impl Future<Output = Result<T, CoreError>>,
     shutdown_rx: &mut watch::Receiver<bool>,
     lock_cancel_rx: &mut watch::Receiver<u64>,
+    cancel_baseline: u64,
 ) -> Result<T, CoreError> {
     if *shutdown_rx.borrow_and_update() {
         return Err(CoreError::Locked);
     }
-    let _ = *lock_cancel_rx.borrow_and_update();
+    if *lock_cancel_rx.borrow_and_update() != cancel_baseline {
+        return Err(CoreError::Locked);
+    }
     tokio::select! {
         biased;
         _ = shutdown_rx.changed() => Err(CoreError::Locked),
@@ -1028,5 +1053,76 @@ mod tests {
             "bounded drain must abort hung tasks promptly"
         );
         assert!(tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_run_cancellable_detects_lock_cancel_fired_during_intermediate_await() {
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (lock_cancel_tx, mut lock_cancel_rx) = watch::channel(0u64);
+        let session_state = Arc::new(Mutex::new(SessionGuardState::default()));
+
+        // Snapshot baseline before intermediate awaits (core.lock / session_state.lock).
+        let baseline = snapshot_lock_cancel(&mut lock_cancel_rx);
+
+        // Hold session_state lock so the caller suspends before entering run_cancellable.
+        let held = session_state.lock().await;
+        let session_state_clone = session_state.clone();
+        let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let polled_clone = polled.clone();
+
+        let task = tokio::spawn(async move {
+            let _state = session_state_clone.lock().await;
+            drop(_state);
+            run_cancellable(
+                async {
+                    polled_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                    std::future::pending::<Result<(), CoreError>>().await
+                },
+                &mut shutdown_rx,
+                &mut lock_cancel_rx,
+                baseline,
+            )
+            .await
+        });
+
+        // Give the spawned task time to park on session_state.lock().await.
+        tokio::task::yield_now().await;
+
+        // Fire lock_cancel while the task is suspended before run_cancellable.
+        signal_lock_cancel(&lock_cancel_tx);
+        drop(held);
+
+        let result = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("must not hang swallowing lock_cancel signal")
+            .expect("task join");
+        assert!(
+            matches!(result, Err(CoreError::Locked)),
+            "expected CoreError::Locked, got {result:?}"
+        );
+        assert!(
+            !polled.load(std::sync::atomic::Ordering::SeqCst),
+            "inner future must never be polled after cancel signal arrived"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_cancellable_allows_new_call_after_prior_lock_cancel() {
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (lock_cancel_tx, mut lock_cancel_rx) = watch::channel(0u64);
+
+        // A previous Lock happened earlier on the connection.
+        signal_lock_cancel(&lock_cancel_tx);
+
+        // A subsequent request takes a fresh baseline before entering its critical section.
+        let baseline = snapshot_lock_cancel(&mut lock_cancel_rx);
+        let result = run_cancellable(
+            async { Ok::<_, CoreError>(42u32) },
+            &mut shutdown_rx,
+            &mut lock_cancel_rx,
+            baseline,
+        )
+        .await;
+        assert_eq!(result.expect("new call after prior lock must succeed"), 42);
     }
 }
