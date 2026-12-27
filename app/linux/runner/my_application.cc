@@ -23,8 +23,10 @@ struct _MyApplication {
   GCancellable* dbus_cancellable;
   GArray* active_notif_ids;
   guint notif_action_sub_id;
+  guint notif_closed_sub_id;
   gulong focus_in_handler_id;
   gulong delete_event_handler_id;
+  gulong destroy_handler_id;
   gboolean prevent_close;
   guint remap_timeout_id;
   guint nudge_idle_id;
@@ -142,14 +144,21 @@ static gboolean remap_main_window_cb(gpointer user_data) {
     self->remap_timeout_id = 0;
     finish_show_window(self, ctx->urgent, TRUE);
   }
-  respond_success_null(ctx->pending_call);
+  FlMethodCall* call = ctx->pending_call;
+  ctx->pending_call = nullptr;
+  if (call != nullptr) {
+    respond_success_null(call);
+    g_object_unref(call);
+  }
   return G_SOURCE_REMOVE;
 }
 
 static void free_remap_context(gpointer user_data) {
   RemapContext* ctx = static_cast<RemapContext*>(user_data);
   if (ctx->pending_call != nullptr) {
+    respond_success_null(ctx->pending_call);
     g_object_unref(ctx->pending_call);
+    ctx->pending_call = nullptr;
   }
   g_free(ctx);
 }
@@ -192,6 +201,16 @@ static void present_main_window(MyApplication* self,
   }
 }
 
+static void on_window_destroy(GtkWidget* /*widget*/, gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  cancel_window_timers(self);
+  self->focus_in_handler_id = 0;
+  self->delete_event_handler_id = 0;
+  self->destroy_handler_id = 0;
+  self->fl_view = nullptr;
+  self->main_window = nullptr;
+}
+
 static gboolean on_window_delete_event(GtkWidget* /*widget*/,
                                        GdkEvent* /*event*/,
                                        gpointer user_data) {
@@ -226,13 +245,27 @@ static void close_active_notifications(MyApplication* self) {
   g_array_set_size(self->active_notif_ids, 0);
 }
 
+static gboolean remove_active_notif_id(MyApplication* self, guint32 notif_id) {
+  if (self->active_notif_ids == nullptr || notif_id == 0) {
+    return FALSE;
+  }
+  for (guint i = 0; i < self->active_notif_ids->len; ++i) {
+    if (g_array_index(self->active_notif_ids, guint32, i) == notif_id) {
+      g_array_remove_index_fast(self->active_notif_ids, i);
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
 static void on_notify_reply(GObject* source_object,
                             GAsyncResult* res,
                             gpointer user_data) {
   g_autoptr(GError) error = nullptr;
   g_autoptr(GVariant) reply = g_dbus_connection_call_finish(
       G_DBUS_CONNECTION(source_object), res, &error);
-  if (error != nullptr || reply == nullptr) {
+  if (error != nullptr || reply == nullptr ||
+      !g_variant_is_of_type(reply, G_VARIANT_TYPE("(u)"))) {
     return;
   }
   MyApplication* self = MY_APPLICATION(user_data);
@@ -259,16 +292,39 @@ static void on_notification_action_invoked(GDBusConnection* /*connection*/,
                                            GVariant* parameters,
                                            gpointer user_data) {
   MyApplication* self = MY_APPLICATION(user_data);
-  if (self->main_window == nullptr || parameters == nullptr) {
+  if (self->main_window == nullptr || parameters == nullptr ||
+      !g_variant_is_of_type(parameters, G_VARIANT_TYPE("(us)"))) {
     return;
   }
   guint32 notif_id = 0;
   const gchar* action_key = nullptr;
   g_variant_get(parameters, "(u&s)", &notif_id, &action_key);
+  if (!remove_active_notif_id(self, notif_id)) {
+    return;
+  }
   if (action_key != nullptr && g_strcmp0(action_key, "default") == 0) {
     gtk_window_set_urgency_hint(self->main_window, FALSE);
     present_main_window(self, FALSE, nullptr);
   }
+}
+
+static void on_notification_closed(GDBusConnection* /*connection*/,
+                                   const gchar* /*sender_name*/,
+                                   const gchar* /*object_path*/,
+                                   const gchar* /*interface_name*/,
+                                   const gchar* /*signal_name*/,
+                                   GVariant* parameters,
+                                   gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (parameters == nullptr ||
+      !g_variant_is_of_type(parameters, G_VARIANT_TYPE("(uu)"))) {
+    return;
+  }
+  guint32 notif_id = 0;
+  guint32 reason = 0;
+  g_variant_get(parameters, "(uu)", &notif_id, &reason);
+  (void)reason;
+  remove_active_notif_id(self, notif_id);
 }
 
 static GDBusConnection* ensure_session_bus(MyApplication* self) {
@@ -286,6 +342,13 @@ static GDBusConnection* ensure_session_bus(MyApplication* self) {
         "org.freedesktop.Notifications", "ActionInvoked",
         "/org/freedesktop/Notifications", nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
         on_notification_action_invoked, self, nullptr);
+  }
+  if (self->notif_closed_sub_id == 0) {
+    self->notif_closed_sub_id = g_dbus_connection_signal_subscribe(
+        self->session_bus, "org.freedesktop.Notifications",
+        "org.freedesktop.Notifications", "NotificationClosed",
+        "/org/freedesktop/Notifications", nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
+        on_notification_closed, self, nullptr);
   }
   return self->session_bus;
 }
@@ -624,9 +687,40 @@ static void cleanup_stale_nix_desktop_entry(const gchar* data_dir) {
   g_autofree gchar* contents = nullptr;
   if (g_file_get_contents(desktop_path, &contents, nullptr, nullptr) &&
       contents != nullptr &&
-      std::strstr(contents, "Exec=/nix/store/") != nullptr) {
+      (std::strstr(contents, "Exec=/nix/store/") != nullptr ||
+       std::strstr(contents, "Exec=\"/nix/store/") != nullptr)) {
     g_unlink(desktop_path);
   }
+}
+
+// Quotes and escapes an executable path for a FreeDesktop Desktop Entry Exec=
+// argument (handles spaces, quotes, backslashes, $, backticks, and % codes).
+static gchar* escape_desktop_exec_arg(const gchar* arg) {
+  GString* out = g_string_new("\"");
+  for (const gchar* p = arg; *p != '\0'; ++p) {
+    switch (*p) {
+      case '\\':
+        g_string_append(out, "\\\\\\\\");
+        break;
+      case '"':
+      case '`':
+      case '$':
+        g_string_append(out, "\\\\");
+        g_string_append_c(out, *p);
+        break;
+      case '%':
+        g_string_append(out, "%%");
+        break;
+      case '\n':
+      case '\r':
+        break;
+      default:
+        g_string_append_c(out, *p);
+        break;
+    }
+  }
+  g_string_append_c(out, '"');
+  return g_string_free(out, FALSE);
 }
 
 // Ensures Wayland compositors (e.g. KDE KWin) can resolve the app icon and
@@ -669,6 +763,7 @@ static void ensure_wayland_desktop_entry(const gchar* exe_path,
 
   g_autofree gchar* desktop_path =
       g_build_filename(apps_dir, APPLICATION_ID ".desktop", nullptr);
+  g_autofree gchar* escaped_exe = escape_desktop_exec_arg(exe_path);
   g_autofree gchar* desktop_content = g_strdup_printf(
       "[Desktop Entry]\n"
       "Version=1.0\n"
@@ -682,13 +777,17 @@ static void ensure_wayland_desktop_entry(const gchar* exe_path,
       "Categories=Utility;Security;\n"
       "StartupWMClass=%s\n"
       "StartupNotify=true\n",
-      exe_path, APPLICATION_ID, APPLICATION_ID);
+      escaped_exe, APPLICATION_ID, APPLICATION_ID);
   g_file_set_contents(desktop_path, desktop_content, -1, nullptr);
 }
 
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
+  if (self->main_window != nullptr) {
+    present_main_window(self, FALSE, nullptr);
+    return;
+  }
 
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
@@ -710,6 +809,8 @@ static void my_application_activate(GApplication* application) {
   self->delete_event_handler_id = g_signal_connect(
       G_OBJECT(window), "delete-event", G_CALLBACK(on_window_delete_event),
       self);
+  self->destroy_handler_id = g_signal_connect(
+      G_OBJECT(window), "destroy", G_CALLBACK(on_window_destroy), self);
 
   // Load bundled application icon relative to the executable path (best-effort).
   g_autofree gchar* exe_path = g_file_read_link("/proc/self/exe", nullptr);
@@ -821,6 +922,11 @@ static void my_application_dispose(GObject* object) {
                                          self->notif_action_sub_id);
     self->notif_action_sub_id = 0;
   }
+  if (self->session_bus != nullptr && self->notif_closed_sub_id != 0) {
+    g_dbus_connection_signal_unsubscribe(self->session_bus,
+                                         self->notif_closed_sub_id);
+    self->notif_closed_sub_id = 0;
+  }
   if (self->main_window != nullptr && self->focus_in_handler_id != 0) {
     g_signal_handler_disconnect(self->main_window, self->focus_in_handler_id);
     self->focus_in_handler_id = 0;
@@ -829,6 +935,10 @@ static void my_application_dispose(GObject* object) {
     g_signal_handler_disconnect(self->main_window,
                                 self->delete_event_handler_id);
     self->delete_event_handler_id = 0;
+  }
+  if (self->main_window != nullptr && self->destroy_handler_id != 0) {
+    g_signal_handler_disconnect(self->main_window, self->destroy_handler_id);
+    self->destroy_handler_id = 0;
   }
   self->fl_view = nullptr;
   self->main_window = nullptr;
@@ -860,7 +970,12 @@ MyApplication* my_application_new() {
   g_set_prgname(APPLICATION_ID);
   g_set_application_name("FreshWarden");
 
+#if GLIB_CHECK_VERSION(2, 74, 0)
+  const GApplicationFlags app_flags = G_APPLICATION_DEFAULT_FLAGS;
+#else
+  const GApplicationFlags app_flags = G_APPLICATION_FLAGS_NONE;
+#endif
   return MY_APPLICATION(g_object_new(my_application_get_type(),
                                      "application-id", APPLICATION_ID, "flags",
-                                     G_APPLICATION_NON_UNIQUE, nullptr));
+                                     app_flags, nullptr));
 }

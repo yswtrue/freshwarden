@@ -13,9 +13,10 @@ use fw_crypto::{
     OrgKey, SigningKeyHandle, UserKey,
 };
 use fw_ffi::{
-    fw_ffi_get_credential, fw_ffi_lock_and_free, fw_ffi_match_domain, fw_ffi_open_readonly,
-    fw_ffi_passkey_assert, fw_ffi_passkey_assert_client_data_hash, fw_ffi_session_status,
-    fw_ffi_string_free, fw_ffi_unlock_with_wrapped_key, FwFfiHandle, FwFfiResult,
+    fw_ffi_get_credential, fw_ffi_list_passkeys, fw_ffi_lock_and_free, fw_ffi_match_domain,
+    fw_ffi_open_readonly, fw_ffi_passkey_assert, fw_ffi_passkey_assert_client_data_hash,
+    fw_ffi_session_status, fw_ffi_string_free, fw_ffi_unlock_with_wrapped_key, FwFfiHandle,
+    FwFfiResult,
 };
 use fw_storage::{AccountId, StoredAccountProfile, SyncSnapshot, VaultStore};
 use ring::digest;
@@ -1264,6 +1265,233 @@ fn test_ffi_passkey_assert_client_data_hash_enforces_uv_and_tamper_guard() {
             FwFfiResult::SignatureInvalid
         );
         assert!(out_json.is_null());
+
+        fw_ffi_lock_and_free(handle);
+    }
+}
+
+#[test]
+fn test_ffi_list_passkeys_matches_rp_id_directly_and_excludes_tampered_and_deleted() {
+    let tmp = TempDir::new("list-passkeys");
+    let db_path = tmp.path.join("vault-list-pk.db");
+    let crypto = DefaultCryptoEngine;
+    let (sk, vk) = generate_signing_keypair();
+    let master_key = MasterKey::new(vec![0x66u8; 32]);
+    let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let wrapped_user_key = wrap_user_key_v2(&master_key, &user_key, Some(&sk)).unwrap();
+
+    let (good_pkcs8_b64, _good_pub) = make_es256_pkcs8_b64();
+    let good_cred_id = URL_SAFE_NO_PAD.encode(b"list-pk-good-cred-00000000000001");
+    let (tampered_pkcs8_b64, _tampered_pub) = make_es256_pkcs8_b64();
+    let tampered_cred_id = URL_SAFE_NO_PAD.encode(b"list-pk-bad-cred-000000000000002");
+    let deleted_cred_id = URL_SAFE_NO_PAD.encode(b"list-pk-del-cred-000000000000003");
+
+    // Passkey-only login item with NO URIs at all (must still match via rp_id).
+    let good_cipher = json!({
+        "id": "cipher-pk-only",
+        "type": 1,
+        "name": enc_v2(&crypto, ContainerKey::User(&user_key), &sk, "Passkey Without URIs"),
+        "login": {
+            "uris": [],
+            "fido2Credentials": [{
+                "credentialId": good_cred_id,
+                "keyType": "public-key",
+                "keyAlgorithm": "ECDSA",
+                "keyCurve": "P-256",
+                "keyValue": enc_v2(&crypto, ContainerKey::User(&user_key), &sk, &good_pkcs8_b64),
+                "rpId": "Example.ORG",
+                "rpName": "Example Org",
+                "userHandle": URL_SAFE_NO_PAD.encode(b"alice-handle"),
+                "userName": enc_v2(&crypto, ContainerKey::User(&user_key), &sk, "alice@example.org"),
+                "userDisplayName": enc_v2(&crypto, ContainerKey::User(&user_key), &sk, "Alice"),
+                "counter": 0,
+                "discoverable": true,
+                "creationDate": "2026-12-25T10:00:00.000Z"
+            }]
+        }
+    });
+
+    let tampered_name_blob = enc_v2(&crypto, ContainerKey::User(&user_key), &sk, "Tampered PK");
+    let (tampered_ct, real_sig) = tampered_name_blob.split_once('|').expect("signed blob");
+    let mut bad_sig_bytes = STANDARD.decode(real_sig).expect("decode sig");
+    bad_sig_bytes[0] ^= 0xFF;
+    let bad_sig = STANDARD.encode(bad_sig_bytes);
+
+    let tampered_cipher = json!({
+        "id": "cipher-pk-tampered",
+        "type": 1,
+        "name": tampered_ct,
+        "fwSignatures": { "name": bad_sig },
+        "login": {
+            "uris": [],
+            "fido2Credentials": [{
+                "credentialId": tampered_cred_id,
+                "keyType": "public-key",
+                "keyAlgorithm": "ECDSA",
+                "keyCurve": "P-256",
+                "keyValue": enc_v2(&crypto, ContainerKey::User(&user_key), &sk, &tampered_pkcs8_b64),
+                "rpId": "example.org",
+                "userHandle": URL_SAFE_NO_PAD.encode(b"mallory-handle"),
+                "counter": 0,
+                "discoverable": true,
+                "creationDate": "2026-12-25T11:00:00.000Z"
+            }]
+        }
+    });
+
+    let deleted_cipher = json!({
+        "id": "cipher-pk-deleted",
+        "type": 1,
+        "deletedDate": "2026-12-25T12:00:00.000Z",
+        "name": enc_v2(&crypto, ContainerKey::User(&user_key), &sk, "Deleted PK"),
+        "login": {
+            "uris": [],
+            "fido2Credentials": [{
+                "credentialId": deleted_cred_id,
+                "keyType": "public-key",
+                "keyAlgorithm": "ECDSA",
+                "keyCurve": "P-256",
+                "keyValue": enc_v2(&crypto, ContainerKey::User(&user_key), &sk, &good_pkcs8_b64),
+                "rpId": "example.org",
+                "userHandle": URL_SAFE_NO_PAD.encode(b"deleted-handle"),
+                "counter": 0,
+                "discoverable": true,
+                "creationDate": "2026-12-25T12:00:00.000Z"
+            }]
+        }
+    });
+
+    let mut store = VaultStore::open(&db_path).expect("open store");
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: AccountId("acct-list-pk".to_string()),
+                server_url: "https://vault.example.test".to_string(),
+                identity_url: "https://identity.example.test".to_string(),
+                email: "alice@example.org".to_string(),
+                kdf_json: r#"{"kdf":1,"iterations":9999,"memory":65536,"parallelism":64}"#
+                    .to_string(),
+                encrypted_profile_key: wrapped_user_key.0,
+                encrypted_private_key: None,
+                user_decryption_options_json: Some(
+                    json!({ "verifyingKey": STANDARD.encode(vk.as_bytes()) }).to_string(),
+                ),
+                account_revision: Some("rev-list-pk".to_string()),
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: Some(1_766_570_000),
+            },
+            organizations: Vec::new(),
+            collections: Vec::new(),
+            folders: Vec::new(),
+            ciphers: vec![
+                ("cipher-pk-only".to_string(), good_cipher.to_string()),
+                (
+                    "cipher-pk-tampered".to_string(),
+                    tampered_cipher.to_string(),
+                ),
+                ("cipher-pk-deleted".to_string(), deleted_cipher.to_string()),
+            ],
+        })
+        .expect("seed list-passkeys snapshot");
+    drop(store);
+
+    let db_c = CString::new(db_path.to_str().unwrap()).unwrap();
+    let acct_c = CString::new("acct-list-pk").unwrap();
+    let rp_c = CString::new("example.org").unwrap();
+    let other_rp_c = CString::new("other.org").unwrap();
+    let empty_c = CString::new("").unwrap();
+    let mut handle: *mut FwFfiHandle = ptr::null_mut();
+    let mut out_json: *mut c_char = ptr::null_mut();
+
+    unsafe {
+        // Null/invalid pointer checks before opening handle.
+        assert_eq!(
+            fw_ffi_list_passkeys(ptr::null_mut(), rp_c.as_ptr(), &mut out_json),
+            FwFfiResult::InvalidArg
+        );
+        assert!(out_json.is_null());
+
+        assert_eq!(
+            fw_ffi_open_readonly(db_c.as_ptr(), &mut handle),
+            FwFfiResult::Ok
+        );
+
+        // Invalid args and locked checks.
+        assert_eq!(
+            fw_ffi_list_passkeys(handle, rp_c.as_ptr(), ptr::null_mut()),
+            FwFfiResult::InvalidArg
+        );
+        assert_eq!(
+            fw_ffi_list_passkeys(handle, ptr::null(), &mut out_json),
+            FwFfiResult::InvalidArg
+        );
+        assert_eq!(
+            fw_ffi_list_passkeys(handle, empty_c.as_ptr(), &mut out_json),
+            FwFfiResult::InvalidArg
+        );
+        assert_eq!(
+            fw_ffi_list_passkeys(handle, rp_c.as_ptr(), &mut out_json),
+            FwFfiResult::Locked
+        );
+        assert!(out_json.is_null());
+
+        // Unlock and list passkeys directly by rp_id.
+        assert_eq!(
+            fw_ffi_unlock_with_wrapped_key(
+                handle,
+                acct_c.as_ptr(),
+                user_key.as_bytes().as_ptr(),
+                user_key.as_bytes().len()
+            ),
+            FwFfiResult::Ok
+        );
+
+        assert_eq!(
+            fw_ffi_list_passkeys(handle, rp_c.as_ptr(), &mut out_json),
+            FwFfiResult::Ok
+        );
+        let listed = take_and_free_json(out_json);
+        let arr = listed.as_array().expect("list_passkeys JSON array");
+        assert_eq!(arr.len(), 1);
+        let pk = arr[0].as_object().expect("passkey summary object");
+        assert_eq!(
+            pk.get("credential_id").and_then(Value::as_str),
+            Some(good_cred_id.as_str())
+        );
+        assert_eq!(pk.get("rp_id").and_then(Value::as_str), Some("Example.ORG"));
+        assert_eq!(
+            pk.get("rp_name").and_then(Value::as_str),
+            Some("Example Org")
+        );
+        assert_eq!(
+            pk.get("user_name").and_then(Value::as_str),
+            Some("alice@example.org")
+        );
+        assert_eq!(
+            pk.get("user_display_name").and_then(Value::as_str),
+            Some("Alice")
+        );
+        assert_eq!(
+            pk.get("item_id").and_then(Value::as_str),
+            Some("cipher-pk-only")
+        );
+        assert_eq!(
+            pk.get("item_name").and_then(Value::as_str),
+            Some("Passkey Without URIs")
+        );
+        assert!(
+            !pk.contains_key("key_value"),
+            "fw_ffi_list_passkeys must never expose private key_value"
+        );
+
+        // Unmatched rp_id returns empty JSON array.
+        out_json = ptr::null_mut();
+        assert_eq!(
+            fw_ffi_list_passkeys(handle, other_rp_c.as_ptr(), &mut out_json),
+            FwFfiResult::Ok
+        );
+        let empty_list = take_and_free_json(out_json);
+        assert_eq!(empty_list.as_array().unwrap().len(), 0);
 
         fw_ffi_lock_and_free(handle);
     }

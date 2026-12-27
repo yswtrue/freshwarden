@@ -58,10 +58,10 @@ class MobilePlatformChannel(
             "authenticateBiometrics" -> handleAuthenticateBiometrics(call, result)
             "copySensitiveClipboard" -> handleCopySensitiveClipboard(call, result)
             "scanQrCode" -> handleScanQrCode(result)
-            "keystoreSet" -> handleKeystoreSet(call, result)
-            "keystoreGet" -> handleKeystoreGet(call, result)
-            "keystoreDelete" -> handleKeystoreDelete(call, result)
-            "drainPendingAutofillUsage" -> result.success(AutofillUsageStore(activity).drainPending())
+            "drainPendingAutofillUsage" -> handleDrainPendingAutofillUsage(call, result)
+            "getNoBackupDir" -> handleGetNoBackupDir(result)
+            "enrollBiometricUserKey" -> handleEnrollBiometricUserKey(call, result)
+            "clearBiometricUserKey" -> handleClearBiometricUserKey(call, result)
             else -> result.notImplemented()
         }
     }
@@ -218,17 +218,6 @@ class MobilePlatformChannel(
     }
 
     private fun handleScanQrCode(result: MethodChannel.Result) {
-        val hook = onScanQrCode
-        if (hook != null) {
-            val replied = AtomicBoolean(false)
-            hook { scanned ->
-                if (replied.compareAndSet(false, true)) {
-                    result.success(scanned)
-                }
-            }
-            return
-        }
-
         val intent = Intent(ZXING_SCAN_ACTION).apply {
             putExtra("SCAN_MODE", "QR_CODE_MODE")
         }
@@ -240,62 +229,154 @@ class MobilePlatformChannel(
             )
             return
         }
-        result.error(
-            "UNAVAILABLE",
-            "Camera QR scanner hook is not registered on MainActivity.",
-            null,
+
+        val hook = onScanQrCode
+        if (hook == null) {
+            result.error(
+                "UNAVAILABLE",
+                "Camera QR scanner hook is not registered on MainActivity.",
+                null,
+            )
+            return
+        }
+
+        val replied = AtomicBoolean(false)
+        hook { scanned ->
+            if (replied.compareAndSet(false, true)) {
+                result.success(scanned)
+            }
+        }
+    }
+
+    private fun handleDrainPendingAutofillUsage(call: MethodCall, result: MethodChannel.Result) {
+        val accountId = call.argument<String>("accountId")
+        result.success(AutofillUsageStore(activity).drainPending(accountId))
+    }
+
+    private fun handleGetNoBackupDir(result: MethodChannel.Result) {
+        result.success(activity.applicationContext.noBackupFilesDir.absolutePath)
+    }
+
+    private fun handleEnrollBiometricUserKey(call: MethodCall, result: MethodChannel.Result) {
+        val accountId = call.argument<String>("accountId")
+        if (accountId.isNullOrEmpty()) {
+            result.error("INVALID_ARG", "accountId is required.", null)
+            return
+        }
+        if (!keystoreStore.hasSecret(accountId, BIOMETRIC_USER_KEY_SECRET)) {
+            result.error(
+                "KEY_NOT_FOUND",
+                "Biometric user key is not stored in Android Keystore for this account.",
+                null,
+            )
+            return
+        }
+
+        val manager = BiometricManager.from(activity)
+        if (manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) !=
+            BiometricManager.BIOMETRIC_SUCCESS
+        ) {
+            result.success(false)
+            return
+        }
+
+        val cipher = try {
+            keystoreStore.prepareUserKeyEncryptCipher()
+        } catch (e: Exception) {
+            result.error(
+                "KEYSTORE_ERROR",
+                e.message ?: "Failed to initialize biometric encryption cipher.",
+                null,
+            )
+            return
+        }
+
+        val reason = call.argument<String>("reason")?.takeIf { it.isNotBlank() }
+            ?: "Enable biometric AutoFill and passkeys"
+        val replied = AtomicBoolean(false)
+        val executor = ContextCompat.getMainExecutor(activity)
+        val prompt = BiometricPrompt(
+            activity,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(authResult: BiometricPrompt.AuthenticationResult) {
+                    val authedCipher = authResult.cryptoObject?.cipher
+                    if (authedCipher == null) {
+                        if (replied.compareAndSet(false, true)) {
+                            result.error("KEYSTORE_ERROR", "Biometric CryptoObject missing.", null)
+                        }
+                        return
+                    }
+                    var userKeyBytes: ByteArray? = null
+                    try {
+                        userKeyBytes = keystoreStore.getSecret(accountId, BIOMETRIC_USER_KEY_SECRET)
+                        if (userKeyBytes == null || userKeyBytes.isEmpty()) {
+                            if (replied.compareAndSet(false, true)) {
+                                result.error("KEY_NOT_FOUND", "Biometric user key is unavailable.", null)
+                            }
+                            return
+                        }
+                        keystoreStore.finishWrapAndStoreUserKey(accountId, userKeyBytes, authedCipher)
+                        if (replied.compareAndSet(false, true)) {
+                            result.success(true)
+                        }
+                    } catch (e: Exception) {
+                        if (replied.compareAndSet(false, true)) {
+                            result.error(
+                                "KEYSTORE_ERROR",
+                                e.message ?: "Failed to wrap biometric user key.",
+                                null,
+                            )
+                        }
+                    } finally {
+                        userKeyBytes?.fill(0)
+                    }
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    if (replied.compareAndSet(false, true)) {
+                        result.success(false)
+                    }
+                }
+
+                override fun onAuthenticationFailed() {
+                    // Keep prompt open for retry; final failure/cancel triggers onAuthenticationError.
+                }
+            },
         )
+
+        val promptInfo = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("FreshWarden")
+            .setSubtitle(reason)
+            .setNegativeButtonText("Cancel")
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .build()
+
+        activity.runOnUiThread {
+            try {
+                prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
+            } catch (e: Exception) {
+                if (replied.compareAndSet(false, true)) {
+                    result.error(
+                        "KEYSTORE_ERROR",
+                        e.message ?: "Failed to launch biometric enrollment prompt.",
+                        null,
+                    )
+                }
+            }
+        }
     }
 
-    private fun handleKeystoreSet(call: MethodCall, result: MethodChannel.Result) {
-        val accountId = call.argument<String>("accountId")
-        val key = call.argument<String>("key")
-        val bytes = call.argument<ByteArray>("bytes")
-        if (accountId.isNullOrEmpty() || key.isNullOrEmpty() || bytes == null) {
-            result.error("INVALID_ARG", "accountId, key, and bytes are required.", null)
-            return
-        }
-        val copy = bytes.copyOf()
+    private fun handleClearBiometricUserKey(call: MethodCall, result: MethodChannel.Result) {
+        val accountId = call.argument<String>("accountId")?.takeIf { it.isNotEmpty() }
+            ?: keystoreStore.findStoredAccountId()
         try {
-            keystoreStore.setSecret(accountId, key, copy)
+            if (!accountId.isNullOrEmpty()) {
+                keystoreStore.deleteWrappedUserKey(accountId)
+            }
             result.success(null)
         } catch (e: Exception) {
-            result.error("KEYSTORE_ERROR", e.message ?: "Failed to store secret.", null)
-        } finally {
-            copy.fill(0)
-        }
-    }
-
-    private fun handleKeystoreGet(call: MethodCall, result: MethodChannel.Result) {
-        val accountId = call.argument<String>("accountId")
-        val key = call.argument<String>("key")
-        if (accountId.isNullOrEmpty() || key.isNullOrEmpty()) {
-            result.error("INVALID_ARG", "accountId and key are required.", null)
-            return
-        }
-        var secret: ByteArray? = null
-        try {
-            secret = keystoreStore.getSecret(accountId, key)
-            result.success(secret)
-        } catch (e: Exception) {
-            result.error("KEYSTORE_ERROR", e.message ?: "Failed to read secret.", null)
-        } finally {
-            secret?.fill(0)
-        }
-    }
-
-    private fun handleKeystoreDelete(call: MethodCall, result: MethodChannel.Result) {
-        val accountId = call.argument<String>("accountId")
-        val key = call.argument<String>("key")
-        if (accountId.isNullOrEmpty() || key.isNullOrEmpty()) {
-            result.error("INVALID_ARG", "accountId and key are required.", null)
-            return
-        }
-        try {
-            keystoreStore.deleteSecret(accountId, key)
-            result.success(null)
-        } catch (e: Exception) {
-            result.error("KEYSTORE_ERROR", e.message ?: "Failed to delete secret.", null)
+            result.error("KEYSTORE_ERROR", e.message ?: "Failed to clear wrapped biometric key.", null)
         }
     }
 
@@ -304,8 +385,9 @@ class MobilePlatformChannel(
 
     companion object {
         const val CHANNEL_NAME = "com.freshwarden/mobile_platform"
+        internal const val ZXING_SCAN_ACTION = "com.google.zxing.client.android.SCAN"
+        private const val BIOMETRIC_USER_KEY_SECRET = "biometric_user_key"
         private const val EXTRA_IS_SENSITIVE_COMPAT = "android.content.extra.IS_SENSITIVE"
-        private const val ZXING_SCAN_ACTION = "com.google.zxing.client.android.SCAN"
 
         private val clipboardLock = Any()
         private val appMainHandler = Handler(Looper.getMainLooper())

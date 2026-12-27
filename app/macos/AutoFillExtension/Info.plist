@@ -23,14 +23,14 @@
 	<key>LSMinimumSystemVersion</key>
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 	<!--
-		Xcode does NOT automatically expand $(TeamIdentifierPrefix) or $(AppIdentifierPrefix)
-		in custom Info.plist keys unless INFOPLIST_PREPROCESS = YES (or concrete build settings
-		such as FW_TEAM_ID are configured). KeychainGroupStore fails closed if "$(...)" remains.
+		$(DEVELOPMENT_TEAM) is an Xcode build setting expanded automatically during Info.plist
+		processing. KeychainGroupStore fails closed unless a concrete 10-character Team ID prefix
+		is present.
 	-->
 	<key>FWAppGroupIdentifier</key>
-	<string>$(TeamIdentifierPrefix)group.com.freshwarden.shared</string>
+	<string>$(DEVELOPMENT_TEAM).group.com.freshwarden.shared</string>
 	<key>FWKeychainAccessGroup</key>
-	<string>$(AppIdentifierPrefix)com.freshwarden.shared</string>
+	<string>$(DEVELOPMENT_TEAM).com.freshwarden.shared</string>
 	<key>NSExtension</key>
 	<dict>
 		<key>NSExtensionAttributes</key>

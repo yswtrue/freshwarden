@@ -11,10 +11,24 @@ import LocalAuthentication
 ///   from the biometric-protected wrapped `UserKey` in `KeychainGroupStore`.
 /// - Never sets `uvVerified = true` unless `LAContext.evaluatePolicy` actually succeeded.
 /// - Always locks and zeroizes the `FwFfiBridge` handle on completion, cancellation, or error.
+private final class FlippedDocumentView: NSView {
+    override var isFlipped: Bool { true }
+}
+
 final class CredentialProviderViewController: ASCredentialProviderViewController {
+    private struct PasskeyListRequestParams {
+        let rpId: String
+        let clientDataHash: Data
+        let allowedCredentialIds: Set<String>
+        let userVerification: FfiUserVerification
+    }
+
     private let keychainStore = KeychainGroupStore()
     private var activeBridge: FwFfiBridge?
     private var currentMatches: [FfiItemSummary] = []
+    private var currentPasskeyMatches: [FfiPasskeySummary] = []
+    private var activePasskeyListParams: PasskeyListRequestParams?
+    private var lastPasskeyListUvVerified = false
     private var activeServiceIdentifiers: [ASCredentialServiceIdentifier] = []
 
     private let statusLabel = NSTextField(wrappingLabelWithString: "")
@@ -39,10 +53,14 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         listStack.spacing = 6
         listStack.translatesAutoresizingMaskIntoConstraints = false
 
+        let documentView = FlippedDocumentView()
+        documentView.translatesAutoresizingMaskIntoConstraints = false
+        documentView.addSubview(listStack)
+
         let scrollView = NSScrollView()
         scrollView.hasVerticalScroller = true
         scrollView.borderType = .bezelBorder
-        scrollView.documentView = listStack
+        scrollView.documentView = documentView
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
         primaryButton.bezelStyle = .rounded
@@ -72,9 +90,13 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             container.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
             scrollView.widthAnchor.constraint(equalTo: container.widthAnchor),
             scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 120),
-            listStack.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor, constant: 6),
-            listStack.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor, constant: -6),
-            listStack.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor, constant: 6),
+            documentView.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
+            documentView.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor),
+            documentView.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
+            listStack.leadingAnchor.constraint(equalTo: documentView.leadingAnchor, constant: 6),
+            listStack.trailingAnchor.constraint(equalTo: documentView.trailingAnchor, constant: -6),
+            listStack.topAnchor.constraint(equalTo: documentView.topAnchor, constant: 6),
+            listStack.bottomAnchor.constraint(equalTo: documentView.bottomAnchor, constant: -6),
             buttonRow.widthAnchor.constraint(equalTo: container.widthAnchor),
         ])
 
@@ -105,6 +127,8 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     override func prepareCredentialList(for serviceIdentifiers: [ASCredentialServiceIdentifier]) {
         super.prepareCredentialList(for: serviceIdentifiers)
         activeServiceIdentifiers = serviceIdentifiers
+        activePasskeyListParams = nil
+        lastPasskeyListUvVerified = false
         clearAutoTrigger()
         clearMatchButtons()
         primaryButton.isHidden = false
@@ -113,6 +137,42 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         primaryAction = { [weak self] in
             self?.unlockAndPopulateMatches()
         }
+    }
+
+    @available(macOS 14.0, *)
+    override func prepareCredentialList(
+        for serviceIdentifiers: [ASCredentialServiceIdentifier],
+        requestParameters: ASPasskeyCredentialRequestParameters
+    ) {
+        super.prepareCredentialList(for: serviceIdentifiers, requestParameters: requestParameters)
+        activeServiceIdentifiers = serviceIdentifiers
+        activePasskeyListParams = PasskeyListRequestParams(
+            rpId: requestParameters.relyingPartyIdentifier,
+            clientDataHash: requestParameters.clientDataHash,
+            allowedCredentialIds: Set(
+                requestParameters.allowedCredentials.map { $0.base64URLEncodedString() }
+            ),
+            userVerification: Self.mapUserVerificationPreference(
+                requestParameters.userVerificationPreference
+            )
+        )
+        lastPasskeyListUvVerified = false
+        clearAutoTrigger()
+        clearMatchButtons()
+        primaryButton.isHidden = false
+        primaryButton.title = "Unlock with Touch ID"
+        statusLabel.stringValue =
+            "Authenticate to unlock passkeys for \(requestParameters.relyingPartyIdentifier)."
+        primaryAction = { [weak self] in
+            self?.unlockAndPopulatePasskeyMatches()
+        }
+    }
+
+    override func prepareInterfaceToProvideCredential(
+        for credentialIdentity: ASPasswordCredentialIdentity
+    ) {
+        super.prepareInterfaceToProvideCredential(for: credentialIdentity)
+        preparePasswordCredentialInterface(for: credentialIdentity)
     }
 
     override func provideCredentialWithoutUserInteraction(
@@ -347,11 +407,61 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         }
     }
 
+    @objc private func handlePasskeyMatchSelected(_ sender: NSButton) {
+        guard #available(macOS 14.0, *) else {
+            return
+        }
+        let index = sender.tag
+        guard index >= 0,
+              index < currentPasskeyMatches.count,
+              let bridge = activeBridge,
+              let params = activePasskeyListParams else {
+            return
+        }
+        let summary = currentPasskeyMatches[index]
+        do {
+            guard params.clientDataHash.count == 32 else {
+                throw FwFfiError.invalidArg("clientDataHash must be exactly 32 bytes.")
+            }
+            if params.userVerification == .required && !lastPasskeyListUvVerified {
+                throw FwFfiError.invalidArg("User verification is required.")
+            }
+            let ffiRequest = FfiPasskeyAssertionHashRequest(
+                rpId: params.rpId,
+                clientDataHash: params.clientDataHash,
+                credentialId: summary.credentialId,
+                userVerification: params.userVerification,
+                uvVerified: lastPasskeyListUvVerified
+            )
+            let response = try bridge.passkeyAssertClientDataHash(request: ffiRequest)
+            guard let userHandle = response.userHandleData,
+                  let authenticatorData = response.authenticatorDataBytes,
+                  let signature = response.signatureBytes,
+                  let credentialID = response.credentialIdBytes else {
+                throw FwFfiError.decodingFailed(
+                    "Invalid base64url bytes in passkey assertion response."
+                )
+            }
+            let assertion = ASPasskeyAssertionCredential(
+                userHandle: userHandle,
+                relyingParty: params.rpId,
+                signature: signature,
+                clientDataHash: params.clientDataHash,
+                authenticatorData: authenticatorData,
+                credentialID: credentialID
+            )
+            cleanupSession()
+            extensionContext.completeAssertionRequest(using: assertion, completionHandler: nil)
+        } catch {
+            statusLabel.stringValue = error.localizedDescription
+        }
+    }
+
     private func unlockAndPopulateMatches() {
         evaluateUserVerification(
             reason: "Unlock FreshWarden AutoFill credentials",
             required: true
-        ) { [weak self] uvVerified, context in
+        ) { [weak self] uvVerified, context, _ in
             guard let self else { return }
             guard uvVerified else {
                 self.statusLabel.stringValue = "Authentication canceled or failed."
@@ -385,15 +495,76 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         }
     }
 
+    private func unlockAndPopulatePasskeyMatches() {
+        guard let params = activePasskeyListParams else {
+            return
+        }
+        let uvRequired = params.userVerification == .required
+        evaluateUserVerification(
+            reason: "Unlock FreshWarden passkeys for \(params.rpId)",
+            required: uvRequired
+        ) { [weak self] uvVerified, context, errorCode in
+            guard let self else { return }
+            if uvRequired && !uvVerified {
+                if Self.isCancellation(errorCode) {
+                    self.cleanupSession()
+                    self.extensionContext.cancelRequest(withError: Self.extensionError(.userCanceled))
+                } else {
+                    self.statusLabel.stringValue = "Authentication failed."
+                }
+                return
+            }
+            if !uvVerified && Self.isCancellation(errorCode) {
+                self.cleanupSession()
+                self.extensionContext.cancelRequest(withError: Self.extensionError(.userCanceled))
+                return
+            }
+
+            let keychainContext: LAContext
+            if uvVerified {
+                keychainContext = context
+            } else {
+                let silentContext = LAContext()
+                silentContext.interactionNotAllowed = true
+                keychainContext = silentContext
+            }
+
+            do {
+                self.cleanupSession()
+                self.activePasskeyListParams = params
+                self.lastPasskeyListUvVerified = uvVerified
+                let opened = try self.openAndUnlockBridge(context: keychainContext)
+                self.activeBridge = opened.bridge
+
+                let allPasskeys = try opened.bridge.listPasskeys(rpId: params.rpId)
+                let filtered = allPasskeys.filter { passkey in
+                    params.allowedCredentialIds.isEmpty ||
+                        params.allowedCredentialIds.contains(passkey.credentialId)
+                }
+                self.currentPasskeyMatches = filtered
+                self.renderPasskeyButtons(filtered)
+                self.statusLabel.stringValue = filtered.isEmpty
+                    ? "No matching passkeys found for \(params.rpId)."
+                    : "Select a passkey to sign in:"
+            } catch {
+                self.cleanupSession()
+                self.statusLabel.stringValue = error.localizedDescription
+            }
+        }
+    }
+
     private func authenticateAndProvidePassword(identity: ASPasswordCredentialIdentity) {
         evaluateUserVerification(
             reason: "Fill password for \(identity.serviceIdentifier.identifier)",
             required: true
-        ) { [weak self] uvVerified, context in
+        ) { [weak self] uvVerified, context, errorCode in
             guard let self else { return }
             guard uvVerified else {
                 self.cleanupSession()
-                self.extensionContext.cancelRequest(withError: Self.extensionError(.userCanceled))
+                let code: ASExtensionError.Code = Self.isCancellation(errorCode)
+                    ? .userCanceled
+                    : .failed
+                self.extensionContext.cancelRequest(withError: Self.extensionError(code))
                 return
             }
             do {
@@ -411,7 +582,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 self.cleanupSession()
                 self.statusLabel.stringValue = error.localizedDescription
                 self.extensionContext.cancelRequest(
-                    withError: Self.extensionError(.failed, description: error.localizedDescription)
+                    withError: Self.asExtensionError(for: error)
                 )
             }
         }
@@ -428,12 +599,20 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         evaluateUserVerification(
             reason: "Verify your identity to sign in to \(rpID)",
             required: uvRequired
-        ) { [weak self] uvVerified, context in
+        ) { [weak self] uvVerified, context, errorCode in
             guard let self else { return }
 
             // Security invariant: never proceed with UV=true unless LAContext succeeded,
             // and abort whenever userVerification == .required and verification failed.
             if uvRequired && !uvVerified {
+                self.cleanupSession()
+                let code: ASExtensionError.Code = Self.isCancellation(errorCode)
+                    ? .userCanceled
+                    : .failed
+                self.extensionContext.cancelRequest(withError: Self.extensionError(code))
+                return
+            }
+            if !uvVerified && Self.isCancellation(errorCode) {
                 self.cleanupSession()
                 self.extensionContext.cancelRequest(withError: Self.extensionError(.userCanceled))
                 return
@@ -463,7 +642,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             } catch {
                 self.cleanupSession()
                 self.extensionContext.cancelRequest(
-                    withError: Self.extensionError(.failed, description: error.localizedDescription)
+                    withError: Self.asExtensionError(for: error)
                 )
             }
         }
@@ -580,7 +759,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         reason: String,
         required: Bool,
         requireCurrentBiometry: Bool = KeychainGroupStore.defaultRequiresCurrentBiometry,
-        completion: @escaping (Bool, LAContext) -> Void
+        completion: @escaping (Bool, LAContext, LAError.Code?) -> Void
     ) {
         let context = LAContext()
         var authError: NSError?
@@ -589,26 +768,49 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             ? .deviceOwnerAuthenticationWithBiometrics
             : .deviceOwnerAuthentication
         guard context.canEvaluatePolicy(policy, error: &authError) else {
+            let code = (authError as? LAError)?.code
             DispatchQueue.main.async {
-                completion(false, context)
+                completion(false, context, code)
             }
             return
         }
 
         // Request verification even when `!required`; if denied/unavailable, `uvVerified` stays `false`.
         _ = required
-        context.evaluatePolicy(policy, localizedReason: reason) { success, _ in
+        context.evaluatePolicy(policy, localizedReason: reason) { success, evalError in
+            let code = (evalError as? LAError)?.code
             DispatchQueue.main.async {
-                completion(success, context)
+                completion(success, context, code)
             }
         }
     }
 
     private func renderMatchButtons(_ matches: [FfiItemSummary]) {
         clearMatchButtons()
+        currentMatches = matches
         for (index, item) in matches.enumerated() {
             let label = item.subtitle.map { "\(item.name) (\($0))" } ?? item.name
             let button = NSButton(title: label, target: self, action: #selector(handleMatchSelected(_:)))
+            button.bezelStyle = .rounded
+            button.alignment = .left
+            button.tag = index
+            listStack.addArrangedSubview(button)
+        }
+    }
+
+    private func renderPasskeyButtons(_ passkeys: [FfiPasskeySummary]) {
+        clearMatchButtons()
+        currentPasskeyMatches = passkeys
+        for (index, passkey) in passkeys.enumerated() {
+            let label = passkey.userName?.isEmpty == false ? passkey.userName!
+                : passkey.userDisplayName?.isEmpty == false ? passkey.userDisplayName!
+                : passkey.itemName?.isEmpty == false ? passkey.itemName!
+                : passkey.rpId
+            let button = NSButton(
+                title: label,
+                target: self,
+                action: #selector(handlePasskeyMatchSelected(_:))
+            )
             button.bezelStyle = .rounded
             button.alignment = .left
             button.tag = index
@@ -622,6 +824,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             view.removeFromSuperview()
         }
         currentMatches.removeAll()
+        currentPasskeyMatches.removeAll()
     }
 
     private func scheduleAutoTrigger(_ action: @escaping () -> Void) {
@@ -639,6 +842,40 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         activeBridge?.lockAndFree()
         activeBridge = nil
         currentMatches.removeAll()
+        currentPasskeyMatches.removeAll()
+        lastPasskeyListUvVerified = false
+    }
+
+    private static func isCancellation(_ code: LAError.Code?) -> Bool {
+        guard let code else { return false }
+        switch code {
+        case .userCancel, .systemCancel, .appCancel, .userFallback:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func asExtensionError(for error: Error) -> NSError {
+        if let laError = error as? LAError, isCancellation(laError.code) {
+            return extensionError(.userCanceled)
+        }
+        if let storeError = error as? KeychainGroupStoreError {
+            switch storeError {
+            case .userCanceled:
+                return extensionError(.userCanceled)
+            case .keyNotFound:
+                return extensionError(.credentialIdentityNotFound)
+            case .interactionRequired, .authFailed:
+                return extensionError(.userInteractionRequired)
+            default:
+                return extensionError(.failed, description: storeError.localizedDescription)
+            }
+        }
+        if let ffiError = error as? FwFfiError, ffiError == .notFound {
+            return extensionError(.credentialIdentityNotFound)
+        }
+        return extensionError(.failed, description: error.localizedDescription)
     }
 
     @available(macOS 14.0, *)

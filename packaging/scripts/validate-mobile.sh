@@ -43,6 +43,7 @@ REQUIRED_FILES=(
   "app/android/app/src/main/res/xml/autofill_service.xml"
   "app/android/app/src/main/res/xml/credential_provider.xml"
   "app/android/app/src/main/res/xml/data_extraction_rules.xml"
+  "app/android/app/src/main/assets/privileged_browsers.json"
   "app/android/app/src/main/cpp/fw_ffi_jni.c"
   "app/android/app/src/main/kotlin/com/freshwarden/FreshWardenFfi.kt"
   "app/android/app/src/main/kotlin/com/freshwarden/MobilePlatformChannel.kt"
@@ -124,14 +125,21 @@ import plistlib
 import sys
 
 out_dir = pathlib.Path(sys.argv[1])
-for name in ("Runner.entitlements", "AutoFillExtension.entitlements"):
+expected_kc = {
+    "Runner.entitlements": [
+        "ABCDE12345.$(CFBundleIdentifier)",
+        "ABCDE12345.com.freshwarden.shared",
+    ],
+    "AutoFillExtension.entitlements": ["ABCDE12345.com.freshwarden.shared"],
+}
+for name, want_kc in expected_kc.items():
     with (out_dir / name).open("rb") as f:
         data = plistlib.load(f)
     if data.get("com.apple.developer.authentication-services.autofill-credential-provider") is not True:
         raise SystemExit(f"{name}: missing autofill-credential-provider=true")
     if data.get("com.apple.security.application-groups") != ["group.com.freshwarden.shared"]:
         raise SystemExit(f"{name}: unexpected app groups {data.get('com.apple.security.application-groups')!r}")
-    if data.get("keychain-access-groups") != ["ABCDE12345.com.freshwarden.shared"]:
+    if data.get("keychain-access-groups") != want_kc:
         raise SystemExit(f"{name}: unexpected keychain groups {data.get('keychain-access-groups')!r}")
 PY
   then
@@ -146,6 +154,7 @@ fi
 # 3. Structured Python validations
 echo "==> Running structured mobile Python validations"
 if python3 - "${REPO_ROOT}" <<'PY'
+import json
 import pathlib
 import plistlib
 import re
@@ -318,6 +327,41 @@ if rules_xml_path.is_file():
     except Exception as exc:
         fail(f"XML parse error in data_extraction_rules.xml: {exc}")
 
+# --- Android privileged browser allowlist validation ---
+priv_browsers_path = root / "app/android/app/src/main/assets/privileged_browsers.json"
+if priv_browsers_path.is_file():
+    try:
+        pb_data = json.loads(priv_browsers_path.read_text(encoding="utf-8"))
+        apps = pb_data.get("apps") if isinstance(pb_data, dict) else None
+        if not isinstance(apps, list) or len(apps) == 0:
+            fail("privileged_browsers.json: expected non-empty top-level 'apps' list")
+        else:
+            fp_re = re.compile(r"^[0-9A-F]{2}(:[0-9A-F]{2}){31}$")
+            bad_entries = []
+            for idx, entry in enumerate(apps):
+                if not isinstance(entry, dict) or entry.get("type") != "android":
+                    bad_entries.append(f"apps[{idx}]: invalid type")
+                    continue
+                info = entry.get("info")
+                if not isinstance(info, dict):
+                    bad_entries.append(f"apps[{idx}]: missing info")
+                    continue
+                pkg = info.get("package_name")
+                sigs = info.get("signatures")
+                if not isinstance(pkg, str) or not pkg.strip() or not isinstance(sigs, list) or not sigs:
+                    bad_entries.append(f"apps[{idx}]: invalid package_name/signatures")
+                    continue
+                for s_idx, sig in enumerate(sigs):
+                    fp = sig.get("cert_fingerprint_sha256") if isinstance(sig, dict) else None
+                    if not isinstance(fp, str) or not fp_re.match(fp):
+                        bad_entries.append(f"apps[{idx}].signatures[{s_idx}]: invalid SHA-256 fingerprint")
+            if bad_entries:
+                fail(f"privileged_browsers.json invalid entries: {bad_entries[:5]}")
+            else:
+                ok(f"JSON valid: privileged_browsers.json ({len(apps)} privileged browser entries)")
+    except Exception as exc:
+        fail(f"JSON parse error in privileged_browsers.json: {exc}")
+
 # --- iOS & macOS plist / entitlements validation ---
 for platform_dir in ("app/ios", "app/macos"):
     base = root / platform_dir
@@ -359,7 +403,16 @@ for platform_dir in ("app/ios", "app/macos"):
         except Exception as exc:
             fail(f"plist parse error in {rel}: {exc}")
 
-for ent_rel in ("app/ios/Runner/Runner.entitlements", "app/ios/AutoFillExtension/AutoFillExtension.entitlements"):
+expected_ios_entitlements = {
+    "app/ios/Runner/Runner.entitlements": [
+        "$(AppIdentifierPrefix)$(CFBundleIdentifier)",
+        "$(AppIdentifierPrefix)com.freshwarden.shared",
+    ],
+    "app/ios/AutoFillExtension/AutoFillExtension.entitlements": [
+        "$(AppIdentifierPrefix)com.freshwarden.shared",
+    ],
+}
+for ent_rel, expected_kc_groups in expected_ios_entitlements.items():
     p = root / ent_rel
     if not p.is_file():
         continue
@@ -368,7 +421,7 @@ for ent_rel in ("app/ios/Runner/Runner.entitlements", "app/ios/AutoFillExtension
     if (
         data.get("com.apple.developer.authentication-services.autofill-credential-provider") is True
         and data.get("com.apple.security.application-groups") == ["group.com.freshwarden.shared"]
-        and data.get("keychain-access-groups") == ["$(AppIdentifierPrefix)com.freshwarden.shared"]
+        and data.get("keychain-access-groups") == expected_kc_groups
     ):
         ok(f"iOS entitlements aligned: {ent_rel}")
     else:
@@ -380,10 +433,10 @@ header_syms = set()
 if header_path.is_file():
     header_code = strip_c_like_comments(header_path.read_text(encoding="utf-8"))
     header_syms = set(re.findall(r"\b(fw_ffi_[a-z0-9_]+)\s*\(", header_code))
-    if len(header_syms) == 9:
+    if len(header_syms) == 10:
         ok(f"freshwarden_ffi.h declares {len(header_syms)} fw_ffi_* functions")
     else:
-        fail(f"expected 9 fw_ffi_* functions in freshwarden_ffi.h, found {len(header_syms)}: {sorted(header_syms)}")
+        fail(f"expected 10 fw_ffi_* functions in freshwarden_ffi.h, found {len(header_syms)}: {sorted(header_syms)}")
 
 for bridge_rel in (
     "app/android/app/src/main/cpp/fw_ffi_jni.c",
@@ -398,7 +451,7 @@ for bridge_rel in (
     missing = sorted(header_syms - found)
     extra = sorted(found - header_syms)
     if not missing and not extra:
-        ok(f"exact fw_ffi_* parity ({len(found)}/9): {bridge_rel}")
+        ok(f"exact fw_ffi_* parity ({len(found)}/10): {bridge_rel}")
     else:
         fail(f"fw_ffi_* parity mismatch in {bridge_rel}: missing={missing}, extra={extra}")
 
@@ -440,10 +493,10 @@ EXPECTED_METHODS = {
     "authenticateBiometrics",
     "copySensitiveClipboard",
     "scanQrCode",
-    "keystoreSet",
-    "keystoreGet",
-    "keystoreDelete",
     "drainPendingAutofillUsage",
+    "getNoBackupDir",
+    "enrollBiometricUserKey",
+    "clearBiometricUserKey",
 }
 CHANNEL_NAME = "com.freshwarden/mobile_platform"
 

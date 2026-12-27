@@ -214,6 +214,31 @@ struct FfiFido2Metadata: Decodable, Equatable {
     }
 }
 
+/// Mirrors `PasskeySummaryPayload` in `core/crates/fw-ffi/src/lib.rs`.
+struct FfiPasskeySummary: Decodable, Equatable {
+    let credentialId: String
+    let rpId: String
+    let rpName: String?
+    let userName: String?
+    let userDisplayName: String?
+    let itemId: String?
+    let itemName: String?
+    let creationDate: String
+
+    enum CodingKeys: String, CodingKey {
+        case credentialId = "credential_id"
+        case rpId = "rp_id"
+        case rpName = "rp_name"
+        case userName = "user_name"
+        case userDisplayName = "user_display_name"
+        case itemId = "item_id"
+        case itemName = "item_name"
+        case creationDate = "creation_date"
+    }
+
+    var credentialIdBytes: Data? { Data(base64URLEncoded: credentialId) }
+}
+
 /// Mirrors `CustomFieldPayload` in `core/crates/fw-ffi/src/lib.rs`.
 struct FfiCustomField: Decodable, Equatable {
     let fieldType: UInt8
@@ -283,6 +308,47 @@ enum FfiCredentialData: Decodable, Equatable {
         licenseNumber: String?
     )
     case sshKey(publicKey: String?, keyFingerprint: String?)
+    case bankAccount(
+        bankName: String?,
+        nameOnAccount: String?,
+        accountType: String?,
+        accountNumber: String?,
+        routingNumber: String?,
+        branchNumber: String?,
+        pin: String?,
+        swiftCode: String?,
+        iban: String?,
+        bankContactPhone: String?
+    )
+    case driversLicense(
+        firstName: String?,
+        middleName: String?,
+        lastName: String?,
+        dateOfBirth: String?,
+        licenseNumber: String?,
+        issuingCountry: String?,
+        issuingState: String?,
+        issueDate: String?,
+        expirationDate: String?,
+        issuingAuthority: String?,
+        licenseClass: String?
+    )
+    case passport(
+        surname: String?,
+        givenName: String?,
+        dateOfBirth: String?,
+        sex: String?,
+        birthPlace: String?,
+        nationality: String?,
+        issuingCountry: String?,
+        passportNumber: String?,
+        passportType: String?,
+        nationalIdentificationNumber: String?,
+        issuingAuthority: String?,
+        issueDate: String?,
+        expirationDate: String?
+    )
+    case unsupported(String)
 
     private enum CodingKeys: String, CodingKey {
         case type
@@ -317,6 +383,30 @@ enum FfiCredentialData: Decodable, Equatable {
         case licenseNumber = "license_number"
         case publicKey = "public_key"
         case keyFingerprint = "key_fingerprint"
+        case bankName = "bank_name"
+        case nameOnAccount = "name_on_account"
+        case accountType = "account_type"
+        case accountNumber = "account_number"
+        case routingNumber = "routing_number"
+        case branchNumber = "branch_number"
+        case pin
+        case swiftCode = "swift_code"
+        case iban
+        case bankContactPhone = "bank_contact_phone"
+        case dateOfBirth = "date_of_birth"
+        case issuingCountry = "issuing_country"
+        case issuingState = "issuing_state"
+        case issueDate = "issue_date"
+        case expirationDate = "expiration_date"
+        case issuingAuthority = "issuing_authority"
+        case licenseClass = "license_class"
+        case surname
+        case givenName = "given_name"
+        case sex
+        case birthPlace = "birth_place"
+        case nationality
+        case passportType = "passport_type"
+        case nationalIdentificationNumber = "national_identification_number"
     }
 
     init(from decoder: Decoder) throws {
@@ -368,12 +458,51 @@ enum FfiCredentialData: Decodable, Equatable {
                 publicKey: try c.decodeIfPresent(String.self, forKey: .publicKey),
                 keyFingerprint: try c.decodeIfPresent(String.self, forKey: .keyFingerprint)
             )
-        default:
-            throw DecodingError.dataCorruptedError(
-                forKey: .type,
-                in: c,
-                debugDescription: "Unknown credential data type: \(kind)"
+        case "bank_account":
+            self = .bankAccount(
+                bankName: try c.decodeIfPresent(String.self, forKey: .bankName),
+                nameOnAccount: try c.decodeIfPresent(String.self, forKey: .nameOnAccount),
+                accountType: try c.decodeIfPresent(String.self, forKey: .accountType),
+                accountNumber: try c.decodeIfPresent(String.self, forKey: .accountNumber),
+                routingNumber: try c.decodeIfPresent(String.self, forKey: .routingNumber),
+                branchNumber: try c.decodeIfPresent(String.self, forKey: .branchNumber),
+                pin: try c.decodeIfPresent(String.self, forKey: .pin),
+                swiftCode: try c.decodeIfPresent(String.self, forKey: .swiftCode),
+                iban: try c.decodeIfPresent(String.self, forKey: .iban),
+                bankContactPhone: try c.decodeIfPresent(String.self, forKey: .bankContactPhone)
             )
+        case "drivers_license":
+            self = .driversLicense(
+                firstName: try c.decodeIfPresent(String.self, forKey: .firstName),
+                middleName: try c.decodeIfPresent(String.self, forKey: .middleName),
+                lastName: try c.decodeIfPresent(String.self, forKey: .lastName),
+                dateOfBirth: try c.decodeIfPresent(String.self, forKey: .dateOfBirth),
+                licenseNumber: try c.decodeIfPresent(String.self, forKey: .licenseNumber),
+                issuingCountry: try c.decodeIfPresent(String.self, forKey: .issuingCountry),
+                issuingState: try c.decodeIfPresent(String.self, forKey: .issuingState),
+                issueDate: try c.decodeIfPresent(String.self, forKey: .issueDate),
+                expirationDate: try c.decodeIfPresent(String.self, forKey: .expirationDate),
+                issuingAuthority: try c.decodeIfPresent(String.self, forKey: .issuingAuthority),
+                licenseClass: try c.decodeIfPresent(String.self, forKey: .licenseClass)
+            )
+        case "passport":
+            self = .passport(
+                surname: try c.decodeIfPresent(String.self, forKey: .surname),
+                givenName: try c.decodeIfPresent(String.self, forKey: .givenName),
+                dateOfBirth: try c.decodeIfPresent(String.self, forKey: .dateOfBirth),
+                sex: try c.decodeIfPresent(String.self, forKey: .sex),
+                birthPlace: try c.decodeIfPresent(String.self, forKey: .birthPlace),
+                nationality: try c.decodeIfPresent(String.self, forKey: .nationality),
+                issuingCountry: try c.decodeIfPresent(String.self, forKey: .issuingCountry),
+                passportNumber: try c.decodeIfPresent(String.self, forKey: .passportNumber),
+                passportType: try c.decodeIfPresent(String.self, forKey: .passportType),
+                nationalIdentificationNumber: try c.decodeIfPresent(String.self, forKey: .nationalIdentificationNumber),
+                issuingAuthority: try c.decodeIfPresent(String.self, forKey: .issuingAuthority),
+                issueDate: try c.decodeIfPresent(String.self, forKey: .issueDate),
+                expirationDate: try c.decodeIfPresent(String.self, forKey: .expirationDate)
+            )
+        default:
+            self = .unsupported(kind)
         }
     }
 }
@@ -645,6 +774,18 @@ final class FwFfiBridge {
         return try withDecodedJSON(FfiCredential.self) { activeHandle, outPtr in
             cipherId.withCString { idPtr in
                 fw_ffi_get_credential(activeHandle, idPtr, outPtr)
+            }
+        }
+    }
+
+    /// Lists non-secret metadata for active passkeys matching `rpId` directly via `fido2_credentials[].rp_id`.
+    func listPasskeys(rpId: String) throws -> [FfiPasskeySummary] {
+        guard !rpId.isEmpty else {
+            throw FwFfiError.invalidArg("rpId must be non-empty.")
+        }
+        return try withDecodedJSON([FfiPasskeySummary].self) { activeHandle, outPtr in
+            rpId.withCString { rpPtr in
+                fw_ffi_list_passkeys(activeHandle, rpPtr, outPtr)
             }
         }
     }

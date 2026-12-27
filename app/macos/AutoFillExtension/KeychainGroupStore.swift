@@ -89,7 +89,7 @@ final class KeychainGroupStore {
         return control
     }
 
-    /// Validates and returns the expanded App Group identifier (fails closed on `$(...)`).
+    /// Validates and returns the expanded App Group identifier (fails closed on `$(...)` or missing `<10-char TeamID>.` prefix).
     func resolvedAppGroupIdentifier() throws -> String {
         guard let value = rawAppGroupIdentifier, !value.isEmpty else {
             throw KeychainGroupStoreError.invalidConfiguration(
@@ -98,13 +98,18 @@ final class KeychainGroupStore {
         }
         guard !value.contains("$(") else {
             throw KeychainGroupStoreError.invalidConfiguration(
-                "Unexpanded Xcode variable in FWAppGroupIdentifier: \(value). Enable INFOPLIST_PREPROCESS or set a concrete Team ID prefix."
+                "Unexpanded Xcode variable in FWAppGroupIdentifier: \(value). Set DEVELOPMENT_TEAM to a concrete 10-character Apple Team ID."
+            )
+        }
+        guard Self.hasValidTeamIDPrefix(value) else {
+            throw KeychainGroupStoreError.invalidConfiguration(
+                "FWAppGroupIdentifier must begin with a 10-character Apple Team ID prefix (<TEAMID>.): \(value)"
             )
         }
         return value
     }
 
-    /// Validates and returns the expanded Keychain Access Group (fails closed on `$(...)`).
+    /// Validates and returns the expanded Keychain Access Group (fails closed on `$(...)` or missing `<10-char TeamID>.` prefix).
     func resolvedKeychainAccessGroup() throws -> String {
         guard let value = rawKeychainAccessGroup, !value.isEmpty else {
             throw KeychainGroupStoreError.invalidConfiguration(
@@ -113,10 +118,28 @@ final class KeychainGroupStore {
         }
         guard !value.contains("$(") else {
             throw KeychainGroupStoreError.invalidConfiguration(
-                "Unexpanded Xcode variable in FWKeychainAccessGroup: \(value). Enable INFOPLIST_PREPROCESS or set a concrete Team ID prefix."
+                "Unexpanded Xcode variable in FWKeychainAccessGroup: \(value). Set DEVELOPMENT_TEAM to a concrete 10-character Apple Team ID."
+            )
+        }
+        guard Self.hasValidTeamIDPrefix(value) else {
+            throw KeychainGroupStoreError.invalidConfiguration(
+                "FWKeychainAccessGroup must begin with a 10-character Apple Team ID prefix (<TEAMID>.): \(value)"
             )
         }
         return value
+    }
+
+    static func hasValidTeamIDPrefix(_ value: String) -> Bool {
+        guard let dotIndex = value.firstIndex(of: ".") else {
+            return false
+        }
+        let prefix = value[..<dotIndex]
+        guard prefix.count == 10 else {
+            return false
+        }
+        return prefix.unicodeScalars.allSatisfy { scalar in
+            (scalar >= "A" && scalar <= "Z") || (scalar >= "0" && scalar <= "9")
+        }
     }
 
     /// Resolves the shared `vault.db` URL without creating files or mutating permissions.

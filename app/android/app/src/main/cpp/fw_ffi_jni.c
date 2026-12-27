@@ -375,6 +375,34 @@ Java_com_freshwarden_FreshWardenFfi_nativeGetCredential(
 }
 
 JNIEXPORT jint JNICALL
+Java_com_freshwarden_FreshWardenFfi_nativeListPasskeys(
+    JNIEnv* env,
+    jobject thiz,
+    jlong handle,
+    jbyteArray rp_id_utf8,
+    jobjectArray out_json
+) {
+    (void)thiz;
+    if (!fw_prepare_out_json(env, out_json)) {
+        return (jint)FW_FFI_INVALID_ARG;
+    }
+    FwFfiHandle* h = fw_cast_handle(handle);
+    if (h == NULL) {
+        return (jint)FW_FFI_INVALID_ARG;
+    }
+    char* rp_id_c = NULL;
+    size_t rp_id_len = 0;
+    FwFfiResult arg_status = fw_copy_utf8_arg(env, rp_id_utf8, &rp_id_c, &rp_id_len);
+    if (arg_status != FW_FFI_OK) {
+        return (jint)arg_status;
+    }
+    char* json_ptr = NULL;
+    FwFfiResult status = fw_ffi_list_passkeys(h, rp_id_c, &json_ptr);
+    fw_free_utf8_arg(rp_id_c, rp_id_len);
+    return fw_emit_and_free_json(env, out_json, json_ptr, status);
+}
+
+JNIEXPORT jint JNICALL
 Java_com_freshwarden_FreshWardenFfi_nativePasskeyAssert(
     JNIEnv* env,
     jobject thiz,

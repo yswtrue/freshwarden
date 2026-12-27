@@ -77,6 +77,19 @@ FwFfiResult fw_ffi_get_credential(
 );
 
 /**
+ * Lists non-secret metadata for active passkeys matching `rp_id` directly via
+ * `fido2_credentials[].rp_id` and writes a JSON array of passkey summaries into `*out_json`.
+ * Deleted items and items whose signature failed verification are excluded; private
+ * `key_value` material is omitted.
+ * Free `*out_json` with `fw_ffi_string_free`.
+ */
+FwFfiResult fw_ffi_list_passkeys(
+    FwFfiHandle* handle,
+    const char* rp_id,
+    char** out_json
+);
+
+/**
  * Signs a WebAuthn ES256 assertion from `req_json` and writes the JSON assertion
  * response into `*out_json`.
  *

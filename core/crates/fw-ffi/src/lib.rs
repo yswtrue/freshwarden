@@ -19,8 +19,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use fw_core::{
     AttachmentMeta, CoreError, CustomField, Fido2Credential, LoginUri, PasskeyAssertionRequest,
-    PasskeyAssertionResponse, ReadOnlyVaultSession, UriMatchType, VaultItem, VaultItemData,
-    VaultItemSummary,
+    PasskeyAssertionResponse, PasskeySummary, ReadOnlyVaultSession, UriMatchType, VaultItem,
+    VaultItemData, VaultItemSummary,
 };
 use fw_crypto::{CryptoError, DefaultCryptoEngine, EncryptionProfile, SignatureStatus, UserKey};
 use fw_storage::{AccountId, VaultStore};
@@ -500,6 +500,33 @@ impl<'a> From<&'a VaultItem> for CredentialPayload<'a> {
 }
 
 #[derive(Serialize)]
+struct PasskeySummaryPayload<'a> {
+    credential_id: &'a str,
+    rp_id: &'a str,
+    rp_name: Option<&'a str>,
+    user_name: Option<&'a str>,
+    user_display_name: Option<&'a str>,
+    item_id: Option<&'a str>,
+    item_name: Option<&'a str>,
+    creation_date: &'a str,
+}
+
+impl<'a> From<&'a PasskeySummary> for PasskeySummaryPayload<'a> {
+    fn from(summary: &'a PasskeySummary) -> Self {
+        Self {
+            credential_id: summary.credential_id.as_str(),
+            rp_id: summary.rp_id.as_str(),
+            rp_name: summary.rp_name.as_deref(),
+            user_name: summary.user_name.as_deref(),
+            user_display_name: summary.user_display_name.as_deref(),
+            item_id: summary.item_id.as_deref(),
+            item_name: summary.item_name.as_deref(),
+            creation_date: summary.creation_date.as_str(),
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct PasskeyAssertionPayload<'a> {
     credential_id: &'a str,
     user_handle: String,
@@ -753,6 +780,52 @@ pub unsafe extern "C" fn fw_ffi_get_credential(
         let capacity = estimate_item_json_capacity(&item);
         let payload = CredentialPayload::from(&item);
         write_serialized_out(out_json, &payload, capacity)
+    }))
+    .unwrap_or(FwFfiResult::InternalError)
+}
+
+/// Lists non-secret metadata for active passkeys matching `rp_id` directly via
+/// `fido2_credentials[].rp_id` and writes a JSON array into `*out_json`.
+///
+/// Deleted items and tampered-signature items are excluded, and private `key_value`
+/// material is never exposed.
+///
+/// # Safety
+/// - `handle` must be a valid live pointer returned by [`fw_ffi_open_readonly`].
+/// - `rp_id` must be a valid non-empty NUL-terminated UTF-8 C string.
+/// - `out_json` must be a valid writable pointer; free returned strings with
+///   [`fw_ffi_string_free`].
+#[no_mangle]
+pub unsafe extern "C" fn fw_ffi_list_passkeys(
+    handle: *mut FwFfiHandle,
+    rp_id: *const c_char,
+    out_json: *mut *mut c_char,
+) -> FwFfiResult {
+    catch_unwind(AssertUnwindSafe(|| {
+        if out_json.is_null() {
+            return FwFfiResult::InvalidArg;
+        }
+        *out_json = ptr::null_mut();
+
+        let Some(handle_ref) = handle.as_ref() else {
+            return FwFfiResult::InvalidArg;
+        };
+        let rp_id_str = match parse_non_empty_c_str(rp_id) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let state = match handle_ref.inner.lock() {
+            Ok(guard) => guard,
+            Err(_) => return FwFfiResult::InternalError,
+        };
+        let Some(session) = state.session.as_ref() else {
+            return FwFfiResult::Locked;
+        };
+
+        let passkeys = session.list_passkeys(rp_id_str);
+        let payload: Vec<PasskeySummaryPayload<'_>> =
+            passkeys.iter().map(PasskeySummaryPayload::from).collect();
+        write_serialized_out(out_json, &payload, MIN_JSON_BUF_CAPACITY)
     }))
     .unwrap_or(FwFfiResult::InternalError)
 }
@@ -1099,16 +1172,12 @@ fn write_serialized_out<T: Serialize>(
         return FwFfiResult::InternalError;
     }
 
-    let raw = if buf.len() == buf.capacity() {
-        let mut exact = Vec::with_capacity(buf.len() + 1);
-        exact.extend_from_slice(&buf);
-        exact.push(0);
-        buf.zeroize();
-        exact
-    } else {
-        buf.push(0);
-        std::mem::take(&mut *buf)
-    };
+    // Always copy into an exact-capacity Vec so CString::from_vec_with_nul -> into_boxed_slice
+    // never reallocates/shrinks and leaves unzeroized plaintext in a freed heap buffer.
+    let mut raw = Vec::with_capacity(buf.len() + 1);
+    raw.extend_from_slice(&buf);
+    raw.push(0);
+    buf.zeroize();
 
     let cstr = match CString::from_vec_with_nul(raw) {
         Ok(s) => s,

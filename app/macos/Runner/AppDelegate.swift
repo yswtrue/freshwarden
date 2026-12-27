@@ -27,6 +27,17 @@ class AppDelegate: FlutterAppDelegate {
     return false
   }
 
+  override func applicationShouldHandleReopen(
+    _ sender: NSApplication,
+    hasVisibleWindows flag: Bool
+  ) -> Bool {
+    if !flag {
+      mainFlutterWindow?.makeKeyAndOrderFront(self)
+      sender.activate(ignoringOtherApps: true)
+    }
+    return true
+  }
+
   override func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
     return true
   }
@@ -88,7 +99,11 @@ class AppDelegate: FlutterAppDelegate {
 
     case "authenticate":
       let args = call.arguments as? [String: Any]
-      let reason = (args?["reason"] as? String) ?? "Unlock FreshWarden vault"
+      let trimmedReason = (args?["reason"] as? String)?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      let reason = (trimmedReason?.isEmpty == false)
+        ? trimmedReason!
+        : "Unlock FreshWarden vault"
       let allowDevicePasscode = (args?["allowDevicePasscode"] as? Bool) ?? true
       let policy: LAPolicy = allowDevicePasscode
         ? .deviceOwnerAuthentication

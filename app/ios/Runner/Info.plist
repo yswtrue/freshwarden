@@ -22,6 +22,12 @@
 	<string>????</string>
 	<key>CFBundleVersion</key>
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
+	<key>FWAppGroupIdentifier</key>
+	<string>group.com.freshwarden.shared</string>
+	<key>FWPrivateKeychainAccessGroup</key>
+	<string>$(DEVELOPMENT_TEAM).$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>FWKeychainAccessGroup</key>
+	<string>$(DEVELOPMENT_TEAM).com.freshwarden.shared</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>

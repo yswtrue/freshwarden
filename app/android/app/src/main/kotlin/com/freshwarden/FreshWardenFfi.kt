@@ -104,6 +104,18 @@ data class FfiCredential(
     val signature: FfiSignatureStatus,
 )
 
+/** Non-secret passkey summary returned by `fw_ffi_list_passkeys`. */
+data class FfiPasskeySummary(
+    val credentialId: String,
+    val rpId: String,
+    val rpName: String?,
+    val userName: String?,
+    val userDisplayName: String?,
+    val itemId: String?,
+    val itemName: String?,
+    val creationDate: String,
+)
+
 data class FfiPasskeyAssertionResponse(
     val credentialId: String,
     val userHandle: String,
@@ -143,6 +155,11 @@ class FreshWardenFfi private constructor(
     private external fun nativeGetCredential(
         handle: Long,
         cipherIdUtf8: ByteArray,
+        outJson: Array<ByteArray?>,
+    ): Int
+    private external fun nativeListPasskeys(
+        handle: Long,
+        rpIdUtf8: ByteArray,
         outJson: Array<ByteArray?>,
     ): Int
     private external fun nativePasskeyAssert(
@@ -221,6 +238,21 @@ class FreshWardenFfi private constructor(
             )
         }
         return credential
+    }
+
+    fun listPasskeys(rpId: String): List<FfiPasskeySummary> {
+        if (rpId.isEmpty()) {
+            throw FwFfiException(FwFfiResult.INVALID_ARG, "rpId must be non-empty.")
+        }
+        val raw = withUtf8(rpId) { rpBytes ->
+            callForJson { active, out -> nativeListPasskeys(active, rpBytes, out) }
+        }
+        val arr = JSONArray(raw)
+        val results = ArrayList<FfiPasskeySummary>(arr.length())
+        for (i in 0 until arr.length()) {
+            results.add(parsePasskeySummary(arr.getJSONObject(i)))
+        }
+        return results
     }
 
     fun passkeyAssert(
@@ -468,6 +500,18 @@ class FreshWardenFfi private constructor(
                 signature = parseSignature(obj.getJSONObject("signature")),
             )
         }
+
+        private fun parsePasskeySummary(obj: JSONObject): FfiPasskeySummary =
+            FfiPasskeySummary(
+                credentialId = obj.getString("credential_id"),
+                rpId = obj.getString("rp_id"),
+                rpName = obj.optNullableString("rp_name"),
+                userName = obj.optNullableString("user_name"),
+                userDisplayName = obj.optNullableString("user_display_name"),
+                itemId = obj.optNullableString("item_id"),
+                itemName = obj.optNullableString("item_name"),
+                creationDate = obj.getString("creation_date"),
+            )
 
         private fun parseAssertionResponse(obj: JSONObject): FfiPasskeyAssertionResponse =
             FfiPasskeyAssertionResponse(

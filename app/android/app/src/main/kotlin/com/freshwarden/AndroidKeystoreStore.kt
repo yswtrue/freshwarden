@@ -21,7 +21,8 @@ import javax.crypto.spec.GCMParameterSpec
  * Android Keystore-backed AES-256-GCM storage for:
  * 1. The biometric-bound wrapped `UserKey` unlocked strictly via `BiometricPrompt.CryptoObject`
  *    (used by `FreshWardenAutofillService` and `FreshWardenCredentialProviderService`, zero Argon2id).
- * 2. General app-private secrets bridged through `MobilePlatformChannel` (`keystoreSet/Get/Delete`).
+ * 2. General app-private secrets accessed strictly over native JNI (`FreshWardenSecretStoreBridge`)
+ *    so secret blobs never cross the Dart isolate.
  *
  * Security invariants:
  * - Only ciphertext + 12-byte GCM IV are persisted in `MODE_PRIVATE` SharedPreferences.
@@ -73,9 +74,10 @@ class AndroidKeystoreStore(context: Context) {
         require(userKey.isNotEmpty()) { "userKey must be non-empty." }
         val keyCopy = userKey.copyOf()
         try {
+            authenticatedCipher.updateAAD(secretAad(accountId, WRAPPED_USER_KEY_AAD_KEY))
             val ciphertext = authenticatedCipher.doFinal(keyCopy)
             val iv = authenticatedCipher.iv
-            val encoded = encodeEnvelope(iv, ciphertext)
+            val encoded = encodeEnvelope(ENVELOPE_VERSION, iv, ciphertext)
             prefs.edit()
                 .putString(wrappedUserKeyPrefKey(accountId), encoded)
                 .putString(ACTIVE_ACCOUNT_KEY, accountId)
@@ -95,6 +97,9 @@ class AndroidKeystoreStore(context: Context) {
         val envelope = decodeEnvelope(encoded)
             ?: throw IllegalStateException("Stored wrapped UserKey envelope is corrupted.")
         return try {
+            if (envelope.version == ENVELOPE_VERSION) {
+                authenticatedCipher.updateAAD(secretAad(accountId, WRAPPED_USER_KEY_AAD_KEY))
+            }
             authenticatedCipher.doFinal(envelope.ciphertext)
         } finally {
             envelope.iv.fill(0)
@@ -110,7 +115,12 @@ class AndroidKeystoreStore(context: Context) {
         editor.apply()
     }
 
-    /** Stores an app-private Keystore AES-256-GCM encrypted secret blob. */
+    fun hasSecret(accountId: String, key: String): Boolean {
+        if (accountId.isEmpty() || key.isEmpty()) return false
+        return prefs.contains(secretPrefKey(accountId, key))
+    }
+
+    /** Stores an app-private Keystore AES-256-GCM encrypted secret blob bound to `(accountId, key)` via AAD. */
     fun setSecret(accountId: String, key: String, plaintext: ByteArray) {
         require(accountId.isNotEmpty()) { "accountId must be non-empty." }
         require(key.isNotEmpty()) { "key must be non-empty." }
@@ -119,16 +129,17 @@ class AndroidKeystoreStore(context: Context) {
             val secretKey = getOrCreateSecretStoreKey()
             val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION).apply {
                 init(Cipher.ENCRYPT_MODE, secretKey)
+                updateAAD(secretAad(accountId, key))
             }
             val ciphertext = cipher.doFinal(plainCopy)
-            val encoded = encodeEnvelope(cipher.iv, ciphertext)
+            val encoded = encodeEnvelope(ENVELOPE_VERSION, cipher.iv, ciphertext)
             prefs.edit().putString(secretPrefKey(accountId, key), encoded).apply()
         } finally {
             plainCopy.fill(0)
         }
     }
 
-    /** Reads and decrypts an app-private secret blob, or returns `null` if absent. */
+    /** Reads and decrypts an app-private secret blob (v2 AAD-bound or backward-compatible v1), or returns `null` if absent. */
     fun getSecret(accountId: String, key: String): ByteArray? {
         require(accountId.isNotEmpty()) { "accountId must be non-empty." }
         require(key.isNotEmpty()) { "key must be non-empty." }
@@ -138,6 +149,9 @@ class AndroidKeystoreStore(context: Context) {
         return try {
             val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION).apply {
                 init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, envelope.iv))
+                if (envelope.version == ENVELOPE_VERSION) {
+                    updateAAD(secretAad(accountId, key))
+                }
             }
             cipher.doFinal(envelope.ciphertext)
         } finally {
@@ -255,11 +269,17 @@ class AndroidKeystoreStore(context: Context) {
         return generator.generateKey()
     }
 
-    private data class Envelope(val iv: ByteArray, val ciphertext: ByteArray)
+    private data class Envelope(val version: Byte, val iv: ByteArray, val ciphertext: ByteArray)
 
-    private fun encodeEnvelope(iv: ByteArray, ciphertext: ByteArray): String {
+    private fun secretAad(accountId: String, key: String): ByteArray {
+        val accountBytes = accountId.toByteArray(Charsets.UTF_8)
+        val keyBytes = key.toByteArray(Charsets.UTF_8)
+        return "v2:${accountBytes.size}:$accountId:${keyBytes.size}:$key".toByteArray(Charsets.UTF_8)
+    }
+
+    private fun encodeEnvelope(version: Byte, iv: ByteArray, ciphertext: ByteArray): String {
         val out = ByteArray(2 + iv.size + ciphertext.size)
-        out[0] = ENVELOPE_VERSION
+        out[0] = version
         out[1] = iv.size.toByte()
         System.arraycopy(iv, 0, out, 2, iv.size)
         System.arraycopy(ciphertext, 0, out, 2 + iv.size, ciphertext.size)
@@ -277,12 +297,14 @@ class AndroidKeystoreStore(context: Context) {
             return null
         }
         return try {
-            if (raw.size < 3 || raw[0] != ENVELOPE_VERSION) return null
+            if (raw.size < 3) return null
+            val version = raw[0]
+            if (version != ENVELOPE_VERSION_V1 && version != ENVELOPE_VERSION) return null
             val ivLen = raw[1].toInt() and 0xFF
             if (ivLen != GCM_IV_BYTES || raw.size <= 2 + ivLen) return null
             val iv = raw.copyOfRange(2, 2 + ivLen)
             val ciphertext = raw.copyOfRange(2 + ivLen, raw.size)
-            Envelope(iv, ciphertext)
+            Envelope(version, iv, ciphertext)
         } finally {
             raw.fill(0)
         }
@@ -312,7 +334,9 @@ class AndroidKeystoreStore(context: Context) {
         private const val PREFS_NAME = "freshwarden_keystore_prefs"
         private const val ACTIVE_ACCOUNT_KEY = "active_account_id"
         private const val VAULT_DB_FILE_NAME = "vault.db"
-        private const val ENVELOPE_VERSION: Byte = 0x01
+        private const val WRAPPED_USER_KEY_AAD_KEY = "__wrapped_user_key__"
+        private const val ENVELOPE_VERSION_V1: Byte = 0x01
+        private const val ENVELOPE_VERSION: Byte = 0x02
         private const val GCM_IV_BYTES = 12
         private const val GCM_TAG_BITS = 128
         private val HEX_CHARS = "0123456789abcdef".toCharArray()

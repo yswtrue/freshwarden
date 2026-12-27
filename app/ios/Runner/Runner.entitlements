@@ -10,9 +10,11 @@
 	<array>
 		<string>group.com.freshwarden.shared</string>
 	</array>
-	<!-- Shared Data Protection Keychain Access Group holding the biometric-wrapped UserKey. -->
+	<!-- Private app access group first (default for private Keychain items), followed by
+	     the shared Data Protection Keychain Access Group holding the biometric-wrapped UserKey. -->
 	<key>keychain-access-groups</key>
 	<array>
+		<string>$(AppIdentifierPrefix)$(CFBundleIdentifier)</string>
 		<string>$(AppIdentifierPrefix)com.freshwarden.shared</string>
 	</array>
 </dict>

@@ -9,6 +9,9 @@ import UniformTypeIdentifiers
 @objc class AppDelegate: FlutterAppDelegate {
   private static let mobileChannelName = "com.freshwarden/mobile_platform"
   private static let keystoreService = "com.freshwarden.keystore"
+  private static let wrappedUserKeyService = "com.freshwarden.wrapped-user-key"
+  private static let biometricUserKeyName = "biometric_user_key"
+  private static let defaultAppGroupIdentifier = "group.com.freshwarden.shared"
 
   private var mobileChannel: FlutterMethodChannel?
   private var activeQrCompletion: ((String?) -> Void)?
@@ -50,19 +53,21 @@ import UniformTypeIdentifiers
     case "scanQrCode":
       handleScanQrCode(result: result)
 
-    case "keystoreSet":
-      handleKeystoreSet(call, result: result)
-
-    case "keystoreGet":
-      handleKeystoreGet(call, result: result)
-
-    case "keystoreDelete":
-      handleKeystoreDelete(call, result: result)
-
     case "drainPendingAutofillUsage":
+      let args = call.arguments as? [String: Any]
+      _ = args?["accountId"] as? String
       DispatchQueue.main.async {
         result([])
       }
+
+    case "getNoBackupDir":
+      handleGetNoBackupDir(result: result)
+
+    case "enrollBiometricUserKey":
+      handleEnrollBiometricUserKey(call, result: result)
+
+    case "clearBiometricUserKey":
+      handleClearBiometricUserKey(call, result: result)
 
     default:
       DispatchQueue.main.async {
@@ -119,7 +124,7 @@ import UniformTypeIdentifiers
 
     var payload: [String: Any] = [
       "available": available,
-      "enabledByUser": false,
+      "enabledByUser": available && Self.hasWrappedUserKey(),
       "assurance": assurance,
     ]
     if let notice {
@@ -329,21 +334,65 @@ import UniformTypeIdentifiers
     return current
   }
 
-  // MARK: - Keychain Secret Store (kSecAttrAccessibleWhenUnlockedThisDeviceOnly)
+  // MARK: - No-Backup Storage & Native Biometric UserKey Enrollment
 
-  private func handleKeystoreSet(
+  private func handleGetNoBackupDir(result: @escaping FlutterResult) {
+    do {
+      var targetDir: URL
+      let appGroupId = Self.resolvedAppGroupIdentifier()
+      if let appGroupId,
+         let containerURL = FileManager.default.containerURL(
+           forSecurityApplicationGroupIdentifier: appGroupId
+         ) {
+        targetDir = containerURL
+      } else {
+        let appSupport = try FileManager.default.url(
+          for: .applicationSupportDirectory,
+          in: .userDomainMask,
+          appropriateFor: nil,
+          create: true
+        )
+        targetDir = appSupport.appendingPathComponent("FreshWarden", isDirectory: true)
+      }
+
+      try FileManager.default.createDirectory(
+        at: targetDir,
+        withIntermediateDirectories: true,
+        attributes: nil
+      )
+      var resourceValues = URLResourceValues()
+      resourceValues.isExcludedFromBackup = true
+      try targetDir.setResourceValues(resourceValues)
+
+      let resolvedPath = targetDir.path
+      DispatchQueue.main.async {
+        result(resolvedPath)
+      }
+    } catch {
+      DispatchQueue.main.async {
+        result(
+          FlutterError(
+            code: "no_backup_dir_error",
+            message: "Failed to resolve no-backup storage directory: \(error.localizedDescription)",
+            details: nil
+          )
+        )
+      }
+    }
+  }
+
+  private func handleEnrollBiometricUserKey(
     _ call: FlutterMethodCall,
     result: @escaping FlutterResult
   ) {
     guard let args = call.arguments as? [String: Any],
-          let accountId = args["accountId"] as? String, !accountId.isEmpty,
-          let key = args["key"] as? String, !key.isEmpty,
-          let bytes = args["bytes"] as? FlutterStandardTypedData else {
+          let accountId = args["accountId"] as? String,
+          !accountId.isEmpty else {
       DispatchQueue.main.async {
         result(
           FlutterError(
             code: "invalid_args",
-            message: "keystoreSet requires non-empty accountId, key, and bytes.",
+            message: "enrollBiometricUserKey requires a non-empty accountId.",
             details: nil
           )
         )
@@ -351,35 +400,70 @@ import UniformTypeIdentifiers
       return
     }
 
-    var secretData = Data(bytes.data)
+    var readQuery = Self.keystoreBaseQuery(
+      accountId: accountId,
+      key: Self.biometricUserKeyName
+    )
+    readQuery[kSecReturnData as String] = true
+    readQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+
+    var item: CFTypeRef?
+    let readStatus = SecItemCopyMatching(readQuery as CFDictionary, &item)
+    guard readStatus == errSecSuccess, var secretData = item as? Data, !secretData.isEmpty else {
+      let code = readStatus == errSecItemNotFound ? "key_not_found" : "keystore_error"
+      DispatchQueue.main.async {
+        result(
+          FlutterError(
+            code: code,
+            message: "Biometric user key could not be read from private Keychain (OSStatus \(readStatus)).",
+            details: nil
+          )
+        )
+      }
+      return
+    }
     defer {
       if !secretData.isEmpty {
         secretData.resetBytes(in: 0..<secretData.count)
       }
     }
 
-    let query = Self.keystoreBaseQuery(accountId: accountId, key: key)
-    var addQuery = query
-    addQuery[kSecValueData as String] = secretData
-    addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-
-    var status = SecItemAdd(addQuery as CFDictionary, nil)
-    if status == errSecDuplicateItem {
-      let updateAttrs: [String: Any] = [
-        kSecValueData as String: secretData,
-        kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-      ]
-      status = SecItemUpdate(query as CFDictionary, updateAttrs as CFDictionary)
+    var accessControlError: Unmanaged<CFError>?
+    guard let accessControl = SecAccessControlCreateWithFlags(
+      kCFAllocatorDefault,
+      kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+      .userPresence,
+      &accessControlError
+    ) else {
+      let detail = accessControlError?.takeRetainedValue().localizedDescription ?? "unknown error"
+      DispatchQueue.main.async {
+        result(
+          FlutterError(
+            code: "keystore_error",
+            message: "Failed to create biometric SecAccessControl: \(detail)",
+            details: nil
+          )
+        )
+      }
+      return
     }
 
+    let baseSharedQuery = Self.wrappedUserKeyBaseQuery(accountId: accountId)
+    _ = SecItemDelete(baseSharedQuery as CFDictionary)
+
+    var addQuery = baseSharedQuery
+    addQuery[kSecValueData as String] = secretData
+    addQuery[kSecAttrAccessControl as String] = accessControl
+
+    let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
     DispatchQueue.main.async {
-      if status == errSecSuccess {
-        result(nil)
+      if addStatus == errSecSuccess {
+        result(true)
       } else {
         result(
           FlutterError(
             code: "keystore_error",
-            message: "Keychain write failed with OSStatus \(status).",
+            message: "Failed to store wrapped biometric UserKey (OSStatus \(addStatus)).",
             details: nil
           )
         )
@@ -387,92 +471,16 @@ import UniformTypeIdentifiers
     }
   }
 
-  private func handleKeystoreGet(
+  private func handleClearBiometricUserKey(
     _ call: FlutterMethodCall,
     result: @escaping FlutterResult
   ) {
-    guard let args = call.arguments as? [String: Any],
-          let accountId = args["accountId"] as? String, !accountId.isEmpty,
-          let key = args["key"] as? String, !key.isEmpty else {
-      DispatchQueue.main.async {
-        result(
-          FlutterError(
-            code: "invalid_args",
-            message: "keystoreGet requires non-empty accountId and key.",
-            details: nil
-          )
-        )
-      }
-      return
-    }
-
-    var query = Self.keystoreBaseQuery(accountId: accountId, key: key)
-    query[kSecReturnData as String] = true
-    query[kSecMatchLimit as String] = kSecMatchLimitOne
-
-    var item: CFTypeRef?
-    let status = SecItemCopyMatching(query as CFDictionary, &item)
-
-    if status == errSecItemNotFound {
-      DispatchQueue.main.async {
-        result(nil)
-      }
-      return
-    }
-
-    guard status == errSecSuccess else {
-      DispatchQueue.main.async {
-        result(
-          FlutterError(
-            code: "keystore_error",
-            message: "Keychain read failed with OSStatus \(status).",
-            details: nil
-          )
-        )
-      }
-      return
-    }
-
-    guard var rawData = item as? Data else {
-      DispatchQueue.main.async {
-        result(nil)
-      }
-      return
-    }
-    defer {
-      if !rawData.isEmpty {
-        rawData.resetBytes(in: 0..<rawData.count)
-      }
-    }
-
-    let typed = FlutterStandardTypedData(bytes: rawData)
-    DispatchQueue.main.async {
-      result(typed)
-    }
-  }
-
-  private func handleKeystoreDelete(
-    _ call: FlutterMethodCall,
-    result: @escaping FlutterResult
-  ) {
-    guard let args = call.arguments as? [String: Any],
-          let accountId = args["accountId"] as? String, !accountId.isEmpty,
-          let key = args["key"] as? String, !key.isEmpty else {
-      DispatchQueue.main.async {
-        result(
-          FlutterError(
-            code: "invalid_args",
-            message: "keystoreDelete requires non-empty accountId and key.",
-            details: nil
-          )
-        )
-      }
-      return
-    }
-
-    let query = Self.keystoreBaseQuery(accountId: accountId, key: key)
+    let args = call.arguments as? [String: Any]
+    let accountId = (args?["accountId"] as? String)?.isEmpty == false
+      ? args?["accountId"] as? String
+      : nil
+    let query = Self.wrappedUserKeyBaseQuery(accountId: accountId)
     let status = SecItemDelete(query as CFDictionary)
-
     DispatchQueue.main.async {
       if status == errSecSuccess || status == errSecItemNotFound {
         result(nil)
@@ -480,7 +488,7 @@ import UniformTypeIdentifiers
         result(
           FlutterError(
             code: "keystore_error",
-            message: "Keychain delete failed with OSStatus \(status).",
+            message: "Failed to clear wrapped biometric UserKey (OSStatus \(status)).",
             details: nil
           )
         )
@@ -488,14 +496,96 @@ import UniformTypeIdentifiers
     }
   }
 
+  private static func hasWrappedUserKey() -> Bool {
+    let silentContext = LAContext()
+    silentContext.interactionNotAllowed = true
+    var query = wrappedUserKeyBaseQuery(accountId: nil)
+    query[kSecReturnAttributes as String] = true
+    query[kSecReturnData as String] = false
+    query[kSecMatchLimit as String] = kSecMatchLimitOne
+    query[kSecUseAuthenticationContext as String] = silentContext
+
+    var item: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary, &item)
+    return status == errSecSuccess || status == errSecInteractionNotAllowed
+  }
+
+  private static func wrappedUserKeyBaseQuery(accountId: String?) -> [String: Any] {
+    var query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: wrappedUserKeyService,
+    ]
+    if let sharedGroup = sharedKeychainAccessGroup() {
+      query[kSecAttrAccessGroup as String] = sharedGroup
+    }
+    if let accountId, !accountId.isEmpty {
+      query[kSecAttrAccount as String] = accountId
+    }
+    return query
+  }
+
   private static func keystoreBaseQuery(accountId: String, key: String) -> [String: Any] {
     // Length-prefixed composite key prevents delimiter collisions across arbitrary account IDs.
     let scopedAccount = "\(accountId.utf8.count):\(accountId):\(key)"
-    return [
+    var query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: keystoreService,
       kSecAttrAccount as String: scopedAccount,
     ]
+    // Explicitly pin private Keychain items to the app's private access group so they never
+    // inherit or leak into the shared AutoFill Keychain Access Group.
+    if let privateGroup = privateKeychainAccessGroup() {
+      query[kSecAttrAccessGroup as String] = privateGroup
+    }
+    return query
+  }
+
+  private static func resolvedAppGroupIdentifier() -> String? {
+    if let configured = Bundle.main.object(forInfoDictionaryKey: "FWAppGroupIdentifier") as? String,
+       !configured.isEmpty,
+       !configured.contains("$(") {
+      return configured
+    }
+    return defaultAppGroupIdentifier
+  }
+
+  private static func sharedKeychainAccessGroup() -> String? {
+    if let configured = Bundle.main.object(forInfoDictionaryKey: "FWKeychainAccessGroup") as? String,
+       !configured.isEmpty,
+       !configured.contains("$("),
+       hasValidTeamIDPrefix(configured) {
+      return configured
+    }
+    return nil
+  }
+
+  private static func privateKeychainAccessGroup() -> String? {
+    if let configured = Bundle.main.object(forInfoDictionaryKey: "FWPrivateKeychainAccessGroup") as? String,
+       !configured.isEmpty,
+       !configured.contains("$("),
+       hasValidTeamIDPrefix(configured) {
+      return configured
+    }
+    if let shared = sharedKeychainAccessGroup(),
+       let dot = shared.firstIndex(of: "."),
+       let bundleId = Bundle.main.bundleIdentifier,
+       !bundleId.isEmpty {
+      return "\(shared[..<dot]).\(bundleId)"
+    }
+    return nil
+  }
+
+  private static func hasValidTeamIDPrefix(_ value: String) -> Bool {
+    guard let dotIndex = value.firstIndex(of: ".") else {
+      return false
+    }
+    let prefix = value[..<dotIndex]
+    guard prefix.count == 10 else {
+      return false
+    }
+    return prefix.unicodeScalars.allSatisfy { scalar in
+      (scalar >= "A" && scalar <= "Z") || (scalar >= "0" && scalar <= "9")
+    }
   }
 }
 
@@ -556,6 +646,29 @@ private final class FwQrScannerViewController: UIViewController,
   override func viewWillDisappear(_ animated: Bool) {
     super.viewWillDisappear(animated)
     stopSession()
+  }
+
+  override func viewDidDisappear(_ animated: Bool) {
+    super.viewDidDisappear(animated)
+    if isBeingDismissed || presentingViewController == nil {
+      finish(with: nil, dismiss: false)
+    }
+  }
+
+  deinit {
+    let session = captureSession
+    sessionQueue.async {
+      if session.isRunning {
+        session.stopRunning()
+      }
+    }
+    if !didFinish, let callback = onComplete {
+      didFinish = true
+      onComplete = nil
+      DispatchQueue.main.async {
+        callback(nil)
+      }
+    }
   }
 
   private func configureCaptureSession() {

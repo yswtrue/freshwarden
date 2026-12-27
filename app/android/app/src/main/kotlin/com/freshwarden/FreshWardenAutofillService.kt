@@ -149,15 +149,39 @@ internal object AssistStructureParser {
         val passwordIds = LinkedHashSet<AutofillId>()
         var webDomain: String? = null
         var webScheme: String? = null
+        var webDomainConflict = false
+        var invalidWebScheme = false
 
         val packageName = structure.activityComponent?.packageName?.takeIf { it.isNotBlank() }
         val trustedBrowser = TrustedBrowserAllowlist.isTrustedBrowserPackage(packageName)
 
         fun visit(node: AssistStructure.ViewNode) {
-            // Anti-phishing: trust `node.webDomain` ONLY for explicitly allowlisted browsers.
-            if (trustedBrowser && webDomain.isNullOrEmpty() && !node.webDomain.isNullOrBlank()) {
-                webDomain = node.webDomain?.trim()
-                webScheme = node.webScheme?.trim()?.takeIf { it.isNotEmpty() }
+            // Anti-phishing: trust `node.webDomain` ONLY for explicitly allowlisted browsers,
+            // and fail closed if conflicting domains appear across frames or if webScheme is
+            // present and not http/https.
+            if (trustedBrowser) {
+                val nodeDomain = node.webDomain?.trim()?.takeIf { it.isNotEmpty() }
+                if (nodeDomain != null) {
+                    val normalizedDomain = nodeDomain.lowercase(Locale.ROOT).trimEnd('.')
+                    val existing = webDomain
+                    if (existing == null) {
+                        webDomain = nodeDomain
+                    } else if (existing.lowercase(Locale.ROOT).trimEnd('.') != normalizedDomain) {
+                        webDomainConflict = true
+                    }
+                }
+
+                val nodeScheme = node.webScheme?.trim()?.takeIf { it.isNotEmpty() }
+                if (nodeScheme != null) {
+                    val normalizedScheme = nodeScheme.lowercase(Locale.ROOT)
+                    if (normalizedScheme != "http" && normalizedScheme != "https") {
+                        invalidWebScheme = true
+                    } else if (webScheme == null) {
+                        webScheme = normalizedScheme
+                    } else if (webScheme != normalizedScheme) {
+                        webDomainConflict = true
+                    }
+                }
             }
 
             val id = node.autofillId
@@ -166,19 +190,27 @@ internal object AssistStructureParser {
                 val hintText = node.hint?.lowercase(Locale.ROOT).orEmpty()
                 val idEntry = node.idEntry?.lowercase(Locale.ROOT).orEmpty()
                 val inputType = node.inputType
+                val inputClass = inputType and InputType.TYPE_MASK_CLASS
                 val variation = inputType and InputType.TYPE_MASK_VARIATION
+                val isTextClass = inputClass == InputType.TYPE_CLASS_TEXT
+                val isNumberClass = inputClass == InputType.TYPE_CLASS_NUMBER
 
                 val isPassword = hints.any { it == View.AUTOFILL_HINT_PASSWORD } ||
-                    variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
-                    variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
-                    variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                    (isTextClass && (
+                        variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                            variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+                            variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                        )) ||
+                    (isNumberClass && variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD) ||
                     idEntry.contains("password") ||
                     hintText.contains("password")
 
                 val isUsername = hints.any {
                     it == View.AUTOFILL_HINT_USERNAME || it == View.AUTOFILL_HINT_EMAIL_ADDRESS
-                } || variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
-                    variation == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS ||
+                } || (isTextClass && (
+                    variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
+                        variation == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS
+                    )) ||
                     idEntry.contains("username") ||
                     idEntry.contains("email") ||
                     hintText.contains("username") ||
@@ -199,11 +231,10 @@ internal object AssistStructureParser {
             visit(structure.getWindowNodeAt(i).rootViewNode)
         }
 
-        val normalizedWebUrl = if (trustedBrowser) {
+        val normalizedWebUrl = if (trustedBrowser && !webDomainConflict && !invalidWebScheme) {
             webDomain?.let { rawDomain ->
                 val cleanDomain = rawDomain.trim()
-                val rawScheme = (webScheme ?: "https").lowercase(Locale.ROOT)
-                val scheme = if (rawScheme == "http" || rawScheme == "https") rawScheme else "https"
+                val scheme = webScheme ?: "https"
                 if (cleanDomain.isEmpty() || cleanDomain.contains('@') || cleanDomain.any { it.isWhitespace() }) {
                     null
                 } else if (cleanDomain.contains("://")) {

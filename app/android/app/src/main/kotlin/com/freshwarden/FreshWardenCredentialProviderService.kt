@@ -34,6 +34,7 @@ import androidx.credentials.provider.PublicKeyCredentialEntry
 import androidx.fragment.app.FragmentActivity
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Android 14+ (`API 34+`) `CredentialProviderService` for Passkey assertions.
@@ -67,7 +68,7 @@ class FreshWardenCredentialProviderService : CredentialProviderService() {
         }
 
         val entries = ArrayList<PublicKeyCredentialEntry>()
-        for ((index, option) in request.beginGetCredentialOptions.withIndex()) {
+        for (option in request.beginGetCredentialOptions) {
             if (option !is BeginGetPublicKeyCredentialOption) continue
             val rpId = runCatching {
                 JSONObject(option.requestJson).optString("rpId").takeIf { it.isNotBlank() }
@@ -84,7 +85,7 @@ class FreshWardenCredentialProviderService : CredentialProviderService() {
             }
             val pendingIntent = PendingIntent.getActivity(
                 this,
-                REQUEST_CODE_BASE + index,
+                nextRequestCode.getAndIncrement(),
                 unlockIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
             )
@@ -128,6 +129,7 @@ class FreshWardenCredentialProviderService : CredentialProviderService() {
         internal const val EXTRA_ACCOUNT_ID = "com.freshwarden.passkey.ACCOUNT_ID"
         internal const val EXTRA_RP_ID = "com.freshwarden.passkey.RP_ID"
         private const val REQUEST_CODE_BASE = 4100
+        private val nextRequestCode = AtomicInteger(REQUEST_CODE_BASE)
     }
 }
 
@@ -308,34 +310,20 @@ class CredentialProviderUnlockActivity : FragmentActivity() {
     private fun findMatchingPasskeys(
         ffi: FreshWardenFfi,
         request: ParsedPasskeyRequest,
-    ): List<FfiFido2Metadata> {
-        val matches = ffi.matchDomain("https://${request.rpId}")
-            .filter { it.hasPasskey && !it.signature.isInvalid }
-        val result = ArrayList<FfiFido2Metadata>()
+    ): List<FfiPasskeySummary> {
         val allowed = request.allowCredentialIds
-        for (summary in matches) {
-            val cred = try {
-                ffi.getCredential(summary.id)
-            } catch (_: FwFfiException) {
-                continue
-            }
-            if (cred.signature.isInvalid) continue
-            for (passkey in cred.fido2Credentials) {
-                val rpMatches = passkey.rpId.equals(request.rpId, ignoreCase = true)
-                val idAllowed = allowed.isEmpty() || allowed.contains(passkey.credentialId)
-                if (rpMatches && idAllowed) {
-                    result.add(passkey)
-                }
-            }
+        return ffi.listPasskeys(request.rpId).filter { passkey ->
+            val rpMatches = passkey.rpId.equals(request.rpId, ignoreCase = true)
+            val idAllowed = allowed.isEmpty() || allowed.contains(passkey.credentialId)
+            rpMatches && idAllowed
         }
-        return result
     }
 
     private fun showPasskeyPicker(
         ffi: FreshWardenFfi,
         request: ParsedPasskeyRequest,
         clientDataHash: ByteArray,
-        candidates: List<FfiFido2Metadata>,
+        candidates: List<FfiPasskeySummary>,
         uvVerified: Boolean,
     ) {
         val labels = candidates.map { pk ->
