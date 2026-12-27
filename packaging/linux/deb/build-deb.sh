@@ -194,10 +194,11 @@ FreshWarden Post-Install Steps
 EOF
 
 INSTALLED_SIZE_KB="$(du -sk "${STAGE}/usr" | awk '{print $1}')"
+DEB_VERSION="${VERSION/-/\~}"
 
 cat > "${STAGE}/DEBIAN/control" <<EOF
 Package: freshwarden
-Version: ${VERSION}
+Version: ${DEB_VERSION}
 Section: utils
 Priority: optional
 Architecture: ${ARCH}

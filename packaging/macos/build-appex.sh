@@ -9,10 +9,11 @@ set -euo pipefail
 # Usage:
 #   packaging/macos/build-appex.sh [--profile release|debug] [--out-dir DIR]
 #                                  [--app-bundle PATH --appex-bundle PATH]
+#                                  [--runner-entitlements PATH]
 #                                  [--codesign-identity ID|--ad-hoc]
 #                                  [--team-id TEAM_ID]
 #                                  [--xcode-workspace PATH --scheme NAME]
-#                                  [--expand-entitlements OUT_PLIST --team-id TEAM_ID]
+#                                  [--expand-entitlements OUT_PLIST|OUT_DIR --team-id TEAM_ID]
 #                                  [--help]
 #
 # Xcode target settings for `AutoFillExtension`:
@@ -43,16 +44,20 @@ XCODE_WORKSPACE=""
 XCODE_SCHEME=""
 EXPAND_OUT_PLIST=""
 TMP_ENTITLEMENTS=""
+TMP_RUNNER_ENTITLEMENTS=""
 
 cleanup() {
   if [[ -n "${TMP_ENTITLEMENTS}" && -f "${TMP_ENTITLEMENTS}" ]]; then
     rm -f "${TMP_ENTITLEMENTS}"
   fi
+  if [[ -n "${TMP_RUNNER_ENTITLEMENTS}" && -f "${TMP_RUNNER_ENTITLEMENTS}" ]]; then
+    rm -f "${TMP_RUNNER_ENTITLEMENTS}"
+  fi
 }
 trap cleanup EXIT
 
 usage() {
-  sed -n '4,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '4,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 validate_team_id() {
@@ -96,6 +101,10 @@ while [[ $# -gt 0 ]]; do
       APPEX_BUNDLE="${2:?--appex-bundle requires a .appex path}"
       shift 2
       ;;
+    --runner-entitlements)
+      RUNNER_ENTITLEMENTS="${2:?--runner-entitlements requires a plist path}"
+      shift 2
+      ;;
     --codesign-identity)
       CODESIGN_IDENTITY="${2:?--codesign-identity requires an identity or '-'}"
       shift 2
@@ -137,8 +146,14 @@ if [[ -n "${EXPAND_OUT_PLIST}" ]]; then
     echo "--expand-entitlements requires --team-id <ID> (or TEAM_ID env var)." >&2
     exit 1
   fi
-  expand_entitlements "${APPEX_ENTITLEMENTS}" "${EXPAND_OUT_PLIST}" "${TEAM_ID}"
-  echo "==> Expanded entitlements written to ${EXPAND_OUT_PLIST}"
+  if [[ -d "${EXPAND_OUT_PLIST}" ]]; then
+    expand_entitlements "${RUNNER_ENTITLEMENTS}" "${EXPAND_OUT_PLIST}/Runner.entitlements" "${TEAM_ID}"
+    expand_entitlements "${APPEX_ENTITLEMENTS}" "${EXPAND_OUT_PLIST}/AutoFillExtension.entitlements" "${TEAM_ID}"
+    echo "==> Expanded Runner.entitlements and AutoFillExtension.entitlements into ${EXPAND_OUT_PLIST}"
+  else
+    expand_entitlements "${APPEX_ENTITLEMENTS}" "${EXPAND_OUT_PLIST}" "${TEAM_ID}"
+    echo "==> Expanded entitlements written to ${EXPAND_OUT_PLIST}"
+  fi
   exit 0
 fi
 
@@ -254,16 +269,20 @@ if [[ -n "${APP_BUNDLE}" || -n "${APPEX_BUNDLE}" ]]; then
   if [[ -n "${CODESIGN_IDENTITY}" ]]; then
     SIGN_ARGS=(--force --sign "${CODESIGN_IDENTITY}")
     ENTITLEMENTS_TO_SIGN="${APPEX_ENTITLEMENTS}"
+    RUNNER_ENTITLEMENTS_TO_SIGN="${RUNNER_ENTITLEMENTS}"
 
     if [[ "${CODESIGN_IDENTITY}" == "-" ]]; then
       echo "WARNING: Ad-hoc signing cannot satisfy restricted entitlements (autofill-credential-provider, Team-ID App Groups, Data Protection Keychain Access Groups) without a provisioning profile." >&2
       echo "WARNING: Skipping --options runtime for ad-hoc signing." >&2
       if [[ -n "${TEAM_ID}" ]]; then
         TMP_ENTITLEMENTS="$(mktemp "${TMPDIR:-/tmp}/fw-appex-entitlements.XXXXXX")"
+        TMP_RUNNER_ENTITLEMENTS="$(mktemp "${TMPDIR:-/tmp}/fw-runner-entitlements.XXXXXX")"
         expand_entitlements "${APPEX_ENTITLEMENTS}" "${TMP_ENTITLEMENTS}" "${TEAM_ID}"
+        expand_entitlements "${RUNNER_ENTITLEMENTS}" "${TMP_RUNNER_ENTITLEMENTS}" "${TEAM_ID}"
         ENTITLEMENTS_TO_SIGN="${TMP_ENTITLEMENTS}"
+        RUNNER_ENTITLEMENTS_TO_SIGN="${TMP_RUNNER_ENTITLEMENTS}"
       else
-        echo "WARNING: --team-id not set; \$(TeamIdentifierPrefix) and \$(AppIdentifierPrefix) remain unexpanded in ${APPEX_ENTITLEMENTS}." >&2
+        echo "WARNING: --team-id not set; \$(TeamIdentifierPrefix) and \$(AppIdentifierPrefix) remain unexpanded in ${APPEX_ENTITLEMENTS} and ${RUNNER_ENTITLEMENTS}." >&2
       fi
     else
       if [[ -z "${TEAM_ID}" ]]; then
@@ -271,8 +290,11 @@ if [[ -n "${APP_BUNDLE}" || -n "${APPEX_BUNDLE}" ]]; then
         exit 1
       fi
       TMP_ENTITLEMENTS="$(mktemp "${TMPDIR:-/tmp}/fw-appex-entitlements.XXXXXX")"
+      TMP_RUNNER_ENTITLEMENTS="$(mktemp "${TMPDIR:-/tmp}/fw-runner-entitlements.XXXXXX")"
       expand_entitlements "${APPEX_ENTITLEMENTS}" "${TMP_ENTITLEMENTS}" "${TEAM_ID}"
+      expand_entitlements "${RUNNER_ENTITLEMENTS}" "${TMP_RUNNER_ENTITLEMENTS}" "${TEAM_ID}"
       ENTITLEMENTS_TO_SIGN="${TMP_ENTITLEMENTS}"
+      RUNNER_ENTITLEMENTS_TO_SIGN="${TMP_RUNNER_ENTITLEMENTS}"
       SIGN_ARGS+=(--options runtime --timestamp)
     fi
 
@@ -283,7 +305,7 @@ if [[ -n "${APP_BUNDLE}" || -n "${APPEX_BUNDLE}" ]]; then
 
     echo "==> Re-signing containing app bundle with identity '${CODESIGN_IDENTITY}'"
     codesign "${SIGN_ARGS[@]}" \
-      --entitlements "${RUNNER_ENTITLEMENTS}" \
+      --entitlements "${RUNNER_ENTITLEMENTS_TO_SIGN}" \
       "${APP_BUNDLE}"
   else
     echo "==> Skipping codesign (pass --codesign-identity <ID> or --ad-hoc to sign)."

@@ -1,8 +1,50 @@
 id: rust-no-unwrap-in-ffi
 snapshots:
+  "pub fn fail() { panic!(\"boom\"); }\n":
+    labels:
+    - source: panic!("boom")
+      style: primary
+      start: 16
+      end: 30
+  "pub fn fail() { todo!(\"later\"); }\n":
+    labels:
+    - source: todo!("later")
+      style: primary
+      start: 16
+      end: 30
+  "pub fn fail() { unimplemented!(); }\n":
+    labels:
+    - source: unimplemented!()
+      style: primary
+      start: 16
+      end: 32
+  "pub fn fail() { unreachable!(\"bad state\"); }\n":
+    labels:
+    - source: unreachable!("bad state")
+      style: primary
+      start: 16
+      end: 41
+  "pub fn parse(x: Option<i32>) -> i32 { x.expect(\"must exist\") }\n":
+    labels:
+    - source: x.expect("must exist")
+      style: primary
+      start: 38
+      end: 60
   "pub fn parse(x: Option<i32>) -> i32 { x.unwrap() }\n":
     labels:
     - source: x.unwrap()
       style: primary
       start: 38
       end: 48
+  "pub fn parse(x: Result<i32, i32>) -> i32 { x.expect_err(\"must fail\") }\n":
+    labels:
+    - source: x.expect_err("must fail")
+      style: primary
+      start: 43
+      end: 68
+  "pub fn parse(x: Result<i32, i32>) -> i32 { x.unwrap_err() }\n":
+    labels:
+    - source: x.unwrap_err()
+      style: primary
+      start: 43
+      end: 57

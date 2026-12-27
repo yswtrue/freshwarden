@@ -1,15 +1,28 @@
 id: rust-no-println-in-lib
 language: Rust
 severity: error
-message: "Do not use println!/eprintln! in library crates; return structured errors or use tracing/logging instead."
+message: "Do not use print!/println!/eprint!/eprintln! in library crates or fw-agent library modules; return structured errors or use tracing/logging instead."
 files:
   - "core/crates/fw-crypto/src/**/*.rs"
   - "core/crates/fw-api/src/**/*.rs"
   - "core/crates/fw-storage/src/**/*.rs"
   - "core/crates/fw-core/src/**/*.rs"
+  - "core/crates/fw-agent/src/**/*.rs"
   - "core/crates/fw-ffi/src/**/*.rs"
   - "core/crates/fw-frb/src/**/*.rs"
+ignores:
+  - "core/crates/fw-agent/src/main.rs"
 rule:
   any:
     - pattern: println!($$$)
     - pattern: eprintln!($$$)
+    - pattern: print!($$$)
+    - pattern: eprint!($$$)
+    - pattern: std::println!($$$)
+    - pattern: std::eprintln!($$$)
+    - pattern: std::print!($$$)
+    - pattern: std::eprint!($$$)
+    - pattern: ::std::println!($$$)
+    - pattern: ::std::eprintln!($$$)
+    - pattern: ::std::print!($$$)
+    - pattern: ::std::eprint!($$$)

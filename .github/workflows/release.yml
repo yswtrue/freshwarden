@@ -83,10 +83,16 @@ jobs:
           repo = os.environ.get("GITHUB_REPOSITORY") or ""
 
           if not backfill_raw:
+              cargo_version = read_cargo_version()
               if github_ref.startswith("refs/tags/v"):
                   version = github_ref_name[1:]
+                  if version != cargo_version:
+                      raise SystemExit(
+                          f"Tag version {github_ref_name!r} ({version}) does not match "
+                          f"Cargo.toml workspace.package.version ({cargo_version})"
+                      )
               else:
-                  version = read_cargo_version()
+                  version = cargo_version
               if not valid_semver(version):
                   raise SystemExit(f"Invalid SemVer release version: {version!r}")
               emit("version", version)
@@ -306,13 +312,6 @@ jobs:
         needs.validate.outputs.backfill_needed == 'true'
       )
     env:
-      APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-      APPLE_NOTARY_KEYCHAIN_PROFILE: ${{ secrets.APPLE_NOTARY_KEYCHAIN_PROFILE }}
-      APPLE_ID: ${{ secrets.APPLE_ID }}
-      APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-      APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
-      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
       FW_FFI_MACOS_TARGETS: aarch64-apple-darwin
       FW_CARGO_TARGET: aarch64-apple-darwin
     steps:
@@ -371,8 +370,14 @@ jobs:
           flutter build macos --release
 
       - name: Import Apple Developer ID certificate (when secret configured)
-        if: env.APPLE_CERTIFICATE_P12_BASE64 != '' && env.APPLE_CERTIFICATE_PASSWORD != ''
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
         run: |
+          if [[ -z "${APPLE_CERTIFICATE_P12_BASE64}" || -z "${APPLE_CERTIFICATE_PASSWORD}" ]]; then
+            echo "Apple Developer ID certificate secrets not configured; skipping keychain import."
+            exit 0
+          fi
           CERT_PATH="${RUNNER_TEMP}/fw-signing.p12"
           KEYCHAIN_PATH="${RUNNER_TEMP}/fw-signing.keychain-db"
           trap 'rm -f "${CERT_PATH}"' EXIT
@@ -392,6 +397,11 @@ jobs:
       - name: Build macOS arm64 DMG (signed & notarized when secrets present)
         env:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_NOTARY_KEYCHAIN_PROFILE: ${{ secrets.APPLE_NOTARY_KEYCHAIN_PROFILE }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
           rm -rf dist/macos
           DMG_ARGS=(--version "${RELEASE_VERSION}" --out-dir dist/macos)
@@ -493,9 +503,6 @@ jobs:
     runs-on: windows-latest
     needs: [validate, build-browser]
     if: needs.validate.outputs.is_backfill != 'true'
-    env:
-      WINDOWS_SIGN_CERT_BASE64: ${{ secrets.WINDOWS_SIGN_CERT_BASE64 }}
-      WINDOWS_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -542,7 +549,7 @@ jobs:
 
       - name: Install WiX Toolset v4
         shell: pwsh
-        run: dotnet tool install --global wix --version 4.*
+        run: dotnet tool install --global wix --version 4.0.5
 
       - name: Build fw-agent, fw, and fw-frb (release)
         run: cargo build --release -p fw-agent -p fw-cli -p fw-frb
@@ -557,6 +564,8 @@ jobs:
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          WINDOWS_SIGN_CERT_BASE64: ${{ secrets.WINDOWS_SIGN_CERT_BASE64 }}
+          WINDOWS_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
         run: |
           $certPath = ""
           if ($env:WINDOWS_SIGN_CERT_BASE64) {
@@ -646,7 +655,7 @@ jobs:
           echo "Configured ANDROID_NDK_HOME and ANDROID_NDK_ROOT=${NDK_DIR}"
 
       - name: Install cargo-ndk
-        run: cargo install --locked cargo-ndk
+        run: cargo install --locked cargo-ndk --version 4.1.2
 
       - name: Build Android Rust libraries (arm64-v8a)
         run: bash packaging/android/build-android.sh --abi arm64-v8a --release
@@ -915,7 +924,7 @@ jobs:
             EXTRA_ARGS+=(--approval-timeout 0)
           fi
           mkdir -p dist/amo
-          npx --yes web-ext@8 sign \
+          npx --yes web-ext@8.8.0 sign \
             --source-dir "${FIREFOX_DIR}" \
             --artifacts-dir dist/amo \
             --channel "${AMO_CHANNEL}" \

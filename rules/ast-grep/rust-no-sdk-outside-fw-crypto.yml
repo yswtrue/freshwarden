@@ -8,6 +8,37 @@ ignores:
   - "core/crates/fw-crypto/**"
 rule:
   any:
-    - pattern: use bitwarden_crypto::$$$;
-    - pattern: use bitwarden_crypto_primitives::$$$;
-    - pattern: use bitwarden_api_base::$$$;
+    - kind: use_declaration
+      has:
+        kind: identifier
+        stopBy: end
+        regex: '^bitwarden_(crypto|crypto_primitives|api_base|api_api|vault|core|encoding)$'
+    - kind: extern_crate_declaration
+      has:
+        kind: identifier
+        stopBy: end
+        regex: '^bitwarden_(crypto|crypto_primitives|api_base|api_api|vault|core|encoding)$'
+    - all:
+        - kind: scoped_identifier
+        - has:
+            kind: identifier
+            stopBy: end
+            regex: '^bitwarden_(crypto|crypto_primitives|api_base|api_api|vault|core|encoding)$'
+        - not:
+            inside:
+              any:
+                - kind: use_declaration
+                - kind: scoped_identifier
+              stopBy: end
+    - all:
+        - kind: scoped_type_identifier
+        - has:
+            kind: identifier
+            stopBy: end
+            regex: '^bitwarden_(crypto|crypto_primitives|api_base|api_api|vault|core|encoding)$'
+        - not:
+            inside:
+              any:
+                - kind: use_declaration
+                - kind: scoped_type_identifier
+              stopBy: end

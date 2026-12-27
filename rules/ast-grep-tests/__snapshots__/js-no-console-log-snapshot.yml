@@ -1,8 +1,44 @@
 id: js-no-console-log
 snapshots:
+  "console.debug('debug secret');\n":
+    labels:
+    - source: console.debug('debug secret')
+      style: primary
+      start: 0
+      end: 29
+  "console.dir({ secret: true });\n":
+    labels:
+    - source: "console.dir({ secret: true })"
+      style: primary
+      start: 0
+      end: 29
+  "console.error('error secret');\n":
+    labels:
+    - source: console.error('error secret')
+      style: primary
+      start: 0
+      end: 29
+  "console.info('info secret');\n":
+    labels:
+    - source: console.info('info secret')
+      style: primary
+      start: 0
+      end: 27
   "console.log('debug secret');\n":
     labels:
     - source: console.log('debug secret')
+      style: primary
+      start: 0
+      end: 27
+  "console.trace('trace secret');\n":
+    labels:
+    - source: console.trace('trace secret')
+      style: primary
+      start: 0
+      end: 29
+  "console.warn('warn secret');\n":
+    labels:
+    - source: console.warn('warn secret')
       style: primary
       start: 0
       end: 27

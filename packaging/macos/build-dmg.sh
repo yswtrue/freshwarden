@@ -163,7 +163,13 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "    signing:             unsigned / ad-hoc fallback"
   fi
   if [[ "${DO_NOTARIZE}" -eq 1 ]] && can_notarize && [[ -n "${CODESIGN_IDENTITY}" && "${CODESIGN_IDENTITY}" != "-" ]]; then
-    echo "    notarization:        enabled (xcrun notarytool + stapler)"
+    if [[ -n "${NOTARY_KEYCHAIN_PROFILE}" ]]; then
+      echo "    notarization:        enabled (xcrun notarytool --keychain-profile + stapler)"
+    elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" && -n "${TEAM_ID}" ]]; then
+      echo "    notarization:        enabled (xcrun notarytool --apple-id + stapler)"
+    else
+      echo "    notarization:        enabled (xcrun notarytool --key + stapler)"
+    fi
   else
     echo "    notarization:        skipped (pass --notarize with Apple Developer secrets)"
   fi
@@ -238,22 +244,50 @@ if command -v install_name_tool >/dev/null 2>&1; then
   fi
 fi
 
+sign_nested_frameworks() {
+  local frameworks_dir="$1"
+  if [[ ! -d "${frameworks_dir}" ]]; then
+    return 0
+  fi
+
+  # 1. Sign all nested .dylib and Mach-O binaries inside Contents/Frameworks (deepest first).
+  while IFS= read -r -d '' bin; do
+    if [[ "${bin}" == *.dylib ]] || file -b "${bin}" 2>/dev/null | grep -q 'Mach-O'; then
+      codesign "${SIGN_ARGS[@]}" "${bin}"
+    fi
+  done < <(
+    find "${frameworks_dir}" -type f -print0 |
+      python3 -c 'import sys; items = [p for p in sys.stdin.buffer.read().split(b"\0") if p]; items.sort(key=lambda p: (p.count(b"/"), p), reverse=True); sys.stdout.buffer.write(b"".join(p + b"\0" for p in items))'
+  )
+
+  # 2. Sign all nested .framework bundles inside Contents/Frameworks (deepest first).
+  while IFS= read -r -d '' fw; do
+    codesign "${SIGN_ARGS[@]}" "${fw}"
+  done < <(
+    find "${frameworks_dir}" -type d -name '*.framework' -print0 |
+      python3 -c 'import sys; items = [p for p in sys.stdin.buffer.read().split(b"\0") if p]; items.sort(key=lambda p: (p.count(b"/"), p), reverse=True); sys.stdout.buffer.write(b"".join(p + b"\0" for p in items))'
+  )
+}
+
 if [[ -n "${CODESIGN_IDENTITY}" && "${CODESIGN_IDENTITY}" != "-" ]]; then
   SIGN_ARGS=(--force --sign "${CODESIGN_IDENTITY}" --options runtime --timestamp)
-  codesign "${SIGN_ARGS[@]}" "${STAGED_APP}/Contents/Frameworks/libfw_frb.dylib"
-  codesign "${SIGN_ARGS[@]}" "${STAGED_APP}/Contents/MacOS/fw-agent"
-  codesign "${SIGN_ARGS[@]}" "${STAGED_APP}/Contents/MacOS/fw"
 else
   echo "WARNING: APPLE_CODESIGN_IDENTITY not set; applying ad-hoc signatures." >&2
-  codesign --force --sign - "${STAGED_APP}/Contents/Frameworks/libfw_frb.dylib"
-  codesign --force --sign - "${STAGED_APP}/Contents/MacOS/fw-agent"
-  codesign --force --sign - "${STAGED_APP}/Contents/MacOS/fw"
+  SIGN_ARGS=(--force --sign -)
 fi
+
+sign_nested_frameworks "${STAGED_APP}/Contents/Frameworks"
+codesign "${SIGN_ARGS[@]}" "${STAGED_APP}/Contents/MacOS/fw-agent"
+codesign "${SIGN_ARGS[@]}" "${STAGED_APP}/Contents/MacOS/fw"
 
 if [[ -n "${APPEX_BUNDLE}" ]]; then
   echo "NOTE: When embedding a signed AutoFillExtension.appex, verify ${RUNNER_ENTITLEMENTS}" >&2
   echo "      grants autofill-credential-provider, matching App Group, and Keychain Access Group." >&2
-  APPEX_ARGS=(--app-bundle "${STAGED_APP}" --appex-bundle "${APPEX_BUNDLE}")
+  APPEX_ARGS=(
+    --app-bundle "${STAGED_APP}"
+    --appex-bundle "${APPEX_BUNDLE}"
+    --runner-entitlements "${RUNNER_ENTITLEMENTS}"
+  )
   if [[ -n "${CODESIGN_IDENTITY}" && "${CODESIGN_IDENTITY}" != "-" ]]; then
     if [[ -z "${TEAM_ID}" ]]; then
       echo "Non-ad-hoc signing with --appex-bundle requires --team-id <TEAM_ID>." >&2
@@ -267,11 +301,22 @@ if [[ -n "${APPEX_BUNDLE}" ]]; then
     fi
   fi
   bash "${SCRIPT_DIR}/build-appex.sh" "${APPEX_ARGS[@]}"
-elif [[ -n "${CODESIGN_IDENTITY}" && "${CODESIGN_IDENTITY}" != "-" ]]; then
-  codesign --force --sign "${CODESIGN_IDENTITY}" --options runtime --timestamp \
-    --entitlements "${RUNNER_ENTITLEMENTS}" "${STAGED_APP}"
 else
-  codesign --force --sign - --entitlements "${RUNNER_ENTITLEMENTS}" "${STAGED_APP}"
+  RUNNER_ENTITLEMENTS_TO_SIGN="${RUNNER_ENTITLEMENTS}"
+  if [[ -n "${TEAM_ID}" ]]; then
+    if [[ ! "${TEAM_ID}" =~ ^[A-Z0-9]{10}$ ]]; then
+      echo "Invalid --team-id '${TEAM_ID}': expected 10 uppercase alphanumeric characters (Apple Team ID)." >&2
+      exit 1
+    fi
+    RUNNER_ENTITLEMENTS_TO_SIGN="${WORK_DIR}/Runner.expanded.entitlements"
+    sed \
+      -e "s|\$(TeamIdentifierPrefix)|${TEAM_ID}.|g" \
+      -e "s|\$(AppIdentifierPrefix)|${TEAM_ID}.|g" \
+      "${RUNNER_ENTITLEMENTS}" > "${RUNNER_ENTITLEMENTS_TO_SIGN}"
+  fi
+  codesign "${SIGN_ARGS[@]}" \
+    --entitlements "${RUNNER_ENTITLEMENTS_TO_SIGN}" \
+    "${STAGED_APP}"
 fi
 
 if [[ -n "${CODESIGN_IDENTITY}" && "${CODESIGN_IDENTITY}" != "-" ]]; then

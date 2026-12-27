@@ -6,12 +6,60 @@ snapshots:
       style: primary
       start: 0
       end: 37
+  "browser.storage.session.set({ k: 'v' });\n":
+    labels:
+    - source: "browser.storage.session.set({ k: 'v' })"
+      style: primary
+      start: 0
+      end: 39
+  "browser.storage.sync.set({ k: 'v' });\n":
+    labels:
+    - source: "browser.storage.sync.set({ k: 'v' })"
+      style: primary
+      start: 0
+      end: 36
   "chrome.storage.local.set({ k: 'v' });\n":
     labels:
     - source: "chrome.storage.local.set({ k: 'v' })"
       style: primary
       start: 0
       end: 36
+  "chrome.storage.session.set({ k: 'v' });\n":
+    labels:
+    - source: "chrome.storage.session.set({ k: 'v' })"
+      style: primary
+      start: 0
+      end: 38
+  "chrome.storage.sync.set({ k: 'v' });\n":
+    labels:
+    - source: "chrome.storage.sync.set({ k: 'v' })"
+      style: primary
+      start: 0
+      end: 35
+  "globalThis.indexedDB.open('fw', 1);\n":
+    labels:
+    - source: globalThis.indexedDB.open('fw', 1)
+      style: primary
+      start: 0
+      end: 34
+  "globalThis.localStorage.setItem('k', 'v');\n":
+    labels:
+    - source: globalThis.localStorage.setItem('k', 'v')
+      style: primary
+      start: 0
+      end: 41
+  "globalThis.sessionStorage.setItem('k', 'v');\n":
+    labels:
+    - source: globalThis.sessionStorage.setItem('k', 'v')
+      style: primary
+      start: 0
+      end: 43
+  "indexedDB.open('fw', 1);\n":
+    labels:
+    - source: indexedDB.open('fw', 1)
+      style: primary
+      start: 0
+      end: 23
   "localStorage.setItem('k', 'v');\n":
     labels:
     - source: localStorage.setItem('k', 'v')
@@ -24,3 +72,21 @@ snapshots:
       style: primary
       start: 0
       end: 32
+  "window.indexedDB.open('fw', 1);\n":
+    labels:
+    - source: window.indexedDB.open('fw', 1)
+      style: primary
+      start: 0
+      end: 30
+  "window.localStorage.setItem('k', 'v');\n":
+    labels:
+    - source: window.localStorage.setItem('k', 'v')
+      style: primary
+      start: 0
+      end: 37
+  "window.sessionStorage.setItem('k', 'v');\n":
+    labels:
+    - source: window.sessionStorage.setItem('k', 'v')
+      style: primary
+      start: 0
+      end: 39

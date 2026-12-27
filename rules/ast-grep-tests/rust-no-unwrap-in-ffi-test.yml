@@ -2,6 +2,25 @@ id: rust-no-unwrap-in-ffi
 valid:
   - |
     pub fn parse(x: Option<i32>) -> i32 { x.unwrap_or_default() }
+  - |
+    #[cfg(test)]
+    mod tests {
+      fn ok_in_unit_tests(x: Option<i32>) -> i32 { x.expect("unit test") }
+    }
 invalid:
   - |
     pub fn parse(x: Option<i32>) -> i32 { x.unwrap() }
+  - |
+    pub fn parse(x: Option<i32>) -> i32 { x.expect("must exist") }
+  - |
+    pub fn parse(x: Result<i32, i32>) -> i32 { x.unwrap_err() }
+  - |
+    pub fn parse(x: Result<i32, i32>) -> i32 { x.expect_err("must fail") }
+  - |
+    pub fn fail() { panic!("boom"); }
+  - |
+    pub fn fail() { unreachable!("bad state"); }
+  - |
+    pub fn fail() { todo!("later"); }
+  - |
+    pub fn fail() { unimplemented!(); }

@@ -15,7 +15,7 @@ BW_URL="http://127.0.0.1:${BW_PORT}"
 MAILPIT_URL="http://127.0.0.1:${MAILPIT_PORT}"
 
 export VW_PORT BW_PORT MAILPIT_PORT
-export BW_INSTALLATION_ID="${BW_INSTALLATION_ID:-$(cat /proc/sys/kernel/random/uuid)}"
+export BW_INSTALLATION_ID="${BW_INSTALLATION_ID:-$(python3 -c 'import uuid; print(uuid.uuid4())')}"
 export BW_INSTALLATION_KEY="${BW_INSTALLATION_KEY:-fwinterop$(head -c 20 /dev/urandom | od -An -tx1 | tr -d ' \n')}"
 
 DO_PULL="${FW_DOCKER_PULL:-0}"
@@ -105,7 +105,7 @@ register_account() {
   local password="$4"
   local kdf_iters=600000
 
-  python3 - "$label" "$base_url" "$email" "$password" "$MAILPIT_URL" "$kdf_iters" <<'PY'
+  python3 - "$label" "$base_url" "$email" "$password" "$MAILPIT_URL" "$kdf_iters" "${REPO_ROOT}/core/bitwarden-protocol.json" <<'PY'
 import base64
 import hashlib
 import json
@@ -117,9 +117,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-label, base_url, email, password, mailpit_url, kdf_iters_s = sys.argv[1:7]
+label, base_url, email, password, mailpit_url, kdf_iters_s, protocol_json_path = sys.argv[1:8]
 kdf_iters = int(kdf_iters_s)
-client_ver = os.environ.get("FW_BITWARDEN_CLIENT_VERSION", "2026.12.0")
+with open(protocol_json_path, encoding="utf-8") as fh:
+    default_client_ver = json.load(fh)["client_version"]
+client_ver = os.environ.get("FW_BITWARDEN_CLIENT_VERSION") or default_client_ver
 
 def post_json(url, payload):
     data = json.dumps(payload).encode("utf-8")

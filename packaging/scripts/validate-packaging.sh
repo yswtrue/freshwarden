@@ -89,7 +89,7 @@ while IFS= read -r -d '' sh_file; do
   fi
 done < <(find "${REPO_ROOT}/packaging" -type f -name '*.sh' -print0 | sort -z)
 
-# 2. Functional smoke check for build-appex.sh --expand-entitlements & --team-id
+# 2. Functional smoke check for build-appex.sh --expand-entitlements, --runner-entitlements & --team-id
 echo "==> Checking packaging/macos/build-appex.sh contract"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
@@ -117,6 +117,50 @@ PY
   fi
 else
   fail "build-appex.sh --expand-entitlements failed"
+fi
+
+cat > "${TMP_DIR}/custom-runner.entitlements" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.application-groups</key>
+  <array>
+    <string>$(TeamIdentifierPrefix)group.com.freshwarden.shared</string>
+  </array>
+  <key>keychain-access-groups</key>
+  <array>
+    <string>$(AppIdentifierPrefix)com.freshwarden.shared</string>
+  </array>
+</dict>
+</plist>
+PLIST
+mkdir -p "${TMP_DIR}/expanded-dir"
+if bash "${REPO_ROOT}/packaging/macos/build-appex.sh" \
+  --runner-entitlements "${TMP_DIR}/custom-runner.entitlements" \
+  --expand-entitlements "${TMP_DIR}/expanded-dir" \
+  --team-id "ABCDE12345" >/dev/null 2>&1; then
+  if python3 - "${TMP_DIR}/expanded-dir/Runner.entitlements" <<'PY'
+import plistlib
+import sys
+
+with open(sys.argv[1], "rb") as f:
+    data = plistlib.load(f)
+
+groups = data.get("com.apple.security.application-groups", [])
+kc_groups = data.get("keychain-access-groups", [])
+if groups != ["ABCDE12345.group.com.freshwarden.shared"]:
+    raise SystemExit(f"unexpected runner app groups: {groups!r}")
+if kc_groups != ["ABCDE12345.com.freshwarden.shared"]:
+    raise SystemExit(f"unexpected runner keychain groups: {kc_groups!r}")
+PY
+  then
+    ok "build-appex.sh --runner-entitlements expands runner plists cleanly"
+  else
+    fail "build-appex.sh expanded runner entitlements content invalid"
+  fi
+else
+  fail "build-appex.sh --runner-entitlements expansion failed"
 fi
 
 # 3. Validate all XML, plist, entitlements, desktop, service, PowerShell, JSON, YAML, and docs
@@ -385,16 +429,26 @@ if flatpak.is_file() and check_yaml_structure(flatpak):
     code_lines = "\n".join(
         line for line in text.splitlines() if not line.lstrip().startswith("#")
     )
-    req_keys = ("id: com.freshwarden.FreshWarden", "runtime:", "runtime-version:", "sdk:", "command:", "finish-args:", "modules:")
+    req_keys = (
+        "id: com.freshwarden.FreshWarden",
+        "runtime: org.gnome.Platform",
+        "runtime-version: '47'",
+        "sdk: org.gnome.Sdk",
+        "command:",
+        "finish-args:",
+        "modules:",
+        "libayatana-appindicator3",
+        "libkeybinder-3.0",
+    )
     missing = [k for k in req_keys if k not in code_lines]
     if missing:
-        fail(f"com.freshwarden.FreshWarden.yml: missing required keys {missing}")
+        fail(f"com.freshwarden.FreshWarden.yml: missing required keys/modules {missing}")
     elif "--filesystem=host" in code_lines or "--filesystem=home" in code_lines:
         fail("com.freshwarden.FreshWarden.yml: should not grant blanket --filesystem=host/home by default")
     elif "com.freshwarden.FreshWarden.png" not in code_lines or "Icon=com.freshwarden.FreshWarden" not in code_lines:
         fail("com.freshwarden.FreshWarden.yml: icon filename and desktop Icon= must match com.freshwarden.FreshWarden")
     else:
-        ok("com.freshwarden.FreshWarden.yml: required Flatpak keys, minimal sandbox, and matching app-ID icon present")
+        ok("com.freshwarden.FreshWarden.yml: GNOME 47 runtime/SDK, required modules, minimal sandbox, and matching app-ID icon present")
 
 # Docs checks
 for rel_str, keywords in [
@@ -573,6 +627,67 @@ if ff_manifest_path.is_file():
         fail(f"browser/manifest.firefox.json: data_collection_permissions.required must be ['none'], got {data_req!r}")
     else:
         ok("browser/manifest.firefox.json: data_collection_permissions.required == ['none']")
+
+# Cross-manifest version parity across Cargo.toml, pubspec.yaml, browser manifests, and AppxManifest.xml
+cargo_toml_text = (root / "Cargo.toml").read_text(encoding="utf-8")
+cargo_ver_match = re.search(
+    r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo_toml_text
+)
+if not cargo_ver_match:
+    fail("Cargo.toml: could not parse [workspace.package].version for parity check")
+else:
+    cargo_ver = cargo_ver_match.group(1)
+    base_ver_match = re.match(r"^([0-9]+\.[0-9]+\.[0-9]+)", cargo_ver)
+    if not base_ver_match:
+        fail(f"Cargo.toml: invalid SemVer version {cargo_ver!r}")
+    else:
+        base_ver = base_ver_match.group(1)
+        parity_errors = []
+
+        pubspec_path = root / "app" / "pubspec.yaml"
+        pubspec_text = pubspec_path.read_text(encoding="utf-8")
+        pubspec_match = re.search(r"(?m)^version:\s*([^\s#]+)", pubspec_text)
+        if not pubspec_match:
+            parity_errors.append("app/pubspec.yaml: missing version field")
+        else:
+            pubspec_semver = pubspec_match.group(1).split("+", 1)[0]
+            if pubspec_semver != cargo_ver:
+                parity_errors.append(
+                    f"app/pubspec.yaml version {pubspec_match.group(1)!r} (semver {pubspec_semver!r}) != Cargo.toml {cargo_ver!r}"
+                )
+
+        for manifest_name in ("manifest.chrome.json", "manifest.firefox.json"):
+            m_path = root / "browser" / manifest_name
+            m_ver = json.loads(m_path.read_text(encoding="utf-8")).get("version", "")
+            if m_ver != base_ver:
+                parity_errors.append(
+                    f"browser/{manifest_name} version {m_ver!r} != expected {base_ver!r} (from Cargo.toml {cargo_ver!r})"
+                )
+
+        appx_path = root / "packaging" / "windows" / "AppxManifest.xml"
+        appx_root = ET.fromstring(appx_path.read_text(encoding="utf-8"))
+        appx_identity = None
+        for elem in appx_root.iter():
+            if elem.tag.endswith("}Identity") or elem.tag == "Identity":
+                appx_identity = elem
+                break
+        if appx_identity is None or not appx_identity.attrib.get("Version"):
+            parity_errors.append("packaging/windows/AppxManifest.xml: missing Identity/@Version")
+        else:
+            appx_ver = appx_identity.attrib["Version"]
+            appx_match = re.match(r"^([0-9]+\.[0-9]+\.[0-9]+)\.[0-9]+$", appx_ver)
+            if not appx_match or appx_match.group(1) != base_ver:
+                parity_errors.append(
+                    f"packaging/windows/AppxManifest.xml Version={appx_ver!r} != {base_ver}.* (from Cargo.toml {cargo_ver!r})"
+                )
+
+        if parity_errors:
+            for perr in parity_errors:
+                fail(f"version parity: {perr}")
+        else:
+            ok(
+                f"cross-manifest version parity: Cargo.toml={cargo_ver}, pubspec.yaml, browser manifests, and AppxManifest.xml aligned ({base_ver})"
+            )
 
 # Compatibility matrix version parity & test traceability check
 matrix_path = root / "docs" / "compatibility-matrix.md"

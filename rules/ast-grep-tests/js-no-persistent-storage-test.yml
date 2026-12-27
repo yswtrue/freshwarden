@@ -9,6 +9,28 @@ invalid:
   - |
     sessionStorage.setItem('k', 'v');
   - |
+    window.localStorage.setItem('k', 'v');
+  - |
+    window.sessionStorage.setItem('k', 'v');
+  - |
+    globalThis.localStorage.setItem('k', 'v');
+  - |
+    globalThis.sessionStorage.setItem('k', 'v');
+  - |
     chrome.storage.local.set({ k: 'v' });
   - |
+    chrome.storage.sync.set({ k: 'v' });
+  - |
+    chrome.storage.session.set({ k: 'v' });
+  - |
     browser.storage.local.set({ k: 'v' });
+  - |
+    browser.storage.sync.set({ k: 'v' });
+  - |
+    browser.storage.session.set({ k: 'v' });
+  - |
+    indexedDB.open('fw', 1);
+  - |
+    window.indexedDB.open('fw', 1);
+  - |
+    globalThis.indexedDB.open('fw', 1);

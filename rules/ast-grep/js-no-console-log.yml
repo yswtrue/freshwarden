@@ -1,9 +1,16 @@
 id: js-no-console-log
 language: JavaScript
 severity: error
-message: "Do not leave console.log() calls in browser extension source files."
+message: "Do not leave console.* logging calls in browser extension source files; sensitive vault data must never be logged."
 files:
   - "browser/src/**/*.mjs"
   - "browser/src/**/*.js"
 rule:
-  pattern: console.log($$$)
+  any:
+    - pattern: console.log($$$)
+    - pattern: console.debug($$$)
+    - pattern: console.info($$$)
+    - pattern: console.trace($$$)
+    - pattern: console.dir($$$)
+    - pattern: console.error($$$)
+    - pattern: console.warn($$$)

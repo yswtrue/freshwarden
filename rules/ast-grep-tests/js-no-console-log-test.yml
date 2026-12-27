@@ -1,7 +1,19 @@
 id: js-no-console-log
 valid:
   - |
-    console.warn('non-secret warning');
+    const status = 'ready';
 invalid:
   - |
     console.log('debug secret');
+  - |
+    console.debug('debug secret');
+  - |
+    console.info('info secret');
+  - |
+    console.trace('trace secret');
+  - |
+    console.dir({ secret: true });
+  - |
+    console.error('error secret');
+  - |
+    console.warn('warn secret');

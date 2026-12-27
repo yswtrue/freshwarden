@@ -1,14 +1,50 @@
 id: rust-no-println-in-lib
 snapshots:
+  "pub fn greet() { eprint!(\"secret\"); }\n":
+    labels:
+    - source: eprint!("secret")
+      style: primary
+      start: 17
+      end: 34
   "pub fn greet() { eprintln!(\"secret\"); }\n":
     labels:
     - source: eprintln!("secret")
       style: primary
       start: 17
       end: 36
+  "pub fn greet() { print!(\"secret\"); }\n":
+    labels:
+    - source: print!("secret")
+      style: primary
+      start: 17
+      end: 33
   "pub fn greet() { println!(\"secret\"); }\n":
     labels:
     - source: println!("secret")
       style: primary
       start: 17
       end: 35
+  "pub fn greet() { std::eprint!(\"secret\"); }\n":
+    labels:
+    - source: std::eprint!("secret")
+      style: primary
+      start: 17
+      end: 39
+  "pub fn greet() { std::eprintln!(\"secret\"); }\n":
+    labels:
+    - source: std::eprintln!("secret")
+      style: primary
+      start: 17
+      end: 41
+  "pub fn greet() { std::print!(\"secret\"); }\n":
+    labels:
+    - source: std::print!("secret")
+      style: primary
+      start: 17
+      end: 38
+  "pub fn greet() { std::println!(\"secret\"); }\n":
+    labels:
+    - source: std::println!("secret")
+      style: primary
+      start: 17
+      end: 40

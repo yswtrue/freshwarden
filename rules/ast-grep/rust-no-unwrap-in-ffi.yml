@@ -1,8 +1,32 @@
 id: rust-no-unwrap-in-ffi
 language: Rust
 severity: error
-message: "Do not call .unwrap() in fw-ffi; panicking across the C ABI boundary is undefined behavior."
+message: "Do not call .unwrap()/.expect() or panic macros in fw-ffi; panicking across the C ABI boundary is undefined behavior."
 files:
   - "core/crates/fw-ffi/src/**/*.rs"
 rule:
-  pattern: $EXPR.unwrap()
+  all:
+    - any:
+        - pattern: $EXPR.unwrap()
+        - pattern: $EXPR.expect($$$)
+        - pattern: $EXPR.unwrap_err()
+        - pattern: $EXPR.expect_err($$$)
+        - pattern: panic!($$$)
+        - pattern: std::panic!($$$)
+        - pattern: core::panic!($$$)
+        - pattern: unreachable!($$$)
+        - pattern: std::unreachable!($$$)
+        - pattern: core::unreachable!($$$)
+        - pattern: todo!($$$)
+        - pattern: std::todo!($$$)
+        - pattern: core::todo!($$$)
+        - pattern: unimplemented!($$$)
+        - pattern: std::unimplemented!($$$)
+        - pattern: core::unimplemented!($$$)
+    - not:
+        inside:
+          kind: mod_item
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: 'cfg\s*\(\s*test\s*\)'

@@ -2,10 +2,28 @@ id: rust-no-sdk-outside-fw-crypto
 valid:
   - |
     use fw_crypto::CryptoError;
+  - |
+    pub fn wrap() -> fw_crypto::SymmetricKey { fw_crypto::SymmetricKey::default() }
 invalid:
   - |
     use bitwarden_crypto::MasterKey;
   - |
+    use bitwarden_crypto as bw_crypto;
+  - |
+    use bitwarden_crypto::{MasterKey, EncString};
+  - |
     use bitwarden_crypto_primitives::hkdf;
   - |
     use bitwarden_api_base::Client;
+  - |
+    use bitwarden_api_api::models::CipherResponseModel;
+  - |
+    use bitwarden_vault::Cipher;
+  - |
+    use bitwarden_core::Client;
+  - |
+    use bitwarden_encoding::B64;
+  - |
+    pub fn leak() { let _ = bitwarden_crypto::MasterKey::new(); }
+  - |
+    pub fn leak_type(x: bitwarden_vault::Cipher) -> bitwarden_vault::Cipher { x }

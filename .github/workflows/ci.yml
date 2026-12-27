@@ -103,12 +103,46 @@ jobs:
         with:
           toolchain: "1.100.1"
           components: clippy, rustfmt
+          targets: aarch64-linux-android
 
       - name: Cache Rust build artifacts
         if: needs.changes.outputs.rust == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           key: ci-rust
+
+      - name: Cache Android NDK 28.2.13676358
+        if: needs.changes.outputs.rust == 'true'
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/lib/android/sdk/ndk/28.2.13676358
+          key: android-ndk-28.2.13676358
+
+      - name: Configure Android NDK 28.2.13676358 for cross-clippy
+        if: needs.changes.outputs.rust == 'true'
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "${SDK_ROOT}" ]; then
+            echo "ANDROID_HOME / ANDROID_SDK_ROOT is not set on runner." >&2
+            exit 1
+          fi
+          TARGET_NDK="28.2.13676358"
+          NDK_DIR="${SDK_ROOT}/ndk/${TARGET_NDK}"
+          if [ ! -d "${NDK_DIR}" ]; then
+            SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+            yes | "${SDKMANAGER}" --install "ndk;${TARGET_NDK}" || true
+          fi
+          if [ ! -d "${NDK_DIR}" ]; then
+            echo "Failed to install Android NDK ${TARGET_NDK} at ${NDK_DIR}" >&2
+            exit 1
+          fi
+          TOOLCHAIN="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK_ROOT=${NDK_DIR}" >> "${GITHUB_ENV}"
+          echo "CC_aarch64_linux_android=${TOOLCHAIN}/aarch64-linux-android26-clang" >> "${GITHUB_ENV}"
+          echo "CXX_aarch64_linux_android=${TOOLCHAIN}/aarch64-linux-android26-clang++" >> "${GITHUB_ENV}"
+          echo "AR_aarch64_linux_android=${TOOLCHAIN}/llvm-ar" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${TOOLCHAIN}/aarch64-linux-android26-clang" >> "${GITHUB_ENV}"
 
       - name: Check formatting
         if: needs.changes.outputs.rust == 'true'
@@ -118,9 +152,17 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Run Android cross-target Clippy (fw-frb, fw-ffi)
+        if: needs.changes.outputs.rust == 'true'
+        run: cargo clippy --target aarch64-linux-android -p fw-frb -p fw-ffi -- -D warnings
+
       - name: Run workspace unit and integration tests
         if: needs.changes.outputs.rust == 'true'
         run: cargo test --workspace --quiet
+
+      - name: Audit Bitwarden SDK protocols (strict)
+        if: needs.changes.outputs.rust == 'true'
+        run: python3 scripts/audit-bitwarden-protocols.py
 
       - name: Skip when unchanged
         if: needs.changes.outputs.rust != 'true'
@@ -139,6 +181,7 @@ jobs:
         if: needs.changes.outputs.license == 'true'
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
+          cargo-deny-version: "0.22.3"
           command: check
           command-arguments: licenses
 

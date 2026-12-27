@@ -2,10 +2,24 @@ id: kotlin-no-android-log
 valid:
   - |
     fun safe(): String = "ok"
+  - |
+    fun copy(src: ByteArray, dst: ByteArray) { System.arraycopy(src, 0, dst, 0, src.size) }
 invalid:
   - |
     fun bad() { Log.d("FW", "secret") }
   - |
     fun bad2() { Log.e("FW", "secret") }
   - |
-    fun bad3() { println("secret") }
+    fun bad3() { Log.wtf("FW", "secret") }
+  - |
+    fun bad4() { Log.println(3, "FW", "secret") }
+  - |
+    fun bad5() { android.util.Log.i("FW", "secret") }
+  - |
+    fun bad6() { println("secret") }
+  - |
+    fun bad7() { print("secret") }
+  - |
+    fun bad8() { System.out.println("secret") }
+  - |
+    fun bad9() { System.err.println("secret") }

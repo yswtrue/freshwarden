@@ -7,3 +7,15 @@ invalid:
     pub fn greet() { println!("secret"); }
   - |
     pub fn greet() { eprintln!("secret"); }
+  - |
+    pub fn greet() { print!("secret"); }
+  - |
+    pub fn greet() { eprint!("secret"); }
+  - |
+    pub fn greet() { std::println!("secret"); }
+  - |
+    pub fn greet() { std::eprintln!("secret"); }
+  - |
+    pub fn greet() { std::print!("secret"); }
+  - |
+    pub fn greet() { std::eprint!("secret"); }

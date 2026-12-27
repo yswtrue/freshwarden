@@ -12,9 +12,51 @@ snapshots:
       style: primary
       start: 13
       end: 34
+  "fun bad3() { Log.wtf(\"FW\", \"secret\") }\n":
+    labels:
+    - source: Log.wtf("FW", "secret")
+      style: primary
+      start: 13
+      end: 36
   "fun bad3() { println(\"secret\") }\n":
     labels:
     - source: println("secret")
       style: primary
       start: 13
       end: 30
+  "fun bad4() { Log.println(3, \"FW\", \"secret\") }\n":
+    labels:
+    - source: Log.println(3, "FW", "secret")
+      style: primary
+      start: 13
+      end: 43
+  "fun bad5() { android.util.Log.i(\"FW\", \"secret\") }\n":
+    labels:
+    - source: android.util.Log.i("FW", "secret")
+      style: primary
+      start: 13
+      end: 47
+  "fun bad6() { println(\"secret\") }\n":
+    labels:
+    - source: println("secret")
+      style: primary
+      start: 13
+      end: 30
+  "fun bad7() { print(\"secret\") }\n":
+    labels:
+    - source: print("secret")
+      style: primary
+      start: 13
+      end: 28
+  "fun bad8() { System.out.println(\"secret\") }\n":
+    labels:
+    - source: System.out.println("secret")
+      style: primary
+      start: 13
+      end: 41
+  "fun bad9() { System.err.println(\"secret\") }\n":
+    labels:
+    - source: System.err.println("secret")
+      style: primary
+      start: 13
+      end: 41
