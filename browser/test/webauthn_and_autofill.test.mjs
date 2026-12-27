@@ -6,6 +6,7 @@ import {
   createNativeBridge,
   getDefaultPasswordManagerState,
   initBackground,
+  isSameSiteOrigin,
   sanitizePasskeyPayload,
   setDefaultPasswordManager,
 } from "../src/background.mjs";
@@ -15,14 +16,20 @@ import {
   createContentController,
   createInlineAutofillController,
   fillLoginForm,
+  findLoginForms,
+  findTotpInput,
   findUsernameInput,
   isAutofillTargetInput,
   renderLockedUnlockPrompt,
   renderSaveUpdateBar,
 } from "../src/content.mjs";
+import { createWebAuthnBridge } from "../src/webauthn_bridge.mjs";
 import {
+  buildCredentialFromAssertResponse,
+  buildCredentialFromCreateResponse,
   createPostMessageTransport,
   createWebAuthnInterceptor,
+  normalizeCredentialIdBytes,
   serializeAssertOptions,
   serializeCreateOptions,
 } from "../src/webauthn_page.mjs";
@@ -992,12 +999,29 @@ test("inline autofill picker supports click, keyboard navigation, Escape, locked
     },
   });
 
-  // Focus opens picker and ArrowDown + Enter fills second account (+ TOTP)
+  // Focus opens picker with activeIndex = -1; Enter does not hijack submit until navigated
   controller.handleFocusIn({ target: userInput });
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(controller.getState().popoverOpen, true);
+  assert.equal(controller.getState().activeIndex, -1);
   assert.equal(controller.getState().items.length, 2);
 
+  let enterPrevented = false;
+  controller.handleKeyDown({
+    key: "Enter",
+    preventDefault() {
+      enterPrevented = true;
+    },
+  });
+  assert.equal(enterPrevented, false, "Enter with activeIndex = -1 must not hijack manual submit");
+  assert.equal(fillCalls.length, 0);
+  assert.equal(controller.getState().popoverOpen, false);
+
+  // Reopen, ArrowDown twice (0 -> 1) + Enter fills second account (+ TOTP)
+  await controller.openForInput(userInput, { forceRefresh: true });
+  assert.equal(controller.getState().activeIndex, -1);
+  controller.handleKeyDown({ key: "ArrowDown", preventDefault() {} });
+  assert.equal(controller.getState().activeIndex, 0);
   controller.handleKeyDown({ key: "ArrowDown", preventDefault() {} });
   assert.equal(controller.getState().activeIndex, 1);
   controller.handleKeyDown({ key: "Enter", preventDefault() {} });
@@ -1118,18 +1142,25 @@ test("post-login pending save/update survives navigation, checks same-site, dedu
   );
   assert.equal(crossSite.data, null);
 
-  // Same-site subdomain redirect restores the pending save bar summary
-  const restored = await router.handleMessage(
+  // Cross-subdomain origin cannot read pending save (strict exact origin comparison)
+  const crossSubdomain = await router.handleMessage(
     { type: "freshwarden:get-pending-save" },
     { id: "ext-freshwarden", tab: { id: 7 }, origin: "https://app.example.com", url: "https://app.example.com/dashboard" },
+  );
+  assert.equal(crossSubdomain.data, null);
+
+  // Same-origin redirect restores the pending save bar summary
+  const restored = await router.handleMessage(
+    { type: "freshwarden:get-pending-save" },
+    { id: "ext-freshwarden", tab: { id: 7 }, origin: "https://auth.example.com", url: "https://auth.example.com/dashboard" },
   );
   assert.equal(restored.data.token, captured.data.token);
   assert.equal("password" in restored.data, false);
 
-  // Confirming forwards id + password + url to RequestDesktopEdit once and wipes memory
+  // Confirming on exact origin forwards id + password + url to RequestDesktopEdit once and wipes memory
   const confirmed = await router.handleMessage(
     { type: "freshwarden:confirm-pending-save", token: captured.data.token, mode: "update" },
-    { id: "ext-freshwarden", tab: { id: 7 }, origin: "https://app.example.com", url: "https://app.example.com/dashboard" },
+    { id: "ext-freshwarden", tab: { id: 7 }, origin: "https://auth.example.com", url: "https://auth.example.com/dashboard" },
   );
   assert.equal(confirmed.ok, true);
   const editReq = sentToAgent.find((r) => Boolean(r.RequestDesktopEdit));
@@ -1140,7 +1171,7 @@ test("post-login pending save/update survives navigation, checks same-site, dedu
 
   const replay = await router.handleMessage(
     { type: "freshwarden:confirm-pending-save", token: captured.data.token, mode: "update" },
-    { id: "ext-freshwarden", tab: { id: 7 }, origin: "https://app.example.com", url: "https://app.example.com/dashboard" },
+    { id: "ext-freshwarden", tab: { id: 7 }, origin: "https://auth.example.com", url: "https://auth.example.com/dashboard" },
   );
   assert.equal(replay.ok, false);
   assert.equal(replay.error.code, "FORBIDDEN_SCOPE");
@@ -1728,4 +1759,927 @@ test("popup renders Passkey badge when item.has_passkey is true", async () => {
   };
   assert.equal(hasBadge(listItems[0]), true);
   assert.equal(hasBadge(listItems[1]), false);
+});
+
+
+test("popup item-totp button gates on item.has_totp and routes freshwarden:item-totp without raw secret", async () => {
+  const { createPopupController } = await import("../src/popup.mjs");
+  const bridgeSent = [];
+  const bridge = {
+    async send(req) {
+      bridgeSent.push(req);
+      if (req.GetItemTotp) {
+        return {
+          ok: true,
+          data: { code: "482910", remaining_secs: 17, period: 30 },
+        };
+      }
+      return { ok: true, data: {} };
+    },
+  };
+  const router = createMessageRouter({ bridge, extensionId: "ext-fw" });
+
+  // Content script cannot call popup-only freshwarden:item-totp
+  const denied = await router.handleMessage(
+    { type: "freshwarden:item-totp", id: "item-1", url: "https://example.com" },
+    { id: "ext-fw", tab: { id: 1 }, origin: "https://example.com" },
+  );
+  assert.equal(denied.ok, false);
+  assert.equal(denied.error.code, "FORBIDDEN_SCOPE");
+
+  // Popup calls freshwarden:item-totp -> GetItemTotp { id, url }
+  const elements = new Map();
+  const doc = createMockDocument();
+  const makeEl = (id) => {
+    const el = new MockElement("div");
+    el.setAttribute("id", id);
+    el.hidden = true;
+    el.replaceChildren = function (...nodes) {
+      this.children = [];
+      for (const n of nodes) this.appendChild(n);
+    };
+    elements.set(id, el);
+    return el;
+  };
+  for (const id of [
+    "fw-status-badge",
+    "fw-refresh-btn",
+    "fw-version-banner",
+    "fw-error-banner",
+    "fw-permission-banner",
+    "fw-permission-text",
+    "fw-permission-btn",
+    "fw-locked-panel",
+    "fw-unlock-btn",
+    "fw-current-url",
+    "fw-desktop-edit-btn",
+    "fw-matches-list",
+    "fw-matches-empty",
+    "fw-totp-section",
+    "fw-totp-code",
+    "fw-totp-remaining",
+    "fw-totp-copy-btn",
+  ]) {
+    makeEl(id);
+  }
+  const origGetById = doc.getElementById.bind(doc);
+  doc.getElementById = (id) => elements.get(id) ?? origGetById(id);
+
+  const popup = createPopupController({
+    doc,
+    runtime: {
+      sendMessage(msg, cb) {
+        if (msg.type === "freshwarden:status") {
+          cb({ ok: true, data: { unlocked: true } });
+          return;
+        }
+        if (msg.type === "freshwarden:match-uris") {
+          // MatchUris returns has_totp: true and intentionally omits raw totp secret
+          cb({
+            ok: true,
+            data: [
+              { id: "item-totp", name: "MFA Account", subtitle: "alice", has_totp: true },
+              { id: "item-no-totp", name: "Plain Account", subtitle: "bob", has_totp: false },
+            ],
+          });
+          return;
+        }
+        void router.handleMessage(msg, { id: "ext-fw" }).then(cb);
+      },
+    },
+    tabs: {
+      query(_q, cb) {
+        cb([{ id: 1, url: "https://example.com/login" }]);
+      },
+    },
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+  });
+
+  await popup.refresh();
+  const rows = elements.get("fw-matches-list").children;
+  assert.equal(rows.length, 2);
+  const totpBtn = rows[0].querySelectorAll("button").find((b) => b.textContent === "获取 TOTP");
+  assert.ok(totpBtn, "TOTP button must render when item.has_totp is true without raw item.totp");
+  assert.equal(
+    rows[1].querySelectorAll("button").some((b) => b.textContent === "获取 TOTP"),
+    false,
+  );
+
+  totpBtn.click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(bridgeSent, [
+    { GetItemTotp: { id: "item-totp", url: "https://example.com/login" } },
+  ]);
+  assert.equal(elements.get("fw-totp-section").hidden, false);
+  assert.equal(elements.get("fw-totp-code").textContent, "482910");
+  assert.equal(elements.get("fw-totp-remaining").textContent, "17s");
+});
+
+test("callSettingApi supports 0-arity callback-only ChromeSetting and respects runtime.lastError", async () => {
+  let settingState = { value: true, levelOfControl: "controllable_by_this_extension" };
+  let simulatedLastError = null;
+
+  // Variadic 0-arity wrappers (fn.length === 0) that return undefined and invoke callback asynchronously,
+  // mirroring native Chrome/Firefox ChromeSetting APIs.
+  const zeroAritySetting = {
+    get(...args) {
+      const cb = args[1];
+      assert.equal(this.get.length, 0);
+      queueMicrotask(() => cb({ ...settingState }));
+    },
+    set(...args) {
+      const details = args[0];
+      const cb = args[1];
+      assert.equal(this.set.length, 0);
+      queueMicrotask(() => {
+        if (!simulatedLastError) {
+          settingState = { value: details.value, levelOfControl: "controlled_by_this_extension" };
+        }
+        cb();
+      });
+    },
+    clear(...args) {
+      const cb = args[1];
+      assert.equal(this.clear.length, 0);
+      queueMicrotask(() => {
+        if (!simulatedLastError) {
+          settingState = { value: true, levelOfControl: "controllable_by_this_extension" };
+        }
+        cb();
+      });
+    },
+  };
+
+  const ext = {
+    runtime: {
+      get lastError() {
+        return simulatedLastError;
+      },
+    },
+    privacy: {
+      services: {
+        passwordSavingEnabled: zeroAritySetting,
+      },
+    },
+  };
+
+  const initial = await getDefaultPasswordManagerState(ext);
+  assert.deepEqual(initial, {
+    supported: true,
+    enabled: false,
+    controllable: true,
+    levelOfControl: "controllable_by_this_extension",
+  });
+
+  const enabled = await setDefaultPasswordManager(ext, true);
+  assert.equal(enabled.enabled, true);
+  assert.equal(enabled.levelOfControl, "controlled_by_this_extension");
+
+  const disabled = await setDefaultPasswordManager(ext, false);
+  assert.equal(disabled.enabled, false);
+
+  // runtime.lastError in callback must reject and fail safely
+  simulatedLastError = { message: "policy locked" };
+  const errState = await getDefaultPasswordManagerState(ext);
+  assert.equal(errState.supported, false);
+  assert.equal(errState.controllable, false);
+});
+
+test("isSameSiteOrigin enforces strict exact origin comparison (scheme + host + port)", () => {
+  assert.equal(isSameSiteOrigin("https://bank.co.uk", "https://bank.co.uk"), true);
+  assert.equal(isSameSiteOrigin("http://localhost:3000", "http://localhost:3000"), true);
+  assert.equal(isSameSiteOrigin("http://[::1]:8080", "http://[::1]:8080"), true);
+
+  // Multi-part public suffixes must NOT match across unrelated origins
+  assert.equal(isSameSiteOrigin("https://bank.co.uk", "https://evil.co.uk"), false);
+  assert.equal(isSameSiteOrigin("https://victim.github.io", "https://attacker.github.io"), false);
+  assert.equal(isSameSiteOrigin("https://corp.com.cn", "https://phish.com.cn"), false);
+
+  // Subdomain, port, and scheme mismatches must all be rejected
+  assert.equal(isSameSiteOrigin("https://auth.example.com", "https://app.example.com"), false);
+  assert.equal(isSameSiteOrigin("http://localhost:3000", "http://localhost:8080"), false);
+  assert.equal(isSameSiteOrigin("https://example.com", "https://example.com:8443"), false);
+  assert.equal(isSameSiteOrigin("http://example.com", "https://example.com"), false);
+});
+
+test("authenticated document_start WebAuthn MessageChannel bridge buffers early calls and blocks page spoofing", async () => {
+  function createMockWindowHarness(origin = "https://example.com") {
+    const captureListeners = [];
+    const bubbleListeners = [];
+    const doc = createMockDocument();
+    doc.documentElement = new MockElement("html");
+
+    const win = {
+      location: { origin, href: `${origin}/login`, hostname: new URL(origin).hostname },
+      MessageChannel,
+      addEventListener(type, fn, capture) {
+        if (type !== "message") return;
+        const list = capture ? captureListeners : bubbleListeners;
+        list.push(fn);
+      },
+      removeEventListener(type, fn, capture) {
+        if (type !== "message") return;
+        const list = capture ? captureListeners : bubbleListeners;
+        const idx = list.indexOf(fn);
+        if (idx !== -1) list.splice(idx, 1);
+      },
+      postMessage(data, targetOrigin, transfer = []) {
+        queueMicrotask(() => {
+          let stopped = false;
+          const evt = {
+            source: win,
+            origin: targetOrigin,
+            data,
+            ports: Array.isArray(transfer) ? transfer : [],
+            stopPropagation() {},
+            stopImmediatePropagation() {
+              stopped = true;
+            },
+          };
+          for (const fn of [...captureListeners, ...bubbleListeners]) {
+            fn(evt);
+            if (stopped) break;
+          }
+        });
+      },
+    };
+    return { win, doc, captureListeners, bubbleListeners };
+  }
+
+  // Case 1: bridge runs first, page runs second, early WebAuthn call happens BEFORE content.js loads,
+  // and a malicious page script tries to spoof content-to-page on window.
+  const h1 = createMockWindowHarness("https://example.com");
+  const bridge1 = createWebAuthnBridge({ win: h1.win, doc: h1.doc });
+  const transport1 = createPostMessageTransport(h1.win, h1.doc);
+
+  // Nonce attribute is immediately stripped after handshake setup
+  assert.equal(h1.doc.documentElement.getAttribute("data-fw-webauthn-nonce"), null);
+
+  // Malicious page script attaches a window listener after document_start and tries to spoof
+  const pageObservedMessages = [];
+  h1.win.addEventListener("message", (evt) => {
+    pageObservedMessages.push(evt.data);
+  });
+
+  // Early request BEFORE content.js calls start()
+  const earlyPromise = transport1("assert", { rp_id: "example.com", challenge: "AQID" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(bridge1.isConnected(), true);
+  assert.equal(bridge1.pendingCount(), 1, "early request must be buffered until content.js attaches");
+  assert.equal(pageObservedMessages.length, 0, "private MessageChannel traffic must not be visible on window");
+
+  // Spoof attempt on window.postMessage cannot hijack the in-flight request
+  h1.win.postMessage(
+    {
+      channel: WEBAUTHN_CHANNEL,
+      direction: "content-to-page",
+      kind: "response",
+      requestId: "fw-pk-spoof",
+      response: { ok: false, fallback: true },
+    },
+    "https://example.com",
+  );
+
+  // Now content.js attaches at document_idle and drains the buffered early request
+  const ctrl1 = createContentController({
+    doc: h1.doc,
+    win: h1.win,
+    webauthnBridge: bridge1,
+    runtime: {
+      sendMessage(msg, cb) {
+        if (msg.type === "freshwarden:passkey-list") {
+          cb({ ok: true, data: { credentials: [] } });
+          return;
+        }
+        cb({ ok: true, data: {} });
+      },
+    },
+  });
+  ctrl1.start();
+
+  const earlyResult = await earlyPromise;
+  assert.equal(earlyResult.fallback, true);
+  assert.equal(bridge1.pendingCount(), 0);
+  transport1.destroy();
+  bridge1.destroy();
+
+  // Case 2: reverse execution order — page runs first, bridge runs second
+  const h2 = createMockWindowHarness("https://reverse.example");
+  const transport2 = createPostMessageTransport(h2.win, h2.doc);
+  const bridge2 = createWebAuthnBridge({ win: h2.win, doc: h2.doc });
+  assert.equal(h2.doc.documentElement.getAttribute("data-fw-webauthn-nonce"), null);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(bridge2.isConnected(), true, "reverse execution order must establish private MessageChannel");
+  const p2 = transport2("assert", { rp_id: "reverse.example", challenge: "AQID" });
+  const ctrl2 = createContentController({
+    doc: h2.doc,
+    win: h2.win,
+    webauthnBridge: bridge2,
+    runtime: {
+      sendMessage(_msg, cb) {
+        cb({ ok: true, data: { credentials: [] } });
+      },
+    },
+  });
+  ctrl2.start();
+  const r2 = await p2;
+  assert.equal(r2.fallback, true);
+  transport2.destroy();
+  bridge2.destroy();
+
+  // Case 3: mid-flight AbortController.abort() cancels buffered/active request over MessageChannel
+  const h3 = createMockWindowHarness("https://abort.example");
+  const bridge3 = createWebAuthnBridge({ win: h3.win, doc: h3.doc });
+  const transport3 = createPostMessageTransport(h3.win, h3.doc);
+  const ac3 = new AbortController();
+  const p3 = transport3(
+    "assert",
+    { rp_id: "abort.example", challenge: "AQID" },
+    { signal: ac3.signal },
+  );
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(bridge3.pendingCount(), 1);
+  ac3.abort();
+  const r3 = await p3;
+  assert.equal(r3.ok, false);
+  assert.equal(r3.error.name, "AbortError");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(bridge3.pendingCount(), 0, "cancel message must remove aborted buffered request from bridge");
+  transport3.destroy();
+  bridge3.destroy();
+});
+
+test("webauthn_page returns valid P-256 SPKI DER from getPublicKey() and normalizes b64./UUID credential_id", async () => {
+  // Generate a real P-256 keypair in Node test to verify WebCrypto SPKI import
+  const keyPair = await globalThis.crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"],
+  );
+  const rawSec1 = new Uint8Array(await globalThis.crypto.subtle.exportKey("raw", keyPair.publicKey));
+  const expectedSpki = new Uint8Array(
+    await globalThis.crypto.subtle.exportKey("spki", keyPair.publicKey),
+  );
+  assert.equal(rawSec1.length, 65);
+  assert.equal(rawSec1[0], 0x04);
+
+  const toB64Url = (u8) =>
+    Buffer.from(u8).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+  // 1. Prepend P-256 SPKI DER header to 65-byte uncompressed public_key_sec1
+  const credFromSec1 = buildCredentialFromCreateResponse({
+    credential_id: "b64.AQIDBA==",
+    attestation_object: "AQID",
+    client_data_json: "AQID",
+    authenticator_data: "AQID",
+    public_key_sec1: toB64Url(rawSec1),
+    public_key_cose: "pQECAyYgASFYIA",
+  });
+  const spkiBuf = credFromSec1.response.getPublicKey();
+  assert.ok(spkiBuf instanceof ArrayBuffer);
+  assert.deepEqual(new Uint8Array(spkiBuf), expectedSpki);
+  // Must import cleanly as SPKI P-256 public key
+  const imported = await globalThis.crypto.subtle.importKey(
+    "spki",
+    spkiBuf,
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["verify"],
+  );
+  assert.equal(imported.type, "public");
+  assert.deepEqual(new Uint8Array(credFromSec1.rawId), new Uint8Array([1, 2, 3, 4]));
+  assert.equal(credFromSec1.id, "AQIDBA");
+
+  // 2. Prefer explicit data.public_key_spki when provided
+  const credFromSpki = buildCredentialFromCreateResponse({
+    credential_id: "550e8400-e29b-41d4-a716-446655440000",
+    attestation_object: "AQID",
+    client_data_json: "AQID",
+    public_key_spki: toB64Url(expectedSpki),
+  });
+  assert.deepEqual(new Uint8Array(credFromSpki.response.getPublicKey()), expectedSpki);
+  const expectedUuidBytes = new Uint8Array([
+    0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4,
+    0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00,
+  ]);
+  assert.deepEqual(new Uint8Array(credFromSpki.rawId), expectedUuidBytes);
+  assert.equal(credFromSpki.id, toB64Url(expectedUuidBytes));
+
+  // 3. Assert response normalizes b64. and UUID credential IDs identically
+  const assertUuid = buildCredentialFromAssertResponse({
+    credential_id: "550e8400-e29b-41d4-a716-446655440000",
+    authenticator_data: "AQID",
+    client_data_json: "AQID",
+    signature: "AQID",
+  });
+  assert.deepEqual(new Uint8Array(assertUuid.rawId), expectedUuidBytes);
+  assert.equal(assertUuid.id, toB64Url(expectedUuidBytes));
+  assert.deepEqual(normalizeCredentialIdBytes("b64.AQIDBA"), new Uint8Array([1, 2, 3, 4]));
+});
+
+test("inline autofill updates highlight in-place without rebuilding filter input and closes on typing", async () => {
+  const doc = createMockDocument();
+  const win = {
+    location: { origin: "https://example.com", href: "https://example.com/login" },
+    innerWidth: 1280,
+    innerHeight: 720,
+    addEventListener() {},
+  };
+  const userInput = new MockElement("input");
+  userInput.type = "email";
+  userInput.setAttribute("autocomplete", "username");
+
+  const items = Array.from({ length: 6 }, (_, i) => ({
+    id: `acct-${i + 1}`,
+    name: `Account ${i + 1}`,
+    username: `user${i + 1}@example.com`,
+    has_totp: false,
+  }));
+
+  const controller = createInlineAutofillController({
+    doc,
+    win,
+    sendToBackground: async () => ({
+      ok: true,
+      data: { unlocked: true, origin: "https://example.com", items },
+    }),
+  });
+
+  await controller.openForInput(userInput, { forceRefresh: true });
+  const filterBefore = controller
+    .getPopover()
+    .querySelectorAll("input")
+    .find((el) => el.getAttribute("class") === "fw-filter-input");
+  assert.ok(filterBefore, "filter input must render when >4 items exist");
+
+  controller.handleKeyDown({ key: "ArrowDown", preventDefault() {} });
+  controller.handleKeyDown({ key: "ArrowDown", preventDefault() {} });
+  const filterAfter = controller
+    .getPopover()
+    .querySelectorAll("input")
+    .find((el) => el.getAttribute("class") === "fw-filter-input");
+  assert.equal(filterAfter, filterBefore, "ArrowDown must update highlight in-place without rebuilding filter input");
+
+  const options = controller
+    .getPopover()
+    .querySelectorAll("button")
+    .filter((b) => b.getAttribute("role") === "option");
+  assert.equal(options[0].getAttribute("data-active"), "false");
+  assert.equal(options[1].getAttribute("data-active"), "true");
+
+  // Typing in activeInput closes popover and resets activeIndex
+  controller.handleActiveInputTyping({ target: userInput });
+  assert.equal(controller.getState().popoverOpen, false);
+  assert.equal(controller.getState().activeIndex, -1);
+
+  // ensureMounted remounts when SPA detaches host (host.isConnected === false)
+  const firstHost = controller.getOverlayHost();
+  firstHost.isConnected = false;
+  await controller.openForInput(userInput, { forceRefresh: false });
+  const remountedHost = controller.getOverlayHost();
+  assert.notEqual(remountedHost, firstHost, "ensureMounted must remount when host.isConnected is false");
+});
+
+test("content capture ignores synthetic fill events, clears trackedPassword, requires active password input, and stops pagehide capture", async () => {
+  const doc = createMockDocument();
+  const win = {
+    location: { origin: "https://example.com", href: "https://example.com/login" },
+    addEventListener() {},
+    postMessage() {},
+  };
+  const captured = [];
+  const runtime = {
+    sendMessage(msg, cb) {
+      if (msg.type === "freshwarden:capture-login") {
+        captured.push(msg);
+      }
+      cb({ ok: true, data: { action: "ignore" } });
+    },
+  };
+  const controller = createContentController({ doc, win, runtime });
+
+  const userInput = new MockElement("input");
+  userInput.type = "email";
+  const passInput = new MockElement("input");
+  passInput.type = "password";
+  const form = new MockElement("form");
+  form.appendChild(userInput);
+  form.appendChild(passInput);
+  passInput.closest = (sel) => (sel === "form" ? form : null);
+  form.querySelectorAll = (sel) => {
+    if (sel === 'input[type="password"]') return [passInput];
+    if (sel === 'input[type="email"]') return [userInput];
+    return [];
+  };
+  doc.querySelectorAll = (sel) => (sel === 'input[type="password"]' ? [passInput] : []);
+
+  // Synthetic input/change events from fillLoginForm must be ignored by handleTrackedInput
+  passInput.addEventListener("input", (evt) => controller.handleTrackedInput(evt));
+  passInput.addEventListener("change", (evt) => controller.handleTrackedInput(evt));
+  fillLoginForm(doc, { username: "alice@example.com", password: "filled-secret" });
+
+  // Unsubmitted pagehide must NOT capture anything even after real typing
+  passInput.value = "typed-unsubmitted";
+  controller.handleTrackedInput({ target: passInput });
+  controller.handlePageHide();
+  assert.equal(captured.length, 0, "pagehide must never capture unsubmitted passwords");
+
+  // Clearing password input clears trackedPassword
+  passInput.value = "pw-before-clear";
+  controller.handleTrackedInput({ target: passInput });
+  passInput.value = "";
+  controller.handleTrackedInput({ target: passInput });
+
+  // SPA click on a view WITHOUT an active password input must NOT capture stale trackedPassword
+  passInput.value = "stale-pw";
+  controller.handleTrackedInput({ target: passInput });
+  doc.querySelectorAll = () => [];
+  const continueBtn = new MockElement("button");
+  continueBtn.type = "button";
+  continueBtn.textContent = "Continue";
+  controller.handleSpaSubmitClick({ target: continueBtn });
+  assert.equal(captured.length, 0, "handleSpaSubmitClick must require an active password input");
+});
+
+test("WebAuthn AbortSignal, concurrent passkey cancellation, keydown cleanup, and background cancel propagation", async () => {
+  // 1. Pre-aborted AbortSignal rejects immediately with AbortError
+  const preAborted = new AbortController();
+  preAborted.abort();
+  let transportCalled = 0;
+  const interceptor = createWebAuthnInterceptor({
+    win: { location: { origin: "https://example.com" } },
+    nav: { credentials: { async create() {}, async get() {} } },
+    transport: async () => {
+      transportCalled += 1;
+      return { ok: true, data: {} };
+    },
+  });
+  await assert.rejects(
+    () =>
+      interceptor.handleGet({
+        signal: preAborted.signal,
+        publicKey: { rpId: "example.com", challenge: new Uint8Array([1, 2]) },
+      }),
+    (err) => err.name === "AbortError",
+  );
+  assert.equal(transportCalled, 0);
+
+  // 2. Concurrent passkey requests cleanly cancel prior overlay & remove keydown listeners
+  let addedKeydowns = 0;
+  let removedKeydowns = 0;
+  const doc = createMockDocument();
+  doc.addEventListener = (type) => {
+    if (type === "keydown") addedKeydowns += 1;
+  };
+  doc.removeEventListener = (type) => {
+    if (type === "keydown") removedKeydowns += 1;
+  };
+  const posted = [];
+  const win = {
+    location: { origin: "https://example.com", href: "https://example.com/login" },
+    addEventListener() {},
+    postMessage(data) {
+      posted.push(data);
+    },
+  };
+
+  // Wire to real background bridge + router so passkey-cancel resolves in-flight native request
+  const silentPort = createMockPort((envelope) => {
+    if (envelope.request.PasskeyList) {
+      return {
+        version: 1,
+        request_id: envelope.request_id,
+        ok: true,
+        data: {
+          credentials: [
+            {
+              credential_id: "cred-1",
+              rp_id: "example.com",
+              item_id: "item-1",
+              item_name: "Example",
+              user_name: "alice",
+            },
+          ],
+        },
+      };
+    }
+    // PasskeyAssert stays pending to simulate awaiting desktop UV
+    return undefined;
+  });
+  const bridge = createNativeBridge({ connectNative: () => silentPort, requestTimeoutMs: 60000 });
+  const router = createMessageRouter({ bridge, extensionId: "ext-fw" });
+  const sender = { id: "ext-fw", tab: { id: 42 }, origin: "https://example.com", url: "https://example.com/login" };
+
+  const ctrl = createContentController({
+    doc,
+    win,
+    runtime: {
+      sendMessage(msg, cb) {
+        void router.handleMessage(msg, sender).then(cb);
+      },
+    },
+  });
+
+  // Start request 1 and click credential so PasskeyAssert is pending in background
+  ctrl.handleWindowMessage({
+    source: win,
+    origin: "https://example.com",
+    data: {
+      channel: WEBAUTHN_CHANNEL,
+      direction: "page-to-content",
+      kind: "request",
+      requestId: "req-1",
+      action: "assert",
+      req: { rp_id: "example.com", challenge: "AQID" },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  const credBtn = doc
+    .getElementById("freshwarden-passkey-overlay")
+    .querySelectorAll("button")
+    .find((b) => b.textContent.includes("Example"));
+  credBtn.click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(bridge.pendingCount(), 1, "PasskeyAssert should be pending in native bridge");
+
+  // Start concurrent request 2 -> must cleanly cancel req-1, remove its keydown listener, and cancel background bridge call
+  ctrl.handleWindowMessage({
+    source: win,
+    origin: "https://example.com",
+    data: {
+      channel: WEBAUTHN_CHANNEL,
+      direction: "page-to-content",
+      kind: "request",
+      requestId: "req-2",
+      action: "assert",
+      req: { rp_id: "example.com", challenge: "BAUG" },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  const req1Reply = posted.find((p) => p.requestId === "req-1");
+  assert.ok(req1Reply, "superseded request must resolve immediately instead of hanging");
+  assert.equal(req1Reply.response.error.code, "USER_CANCELLED");
+  assert.equal(bridge.pendingCount(), 0, "freshwarden:passkey-cancel must cancel in-flight native request");
+
+  // Cancel req-2 via cancel message (as emitted by AbortSignal)
+  ctrl.handleWindowMessage({
+    source: win,
+    origin: "https://example.com",
+    data: {
+      channel: WEBAUTHN_CHANNEL,
+      direction: "page-to-content",
+      kind: "cancel",
+      requestId: "req-2",
+      reason: "signal_aborted",
+    },
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  const req2Reply = posted.find((p) => p.requestId === "req-2");
+  assert.equal(req2Reply.response.error.code, "ABORTED");
+  assert.equal(req2Reply.response.error.name, "AbortError");
+  assert.equal(removedKeydowns, addedKeydowns, "all document keydown listeners must be removed cleanly");
+  bridge.disconnect();
+});
+
+test("form detection restricts username/password/TOTP inputs and supports username-only & standalone-TOTP fill", () => {
+  // 1. findUsernameInput skips checkbox remember_user and password user_password
+  const rememberCheckbox = new MockElement("input");
+  rememberCheckbox.type = "checkbox";
+  rememberCheckbox.setAttribute("name", "remember_user");
+  const pwNamedUser = new MockElement("input");
+  pwNamedUser.type = "password";
+  pwNamedUser.setAttribute("name", "user_password");
+  const realUser = new MockElement("input");
+  realUser.type = "text";
+  realUser.setAttribute("name", "login_id");
+
+  const userScope = {
+    querySelectorAll(sel) {
+      if (sel === 'input[name*="user" i]') return [rememberCheckbox, pwNamedUser];
+      if (sel === 'input[type="text"]') return [realUser];
+      return [];
+    },
+  };
+  assert.equal(findUsernameInput(userScope), realUser);
+
+  // 2. findLoginForms filters out disabled/hidden decoy password inputs
+  const disabledPw = new MockElement("input");
+  disabledPw.type = "password";
+  disabledPw.disabled = true;
+  const hiddenPw = new MockElement("input");
+  hiddenPw.type = "password";
+  hiddenPw.style.display = "none";
+  const realPw = new MockElement("input");
+  realPw.type = "password";
+  const decoyDoc = {
+    querySelectorAll(sel) {
+      if (sel === 'input[type="password"]') return [disabledPw, hiddenPw, realPw];
+      return [];
+    },
+  };
+  const detectedForms = findLoginForms(decoyDoc);
+  assert.equal(detectedForms.length, 1);
+  assert.equal(detectedForms[0].passwordInput, realPw);
+
+  // 3. Narrow TOTP selector does not match country_code/postal_code/promo_code
+  const countryCode = new MockElement("input");
+  countryCode.type = "text";
+  countryCode.setAttribute("name", "country_code");
+  const postalCode = new MockElement("input");
+  postalCode.type = "text";
+  postalCode.setAttribute("name", "postal_code");
+  const promoCode = new MockElement("input");
+  promoCode.type = "text";
+  promoCode.setAttribute("name", "promo_code");
+  const realOtp = new MockElement("input");
+  realOtp.type = "text";
+  realOtp.setAttribute("autocomplete", "one-time-code");
+
+  const nonTotpScope = {
+    querySelectorAll() {
+      return [countryCode, postalCode, promoCode];
+    },
+  };
+  assert.equal(findTotpInput(nonTotpScope), null);
+
+  // 4. fillLoginForm without preferredInput works on username-only step-1 page
+  const step1User = new MockElement("input");
+  step1User.type = "email";
+  const step1Doc = {
+    querySelectorAll(sel) {
+      if (sel === 'input[type="email"]') return [step1User];
+      return [];
+    },
+  };
+  const step1Res = fillLoginForm(step1Doc, {
+    username: "step1@example.com",
+    password: "pw",
+    totpCode: "123456",
+  });
+  assert.deepEqual(step1Res, { filledUsername: true, filledPassword: false, filledTotp: false });
+  assert.equal(step1User.value, "step1@example.com");
+
+  // 5. fillLoginForm without preferredInput works on standalone TOTP page (no password field)
+  const totpOnlyDoc = {
+    querySelectorAll(sel) {
+      if (sel.includes("one-time-code")) return [realOtp];
+      if (sel === 'input[type="text"]') return [realOtp];
+      return [];
+    },
+  };
+  const totpOnlyRes = fillLoginForm(totpOnlyDoc, {
+    username: "alice@example.com",
+    password: "pw",
+    totpCode: "654321",
+  });
+  assert.deepEqual(totpOnlyRes, { filledUsername: false, filledPassword: false, filledTotp: true });
+  assert.equal(realOtp.value, "654321");
+});
+
+test("popup checks runtime.lastError, awaits sendTabMessage feedback on LAN HTTP, and shows Firefox host-permission banner", async () => {
+  const { createPopupController, getInjectableOriginPattern } = await import("../src/popup.mjs");
+
+  assert.equal(getInjectableOriginPattern("https://example.com:8443/login"), "https://example.com/*");
+  assert.equal(getInjectableOriginPattern("http://localhost:3000/login"), "http://localhost/*");
+  assert.equal(getInjectableOriginPattern("http://127.0.0.1:8080/login"), "http://127.0.0.1/*");
+  assert.equal(getInjectableOriginPattern("http://[::1]:8080/login"), "http://[::1]/*");
+  assert.equal(getInjectableOriginPattern("http://192.168.1.50/login"), null);
+
+  const elements = new Map();
+  const doc = createMockDocument();
+  const makeEl = (id) => {
+    const el = new MockElement("div");
+    el.setAttribute("id", id);
+    el.hidden = true;
+    el.replaceChildren = function (...nodes) {
+      this.children = [];
+      for (const n of nodes) this.appendChild(n);
+    };
+    elements.set(id, el);
+    return el;
+  };
+  for (const id of [
+    "fw-status-badge",
+    "fw-refresh-btn",
+    "fw-version-banner",
+    "fw-error-banner",
+    "fw-permission-banner",
+    "fw-permission-text",
+    "fw-permission-btn",
+    "fw-locked-panel",
+    "fw-unlock-btn",
+    "fw-current-url",
+    "fw-desktop-edit-btn",
+    "fw-matches-list",
+    "fw-matches-empty",
+    "fw-totp-section",
+    "fw-totp-code",
+    "fw-totp-remaining",
+    "fw-totp-copy-btn",
+  ]) {
+    makeEl(id);
+  }
+  const origGetById = doc.getElementById.bind(doc);
+  doc.getElementById = (id) => elements.get(id) ?? origGetById(id);
+
+  // 1. Firefox optional host-permission check & one-click request banner
+  let requestedOrigins = null;
+  let currentUrl = "https://example.com/login";
+  let lastErr = null;
+  const runtime = {
+    get lastError() {
+      return lastErr;
+    },
+    sendMessage(msg, cb) {
+      if (msg.type === "freshwarden:status") {
+        cb({ ok: true, data: { unlocked: true } });
+        return;
+      }
+      if (msg.type === "freshwarden:match-uris") {
+        cb({
+          ok: true,
+          data: [{ id: "lan-1", name: "Router", subtitle: "admin", has_totp: false }],
+        });
+        return;
+      }
+      if (msg.type === "freshwarden:get-fill-credentials") {
+        cb({ ok: true, data: { username: "admin", password: "pw" } });
+        return;
+      }
+      cb({ ok: true, data: {} });
+    },
+  };
+  const tabs = {
+    query(_q, cb) {
+      cb([{ id: 5, url: currentUrl }]);
+    },
+    sendMessage(_tabId, _msg, cb) {
+      lastErr = { message: "Could not establish connection. Receiving end does not exist." };
+      cb(undefined);
+      lastErr = null;
+    },
+  };
+  const permissions = {
+    contains(_q, cb) {
+      cb(false);
+    },
+    request(q, cb) {
+      requestedOrigins = q.origins;
+      cb(true);
+    },
+  };
+
+  const popup = createPopupController({ doc, runtime, tabs, permissions });
+  await popup.init();
+  assert.equal(elements.get("fw-permission-banner").hidden, false);
+  elements.get("fw-permission-btn").click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(requestedOrigins, ["https://example.com/*"]);
+  assert.equal(elements.get("fw-permission-banner").hidden, true);
+
+  // 2. Unsupported http:// LAN URL displays actionable feedback when clicking 填充
+  currentUrl = "http://192.168.1.50/login";
+  await popup.refresh();
+  const fillBtn = elements
+    .get("fw-matches-list")
+    .children[0].querySelectorAll("button")
+    .find((b) => b.textContent === "填充");
+  fillBtn.click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(elements.get("fw-error-banner").hidden, false);
+  assert.match(elements.get("fw-error-banner").textContent, /HTTP|loopback|不支持/);
+});
+
+test("background initBackground catches rejected handler promises in runtime.onMessage", async () => {
+  let messageListener = null;
+  const mockPort = createMockPort(() => {
+    throw new Error("boom");
+  });
+  const mockExt = {
+    runtime: {
+      id: "ext-fw",
+      connectNative: () => mockPort,
+      onMessage: {
+        addListener(fn) {
+          messageListener = fn;
+        },
+      },
+    },
+  };
+  const bg = initBackground(mockExt);
+  // Force handleMessage to reject to verify .catch(...) handles it safely
+  bg.router.handleMessage = () => Promise.reject(new Error("unexpected crash"));
+
+  const response = await new Promise((resolve) => {
+    const keepOpen = messageListener(
+      { type: "freshwarden:status" },
+      { id: "ext-fw" },
+      resolve,
+    );
+    assert.equal(keepOpen, true);
+  });
+  assert.equal(response.ok, false);
+  assert.equal(response.error.code, "UNKNOWN_ERROR");
+  assert.match(response.error.message, /unexpected crash/);
 });

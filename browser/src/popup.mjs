@@ -6,6 +6,28 @@
 
 import { formatVersionMismatchBanner } from "./protocol.mjs";
 
+export function getInjectableOriginPattern(url) {
+  if (typeof url !== "string" || url.length === 0) {
+    return null;
+  }
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === "https:") {
+      return `https://${parsed.hostname}/*`;
+    }
+    if (parsed.protocol === "http:") {
+      const host = parsed.hostname.toLowerCase();
+      if (host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1") {
+        const formattedHost = host === "::1" ? "[::1]" : host;
+        return `http://${formattedHost}/*`;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function sendMessage(runtime, message) {
   return new Promise((resolve) => {
     let settled = false;
@@ -25,10 +47,18 @@ function sendMessage(runtime, message) {
     });
     try {
       const maybePromise = runtime.sendMessage(message, (cbResp) => {
-        done(cbResp);
+        const lastErr = runtime?.lastError;
+        if (lastErr) {
+          done(fallback(lastErr));
+          return;
+        }
+        done(cbResp ?? fallback(new Error("扩展后台未响应")));
       });
       if (maybePromise && typeof maybePromise.then === "function") {
-        maybePromise.then(done, (err) => done(fallback(err)));
+        maybePromise.then(
+          (resp) => done(resp ?? fallback(new Error("扩展后台未响应"))),
+          (err) => done(fallback(err)),
+        );
       }
     } catch (err) {
       done(fallback(err));
@@ -36,7 +66,7 @@ function sendMessage(runtime, message) {
   });
 }
 
-function queryActiveTab(tabs) {
+function queryActiveTab(tabs, runtime) {
   return new Promise((resolve) => {
     if (!tabs || typeof tabs.query !== "function") {
       resolve(null);
@@ -52,7 +82,13 @@ function queryActiveTab(tabs) {
     try {
       const maybePromise = tabs.query(
         { active: true, currentWindow: true },
-        (result) => done(result?.[0] ?? null),
+        (result) => {
+          if (runtime?.lastError) {
+            done(null);
+            return;
+          }
+          done(result?.[0] ?? null);
+        },
       );
       if (maybePromise && typeof maybePromise.then === "function") {
         maybePromise.then(
@@ -66,10 +102,58 @@ function queryActiveTab(tabs) {
   });
 }
 
-function sendTabMessage(tabs, tabId, message) {
+function sendTabMessage(tabs, tabId, message, runtime) {
   return new Promise((resolve) => {
     if (!tabs || typeof tabs.sendMessage !== "function" || tabId === undefined) {
-      resolve({ ok: false });
+      resolve({
+        ok: false,
+        error: {
+          code: "NO_CONTENT_SCRIPT",
+          message: "当前标签页不可用，无法执行自动填充。",
+        },
+      });
+      return;
+    }
+    let settled = false;
+    const done = (value) => {
+      if (!settled) {
+        settled = true;
+        resolve(value);
+      }
+    };
+    const failResp = (err) => ({
+      ok: false,
+      error: {
+        code: "NO_CONTENT_SCRIPT",
+        message: err?.message || "当前页面未挂载填充脚本。",
+      },
+    });
+    try {
+      const maybePromise = tabs.sendMessage(tabId, message, (resp) => {
+        const lastErr = runtime?.lastError;
+        if (lastErr) {
+          done(failResp(lastErr));
+          return;
+        }
+        done(resp ?? failResp(null));
+      });
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then(
+          (resp) => done(resp ?? failResp(null)),
+          (err) => done(failResp(err)),
+        );
+      }
+    } catch (err) {
+      done(failResp(err));
+    }
+  });
+}
+
+function callPermissionsApi(permissions, method, query, runtime) {
+  return new Promise((resolve) => {
+    const fn = permissions?.[method];
+    if (typeof fn !== "function") {
+      resolve(null);
       return;
     }
     let settled = false;
@@ -80,17 +164,21 @@ function sendTabMessage(tabs, tabId, message) {
       }
     };
     try {
-      const maybePromise = tabs.sendMessage(tabId, message, (resp) =>
-        done(resp ?? { ok: false }),
-      );
+      const maybePromise = fn.call(permissions, query, (result) => {
+        if (runtime?.lastError) {
+          done(null);
+          return;
+        }
+        done(Boolean(result));
+      });
       if (maybePromise && typeof maybePromise.then === "function") {
         maybePromise.then(
-          (resp) => done(resp ?? { ok: false }),
-          () => done({ ok: false }),
+          (result) => done(Boolean(result)),
+          () => done(null),
         );
       }
     } catch {
-      done({ ok: false });
+      done(null);
     }
   });
 }
@@ -99,6 +187,7 @@ export function createPopupController({
   doc,
   runtime,
   tabs,
+  permissions = null,
   clipboard = globalThis.navigator?.clipboard,
   setIntervalFn = globalThis.setInterval?.bind(globalThis),
   clearIntervalFn = globalThis.clearInterval?.bind(globalThis),
@@ -108,6 +197,9 @@ export function createPopupController({
     refreshBtn: doc.getElementById("fw-refresh-btn"),
     versionBanner: doc.getElementById("fw-version-banner"),
     errorBanner: doc.getElementById("fw-error-banner"),
+    permissionBanner: doc.getElementById("fw-permission-banner"),
+    permissionText: doc.getElementById("fw-permission-text"),
+    permissionBtn: doc.getElementById("fw-permission-btn"),
     lockedPanel: doc.getElementById("fw-locked-panel"),
     unlockBtn: doc.getElementById("fw-unlock-btn"),
     currentUrl: doc.getElementById("fw-current-url"),
@@ -134,6 +226,7 @@ export function createPopupController({
   };
 
   let activeTab = null;
+  let pendingOriginPattern = null;
   let currentTotpCode = "";
   let currentTotpItemId = null;
   let currentGenerated = "";
@@ -148,6 +241,10 @@ export function createPopupController({
       els.errorBanner.hidden = true;
       els.errorBanner.textContent = "";
     }
+    if (els.permissionBanner) {
+      els.permissionBanner.hidden = true;
+    }
+    pendingOriginPattern = null;
   }
 
   function showError(classifiedError) {
@@ -180,7 +277,7 @@ export function createPopupController({
     stopTotpTimer();
     if (!els.totpSection || !totpData?.code) return;
     currentTotpCode = totpData.code;
-    let remaining = Number(totpData.remaining_secs ?? 30);
+    let remaining = Number(totpData.remaining_secs ?? totpData.period ?? 30);
     els.totpCode.textContent = currentTotpCode;
     els.totpRemaining.textContent = `${remaining}s`;
     if (els.totpCopyBtn) els.totpCopyBtn.disabled = false;
@@ -273,14 +370,47 @@ export function createPopupController({
           showError(credResp?.error);
           return;
         }
-        void sendTabMessage(tabs, activeTab?.id, {
-          type: "freshwarden:fill",
-          credentials: {
-            username: credResp.data?.username ?? item.subtitle ?? "",
-            password: credResp.data?.password ?? "",
-            totpCode: credResp.data?.totp_code ?? "",
+        const fillResp = await sendTabMessage(
+          tabs,
+          activeTab?.id,
+          {
+            type: "freshwarden:fill",
+            credentials: {
+              username: credResp.data?.username ?? item.subtitle ?? "",
+              password: credResp.data?.password ?? "",
+              totpCode: credResp.data?.totp_code ?? "",
+            },
           },
-        });
+          runtime,
+        );
+        if (!fillResp?.ok) {
+          const supportedPattern = getInjectableOriginPattern(targetUrl);
+          if (!supportedPattern && targetUrl.startsWith("http://")) {
+            showError({
+              code: "UNSUPPORTED_ORIGIN",
+              message:
+                "当前 HTTP 局域网/非本机页面不支持自动填充注入（仅支持 HTTPS 或本机 loopback），请改用复制功能。",
+            });
+          } else {
+            showError({
+              code: "NO_CONTENT_SCRIPT",
+              message:
+                "无法自动填充当前页面：请刷新页面或在扩展权限中授予此站点访问权限后重试。",
+            });
+          }
+          return;
+        }
+        if (
+          fillResp.data &&
+          !fillResp.data.filledUsername &&
+          !fillResp.data.filledPassword &&
+          !fillResp.data.filledTotp
+        ) {
+          showError({
+            code: "NO_FORM_FIELDS",
+            message: "当前页面未检测到可填充的登录或验证码输入框。",
+          });
+        }
       });
       actions.appendChild(fillBtn);
 
@@ -301,15 +431,17 @@ export function createPopupController({
         actions.appendChild(copyUserBtn);
       }
 
-      if (item.has_totp && typeof item.totp === "string" && item.totp.length > 0) {
+      if (item.has_totp && typeof item.id === "string" && item.id.length > 0) {
         const totpBtn = doc.createElement("button");
         totpBtn.type = "button";
         totpBtn.className = "fw-btn fw-btn-secondary";
         totpBtn.textContent = "获取 TOTP";
         totpBtn.addEventListener("click", async () => {
+          const targetUrl = activeTab?.url || "";
           const resp = await sendMessage(runtime, {
-            type: "freshwarden:totp",
-            secret_or_uri: item.totp,
+            type: "freshwarden:item-totp",
+            id: item.id,
+            url: targetUrl,
           });
           if (resp?.ok) {
             currentTotpItemId = item.id || null;
@@ -358,6 +490,32 @@ export function createPopupController({
     }
   }
 
+  async function refreshHostPermissionBanner(url) {
+    if (!els.permissionBanner || !permissions) return;
+    const originPattern = getInjectableOriginPattern(url);
+    if (!originPattern) {
+      els.permissionBanner.hidden = true;
+      pendingOriginPattern = null;
+      return;
+    }
+    const granted = await callPermissionsApi(
+      permissions,
+      "contains",
+      { origins: [originPattern] },
+      runtime,
+    );
+    if (granted === false) {
+      pendingOriginPattern = originPattern;
+      if (els.permissionText) {
+        els.permissionText.textContent = `需要授予 ${originPattern} 站点权限以启用自动填充和通行密钥。`;
+      }
+      els.permissionBanner.hidden = false;
+    } else {
+      els.permissionBanner.hidden = true;
+      pendingOriginPattern = null;
+    }
+  }
+
   async function refresh() {
     clearBanners();
     stopTotpTimer();
@@ -366,11 +524,13 @@ export function createPopupController({
 
     void refreshDefaultPmState();
 
-    activeTab = await queryActiveTab(tabs);
+    activeTab = await queryActiveTab(tabs, runtime);
     const url = activeTab?.url || "";
     if (els.currentUrl) {
       els.currentUrl.textContent = url || "无法读取当前标签页 URL";
     }
+
+    await refreshHostPermissionBanner(url);
 
     const statusResp = await sendMessage(runtime, { type: "freshwarden:status" });
     if (!statusResp?.ok) {
@@ -437,6 +597,24 @@ export function createPopupController({
   function bindEvents() {
     els.refreshBtn?.addEventListener("click", () => {
       void refresh();
+    });
+    els.permissionBtn?.addEventListener("click", async () => {
+      if (!permissions || !pendingOriginPattern) return;
+      const granted = await callPermissionsApi(
+        permissions,
+        "request",
+        { origins: [pendingOriginPattern] },
+        runtime,
+      );
+      if (granted === true) {
+        if (els.permissionBanner) els.permissionBanner.hidden = true;
+        pendingOriginPattern = null;
+      } else {
+        showError({
+          code: "PERMISSION_DENIED",
+          message: "未授予站点权限，自动填充与通行密钥在当前站点将不可用。",
+        });
+      }
     });
     els.unlockBtn?.addEventListener("click", () => {
       void sendMessage(runtime, {
@@ -516,6 +694,7 @@ if (typeof globalThis.document !== "undefined" && activeExt?.runtime?.sendMessag
     doc: globalThis.document,
     runtime: activeExt.runtime,
     tabs: activeExt.tabs,
+    permissions: activeExt.permissions ?? null,
   });
   void controller.init();
 }

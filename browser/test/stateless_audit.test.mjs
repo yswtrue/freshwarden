@@ -93,9 +93,21 @@ test("test_extension_is_strictly_stateless_and_handles_version_mismatch", () => 
     }
     assert.ok(manifest.action?.default_popup, `${label} must define action.default_popup`);
     assert.ok(
-      Array.isArray(manifest.content_scripts) && manifest.content_scripts.length >= 2,
-      `${label} must register content script and MAIN-world WebAuthn script`,
+      Array.isArray(manifest.content_scripts) && manifest.content_scripts.length >= 3,
+      `${label} must register document_start WebAuthn bridge, MAIN-world WebAuthn script, and content script`,
     );
+    const bridgeEntry = manifest.content_scripts.find((cs) =>
+      cs.js?.includes("webauthn_bridge.js"),
+    );
+    assert.ok(bridgeEntry, `${label} must register webauthn_bridge.js`);
+    assert.equal(bridgeEntry.run_at, "document_start", `${label} webauthn_bridge.js must run at document_start`);
+    assert.notEqual(bridgeEntry.world, "MAIN", `${label} webauthn_bridge.js must run in ISOLATED world`);
+    for (const cs of manifest.content_scripts) {
+      assert.ok(
+        Array.isArray(cs.matches) && cs.matches.includes("http://[::1]/*"),
+        `${label} content_scripts matches must include http://[::1]/*`,
+      );
+    }
   }
 
   assert.equal(typeof chromeManifest.background?.service_worker, "string");

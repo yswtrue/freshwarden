@@ -64,6 +64,15 @@ test("buildRequest formats native messaging envelope with BROWSER_PROTOCOL_VERSI
   );
 
   assert.deepEqual(
+    buildRequest(11, requests.getItemTotp("item-1", "https://example.com/login")),
+    {
+      version: 1,
+      request_id: 11,
+      request: { GetItemTotp: { id: "item-1", url: "https://example.com/login" } },
+    },
+  );
+
+  assert.deepEqual(
     buildRequest(
       8,
       requests.checkCredentialSave("https://example.com/login", "alice", "new-pw"),

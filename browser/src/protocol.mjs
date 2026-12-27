@@ -35,6 +35,7 @@ export const requests = Object.freeze({
   matchUris: (url) => ({ MatchUris: { url } }),
   recordItemUse: (id) => ({ RecordItemUse: { id } }),
   getFillCredentials: (id, url) => ({ GetFillCredentials: { id, url } }),
+  getItemTotp: (id, url) => ({ GetItemTotp: { id, url } }),
   checkCredentialSave: (url, username, password) => ({
     CheckCredentialSave: { url, username, password },
   }),

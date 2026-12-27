@@ -15,7 +15,7 @@ import {
 const ALLOWED_PASSKEY_UV = new Set(["required", "preferred", "discouraged"]);
 const ALLOWED_PERSIST_MODES = new Set(["ephemeral", "create_new", "attach_existing"]);
 const MAX_CREDENTIAL_ID_LIST_LEN = 128;
-const DEFAULT_REQUEST_TIMEOUT_MS = 95000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 120000;
 const CONTENT_SCRIPT_ALLOWED_TYPES = new Set([
   "freshwarden:inline-matches",
   "freshwarden:inline-fill",
@@ -27,6 +27,7 @@ const CONTENT_SCRIPT_ALLOWED_TYPES = new Set([
   "freshwarden:passkey-create-context",
   "freshwarden:passkey-create",
   "freshwarden:passkey-assert",
+  "freshwarden:passkey-cancel",
   "freshwarden:request-desktop-unlock",
   "freshwarden:request-desktop-edit",
 ]);
@@ -81,37 +82,14 @@ function safeHostFromOrigin(origin) {
   }
 }
 
-function isIpLiteral(hostname) {
-  return /^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) || hostname.includes(":");
-}
-
-function isSameSiteOrigin(originA, originB) {
+export function isSameSiteOrigin(originA, originB) {
   if (!isUsableHttpOrigin(originA) || !isUsableHttpOrigin(originB)) {
     return false;
   }
-  if (originA === originB) {
-    return true;
-  }
   try {
-    const a = new URL(originA);
-    const b = new URL(originB);
-    if (a.protocol !== b.protocol) {
-      return false;
-    }
-    const ha = a.hostname.toLowerCase();
-    const hb = b.hostname.toLowerCase();
-    if (ha === hb) {
-      return true;
-    }
-    if (isIpLiteral(ha) || isIpLiteral(hb)) {
-      return false;
-    }
-    const pa = ha.split(".");
-    const pb = hb.split(".");
-    if (pa.length < 2 || pb.length < 2) {
-      return false;
-    }
-    return pa.slice(-2).join(".") === pb.slice(-2).join(".");
+    const urlA = new URL(originA);
+    const urlB = new URL(originB);
+    return urlA.origin === urlB.origin;
   } catch {
     return false;
   }
@@ -289,7 +267,7 @@ export function createNativeBridge({
     return connected;
   }
 
-  function send(request) {
+  function send(request, options = {}) {
     let activePort;
     try {
       activePort = ensurePort();
@@ -307,6 +285,10 @@ export function createNativeBridge({
 
     const requestId = nextRequestId;
     nextRequestId += 1;
+    const cancelKey =
+      typeof options?.cancelKey === "string" && options.cancelKey.length > 0
+        ? options.cancelKey
+        : null;
 
     let envelope;
     try {
@@ -341,7 +323,7 @@ export function createNativeBridge({
           });
         }, requestTimeoutMs);
       }
-      pending.set(requestId, { resolve, timer });
+      pending.set(requestId, { resolve, timer, cancelKey });
       try {
         activePort.postMessage(envelope);
       } catch (err) {
@@ -362,6 +344,37 @@ export function createNativeBridge({
     });
   }
 
+  function cancelByMatch(predicate, message = "passkey request cancelled") {
+    let cancelled = 0;
+    const classified = classifyError({
+      code: ERROR_CODES.USER_CANCELLED,
+      message,
+    });
+    for (const [reqId, entry] of Array.from(pending.entries())) {
+      if (!predicate(entry, reqId)) continue;
+      pending.delete(reqId);
+      if (entry.timer !== null && clearTimeoutFn) {
+        clearTimeoutFn(entry.timer);
+      }
+      entry.resolve({ ok: false, version: null, requestId: reqId, error: classified });
+      cancelled += 1;
+    }
+    return cancelled;
+  }
+
+  function cancel(cancelKey, message) {
+    if (typeof cancelKey !== "string" || cancelKey.length === 0) return 0;
+    return cancelByMatch((entry) => entry.cancelKey === cancelKey, message);
+  }
+
+  function cancelPrefix(prefix, message) {
+    if (typeof prefix !== "string" || prefix.length === 0) return 0;
+    return cancelByMatch(
+      (entry) => typeof entry.cancelKey === "string" && entry.cancelKey.startsWith(prefix),
+      message,
+    );
+  }
+
   function disconnect() {
     if (port !== null) {
       const current = port;
@@ -371,7 +384,7 @@ export function createNativeBridge({
     failAllPending(ERROR_CODES.NATIVE_HOST_UNAVAILABLE, "native bridge closed");
   }
 
-  return { send, disconnect, pendingCount: () => pending.size };
+  return { send, cancel, cancelPrefix, disconnect, pendingCount: () => pending.size };
 }
 
 function forbidden(message) {
@@ -384,7 +397,7 @@ function forbidden(message) {
   };
 }
 
-function callSettingApi(setting, method, arg) {
+function callSettingApi(setting, method, arg, ext) {
   return new Promise((resolve, reject) => {
     const fn = setting?.[method];
     if (typeof fn !== "function") {
@@ -405,11 +418,16 @@ function callSettingApi(setting, method, arg) {
       }
     };
     try {
-      const maybePromise = fn.call(setting, arg, (result) => done(result));
+      const maybePromise = fn.call(setting, arg, (result) => {
+        const lastErr = ext?.runtime?.lastError;
+        if (lastErr) {
+          fail(new Error(lastErr.message || String(lastErr)));
+          return;
+        }
+        done(result);
+      });
       if (maybePromise && typeof maybePromise.then === "function") {
         maybePromise.then(done, fail);
-      } else if (fn.length < 2) {
-        done(maybePromise);
       }
     } catch (err) {
       fail(err);
@@ -432,7 +450,7 @@ export async function getDefaultPasswordManagerState(ext) {
     };
   }
   try {
-    const details = await callSettingApi(setting, "get", {});
+    const details = await callSettingApi(setting, "get", {}, ext);
     const levelOfControl =
       typeof details?.levelOfControl === "string"
         ? details.levelOfControl
@@ -470,9 +488,9 @@ export async function setDefaultPasswordManager(ext, enabled) {
   }
   try {
     if (enabled) {
-      await callSettingApi(setting, "set", { value: false });
+      await callSettingApi(setting, "set", { value: false }, ext);
     } else {
-      await callSettingApi(setting, "clear", {});
+      await callSettingApi(setting, "clear", {}, ext);
     }
   } catch {
     return current;
@@ -509,6 +527,7 @@ export function createMessageRouter({
   function clearTabPendingSave(tabId) {
     if (tabId === undefined || tabId === null) return;
     clearPendingSave(tabId);
+    bridge.cancelPrefix?.(`${tabId}:`, "tab closed");
   }
 
   function publicPendingSummary(entry) {
@@ -880,6 +899,23 @@ export function createMessageRouter({
         return { ok: true, data: { dismissed: true } };
       }
 
+      case "freshwarden:item-totp":
+        if (
+          typeof message.id !== "string" ||
+          message.id.length === 0 ||
+          typeof message.url !== "string" ||
+          message.url.length === 0
+        ) {
+          return {
+            ok: false,
+            error: classifyError({
+              code: ERROR_CODES.INVALID_REQUEST,
+              message: "id and url must be non-empty strings",
+            }),
+          };
+        }
+        return bridge.send(requests.getItemTotp(message.id, message.url));
+
       case "freshwarden:totp":
         if (
           typeof message.secret_or_uri !== "string" ||
@@ -965,8 +1001,12 @@ export function createMessageRouter({
             }
             payload.origin = senderOrigin;
           }
+          const cancelKey =
+            typeof message.requestId === "string" && message.requestId.length > 0
+              ? `${tabKeyFor(sender)}:${message.requestId}`
+              : `${tabKeyFor(sender)}:passkey`;
           // Returns LOCKED / UV_REQUIRED / USER_CANCELLED verbatim without auto-unlock or retry.
-          return await bridge.send(requests.passkeyCreate(payload));
+          return await bridge.send(requests.passkeyCreate(payload), { cancelKey });
         } catch (err) {
           return {
             ok: false,
@@ -991,8 +1031,12 @@ export function createMessageRouter({
             }
             payload.origin = senderOrigin;
           }
+          const cancelKey =
+            typeof message.requestId === "string" && message.requestId.length > 0
+              ? `${tabKeyFor(sender)}:${message.requestId}`
+              : `${tabKeyFor(sender)}:passkey`;
           // Returns LOCKED / UV_REQUIRED / USER_CANCELLED verbatim without auto-unlock or retry.
-          return await bridge.send(requests.passkeyAssert(payload));
+          return await bridge.send(requests.passkeyAssert(payload), { cancelKey });
         } catch (err) {
           return {
             ok: false,
@@ -1002,6 +1046,24 @@ export function createMessageRouter({
             }),
           };
         }
+      }
+
+      case "freshwarden:passkey-cancel": {
+        if (isContentScript && !extractSenderOrigin(sender)) {
+          return forbidden("missing or opaque sender origin for passkey cancel");
+        }
+        const tabKey = tabKeyFor(sender);
+        const reason =
+          typeof message.reason === "string" && message.reason.length > 0
+            ? message.reason
+            : "passkey request cancelled";
+        let cancelled = 0;
+        if (typeof message.requestId === "string" && message.requestId.length > 0) {
+          cancelled = bridge.cancel?.(`${tabKey}:${message.requestId}`, reason) ?? 0;
+        } else {
+          cancelled = bridge.cancelPrefix?.(`${tabKey}:`, reason) ?? 0;
+        }
+        return { ok: true, data: { cancelled: cancelled > 0, count: cancelled } };
       }
 
       case "freshwarden:request-desktop-edit": {
@@ -1059,17 +1121,27 @@ export function setupContextMenus(ext) {
   if (!menus || typeof menus.create !== "function") {
     return;
   }
+  const ignoreLastError = () => {
+    void ext?.runtime?.lastError;
+  };
   menus.removeAll?.(() => {
-    menus.create({
-      id: "freshwarden-unlock",
-      title: "解锁 FreshWarden",
-      contexts: ["page", "editable"],
-    });
-    menus.create({
-      id: "freshwarden-edit-desktop",
-      title: "在桌面端编辑",
-      contexts: ["page", "editable"],
-    });
+    ignoreLastError();
+    menus.create(
+      {
+        id: "freshwarden-unlock",
+        title: "解锁 FreshWarden",
+        contexts: ["page", "editable"],
+      },
+      ignoreLastError,
+    );
+    menus.create(
+      {
+        id: "freshwarden-edit-desktop",
+        title: "在桌面端编辑",
+        contexts: ["page", "editable"],
+      },
+      ignoreLastError,
+    );
   });
 }
 
@@ -1143,7 +1215,18 @@ export function initBackground(ext = globalThis.chrome ?? globalThis.browser) {
       sendResponse(forbidden("untrusted message sender"));
       return false;
     }
-    router.handleMessage(message, sender).then(sendResponse);
+    router
+      .handleMessage(message, sender)
+      .then(sendResponse)
+      .catch((err) => {
+        sendResponse({
+          ok: false,
+          error: classifyError({
+            code: ERROR_CODES.UNKNOWN_ERROR,
+            message: err?.message || "internal background error",
+          }),
+        });
+      });
     return true;
   });
 

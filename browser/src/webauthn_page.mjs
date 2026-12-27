@@ -4,7 +4,19 @@
  */
 
 export const WEBAUTHN_CHANNEL = "freshwarden-webauthn";
-const WEBAUTHN_REQUEST_TIMEOUT_MS = 180000;
+export const WEBAUTHN_NONCE_ATTR = "data-fw-webauthn-nonce";
+export const WEBAUTHN_REQUEST_TIMEOUT_MS = 125000;
+
+// ASN.1 DER SubjectPublicKeyInfo header for ECDSA P-256 uncompressed 65-byte SEC1 public keys.
+const P256_SPKI_HEADER = new Uint8Array([
+  0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86,
+  0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+  0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03,
+  0x42, 0x00,
+]);
+
+const UUID_HYPHENATED_RE =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
 function toBase64Url(input) {
   const bytes =
@@ -29,7 +41,8 @@ function fromBase64Url(input) {
   if (typeof input !== "string") {
     throw new TypeError("expected base64url string");
   }
-  const normalized = input.replace(/-/g, "+").replace(/_/g, "/");
+  const stripped = input.trim().replace(/=+$/, "");
+  const normalized = stripped.replace(/-/g, "+").replace(/_/g, "/");
   const paddingLen = (4 - (normalized.length % 4)) % 4;
   const binary = globalThis.atob(normalized + "=".repeat(paddingLen));
   const out = new Uint8Array(binary.length);
@@ -37,6 +50,45 @@ function fromBase64Url(input) {
     out[i] = binary.charCodeAt(i);
   }
   return out;
+}
+
+export function normalizeCredentialIdBytes(credentialId) {
+  if (typeof credentialId !== "string" || credentialId.trim().length === 0) {
+    throw new TypeError("expected non-empty credential_id string");
+  }
+  const trimmed = credentialId.trim();
+  if (trimmed.startsWith("b64.")) {
+    return fromBase64Url(trimmed.slice(4));
+  }
+  if (UUID_HYPHENATED_RE.test(trimmed)) {
+    const hex = trimmed.replace(/-/g, "");
+    const out = new Uint8Array(16);
+    for (let i = 0; i < 16; i += 1) {
+      out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    }
+    return out;
+  }
+  return fromBase64Url(trimmed);
+}
+
+function resolvePublicKeySpki(data) {
+  if (typeof data?.public_key_spki === "string" && data.public_key_spki.length > 0) {
+    const spkiBytes = fromBase64Url(data.public_key_spki);
+    return spkiBytes.buffer.slice(
+      spkiBytes.byteOffset,
+      spkiBytes.byteOffset + spkiBytes.byteLength,
+    );
+  }
+  if (typeof data?.public_key_sec1 === "string" && data.public_key_sec1.length > 0) {
+    const sec1 = fromBase64Url(data.public_key_sec1);
+    if (sec1.length === 65 && sec1[0] === 0x04) {
+      const spki = new Uint8Array(P256_SPKI_HEADER.length + sec1.length);
+      spki.set(P256_SPKI_HEADER, 0);
+      spki.set(sec1, P256_SPKI_HEADER.length);
+      return spki.buffer;
+    }
+  }
+  return null;
 }
 
 function isUsableHttpOrigin(origin) {
@@ -54,14 +106,18 @@ function isUsableHttpOrigin(origin) {
   }
 }
 
-function generateRequestId() {
-  const bytes = new Uint8Array(16);
+function generateRandomHex(byteLen = 16) {
+  const bytes = new Uint8Array(byteLen);
   globalThis.crypto.getRandomValues(bytes);
   let hex = "";
   for (let i = 0; i < bytes.length; i += 1) {
     hex += bytes[i].toString(16).padStart(2, "0");
   }
-  return `fw-pk-${hex}`;
+  return hex;
+}
+
+function generateRequestId() {
+  return `fw-pk-${generateRandomHex(16)}`;
 }
 
 function hostnameFromOrigin(origin) {
@@ -127,34 +183,53 @@ export function createWebAuthnError(classified) {
   const code = classified?.code || "UNKNOWN_ERROR";
   const message = classified?.message || "WebAuthn operation failed";
   const name =
-    code === "CREDENTIAL_EXCLUDED"
-      ? "InvalidStateError"
-      : code === "LOCKED" ||
-          code === "UV_REQUIRED" ||
-          code === "USER_CANCELLED" ||
-          code === "UV_TIMEOUT" ||
-          code === "NO_APPROVER"
-        ? "NotAllowedError"
-        : "OperationError";
+    classified?.name === "AbortError" || code === "ABORTED"
+      ? "AbortError"
+      : code === "CREDENTIAL_EXCLUDED"
+        ? "InvalidStateError"
+        : code === "LOCKED" ||
+            code === "UV_REQUIRED" ||
+            code === "USER_CANCELLED" ||
+            code === "UV_TIMEOUT" ||
+            code === "NO_APPROVER"
+          ? "NotAllowedError"
+          : "OperationError";
   const err = new Error(message);
   err.name = name;
   err.code = code;
   return err;
 }
 
+function createAbortError(reason) {
+  if (reason instanceof Error) {
+    return reason;
+  }
+  return createWebAuthnError({
+    code: "ABORTED",
+    name: "AbortError",
+    message:
+      typeof reason === "string" && reason.length > 0
+        ? reason
+        : "The WebAuthn operation was aborted.",
+  });
+}
+
 export function buildCredentialFromCreateResponse(data) {
-  const rawId = fromBase64Url(data.credential_id).buffer;
+  const rawIdBytes = normalizeCredentialIdBytes(data.credential_id);
+  const rawId = rawIdBytes.buffer.slice(
+    rawIdBytes.byteOffset,
+    rawIdBytes.byteOffset + rawIdBytes.byteLength,
+  );
+  const id = toBase64Url(rawIdBytes);
   const attestationObject = fromBase64Url(data.attestation_object).buffer;
   const clientDataJSON = fromBase64Url(data.client_data_json).buffer;
   const authenticatorData = data.authenticator_data
     ? fromBase64Url(data.authenticator_data).buffer
     : new ArrayBuffer(0);
-  const publicKeyCose = data.public_key_cose
-    ? fromBase64Url(data.public_key_cose).buffer
-    : null;
+  const publicKeySpki = resolvePublicKeySpki(data);
 
   return {
-    id: data.credential_id,
+    id,
     rawId,
     type: "public-key",
     authenticatorAttachment: "platform",
@@ -162,7 +237,7 @@ export function buildCredentialFromCreateResponse(data) {
       attestationObject,
       clientDataJSON,
       getAuthenticatorData: () => authenticatorData,
-      getPublicKey: () => publicKeyCose,
+      getPublicKey: () => publicKeySpki,
       getPublicKeyAlgorithm: () => -7,
       getTransports: () => ["internal"],
     },
@@ -171,7 +246,12 @@ export function buildCredentialFromCreateResponse(data) {
 }
 
 export function buildCredentialFromAssertResponse(data) {
-  const rawId = fromBase64Url(data.credential_id).buffer;
+  const rawIdBytes = normalizeCredentialIdBytes(data.credential_id);
+  const rawId = rawIdBytes.buffer.slice(
+    rawIdBytes.byteOffset,
+    rawIdBytes.byteOffset + rawIdBytes.byteLength,
+  );
+  const id = toBase64Url(rawIdBytes);
   const authenticatorData = fromBase64Url(data.authenticator_data).buffer;
   const clientDataJSON = fromBase64Url(data.client_data_json).buffer;
   const signature = fromBase64Url(data.signature).buffer;
@@ -180,7 +260,7 @@ export function buildCredentialFromAssertResponse(data) {
     : null;
 
   return {
-    id: data.credential_id,
+    id,
     rawId,
     type: "public-key",
     authenticatorAttachment: "platform",
@@ -224,7 +304,15 @@ export function createWebAuthnInterceptor({
       });
     }
 
-    const resp = await transport(action, req);
+    const signal = rawOptions?.signal ?? null;
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason);
+    }
+
+    const resp = await transport(action, req, { signal });
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason);
+    }
     if (resp?.ok) {
       return builder(resp.data);
     }
@@ -239,6 +327,9 @@ export function createWebAuthnInterceptor({
     }
 
     const error = resp?.error ?? { code: "UNKNOWN_ERROR", message: "passkey failed" };
+    if (error.code === "ABORTED" || error.name === "AbortError") {
+      throw createWebAuthnError(error);
+    }
     if (error.code === "LOCKED") {
       // Never steal focus or automatically emit RequestDesktopUnlock when locked.
       onLocked?.({
@@ -277,6 +368,9 @@ export function createWebAuthnInterceptor({
   }
 
   async function handleCreate(options) {
+    if (options?.signal?.aborted) {
+      throw createAbortError(options.signal.reason);
+    }
     if (!options?.publicKey) {
       return originalCreate
         ? originalCreate(options)
@@ -289,7 +383,9 @@ export function createWebAuthnInterceptor({
     ) {
       return originalCreate
         ? originalCreate(options)
-        : Promise.reject(createWebAuthnError({ code: "NOT_SUPPORTED", message: "native WebAuthn unavailable" }));
+        : Promise.reject(
+            createWebAuthnError({ code: "NOT_SUPPORTED", message: "native WebAuthn unavailable" }),
+          );
     }
     if (!isUsableHttpOrigin(win.location.origin)) {
       throw createWebAuthnError({
@@ -316,6 +412,9 @@ export function createWebAuthnInterceptor({
   }
 
   async function handleGet(options) {
+    if (options?.signal?.aborted) {
+      throw createAbortError(options.signal.reason);
+    }
     if (!options?.publicKey || options.mediation === "conditional") {
       return originalGet
         ? originalGet(options)
@@ -382,16 +481,38 @@ export function createWebAuthnInterceptor({
   return { handleCreate, handleGet, install, uninstall };
 }
 
-export function createPostMessageTransport(win) {
+export function createPostMessageTransport(
+  win,
+  doc = null,
+  { requestTimeoutMs = WEBAUTHN_REQUEST_TIMEOUT_MS } = {},
+) {
   const pending = new Map();
+  const nativePostMessage =
+    typeof win?.postMessage === "function" ? win.postMessage.bind(win) : null;
+  const nativeAddEventListener =
+    typeof win?.addEventListener === "function" ? win.addEventListener.bind(win) : null;
+  const nativeRemoveEventListener =
+    typeof win?.removeEventListener === "function" ? win.removeEventListener.bind(win) : null;
+  const NativeMessageChannel =
+    typeof win?.MessageChannel === "function" ? win.MessageChannel : null;
 
-  win.addEventListener("message", (event) => {
-    const pageOrigin = win.location.origin;
-    if (!isUsableHttpOrigin(pageOrigin)) return;
-    if (event.source !== win || event.origin !== pageOrigin) {
-      return;
-    }
-    const data = event.data;
+  let port = null;
+  let portAcked = false;
+  let handshakeNonce = "";
+  const useMessageChannel = Boolean(
+    NativeMessageChannel && nativePostMessage && isUsableHttpOrigin(win?.location?.origin),
+  );
+
+  function settlePending(requestId, response) {
+    const entry = pending.get(requestId);
+    if (!entry) return;
+    pending.delete(requestId);
+    entry.cleanup();
+    entry.resolve(response);
+  }
+
+  function handlePortMessage(event) {
+    const data = event?.data;
     if (
       !data ||
       data.channel !== WEBAUTHN_CHANNEL ||
@@ -399,14 +520,125 @@ export function createPostMessageTransport(win) {
     ) {
       return;
     }
-    const entry = pending.get(data.requestId);
-    if (!entry) return;
-    clearTimeout(entry.timer);
-    pending.delete(data.requestId);
-    entry.resolve(data.response);
-  });
+    if (data.kind === "handshake-ack" && data.nonce === handshakeNonce) {
+      portAcked = true;
+      nativeRemoveEventListener?.("message", onBridgeReadyMessage, true);
+      return;
+    }
+    settlePending(data.requestId, data.response);
+  }
 
-  return (action, req) => {
+  function openPrivatePort(pageOrigin, replayPending = false) {
+    if (port) {
+      port.onmessage = null;
+      port.close?.();
+      port = null;
+    }
+    const channel = new NativeMessageChannel();
+    port = channel.port1;
+    port.onmessage = handlePortMessage;
+    if (typeof port.start === "function") {
+      port.start();
+    }
+    nativePostMessage(
+      {
+        channel: WEBAUTHN_CHANNEL,
+        direction: "page-to-content",
+        kind: "handshake",
+        nonce: handshakeNonce,
+      },
+      pageOrigin,
+      [channel.port2],
+    );
+    if (replayPending) {
+      for (const [requestId, entry] of pending.entries()) {
+        port.postMessage({
+          channel: WEBAUTHN_CHANNEL,
+          direction: "page-to-content",
+          kind: "request",
+          requestId,
+          action: entry.action,
+          req: entry.req,
+        });
+      }
+    }
+  }
+
+  function onBridgeReadyMessage(event) {
+    const pageOrigin = win?.location?.origin ?? "";
+    if (!isUsableHttpOrigin(pageOrigin)) return;
+    if (event.source !== win || event.origin !== pageOrigin) return;
+    const data = event.data;
+    if (
+      !data ||
+      data.channel !== WEBAUTHN_CHANNEL ||
+      data.direction !== "content-to-page" ||
+      data.kind !== "bridge-ready" ||
+      data.nonce !== handshakeNonce
+    ) {
+      return;
+    }
+    event.stopImmediatePropagation?.();
+    event.stopPropagation?.();
+    if (!portAcked) {
+      openPrivatePort(pageOrigin, true);
+    }
+  }
+
+  if (useMessageChannel) {
+    const pageOrigin = win.location.origin;
+    const rootEl = doc?.documentElement ?? null;
+    const existingNonce =
+      typeof rootEl?.getAttribute === "function"
+        ? rootEl.getAttribute(WEBAUTHN_NONCE_ATTR)
+        : null;
+
+    if (typeof existingNonce === "string" && existingNonce.length > 0) {
+      handshakeNonce = existingNonce;
+      rootEl?.removeAttribute?.(WEBAUTHN_NONCE_ATTR);
+    } else {
+      handshakeNonce = generateRandomHex(32);
+      rootEl?.setAttribute?.(WEBAUTHN_NONCE_ATTR, handshakeNonce);
+      queueMicrotask(() => {
+        if (
+          typeof rootEl?.getAttribute === "function" &&
+          rootEl.getAttribute(WEBAUTHN_NONCE_ATTR) === handshakeNonce
+        ) {
+          rootEl.removeAttribute?.(WEBAUTHN_NONCE_ATTR);
+        }
+      });
+    }
+
+    nativeAddEventListener?.("message", onBridgeReadyMessage, true);
+    openPrivatePort(pageOrigin, false);
+  } else if (nativeAddEventListener) {
+    nativeAddEventListener("message", (event) => {
+      const pageOrigin = win.location.origin;
+      if (!isUsableHttpOrigin(pageOrigin)) return;
+      if (event.source !== win || event.origin !== pageOrigin) {
+        return;
+      }
+      const data = event.data;
+      if (
+        !data ||
+        data.channel !== WEBAUTHN_CHANNEL ||
+        data.direction !== "content-to-page"
+      ) {
+        return;
+      }
+      settlePending(data.requestId, data.response);
+    });
+  }
+
+  function sendPayload(payload, pageOrigin) {
+    if (useMessageChannel && port) {
+      port.postMessage(payload);
+    } else {
+      nativePostMessage?.(payload, pageOrigin);
+    }
+  }
+
+  const transportFn = (action, req, { signal } = {}) => {
     const pageOrigin = win.location.origin;
     if (!isUsableHttpOrigin(pageOrigin)) {
       return Promise.resolve({
@@ -417,23 +649,80 @@ export function createPostMessageTransport(win) {
         },
       });
     }
+    if (signal?.aborted) {
+      return Promise.resolve({
+        ok: false,
+        error: {
+          code: "ABORTED",
+          name: "AbortError",
+          message:
+            typeof signal.reason === "string"
+              ? signal.reason
+              : signal.reason?.message || "The WebAuthn operation was aborted.",
+        },
+      });
+    }
     return new Promise((resolve) => {
       const requestId = generateRequestId();
-      const timer = setTimeout(() => {
-        pending.delete(requestId);
-        resolve({
+      let timer = null;
+      const sendCancel = (reason) => {
+        sendPayload(
+          {
+            channel: WEBAUTHN_CHANNEL,
+            direction: "page-to-content",
+            kind: "cancel",
+            requestId,
+            reason,
+          },
+          pageOrigin,
+        );
+      };
+      const onAbort = () => {
+        sendCancel("signal_aborted");
+        settlePending(requestId, {
           ok: false,
           error: {
-            code: "USER_CANCELLED",
-            message: "passkey request timed out",
+            code: "ABORTED",
+            name: "AbortError",
+            message:
+              typeof signal?.reason === "string"
+                ? signal.reason
+                : signal?.reason?.message || "The WebAuthn operation was aborted.",
           },
         });
-      }, WEBAUTHN_REQUEST_TIMEOUT_MS);
-      pending.set(requestId, { resolve, timer });
-      win.postMessage(
+      };
+      const cleanup = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (signal && typeof signal.removeEventListener === "function") {
+          signal.removeEventListener("abort", onAbort);
+        }
+      };
+
+      if (signal && typeof signal.addEventListener === "function") {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      if (requestTimeoutMs > 0) {
+        timer = setTimeout(() => {
+          sendCancel("timeout");
+          settlePending(requestId, {
+            ok: false,
+            error: {
+              code: "USER_CANCELLED",
+              message: "passkey request timed out",
+            },
+          });
+        }, requestTimeoutMs);
+      }
+
+      pending.set(requestId, { resolve, cleanup, action, req });
+      sendPayload(
         {
           channel: WEBAUTHN_CHANNEL,
           direction: "page-to-content",
+          kind: "request",
           requestId,
           action,
           req,
@@ -442,6 +731,21 @@ export function createPostMessageTransport(win) {
       );
     });
   };
+
+  transportFn.destroy = () => {
+    nativeRemoveEventListener?.("message", onBridgeReadyMessage, true);
+    if (port) {
+      port.onmessage = null;
+      port.close?.();
+      port = null;
+    }
+    for (const [requestId, entry] of Array.from(pending.entries())) {
+      pending.delete(requestId);
+      entry.cleanup();
+    }
+  };
+
+  return transportFn;
 }
 
 if (
@@ -454,7 +758,7 @@ if (
   const interceptor = createWebAuthnInterceptor({
     win,
     nav: globalThis.navigator,
-    transport: createPostMessageTransport(win),
+    transport: createPostMessageTransport(win, globalThis.document),
   });
   interceptor.install();
 }

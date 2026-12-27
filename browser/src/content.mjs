@@ -5,14 +5,47 @@
  */
 
 export const WEBAUTHN_CHANNEL = "freshwarden-webauthn";
+const WEBAUTHN_BRIDGE_GLOBAL = "__freshwardenWebAuthnBridge";
 const UNLOCK_PROMPT_ID = "freshwarden-unlock-prompt";
 const PASSKEY_OVERLAY_ID = "freshwarden-passkey-overlay";
 const SAVE_BAR_ID = "freshwarden-save-update-bar";
 const INLINE_AUTOFILL_ID = "freshwarden-inline-autofill";
-const TOTP_SELECTOR =
-  'input[autocomplete="one-time-code"], input[name*="totp" i], input[name*="otp" i], input[name*="code" i]';
+const TOTP_SELECTOR = [
+  'input[autocomplete="one-time-code"]',
+  'input[name*="totp" i]',
+  'input[id*="totp" i]',
+  'input[name*="otp" i]',
+  'input[id*="otp" i]',
+  'input[name*="2fa" i]',
+  'input[id*="2fa" i]',
+  'input[name*="mfa" i]',
+  'input[id*="mfa" i]',
+  'input[name*="auth_code" i]',
+  'input[name*="authcode" i]',
+  'input[name*="verify_code" i]',
+  'input[name*="verification_code" i]',
+  'input[name*="security_code" i]',
+].join(", ");
+const NON_TOTP_CODE_HINT_REGEX =
+  /country|postal|zip|promo|coupon|discount|referral|voucher|gift|area|invite/i;
+const TOTP_HINT_REGEX =
+  /one-time-code|totp|\botp\b|2fa|mfa|auth_?code|verif(?:y|ication)_?code|security_?code/i;
 const USERNAME_HINT_REGEX = /user|login|email|account|identifier|phone/i;
 const SEARCH_HINT_REGEX = /search|query|filter/i;
+const NON_FILLABLE_INPUT_TYPES = new Set([
+  "hidden",
+  "checkbox",
+  "radio",
+  "submit",
+  "button",
+  "reset",
+  "image",
+  "file",
+  "range",
+  "color",
+]);
+const USERNAME_INPUT_TYPES = new Set(["", "text", "email", "tel"]);
+const TOTP_INPUT_TYPES = new Set(["", "text", "tel", "number"]);
 const USERNAME_SELECTORS = [
   'input[autocomplete="username"]',
   'input[type="email"]',
@@ -20,6 +53,17 @@ const USERNAME_SELECTORS = [
   'input[name*="email" i]',
   'input[type="text"]',
 ];
+
+let isAutofilling = false;
+const syntheticFillEvents = new WeakSet();
+
+function isNodeConnected(node) {
+  if (!node) return false;
+  if (typeof node.isConnected === "boolean") {
+    return node.isConnected;
+  }
+  return Boolean(node.parentNode) && !node.removed;
+}
 
 function isUsableHttpOrigin(origin) {
   if (typeof origin !== "string" || origin.length === 0 || origin === "null") {
@@ -36,21 +80,74 @@ function isUsableHttpOrigin(origin) {
   }
 }
 
+function getInputType(el) {
+  if (!el) return "";
+  const propType = typeof el.type === "string" && el.type.length > 0 ? el.type : "";
+  const attrType =
+    typeof el.getAttribute === "function" ? el.getAttribute("type") || "" : "";
+  return (propType || attrType || "text").toLowerCase();
+}
+
 function isUsableInput(el) {
   if (!el) return false;
-  if (el.disabled || el.readOnly) return false;
-  const type = typeof el.type === "string" ? el.type.toLowerCase() : "";
-  if (type === "hidden") return false;
+  if (el.disabled || el.readOnly || el.hidden === true) return false;
+  if (el.style?.display === "none" || el.style?.visibility === "hidden") {
+    return false;
+  }
   if (typeof el.getAttribute === "function") {
-    if (el.getAttribute("disabled") !== null || el.getAttribute("readonly") !== null) {
-      return false;
-    }
-    const attrType = el.getAttribute("type");
-    if (typeof attrType === "string" && attrType.toLowerCase() === "hidden") {
+    if (
+      el.getAttribute("disabled") !== null ||
+      el.getAttribute("readonly") !== null ||
+      el.getAttribute("hidden") !== null
+    ) {
       return false;
     }
   }
+  const type = getInputType(el);
+  if (NON_FILLABLE_INPUT_TYPES.has(type)) return false;
   return true;
+}
+
+function isUsablePasswordInput(el) {
+  return isUsableInput(el) && getInputType(el) === "password";
+}
+
+function isUsableTotpInput(el) {
+  if (!isUsableInput(el)) return false;
+  const type = getInputType(el);
+  if (!TOTP_INPUT_TYPES.has(type)) return false;
+  const ac = readInputAttr(el, "autocomplete").toLowerCase();
+  if (ac.includes("one-time-code")) return true;
+  const nameId = `${readInputAttr(el, "name")} ${readInputAttr(el, "id")}`;
+  if (NON_TOTP_CODE_HINT_REGEX.test(nameId)) return false;
+  return true;
+}
+
+function isUsableUsernameInput(el) {
+  if (!isUsableInput(el)) return false;
+  const type = getInputType(el);
+  if (!USERNAME_INPUT_TYPES.has(type)) return false;
+  const ac = readInputAttr(el, "autocomplete").toLowerCase();
+  if (ac.includes("one-time-code")) return false;
+  const nameId = `${readInputAttr(el, "name")} ${readInputAttr(el, "id")}`;
+  if (TOTP_HINT_REGEX.test(nameId) && !ac.includes("username")) {
+    return false;
+  }
+  return true;
+}
+
+export function findTotpInput(scope) {
+  if (!scope) return null;
+  if (typeof scope.querySelectorAll === "function") {
+    const candidates = Array.from(scope.querySelectorAll(TOTP_SELECTOR));
+    const usable = candidates.find(isUsableTotpInput);
+    if (usable) return usable;
+  }
+  if (typeof scope.querySelector === "function") {
+    const candidate = scope.querySelector(TOTP_SELECTOR);
+    if (isUsableTotpInput(candidate)) return candidate;
+  }
+  return null;
 }
 
 export function findUsernameInput(scope) {
@@ -58,11 +155,11 @@ export function findUsernameInput(scope) {
   for (const selector of USERNAME_SELECTORS) {
     if (typeof scope.querySelectorAll === "function") {
       const candidates = Array.from(scope.querySelectorAll(selector));
-      const usable = candidates.find(isUsableInput);
+      const usable = candidates.find(isUsableUsernameInput);
       if (usable) return usable;
     } else if (typeof scope.querySelector === "function") {
       const candidate = scope.querySelector(selector);
-      if (isUsableInput(candidate)) return candidate;
+      if (isUsableUsernameInput(candidate)) return candidate;
     }
   }
   return null;
@@ -110,6 +207,9 @@ function dispatchInputEvents(el) {
       typeof globalThis.Event === "function"
         ? new globalThis.Event(type, { bubbles: true, composed: true })
         : { type, bubbles: true, composed: true };
+    if (evt && typeof evt === "object") {
+      syntheticFillEvents.add(evt);
+    }
     el.dispatchEvent(evt);
   }
 }
@@ -180,7 +280,9 @@ export function findLoginForms(doc) {
   if (!doc || typeof doc.querySelectorAll !== "function") {
     return [];
   }
-  const passwordInputs = Array.from(doc.querySelectorAll('input[type="password"]'));
+  const passwordInputs = Array.from(doc.querySelectorAll('input[type="password"]')).filter(
+    isUsablePasswordInput,
+  );
   return passwordInputs.map((passwordInput) => {
     const form =
       typeof passwordInput.closest === "function"
@@ -188,12 +290,17 @@ export function findLoginForms(doc) {
         : null;
     const scope = form ?? doc;
     const usernameInput = findUsernameInput(scope);
-    const totpInput =
-      typeof scope.querySelector === "function"
-        ? scope.querySelector(TOTP_SELECTOR)
-        : null;
+    const totpInput = findTotpInput(scope);
     return { form, usernameInput, passwordInput, totpInput };
   });
+}
+
+function isLikelyTotpElement(el) {
+  if (!isUsableTotpInput(el)) return false;
+  const ac = readInputAttr(el, "autocomplete").toLowerCase();
+  if (ac.includes("one-time-code")) return true;
+  const nameId = `${readInputAttr(el, "name")} ${readInputAttr(el, "id")}`;
+  return TOTP_HINT_REGEX.test(nameId);
 }
 
 export function fillLoginForm(doc, credentials, preferredInput = null) {
@@ -215,18 +322,38 @@ export function fillLoginForm(doc, credentials, preferredInput = null) {
     if (matched) {
       target = matched;
     } else {
-      const pType = (readInputAttr(preferredInput, "type") || "").toLowerCase();
       const scope = preferredForm ?? doc;
-      const totpInput =
-        typeof scope?.querySelector === "function"
-          ? scope.querySelector(TOTP_SELECTOR)
-          : null;
+      const totpInput = isLikelyTotpElement(preferredInput)
+        ? preferredInput
+        : findTotpInput(scope);
+      const isPassword = isUsablePasswordInput(preferredInput);
+      const isTotp = totpInput === preferredInput;
       target = {
         form: preferredForm,
-        usernameInput:
-          pType === "password" ? findUsernameInput(scope) : preferredInput,
-        passwordInput: pType === "password" ? preferredInput : null,
+        usernameInput: isPassword
+          ? findUsernameInput(scope)
+          : isTotp
+            ? null
+            : isUsableUsernameInput(preferredInput)
+              ? preferredInput
+              : findUsernameInput(scope),
+        passwordInput: isPassword ? preferredInput : null,
         totpInput,
+      };
+    }
+  } else if (!target) {
+    // Support two-step username-only pages and standalone 2FA/TOTP pages.
+    const fallbackTotp = findTotpInput(doc);
+    let fallbackUsername = findUsernameInput(doc);
+    if (fallbackTotp && fallbackUsername === fallbackTotp) {
+      fallbackUsername = null;
+    }
+    if (fallbackUsername || fallbackTotp) {
+      target = {
+        form: null,
+        usernameInput: fallbackUsername,
+        passwordInput: null,
+        totpInput: fallbackTotp,
       };
     }
   }
@@ -239,29 +366,35 @@ export function fillLoginForm(doc, credentials, preferredInput = null) {
   let filledPassword = false;
   let filledTotp = false;
 
-  if (
-    target.usernameInput &&
-    typeof credentials?.username === "string" &&
-    credentials.username.length > 0
-  ) {
-    setInputValue(target.usernameInput, credentials.username);
-    filledUsername = true;
-  }
-  if (
-    target.passwordInput &&
-    typeof credentials?.password === "string" &&
-    credentials.password.length > 0
-  ) {
-    setInputValue(target.passwordInput, credentials.password);
-    filledPassword = true;
-  }
-  if (
-    target.totpInput &&
-    typeof credentials?.totpCode === "string" &&
-    credentials.totpCode.length > 0
-  ) {
-    setInputValue(target.totpInput, credentials.totpCode);
-    filledTotp = true;
+  const prevAutofilling = isAutofilling;
+  isAutofilling = true;
+  try {
+    if (
+      target.usernameInput &&
+      typeof credentials?.username === "string" &&
+      credentials.username.length > 0
+    ) {
+      setInputValue(target.usernameInput, credentials.username);
+      filledUsername = true;
+    }
+    if (
+      target.passwordInput &&
+      typeof credentials?.password === "string" &&
+      credentials.password.length > 0
+    ) {
+      setInputValue(target.passwordInput, credentials.password);
+      filledPassword = true;
+    }
+    if (
+      target.totpInput &&
+      typeof credentials?.totpCode === "string" &&
+      credentials.totpCode.length > 0
+    ) {
+      setInputValue(target.totpInput, credentials.totpCode);
+      filledTotp = true;
+    }
+  } finally {
+    isAutofilling = prevAutofilling;
   }
 
   return { filledUsername, filledPassword, filledTotp };
@@ -316,7 +449,8 @@ function mountOverlayContainer(doc, id) {
   if (typeof host.attachShadow === "function") {
     root = host.attachShadow({ mode: "closed" });
   }
-  doc.body?.appendChild(host);
+  const container = doc.body ?? doc.documentElement;
+  container?.appendChild?.(host);
   return { host, root };
 }
 
@@ -818,11 +952,12 @@ export function createInlineAutofillController({
   let loading = false;
   let lastState = { unlocked: true, origin: "", items: [], error: null };
   let filterText = "";
-  let activeIndex = 0;
+  let activeIndex = -1;
   let fetchToken = 0;
+  let renderedOptionButtons = [];
 
   function ensureMounted() {
-    if (host && overlayRoot) return;
+    if (host && overlayRoot && isNodeConnected(host)) return;
     const existing = doc.getElementById?.(INLINE_AUTOFILL_ID);
     if (existing && typeof existing.remove === "function") {
       existing.remove();
@@ -875,7 +1010,7 @@ export function createInlineAutofillController({
     popover.style.display = "none";
     appendChildSafe(overlayRoot, popover);
 
-    appendChildSafe(doc.body, host);
+    appendChildSafe(doc.body ?? doc.documentElement, host);
   }
 
   function filteredItems() {
@@ -942,7 +1077,8 @@ export function createInlineAutofillController({
   function closePopover() {
     popoverOpen = false;
     filterText = "";
-    activeIndex = 0;
+    activeIndex = -1;
+    renderedOptionButtons = [];
     if (popover) {
       popover.style.display = "none";
     }
@@ -1109,7 +1245,7 @@ export function createInlineAutofillController({
       filterInput.value = filterText;
       filterInput.addEventListener("input", () => {
         filterText = filterInput.value || "";
-        activeIndex = 0;
+        activeIndex = -1;
         renderListOnly(list);
       });
       appendChildSafe(filterWrap, filterInput);
@@ -1123,18 +1259,30 @@ export function createInlineAutofillController({
     updatePositions();
   }
 
+  function updateActiveHighlight() {
+    for (let i = 0; i < renderedOptionButtons.length; i += 1) {
+      const btn = renderedOptionButtons[i];
+      const isActive = i === activeIndex;
+      btn.setAttribute("aria-selected", isActive ? "true" : "false");
+      btn.setAttribute("data-active", isActive ? "true" : "false");
+    }
+  }
+
   function renderListOnly(list) {
     clearChildrenSafe(list);
+    renderedOptionButtons = [];
     const items = filteredItems();
     if (items.length === 0) {
+      activeIndex = -1;
       const empty = doc.createElement("li");
       setClassName(empty, "fw-state");
       empty.textContent = "没有匹配的筛选结果。";
       appendChildSafe(list, empty);
       return;
     }
-    if (activeIndex >= items.length) activeIndex = 0;
-    if (activeIndex < 0) activeIndex = items.length - 1;
+    if (activeIndex >= items.length || activeIndex < -1) {
+      activeIndex = -1;
+    }
 
     items.forEach((item, idx) => {
       const li = doc.createElement("li");
@@ -1178,12 +1326,14 @@ export function createInlineAutofillController({
       appendChildSafe(btn, meta);
       btn.addEventListener("mouseenter", () => {
         activeIndex = idx;
+        updateActiveHighlight();
       });
       btn.addEventListener("click", (evt) => {
         evt?.preventDefault?.();
         evt?.stopPropagation?.();
         void selectItem(item);
       });
+      renderedOptionButtons.push(btn);
       appendChildSafe(li, btn);
       appendChildSafe(list, li);
     });
@@ -1195,7 +1345,7 @@ export function createInlineAutofillController({
     const isSameInput = activeInput === el;
     activeInput = el;
     popoverOpen = true;
-    activeIndex = 0;
+    activeIndex = -1;
 
     if (!forceRefresh && isSameInput && !loading) {
       renderPopover();
@@ -1248,6 +1398,14 @@ export function createInlineAutofillController({
     void openForInput(target, { forceRefresh: true });
   }
 
+  function handleActiveInputTyping(event) {
+    if (!popoverOpen || !activeInput) return;
+    if (isAutofilling || (event && syntheticFillEvents.has(event))) return;
+    if (event?.target === activeInput) {
+      closePopover();
+    }
+  }
+
   function handleKeyDown(event) {
     if (!popoverOpen || !activeInput) return;
     const key = event?.key;
@@ -1262,15 +1420,21 @@ export function createInlineAutofillController({
 
     if (key === "ArrowDown") {
       event?.preventDefault?.();
-      activeIndex = (activeIndex + 1) % items.length;
-      renderPopover();
+      activeIndex = activeIndex < 0 ? 0 : (activeIndex + 1) % items.length;
+      updateActiveHighlight();
     } else if (key === "ArrowUp") {
       event?.preventDefault?.();
-      activeIndex = (activeIndex - 1 + items.length) % items.length;
-      renderPopover();
+      activeIndex =
+        activeIndex < 0 ? items.length - 1 : (activeIndex - 1 + items.length) % items.length;
+      updateActiveHighlight();
     } else if (key === "Enter") {
-      event?.preventDefault?.();
-      void selectItem(items[activeIndex]);
+      if (activeIndex >= 0 && activeIndex < items.length) {
+        event?.preventDefault?.();
+        void selectItem(items[activeIndex]);
+      } else {
+        // Do not hijack manual form submission when user has not selected a popover row.
+        closePopover();
+      }
     }
   }
 
@@ -1288,6 +1452,7 @@ export function createInlineAutofillController({
 
   function start() {
     doc.addEventListener?.("focusin", handleFocusIn, true);
+    doc.addEventListener?.("input", handleActiveInputTyping, true);
     doc.addEventListener?.("keydown", handleKeyDown, true);
     doc.addEventListener?.("mousedown", handleOutsideMouseDown, true);
     win.addEventListener?.("scroll", updatePositions, true);
@@ -1298,6 +1463,7 @@ export function createInlineAutofillController({
     start,
     openForInput,
     handleFocusIn,
+    handleActiveInputTyping,
     handleKeyDown,
     handleOutsideMouseDown,
     closePopover,
@@ -1318,6 +1484,7 @@ export function createContentController({
   win,
   runtime,
   clipboard,
+  webauthnBridge = null,
 }) {
   function sendToBackground(msg) {
     return new Promise((resolve) => {
@@ -1328,32 +1495,35 @@ export function createContentController({
           resolve(value);
         }
       };
+      const unavailable = (err) => ({
+        ok: false,
+        error: {
+          code: "NATIVE_HOST_UNAVAILABLE",
+          message: err?.message || "background unreachable",
+        },
+      });
       try {
         const result = runtime.sendMessage(msg, (cbResp) => {
-          done(cbResp);
+          const lastErr = runtime?.lastError;
+          if (lastErr) {
+            done(unavailable(lastErr));
+            return;
+          }
+          done(cbResp ?? unavailable(null));
         });
         if (result && typeof result.then === "function") {
-          result.then(done, () =>
-            done({
-              ok: false,
-              error: {
-                code: "NATIVE_HOST_UNAVAILABLE",
-                message: "background unreachable",
-              },
-            }),
+          result.then(
+            (resp) => done(resp ?? unavailable(null)),
+            (err) => done(unavailable(err)),
           );
         }
-      } catch {
-        done({
-          ok: false,
-          error: {
-            code: "NATIVE_HOST_UNAVAILABLE",
-            message: "background unreachable",
-          },
-        });
+      } catch (err) {
+        done(unavailable(err));
       }
     });
   }
+
+  let activePasskeyFlow = null;
 
   function makePasskeyPanel(titleText, onEscape) {
     const { host, root } = mountOverlayContainer(doc, PASSKEY_OVERLAY_ID);
@@ -1378,6 +1548,7 @@ export function createContentController({
     panel.appendChild(body);
     root.appendChild(panel);
 
+    let dismissed = false;
     const keyHandler = (evt) => {
       if (evt?.key === "Escape") {
         evt?.preventDefault?.();
@@ -1390,6 +1561,8 @@ export function createContentController({
       host,
       body,
       dismiss() {
+        if (dismissed) return;
+        dismissed = true;
         doc.removeEventListener?.("keydown", keyHandler);
         host.remove();
       },
@@ -1436,8 +1609,15 @@ export function createContentController({
     panel.body.appendChild(actions);
   }
 
-  function showPasskeyLockedOverlay(action, pageOrigin, onRetry, onFallback, onCancel) {
-    const panel = makePasskeyPanel("FreshWarden 已锁定", () => {
+  function showPasskeyLockedOverlay(
+    replacePanel,
+    action,
+    pageOrigin,
+    onRetry,
+    onFallback,
+    onCancel,
+  ) {
+    const panel = replacePanel("FreshWarden 已锁定", () => {
       panel.dismiss();
       onCancel();
     });
@@ -1478,319 +1658,434 @@ export function createContentController({
     panel.body.appendChild(actions);
   }
 
-  function handlePasskeyAssertFlow(req, pageOrigin) {
+  function beginPasskeyFlow(requestId, startFlow) {
+    if (activePasskeyFlow !== null) {
+      activePasskeyFlow.cancel("USER_CANCELLED", "superseded by a newer passkey request");
+    }
     return new Promise((resolve) => {
       let settled = false;
-      const finish = (response) => {
-        if (!settled) {
-          settled = true;
-          resolve(response);
+      let currentPanel = null;
+      let inFlightBackground = false;
+
+      const dismissCurrentPanel = () => {
+        if (currentPanel) {
+          const panel = currentPanel;
+          currentPanel = null;
+          panel.dismiss();
         }
       };
-      const fallback = () => finish({ ok: false, fallback: true });
-      const cancel = (code = "USER_CANCELLED", message = "passkey request cancelled") =>
-        finish({ ok: false, error: { code, message } });
 
-      const runList = () => {
+      const replacePanel = (titleText, onEscape) => {
+        dismissCurrentPanel();
+        currentPanel = makePasskeyPanel(titleText, onEscape);
+        return currentPanel;
+      };
+
+      const notifyBackgroundCancel = (reason) => {
+        if (!inFlightBackground) return;
+        inFlightBackground = false;
         void sendToBackground({
-          type: "freshwarden:passkey-list",
-          req: {
-            rp_id: req.rp_id,
-            origin: pageOrigin,
-            allow_credential_ids: Array.isArray(req.allow_credential_ids)
-              ? req.allow_credential_ids
-              : [],
-          },
-        }).then((listResp) => {
-          if (!listResp?.ok) {
-            const code = listResp?.error?.code;
-            if (code === "NATIVE_HOST_UNAVAILABLE" || code === "FORBIDDEN_SCOPE") {
-              fallback();
-              return;
-            }
-            if (code === "LOCKED") {
-              showPasskeyLockedOverlay("assert", pageOrigin, runList, fallback, () =>
-                cancel("LOCKED", "vault is locked"),
+          type: "freshwarden:passkey-cancel",
+          requestId,
+          reason,
+        });
+      };
+
+      const finish = (response) => {
+        if (settled) return;
+        settled = true;
+        dismissCurrentPanel();
+        if (activePasskeyFlow?.requestId === requestId) {
+          activePasskeyFlow = null;
+        }
+        resolve(response);
+      };
+
+      const fallback = () => {
+        notifyBackgroundCancel("fallback_to_native");
+        finish({ ok: false, fallback: true });
+      };
+
+      const cancel = (
+        code = "USER_CANCELLED",
+        message = "passkey request cancelled",
+        name = null,
+      ) => {
+        notifyBackgroundCancel(message);
+        finish({
+          ok: false,
+          error: name ? { code, name, message } : { code, message },
+        });
+      };
+
+      activePasskeyFlow = { requestId, cancel };
+
+      startFlow({
+        isSettled: () => settled,
+        replacePanel,
+        setInFlightBackground: (val) => {
+          inFlightBackground = Boolean(val);
+        },
+        finish,
+        fallback,
+        cancel,
+      });
+    });
+  }
+
+  function handlePasskeyAssertFlow(req, pageOrigin, requestId) {
+    return beginPasskeyFlow(
+      requestId,
+      ({ isSettled, replacePanel, setInFlightBackground, finish, fallback, cancel }) => {
+        const runList = () => {
+          if (isSettled()) return;
+          void sendToBackground({
+            type: "freshwarden:passkey-list",
+            req: {
+              rp_id: req.rp_id,
+              origin: pageOrigin,
+              allow_credential_ids: Array.isArray(req.allow_credential_ids)
+                ? req.allow_credential_ids
+                : [],
+            },
+          }).then((listResp) => {
+            if (isSettled()) return;
+            if (!listResp?.ok) {
+              const code = listResp?.error?.code;
+              if (code === "NATIVE_HOST_UNAVAILABLE" || code === "FORBIDDEN_SCOPE") {
+                fallback();
+                return;
+              }
+              if (code === "LOCKED") {
+                showPasskeyLockedOverlay(
+                  replacePanel,
+                  "assert",
+                  pageOrigin,
+                  runList,
+                  fallback,
+                  () => cancel("LOCKED", "vault is locked"),
+                );
+                return;
+              }
+              const panel = replacePanel("通行密钥登录", () => {
+                finish(listResp);
+              });
+              showPasskeyTerminalError(
+                panel,
+                passkeyErrorMessage(listResp?.error),
+                fallback,
+                () => finish(listResp),
               );
               return;
             }
-            const panel = makePasskeyPanel("通行密钥登录", () => {
-              panel.dismiss();
-              finish(listResp);
+
+            const credentials = Array.isArray(listResp.data?.credentials)
+              ? listResp.data.credentials
+              : [];
+            if (credentials.length === 0) {
+              fallback();
+              return;
+            }
+
+            const panel = replacePanel(`选择通行密钥 (${req.rp_id})`, () => {
+              cancel();
             });
-            showPasskeyTerminalError(
-              panel,
-              passkeyErrorMessage(listResp?.error),
-              fallback,
-              () => finish(listResp),
-            );
-            return;
-          }
+            const listWrap = doc.createElement("div");
+            listWrap.style.cssText =
+              "display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;";
+            for (const cred of credentials) {
+              const primaryLabel = cred.item_name || cred.rp_name || cred.rp_id || "Passkey";
+              const secondaryLabel = cred.user_name || cred.user_display_name || "";
+              const label = secondaryLabel ? `${primaryLabel} · ${secondaryLabel}` : primaryLabel;
+              const btn = makeButton(doc, cred.item_id ? label : `${label} (临时)`, () => {
+                if (isSettled()) return;
+                clearChildren(panel.body);
+                const waiting = doc.createElement("div");
+                waiting.textContent = "正在等待 FreshWarden 桌面端验证…";
+                waiting.style.cssText = "font-size:12px;color:#334155;";
+                panel.body.appendChild(waiting);
+                const authoritativeReq = {
+                  ...req,
+                  origin: pageOrigin,
+                  credential_id: cred.credential_id,
+                };
+                setInFlightBackground(true);
+                void sendToBackground({
+                  type: "freshwarden:passkey-assert",
+                  requestId,
+                  req: authoritativeReq,
+                }).then((assertResp) => {
+                  setInFlightBackground(false);
+                  if (isSettled()) return;
+                  if (assertResp?.ok) {
+                    finish(assertResp);
+                    return;
+                  }
+                  showPasskeyTerminalError(
+                    panel,
+                    passkeyErrorMessage(assertResp?.error),
+                    fallback,
+                    () => finish(assertResp),
+                  );
+                });
+              });
+              btn.style.cssText =
+                "width:100%;text-align:left;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;background:#ffffff;color:#0f172a;font-size:12px;cursor:pointer;";
+              listWrap.appendChild(btn);
+            }
+            panel.body.appendChild(listWrap);
 
-          const credentials = Array.isArray(listResp.data?.credentials)
-            ? listResp.data.credentials
-            : [];
-          if (credentials.length === 0) {
-            fallback();
-            return;
-          }
-
-          const panel = makePasskeyPanel(`选择通行密钥 (${req.rp_id})`, () => {
-            panel.dismiss();
-            cancel();
+            const footer = doc.createElement("div");
+            footer.style.cssText = "display:flex;gap:8px;justify-content:space-between;";
+            footer.appendChild(makeButton(doc, "改用浏览器/硬件密钥", () => {
+              fallback();
+            }));
+            footer.appendChild(makeButton(doc, "取消", () => {
+              cancel();
+            }));
+            panel.body.appendChild(footer);
           });
-          const listWrap = doc.createElement("div");
-          listWrap.style.cssText = "display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;";
-          for (const cred of credentials) {
-            const primaryLabel = cred.item_name || cred.rp_name || cred.rp_id || "Passkey";
-            const secondaryLabel = cred.user_name || cred.user_display_name || "";
-            const label = secondaryLabel ? `${primaryLabel} · ${secondaryLabel}` : primaryLabel;
-            const btn = makeButton(doc, cred.item_id ? label : `${label} (临时)`, () => {
-              clearChildren(panel.body);
-              const waiting = doc.createElement("div");
-              waiting.textContent = "正在等待 FreshWarden 桌面端验证…";
-              waiting.style.cssText = "font-size:12px;color:#334155;";
-              panel.body.appendChild(waiting);
-              const authoritativeReq = {
+        };
+
+        runList();
+      },
+    );
+  }
+
+  function handlePasskeyCreateFlow(req, pageOrigin, requestId) {
+    return beginPasskeyFlow(
+      requestId,
+      ({ isSettled, replacePanel, setInFlightBackground, finish, fallback, cancel }) => {
+        const runContext = () => {
+          if (isSettled()) return;
+          void sendToBackground({
+            type: "freshwarden:passkey-create-context",
+            req: {
+              rp_id: req.rp_id,
+              origin: pageOrigin,
+              exclude_credential_ids: Array.isArray(req.exclude_credential_ids)
+                ? req.exclude_credential_ids
+                : [],
+            },
+          }).then((ctxResp) => {
+            if (isSettled()) return;
+            if (!ctxResp?.ok) {
+              const code = ctxResp?.error?.code;
+              if (code === "NATIVE_HOST_UNAVAILABLE") {
+                fallback();
+                return;
+              }
+              if (code === "LOCKED") {
+                showPasskeyLockedOverlay(
+                  replacePanel,
+                  "create",
+                  pageOrigin,
+                  runContext,
+                  fallback,
+                  () => cancel("LOCKED", "vault is locked"),
+                );
+                return;
+              }
+              const panel = replacePanel("保存通行密钥", () => {
+                finish(ctxResp);
+              });
+              showPasskeyTerminalError(
+                panel,
+                passkeyErrorMessage(ctxResp?.error),
+                fallback,
+                () => finish(ctxResp),
+              );
+              return;
+            }
+
+            if (ctxResp.data?.excluded_match === true) {
+              const panel = replacePanel("通行密钥已存在", () => {
+                cancel("CREDENTIAL_EXCLUDED", "passkey already exists in FreshWarden");
+              });
+              showPasskeyTerminalError(
+                panel,
+                "FreshWarden 中已存在此站点的该通行密钥。",
+                fallback,
+                () => cancel("CREDENTIAL_EXCLUDED", "passkey already exists in FreshWarden"),
+              );
+              return;
+            }
+
+            if (ctxResp.data?.online === false) {
+              const panel = replacePanel("当前处于离线模式", () => {
+                cancel("NETWORK_REQUIRED", "network connection required to save passkey");
+              });
+              showPasskeyTerminalError(
+                panel,
+                "当前处于离线模式，无法将新通行密钥保存到密码库。",
+                fallback,
+                () => cancel("NETWORK_REQUIRED", "network connection required to save passkey"),
+              );
+              return;
+            }
+
+            const candidates = Array.isArray(ctxResp.data?.candidates)
+              ? ctxResp.data.candidates
+              : [];
+            const defaultItemName = req.rp_name || req.rp_id || "Passkey";
+            let selectedMode = "create_new";
+            let selectedCipherId = null;
+
+            const panel = replacePanel("保存通行密钥到 FreshWarden", () => {
+              cancel();
+            });
+            const meta = doc.createElement("div");
+            meta.textContent = `${req.rp_name || req.rp_id}${req.user_name ? ` · ${req.user_name}` : ""}`;
+            meta.style.cssText = "font-size:12px;color:#475569;";
+            panel.body.appendChild(meta);
+
+            const nameInput = doc.createElement("input");
+            nameInput.setAttribute("type", "text");
+            nameInput.value = defaultItemName;
+            nameInput.style.cssText =
+              "width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;color:#0f172a;font-size:12px;";
+
+            const optionButtons = [];
+            const refreshSelection = () => {
+              for (const entry of optionButtons) {
+                const active =
+                  entry.mode === selectedMode && entry.cipherId === selectedCipherId;
+                entry.btn.setAttribute("data-selected", active ? "true" : "false");
+                entry.btn.style.borderColor = active ? "#1d4ed8" : "#cbd5e1";
+                entry.btn.style.background = active ? "#eff6ff" : "#ffffff";
+              }
+              nameInput.disabled = selectedMode !== "create_new";
+            };
+
+            const newBtn = makeButton(doc, "新建登录条目", () => {
+              selectedMode = "create_new";
+              selectedCipherId = null;
+              refreshSelection();
+            });
+            newBtn.setAttribute("data-persist-mode", "create_new");
+            newBtn.style.cssText =
+              "width:100%;text-align:left;padding:7px 10px;border:1px solid #1d4ed8;border-radius:8px;background:#eff6ff;color:#0f172a;font-size:12px;cursor:pointer;";
+            optionButtons.push({ mode: "create_new", cipherId: null, btn: newBtn });
+            panel.body.appendChild(newBtn);
+            panel.body.appendChild(nameInput);
+
+            for (const cand of candidates) {
+              const labelBase = cand.username ? `${cand.name} (${cand.username})` : cand.name;
+              const suffix = cand.writable
+                ? ""
+                : cand.reason === "read_only"
+                  ? " [只读]"
+                  : " [不可写]";
+              const candBtn = makeButton(doc, `绑定到：${labelBase}${suffix}`, () => {
+                if (!cand.writable) return;
+                selectedMode = "attach_existing";
+                selectedCipherId = cand.id;
+                refreshSelection();
+              });
+              candBtn.setAttribute("data-persist-mode", "attach_existing");
+              candBtn.setAttribute("data-cipher-id", String(cand.id));
+              if (!cand.writable) {
+                candBtn.disabled = true;
+                candBtn.setAttribute("disabled", "");
+              }
+              candBtn.style.cssText = cand.writable
+                ? "width:100%;text-align:left;padding:7px 10px;border:1px solid #cbd5e1;border-radius:8px;background:#ffffff;color:#0f172a;font-size:12px;cursor:pointer;"
+                : "width:100%;text-align:left;padding:7px 10px;border:1px solid #e2e8f0;border-radius:8px;background:#f1f5f9;color:#94a3b8;font-size:12px;cursor:not-allowed;";
+              optionButtons.push({ mode: "attach_existing", cipherId: cand.id, btn: candBtn });
+              panel.body.appendChild(candBtn);
+            }
+
+            refreshSelection();
+
+            const actions = doc.createElement("div");
+            actions.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;";
+            actions.appendChild(makeButton(doc, "改用浏览器/硬件密钥", () => {
+              fallback();
+            }));
+            actions.appendChild(makeButton(doc, "取消", () => {
+              cancel();
+            }));
+            const saveBtn = makeButton(doc, "保存通行密钥", () => {
+              if (isSettled()) return;
+              const payload = {
                 ...req,
                 origin: pageOrigin,
-                credential_id: cred.credential_id,
+                persist_mode: selectedMode,
+                ...(selectedMode === "create_new"
+                  ? { item_name: (nameInput.value || defaultItemName).trim() }
+                  : { cipher_id: selectedCipherId }),
               };
+              clearChildren(panel.body);
+              const waiting = doc.createElement("div");
+              waiting.textContent = "请在 FreshWarden 桌面端确认保存…";
+              waiting.style.cssText = "font-size:12px;color:#334155;";
+              panel.body.appendChild(waiting);
+              setInFlightBackground(true);
               void sendToBackground({
-                type: "freshwarden:passkey-assert",
-                req: authoritativeReq,
-              }).then((assertResp) => {
-                if (assertResp?.ok) {
-                  panel.dismiss();
-                  finish(assertResp);
+                type: "freshwarden:passkey-create",
+                requestId,
+                req: payload,
+              }).then((createResp) => {
+                setInFlightBackground(false);
+                if (isSettled()) return;
+                if (createResp?.ok) {
+                  finish(createResp);
                   return;
                 }
                 showPasskeyTerminalError(
                   panel,
-                  passkeyErrorMessage(assertResp?.error),
+                  passkeyErrorMessage(createResp?.error),
                   fallback,
-                  () => finish(assertResp),
+                  () => finish(createResp),
                 );
               });
-            });
-            btn.style.cssText =
-              "width:100%;text-align:left;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;background:#ffffff;color:#0f172a;font-size:12px;cursor:pointer;";
-            listWrap.appendChild(btn);
-          }
-          panel.body.appendChild(listWrap);
+            }, true);
+            actions.appendChild(saveBtn);
+            panel.body.appendChild(actions);
+          });
+        };
 
-          const footer = doc.createElement("div");
-          footer.style.cssText = "display:flex;gap:8px;justify-content:space-between;";
-          footer.appendChild(makeButton(doc, "改用浏览器/硬件密钥", () => {
-            panel.dismiss();
-            fallback();
-          }));
-          footer.appendChild(makeButton(doc, "取消", () => {
-            panel.dismiss();
-            cancel();
-          }));
-          panel.body.appendChild(footer);
-        });
-      };
-
-      runList();
-    });
+        runContext();
+      },
+    );
   }
 
-  function handlePasskeyCreateFlow(req, pageOrigin) {
-    return new Promise((resolve) => {
-      let settled = false;
-      const finish = (response) => {
-        if (!settled) {
-          settled = true;
-          resolve(response);
-        }
-      };
-      const fallback = () => finish({ ok: false, fallback: true });
-      const cancel = (code = "USER_CANCELLED", message = "passkey request cancelled") =>
-        finish({ ok: false, error: { code, message } });
+  function cancelPasskeyRequest(requestId, reason = "passkey request cancelled") {
+    if (
+      activePasskeyFlow &&
+      (!requestId || activePasskeyFlow.requestId === requestId)
+    ) {
+      if (reason === "signal_aborted") {
+        activePasskeyFlow.cancel(
+          "ABORTED",
+          "The WebAuthn operation was aborted.",
+          "AbortError",
+        );
+      } else {
+        activePasskeyFlow.cancel("USER_CANCELLED", reason);
+      }
+      return true;
+    }
+    return false;
+  }
 
-      const runContext = () => {
-        void sendToBackground({
-          type: "freshwarden:passkey-create-context",
-          req: {
-            rp_id: req.rp_id,
-            origin: pageOrigin,
-            exclude_credential_ids: Array.isArray(req.exclude_credential_ids)
-              ? req.exclude_credential_ids
-              : [],
-          },
-        }).then((ctxResp) => {
-          if (!ctxResp?.ok) {
-            const code = ctxResp?.error?.code;
-            if (code === "NATIVE_HOST_UNAVAILABLE") {
-              fallback();
-              return;
-            }
-            if (code === "LOCKED") {
-              showPasskeyLockedOverlay("create", pageOrigin, runContext, fallback, () =>
-                cancel("LOCKED", "vault is locked"),
-              );
-              return;
-            }
-            const panel = makePasskeyPanel("保存通行密钥", () => {
-              panel.dismiss();
-              finish(ctxResp);
-            });
-            showPasskeyTerminalError(
-              panel,
-              passkeyErrorMessage(ctxResp?.error),
-              fallback,
-              () => finish(ctxResp),
-            );
-            return;
-          }
-
-          if (ctxResp.data?.excluded_match === true) {
-            const panel = makePasskeyPanel("通行密钥已存在", () => {
-              panel.dismiss();
-              cancel("CREDENTIAL_EXCLUDED", "passkey already exists in FreshWarden");
-            });
-            showPasskeyTerminalError(
-              panel,
-              "FreshWarden 中已存在此站点的该通行密钥。",
-              fallback,
-              () => cancel("CREDENTIAL_EXCLUDED", "passkey already exists in FreshWarden"),
-            );
-            return;
-          }
-
-          if (ctxResp.data?.online === false) {
-            const panel = makePasskeyPanel("当前处于离线模式", () => {
-              panel.dismiss();
-              cancel("NETWORK_REQUIRED", "network connection required to save passkey");
-            });
-            showPasskeyTerminalError(
-              panel,
-              "当前处于离线模式，无法将新通行密钥保存到密码库。",
-              fallback,
-              () => cancel("NETWORK_REQUIRED", "network connection required to save passkey"),
-            );
-            return;
-          }
-
-          const candidates = Array.isArray(ctxResp.data?.candidates)
-            ? ctxResp.data.candidates
-            : [];
-          const defaultItemName = req.rp_name || req.rp_id || "Passkey";
-          let selectedMode = "create_new";
-          let selectedCipherId = null;
-
-          const panel = makePasskeyPanel("保存通行密钥到 FreshWarden", () => {
-            panel.dismiss();
-            cancel();
-          });
-          const meta = doc.createElement("div");
-          meta.textContent = `${req.rp_name || req.rp_id}${req.user_name ? ` · ${req.user_name}` : ""}`;
-          meta.style.cssText = "font-size:12px;color:#475569;";
-          panel.body.appendChild(meta);
-
-          const nameInput = doc.createElement("input");
-          nameInput.setAttribute("type", "text");
-          nameInput.value = defaultItemName;
-          nameInput.style.cssText =
-            "width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;color:#0f172a;font-size:12px;";
-
-          const optionButtons = [];
-          const refreshSelection = () => {
-            for (const entry of optionButtons) {
-              const active =
-                entry.mode === selectedMode && entry.cipherId === selectedCipherId;
-              entry.btn.setAttribute("data-selected", active ? "true" : "false");
-              entry.btn.style.borderColor = active ? "#1d4ed8" : "#cbd5e1";
-              entry.btn.style.background = active ? "#eff6ff" : "#ffffff";
-            }
-            nameInput.disabled = selectedMode !== "create_new";
-          };
-
-          const newBtn = makeButton(doc, "新建登录条目", () => {
-            selectedMode = "create_new";
-            selectedCipherId = null;
-            refreshSelection();
-          });
-          newBtn.setAttribute("data-persist-mode", "create_new");
-          newBtn.style.cssText =
-            "width:100%;text-align:left;padding:7px 10px;border:1px solid #1d4ed8;border-radius:8px;background:#eff6ff;color:#0f172a;font-size:12px;cursor:pointer;";
-          optionButtons.push({ mode: "create_new", cipherId: null, btn: newBtn });
-          panel.body.appendChild(newBtn);
-          panel.body.appendChild(nameInput);
-
-          for (const cand of candidates) {
-            const labelBase = cand.username ? `${cand.name} (${cand.username})` : cand.name;
-            const suffix = cand.writable ? "" : cand.reason === "read_only" ? " [只读]" : " [不可写]";
-            const candBtn = makeButton(doc, `绑定到：${labelBase}${suffix}`, () => {
-              if (!cand.writable) return;
-              selectedMode = "attach_existing";
-              selectedCipherId = cand.id;
-              refreshSelection();
-            });
-            candBtn.setAttribute("data-persist-mode", "attach_existing");
-            candBtn.setAttribute("data-cipher-id", String(cand.id));
-            if (!cand.writable) {
-              candBtn.disabled = true;
-              candBtn.setAttribute("disabled", "");
-            }
-            candBtn.style.cssText = cand.writable
-              ? "width:100%;text-align:left;padding:7px 10px;border:1px solid #cbd5e1;border-radius:8px;background:#ffffff;color:#0f172a;font-size:12px;cursor:pointer;"
-              : "width:100%;text-align:left;padding:7px 10px;border:1px solid #e2e8f0;border-radius:8px;background:#f1f5f9;color:#94a3b8;font-size:12px;cursor:not-allowed;";
-            optionButtons.push({ mode: "attach_existing", cipherId: cand.id, btn: candBtn });
-            panel.body.appendChild(candBtn);
-          }
-
-          refreshSelection();
-
-          const actions = doc.createElement("div");
-          actions.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;";
-          actions.appendChild(makeButton(doc, "改用浏览器/硬件密钥", () => {
-            panel.dismiss();
-            fallback();
-          }));
-          actions.appendChild(makeButton(doc, "取消", () => {
-            panel.dismiss();
-            cancel();
-          }));
-          const saveBtn = makeButton(doc, "保存通行密钥", () => {
-            const payload = {
-              ...req,
-              origin: pageOrigin,
-              persist_mode: selectedMode,
-              ...(selectedMode === "create_new"
-                ? { item_name: (nameInput.value || defaultItemName).trim() }
-                : { cipher_id: selectedCipherId }),
-            };
-            clearChildren(panel.body);
-            const waiting = doc.createElement("div");
-            waiting.textContent = "请在 FreshWarden 桌面端确认保存…";
-            waiting.style.cssText = "font-size:12px;color:#334155;";
-            panel.body.appendChild(waiting);
-            void sendToBackground({
-              type: "freshwarden:passkey-create",
-              req: payload,
-            }).then((createResp) => {
-              if (createResp?.ok) {
-                panel.dismiss();
-                finish(createResp);
-                return;
-              }
-              showPasskeyTerminalError(
-                panel,
-                passkeyErrorMessage(createResp?.error),
-                fallback,
-                () => finish(createResp),
-              );
-            });
-          }, true);
-          actions.appendChild(saveBtn);
-          panel.body.appendChild(actions);
-        });
-      };
-
-      runContext();
+  function dispatchPasskeyRequest(entry, replyFn) {
+    const pageOrigin = win.location.origin;
+    if (!isUsableHttpOrigin(pageOrigin)) return;
+    if (typeof entry?.req !== "object" || entry.req === null || Array.isArray(entry.req)) {
+      return;
+    }
+    // Never trust origin supplied by MAIN-world page JS; always overwrite from window.location.origin.
+    const authoritativeReq = { ...entry.req, origin: pageOrigin };
+    const flowPromise =
+      entry.action === "create"
+        ? handlePasskeyCreateFlow(authoritativeReq, pageOrigin, entry.requestId)
+        : entry.action === "assert"
+          ? handlePasskeyAssertFlow(authoritativeReq, pageOrigin, entry.requestId)
+          : null;
+    if (!flowPromise) return;
+    void flowPromise.then((response) => {
+      replyFn(response);
     });
   }
 
@@ -1808,30 +2103,28 @@ export function createContentController({
     ) {
       return;
     }
-    if (typeof data.req !== "object" || data.req === null || Array.isArray(data.req)) {
+    if (data.kind === "cancel") {
+      cancelPasskeyRequest(data.requestId, data.reason);
       return;
     }
-    // Never trust origin supplied by MAIN-world page JS; always overwrite from window.location.origin.
-    const authoritativeReq = { ...data.req, origin: pageOrigin };
-    const flowPromise =
-      data.action === "create"
-        ? handlePasskeyCreateFlow(authoritativeReq, pageOrigin)
-        : data.action === "assert"
-          ? handlePasskeyAssertFlow(authoritativeReq, pageOrigin)
-          : null;
-    if (!flowPromise) return;
-
-    void flowPromise.then((response) => {
-      win.postMessage(
-        {
-          channel: WEBAUTHN_CHANNEL,
-          direction: "content-to-page",
-          requestId: data.requestId,
-          response,
-        },
-        pageOrigin,
-      );
-    });
+    if (data.kind !== undefined && data.kind !== "request") {
+      return;
+    }
+    dispatchPasskeyRequest(
+      { requestId: data.requestId, action: data.action, req: data.req },
+      (response) => {
+        win.postMessage(
+          {
+            channel: WEBAUTHN_CHANNEL,
+            direction: "content-to-page",
+            kind: "response",
+            requestId: data.requestId,
+            response,
+          },
+          pageOrigin,
+        );
+      },
+    );
   }
 
   const inlineAutofill = createInlineAutofillController({
@@ -1854,29 +2147,30 @@ export function createContentController({
         onDone(value);
       }
     };
+    const unavailable = (err) => ({
+      ok: false,
+      error: {
+        code: "NATIVE_HOST_UNAVAILABLE",
+        message: err?.message || "background unreachable",
+      },
+    });
     try {
       const result = runtime.sendMessage(msg, (cbResp) => {
-        done(cbResp);
+        const lastErr = runtime?.lastError;
+        if (lastErr) {
+          done(unavailable(lastErr));
+          return;
+        }
+        done(cbResp ?? unavailable(null));
       });
       if (result && typeof result.then === "function") {
-        result.then(done, () =>
-          done({
-            ok: false,
-            error: {
-              code: "NATIVE_HOST_UNAVAILABLE",
-              message: "background unreachable",
-            },
-          }),
+        result.then(
+          (resp) => done(resp ?? unavailable(null)),
+          (err) => done(unavailable(err)),
         );
       }
-    } catch {
-      done({
-        ok: false,
-        error: {
-          code: "NATIVE_HOST_UNAVAILABLE",
-          message: "background unreachable",
-        },
-      });
+    } catch (err) {
+      done(unavailable(err));
     }
   }
 
@@ -1910,6 +2204,7 @@ export function createContentController({
     }
     lastCaptureAt = now;
     lastCapturedPassword = password;
+    trackedPassword = "";
 
     const fallbackDraft = buildDesktopEditDraft({
       mode: fallbackMode,
@@ -1959,12 +2254,13 @@ export function createContentController({
 
   function collectPasswordValueFromForm(form) {
     if (!form) return { passwordInputs: [], password: "" };
-    const passwordInputs =
+    const rawInputs =
       typeof form.querySelectorAll === "function"
         ? Array.from(form.querySelectorAll('input[type="password"]'))
         : typeof form.querySelector === "function"
           ? [form.querySelector('input[type="password"]')].filter(Boolean)
           : [];
+    const passwordInputs = rawInputs.filter(isUsablePasswordInput);
     const nonEmpty = passwordInputs.filter((input) => Boolean(input?.value));
     if (nonEmpty.length === 0) {
       return { passwordInputs, password: "" };
@@ -1977,18 +2273,19 @@ export function createContentController({
   }
 
   function handleTrackedInput(event) {
+    if (isAutofilling || (event && syntheticFillEvents.has(event))) return;
     const target = event?.target;
     if (!target || typeof target.tagName !== "string") return;
     if (target.tagName.toUpperCase() !== "INPUT") return;
-    const type = (readInputAttr(target, "type") || "text").toLowerCase();
+    const type = getInputType(target);
     if (type === "password") {
-      if (typeof target.value === "string" && target.value.length > 0) {
-        trackedPassword = target.value;
-      }
+      trackedPassword =
+        typeof target.value === "string" && target.value.length > 0 ? target.value : "";
       return;
     }
-    if (isAutofillTargetInput(target) && typeof target.value === "string" && target.value.trim()) {
-      trackedUsername = target.value.trim();
+    if (isAutofillTargetInput(target)) {
+      trackedUsername =
+        typeof target.value === "string" ? target.value.trim() : "";
     }
   }
 
@@ -2024,9 +2321,9 @@ export function createContentController({
 
     const form = typeof btn.closest === "function" ? btn.closest("form") : null;
     const scope = form ?? doc;
-    const { passwordInputs, password: formPassword } = collectPasswordValueFromForm(scope);
-    const password = formPassword || trackedPassword;
-    if (!password) return;
+    const { passwordInputs, password } = collectPasswordValueFromForm(scope);
+    // Require an active usable password input with a value in the current view/form.
+    if (passwordInputs.length === 0 || !password) return;
 
     const btnType = (readInputAttr(btn, "type") || "").toLowerCase();
     const btnText = (btn.textContent || readInputAttr(btn, "value") || "").toLowerCase();
@@ -2048,9 +2345,8 @@ export function createContentController({
     if (inlineAutofill.getState().popoverOpen) return;
     const target = event?.target;
     if (!target) return;
-    const type = (readInputAttr(target, "type") || "").toLowerCase();
-    if (type !== "password") return;
-    const password = target.value || trackedPassword;
+    if (!isUsablePasswordInput(target)) return;
+    const password = typeof target.value === "string" ? target.value : "";
     if (!password) return;
 
     const form = typeof target.closest === "function" ? target.closest("form") : null;
@@ -2063,21 +2359,9 @@ export function createContentController({
   }
 
   function handlePageHide() {
-    if (!trackedPassword) return;
-    const now = Date.now();
-    if (trackedPassword === lastCapturedPassword && now - lastCaptureAt < 1500) {
-      return;
-    }
-    const pageOrigin = win.location.origin;
-    if (!isUsableHttpOrigin(pageOrigin)) return;
-    void sendToBackground({
-      type: "freshwarden:capture-login",
-      username: trackedUsername || "",
-      password: trackedPassword,
-      title: doc.title || "",
-    });
-    lastCapturedPassword = trackedPassword;
-    lastCaptureAt = now;
+    // Never capture unsubmitted inputs on pagehide; simply clear transient in-memory fields.
+    trackedPassword = "";
+    trackedUsername = "";
   }
 
   function restorePendingSaveBanner() {
@@ -2090,7 +2374,17 @@ export function createContentController({
   }
 
   function start() {
-    win.addEventListener("message", handleWindowMessage);
+    if (webauthnBridge && typeof webauthnBridge.registerHandler === "function") {
+      webauthnBridge.registerHandler({
+        onRequest: (entry) =>
+          dispatchPasskeyRequest(entry, (response) =>
+            webauthnBridge.sendResponse(entry.requestId, response),
+          ),
+        onCancel: (requestId, reason) => cancelPasskeyRequest(requestId, reason),
+      });
+    } else {
+      win.addEventListener("message", handleWindowMessage);
+    }
     win.addEventListener?.("pagehide", handlePageHide);
     doc.addEventListener?.("input", handleTrackedInput, true);
     doc.addEventListener?.("change", handleTrackedInput, true);
@@ -2131,10 +2425,12 @@ export function createContentController({
   return {
     start,
     handleWindowMessage,
+    cancelPasskeyRequest,
     handleFormSubmit,
     handleSpaSubmitClick,
     handlePasswordEnterKey,
     handleTrackedInput,
+    handlePageHide,
     restorePendingSaveBanner,
     inlineAutofill,
   };
@@ -2155,6 +2451,7 @@ if (
     win: globalThis.window,
     runtime: activeExt.runtime,
     clipboard: globalThis.navigator?.clipboard,
+    webauthnBridge: globalThis[WEBAUTHN_BRIDGE_GLOBAL] ?? null,
   });
   controller.start();
 }

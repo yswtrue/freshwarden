@@ -17,6 +17,7 @@ const COPY_FILES = [
 ];
 
 const CLASSIC_SCRIPT_ENTRIES = [
+  { src: "webauthn_bridge.mjs", out: "webauthn_bridge.js" },
   { src: "content.mjs", out: "content.js" },
   { src: "webauthn_page.mjs", out: "webauthn_page.js" },
 ];
