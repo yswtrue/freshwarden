@@ -2084,3 +2084,509 @@ async fn test_primary_ipc_export_and_offline_account_lifecycle_guards() {
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn test_stream_events_peer_disconnect_decrements_primary_subscribers() {
+    let dir = TempEndpointDir::new("fw-agent-sub-eof");
+    let (server, handle, _) = spawn_server(&dir, 300, 100).await;
+
+    let sub = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect primary subscriber");
+    let events = sub.subscribe_events().await.expect("subscribe events");
+
+    let mut nm = AgentClient::connect(&dir.nm()).await.expect("connect nm");
+    let connected_resp = nm
+        .call(AgentRequest::RequestDesktopUnlock {
+            reason: "check connected".into(),
+        })
+        .await
+        .expect("unlock request while subscribed");
+    assert!(
+        matches!(connected_resp, AgentResponse::Ok(ref v) if v["primary_connected"] == json!(true)),
+        "expected primary_connected=true while subscribed, got {connected_resp:?}"
+    );
+
+    // Drop the subscriber stream without any server-side events being sent.
+    drop(events);
+
+    // Poll briefly for the server's stream_events read probe to observe EOF and decrement count.
+    let mut observed_disconnected = false;
+    for _ in 0..40 {
+        let resp = nm
+            .call(AgentRequest::RequestDesktopUnlock {
+                reason: "check disconnected".into(),
+            })
+            .await
+            .expect("unlock request after drop");
+        if matches!(resp, AgentResponse::Ok(ref v) if v["primary_connected"] == json!(false)) {
+            observed_disconnected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        observed_disconnected,
+        "dropping primary event subscriber must decrement primary_subscribers promptly on peer EOF"
+    );
+
+    server.shutdown();
+    handle.await.expect("server join");
+}
+
+#[tokio::test]
+async fn test_get_item_totp_nm_scoped_and_never_exposes_secret() {
+    assert!(is_request_allowed(
+        EndpointKind::RestrictedNativeMessaging,
+        &AgentRequest::GetItemTotp {
+            id: TEST_CIPHER_ID.to_string(),
+            url: "https://example.com/login".to_string(),
+        }
+    ));
+
+    let dir = TempEndpointDir::new("fw-agent-item-totp");
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let master_key = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .expect("derive master key");
+    let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let enc_user_key = wrap_user_key_v2(&master_key, &user_key, None)
+        .expect("wrap user key v2")
+        .0;
+    let enc = |pt: &str| {
+        engine
+            .encrypt_for_container(
+                pt.as_bytes(),
+                &EncryptContext {
+                    container_profile: EncryptionProfile::V2,
+                    container_key: ContainerKey::User(&user_key),
+                    existing_item_profile: None,
+                    cipher_key: None,
+                    signing_key: None,
+                    allow_explicit_org_v1_downgrade: false,
+                },
+            )
+            .expect("encrypt v2")
+            .0
+    };
+
+    let raw_secret = "JBSWY3DPEHPK3PXP";
+    let with_totp = json!({
+        "id": "cipher-with-totp",
+        "type": 1,
+        "name": enc("Site With TOTP"),
+        "revisionDate": "2026-12-24T00:00:00.000Z",
+        "favorite": false,
+        "collectionIds": [],
+        "login": {
+            "username": enc("alice"),
+            "password": enc("pw"),
+            "totp": enc(raw_secret),
+            "uris": [{ "uri": enc("https://example.com/login"), "match": 0 }]
+        }
+    });
+    let no_totp = json!({
+        "id": "cipher-no-totp",
+        "type": 1,
+        "name": enc("Site Without TOTP"),
+        "revisionDate": "2026-12-24T00:00:00.000Z",
+        "favorite": false,
+        "collectionIds": [],
+        "login": {
+            "username": enc("bob"),
+            "password": enc("pw"),
+            "uris": [{ "uri": enc("https://example.com/login"), "match": 0 }]
+        }
+    });
+    let trashed_totp = json!({
+        "id": "cipher-trashed-totp",
+        "type": 1,
+        "name": enc("Trashed TOTP"),
+        "revisionDate": "2026-12-24T00:00:00.000Z",
+        "deletedDate": "2026-12-25T00:00:00.000Z",
+        "favorite": false,
+        "collectionIds": [],
+        "login": {
+            "username": enc("carol"),
+            "password": enc("pw"),
+            "totp": enc(raw_secret),
+            "uris": [{ "uri": enc("https://example.com/login"), "match": 0 }]
+        }
+    });
+
+    let mut store = VaultStore::open(Path::new(":memory:")).expect("open store");
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: AccountId(TEST_ACCOUNT_ID.to_string()),
+                server_url: "http://127.0.0.1:9".to_string(),
+                identity_url: "http://127.0.0.1:9/identity".to_string(),
+                email: TEST_EMAIL.to_string(),
+                kdf_json: json!({ "kdf": 0, "kdfIterations": TEST_KDF_ITERATIONS }).to_string(),
+                encrypted_profile_key: enc_user_key,
+                encrypted_private_key: None,
+                user_decryption_options_json: None,
+                account_revision: Some("2026-12-24T00:00:00.000Z".to_string()),
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: Some(1_700_000_000),
+            },
+            ciphers: vec![
+                ("cipher-with-totp".into(), with_totp.to_string()),
+                ("cipher-no-totp".into(), no_totp.to_string()),
+                ("cipher-trashed-totp".into(), trashed_totp.to_string()),
+            ],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .expect("seed snapshot");
+
+    let endpoints = ServerEndpoints::self_hosted("http://127.0.0.1:9", None).expect("endpoints");
+    let api = BitwardenApiClient::new(
+        endpoints,
+        "dev-agent-totp".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .expect("api");
+    let core = Arc::new(Mutex::new(VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        store,
+        Arc::new(InMemorySecretStore::new()),
+        api,
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    )));
+    let server = Arc::new(
+        AgentServer::bind(
+            AgentConfig {
+                primary_endpoint: dir.primary(),
+                nm_endpoint: dir.nm(),
+                lock_check_interval_ms: 100,
+            },
+            core,
+        )
+        .expect("bind"),
+    );
+    let handle = tokio::spawn({
+        let server = server.clone();
+        async move {
+            server.run().await.expect("run");
+        }
+    });
+
+    let mut primary = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect primary");
+    let mut nm = AgentClient::connect(&dir.nm()).await.expect("connect nm");
+
+    // 1. Locked vault must reject GetItemTotp with LOCKED.
+    let locked_resp = nm
+        .call(AgentRequest::GetItemTotp {
+            id: "cipher-with-totp".into(),
+            url: "https://example.com/login".into(),
+        })
+        .await
+        .expect("call while locked");
+    assert!(matches!(
+        locked_resp,
+        AgentResponse::Err { ref code, .. } if code == "LOCKED"
+    ));
+
+    // Unlock vault.
+    assert!(matches!(
+        primary
+            .call(AgentRequest::Unlock {
+                account_id: TEST_ACCOUNT_ID.into(),
+                password: TEST_PASSWORD.into(),
+            })
+            .await
+            .expect("unlock"),
+        AgentResponse::Ok(_)
+    ));
+
+    // 2. Non-matching URL must be rejected with FORBIDDEN_SCOPE.
+    let wrong_url = nm
+        .call(AgentRequest::GetItemTotp {
+            id: "cipher-with-totp".into(),
+            url: "https://evil.example.org/login".into(),
+        })
+        .await
+        .expect("wrong url");
+    assert!(matches!(
+        wrong_url,
+        AgentResponse::Err { ref code, .. } if code == "FORBIDDEN_SCOPE"
+    ));
+
+    // 3. Trashed item must be rejected.
+    let trashed_resp = nm
+        .call(AgentRequest::GetItemTotp {
+            id: "cipher-trashed-totp".into(),
+            url: "https://example.com/login".into(),
+        })
+        .await
+        .expect("trashed item");
+    assert!(matches!(
+        trashed_resp,
+        AgentResponse::Err { ref code, .. } if code == "FORBIDDEN_SCOPE" || code == "NOT_FOUND"
+    ));
+
+    // 4. Item without TOTP must return INVALID_INPUT.
+    let missing_totp = nm
+        .call(AgentRequest::GetItemTotp {
+            id: "cipher-no-totp".into(),
+            url: "https://example.com/login".into(),
+        })
+        .await
+        .expect("no totp");
+    assert!(matches!(
+        missing_totp,
+        AgentResponse::Err { ref code, .. } if code == "INVALID_INPUT"
+    ));
+
+    // 5. Matching active item returns live TOTP code + remaining_secs + period, NEVER raw secret.
+    let ok_resp = nm
+        .call(AgentRequest::GetItemTotp {
+            id: "cipher-with-totp".into(),
+            url: "https://example.com/login".into(),
+        })
+        .await
+        .expect("get item totp");
+    match ok_resp {
+        AgentResponse::Ok(v) => {
+            let serialized = v.to_string();
+            assert!(
+                !serialized.contains(raw_secret),
+                "GetItemTotp must NEVER expose the raw TOTP secret"
+            );
+            let code = v["code"].as_str().expect("totp code");
+            assert_eq!(code.len(), 6);
+            assert!(code.chars().all(|c| c.is_ascii_digit()));
+            assert_eq!(v["period"], json!(30));
+            let rem = v["remaining_secs"].as_u64().expect("remaining_secs");
+            assert!((1..=30).contains(&rem));
+        }
+        other => panic!("expected Ok TOTP response, got {other:?}"),
+    }
+
+    server.shutdown();
+    handle.await.expect("server join");
+}
+
+#[tokio::test]
+async fn test_agent_server_connection_cap_and_task_reaping() {
+    let dir = TempEndpointDir::new("fw-agent-cap");
+    let (core, _clock) = seed_core(300);
+    let server = Arc::new(
+        AgentServer::bind(
+            AgentConfig {
+                primary_endpoint: dir.primary(),
+                nm_endpoint: dir.nm(),
+                lock_check_interval_ms: 100,
+            },
+            core,
+        )
+        .expect("bind")
+        .with_max_connections(2),
+    );
+    let handle = tokio::spawn({
+        let server = server.clone();
+        async move {
+            server.run().await.expect("run");
+        }
+    });
+
+    let mut c1 = AgentClient::connect(&dir.primary()).await.expect("c1");
+    let mut c2 = AgentClient::connect(&dir.primary()).await.expect("c2");
+    assert!(matches!(
+        c1.call(AgentRequest::Status).await.expect("c1 status"),
+        AgentResponse::Ok(_)
+    ));
+    assert!(matches!(
+        c2.call(AgentRequest::Status).await.expect("c2 status"),
+        AgentResponse::Ok(_)
+    ));
+
+    // A 3rd simultaneous client must be rejected/closed because max_connections == 2.
+    if let Ok(mut c3) = AgentClient::connect(&dir.primary()).await {
+        let res = timeout(Duration::from_secs(2), c3.call(AgentRequest::Status))
+            .await
+            .expect("c3 call must not hang");
+        assert!(
+            res.is_err(),
+            "connection beyond max_connections cap must be rejected, got {res:?}"
+        );
+    }
+
+    // Dropping c1 frees a permit; a new client must then succeed.
+    drop(c1);
+    let mut recovered = false;
+    for _ in 0..40 {
+        if let Ok(mut c4) = AgentClient::connect(&dir.primary()).await {
+            if matches!(
+                c4.call(AgentRequest::Status).await,
+                Ok(AgentResponse::Ok(_))
+            ) {
+                recovered = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        recovered,
+        "after closing a connection, a new client must be accepted"
+    );
+
+    drop(c2);
+    server.shutdown();
+    handle.await.expect("server join");
+}
+
+#[tokio::test]
+async fn test_lock_and_shutdown_cancel_slow_http_sync_promptly() {
+    let mock = MockServer::start().await;
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let master_key = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .expect("derive master key");
+    let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let enc_user_key = wrap_user_key_v2(&master_key, &user_key, None)
+        .expect("wrap user key v2")
+        .0;
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "slow-sync-access-token",
+            "refresh_token": "slow-sync-refresh-token",
+            "expires_in": 3600,
+            "Key": enc_user_key,
+            "Kdf": 0,
+            "KdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&mock)
+        .await;
+
+    // Initial login sync succeeds immediately; subsequent /api/sync requests stall for 30s.
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": TEST_ACCOUNT_ID,
+                "email": TEST_EMAIL,
+                "key": enc_user_key
+            },
+            "ciphers": [],
+            "folders": [],
+            "collections": [],
+            "organizations": []
+        })))
+        .up_to_n_times(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(30))
+                .set_body_json(json!({
+                    "profile": {
+                        "id": TEST_ACCOUNT_ID,
+                        "email": TEST_EMAIL,
+                        "key": enc_user_key
+                    },
+                    "ciphers": [],
+                    "folders": [],
+                    "collections": [],
+                    "organizations": []
+                })),
+        )
+        .mount(&mock)
+        .await;
+
+    let dir = TempEndpointDir::new("fw-agent-cancel-http");
+    let (server, handle, _secrets) = spawn_server_with_secrets(&dir, 300, 100);
+
+    let mut primary = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect primary");
+    let login = primary
+        .call(AgentRequest::LoginPassword {
+            server_url: mock.uri(),
+            custom_ca_pem: None,
+            email: TEST_EMAIL.into(),
+            password: Zeroizing::new(TEST_PASSWORD.into()),
+            two_factor: None,
+            new_device_otp: None,
+        })
+        .await
+        .expect("login");
+    assert!(matches!(login, AgentResponse::Ok(_)), "login: {login:?}");
+
+    // 1. Start slow Sync on client A; Lock on client B must NOT block for 30s.
+    let primary_path = dir.primary();
+    let slow_sync = tokio::spawn(async move {
+        let mut c = AgentClient::connect(&primary_path).await.expect("cA");
+        c.call(AgentRequest::Sync).await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let lock_resp = timeout(Duration::from_secs(2), primary.call(AgentRequest::Lock))
+        .await
+        .expect("Lock must not starve behind 30s slow HTTP sync")
+        .expect("lock ipc");
+    assert!(matches!(lock_resp, AgentResponse::Ok(_)));
+
+    let sync_resp = timeout(Duration::from_secs(2), slow_sync)
+        .await
+        .expect("slow sync task must exit promptly after Lock")
+        .expect("join")
+        .expect("sync response");
+    assert!(
+        matches!(sync_resp, AgentResponse::Err { ref code, .. } if code == "LOCKED"),
+        "expected cancelled Sync to return LOCKED, got {sync_resp:?}"
+    );
+
+    // 2. Re-unlock and start another slow Sync; Shutdown must NOT block for 30s.
+    let primary_path2 = dir.primary();
+    let slow_login = tokio::spawn(async move {
+        let mut c = AgentClient::connect(&primary_path2).await.expect("cA2");
+        c.call(AgentRequest::Unlock {
+            account_id: TEST_ACCOUNT_ID.into(),
+            password: TEST_PASSWORD.into(),
+        })
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let shutdown_resp = timeout(Duration::from_secs(2), primary.call(AgentRequest::Shutdown))
+        .await
+        .expect("Shutdown must not starve behind slow HTTP call")
+        .expect("shutdown ipc");
+    assert!(matches!(shutdown_resp, AgentResponse::Ok(_)));
+
+    let _ = timeout(Duration::from_secs(2), slow_login)
+        .await
+        .expect("slow unlock task must exit promptly on Shutdown");
+    timeout(Duration::from_secs(3), handle)
+        .await
+        .expect("server must finish shutdown promptly")
+        .expect("server join");
+    let _ = server;
+}

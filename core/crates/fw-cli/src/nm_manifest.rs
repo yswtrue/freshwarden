@@ -107,7 +107,6 @@ impl SingleBrowser {
         }
     }
 
-    #[cfg(windows)]
     pub fn windows_registry_key(self) -> String {
         let base = match self {
             Self::Chrome => r"HKCU\Software\Google\Chrome\NativeMessagingHosts",
@@ -266,6 +265,88 @@ fn render_wrapper_script(fw_exe: &Path) -> Result<String, CliError> {
     }
 }
 
+/// Builds the `reg.exe` arguments to write `(Default) = manifest_path` under `registry_key`.
+pub fn build_windows_reg_add_args(
+    registry_key: &str,
+    manifest_path: &Path,
+) -> Result<Vec<String>, CliError> {
+    if registry_key.trim().is_empty()
+        || registry_key.contains('\0')
+        || registry_key.contains('\r')
+        || registry_key.contains('\n')
+    {
+        return Err(CliError::InvalidInput(
+            "invalid Windows registry key for Native Messaging host".into(),
+        ));
+    }
+    let manifest_str = manifest_path.to_str().ok_or_else(|| {
+        CliError::InvalidInput("manifest path is not valid UTF-8 for Windows registry".into())
+    })?;
+    if manifest_str.is_empty()
+        || manifest_str.contains('\0')
+        || manifest_str.contains('\r')
+        || manifest_str.contains('\n')
+    {
+        return Err(CliError::InvalidInput(
+            "manifest path contains unsupported characters for Windows registry".into(),
+        ));
+    }
+    Ok(vec![
+        "add".to_string(),
+        registry_key.to_string(),
+        "/ve".to_string(),
+        "/t".to_string(),
+        "REG_SZ".to_string(),
+        "/d".to_string(),
+        manifest_str.to_string(),
+        "/f".to_string(),
+    ])
+}
+
+#[cfg(any(windows, test))]
+fn register_windows_manifest_with<F>(
+    registry_key: &str,
+    manifest_path: &Path,
+    runner: F,
+) -> Result<(), CliError>
+where
+    F: FnOnce(&[String]) -> Result<(), CliError>,
+{
+    let args = build_windows_reg_add_args(registry_key, manifest_path)?;
+    runner(&args)
+}
+
+#[cfg(windows)]
+fn register_windows_manifest(registry_key: &str, manifest_path: &Path) -> Result<(), CliError> {
+    register_windows_manifest_with(registry_key, manifest_path, |args| {
+        let output = std::process::Command::new("reg")
+            .args(args)
+            .output()
+            .map_err(|err| {
+                CliError::Io(std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to execute `reg` to register Native Messaging host `{registry_key}`: {err}"
+                    ),
+                ))
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let detail = if !stderr.trim().is_empty() {
+                stderr.trim()
+            } else {
+                stdout.trim()
+            };
+            return Err(CliError::Io(std::io::Error::other(format!(
+                "failed to register Windows Native Messaging registry key `{registry_key}` (exit {:?}): {detail}",
+                output.status.code()
+            ))));
+        }
+        Ok(())
+    })
+}
+
 /// Builds the browser-specific Native Messaging manifest JSON object.
 pub fn build_manifest(browser: SingleBrowser, wrapper_path: &Path, extension_id: &str) -> Value {
     let path_str = wrapper_path.to_string_lossy();
@@ -362,6 +443,11 @@ pub fn install_manifests(
                 fs::set_permissions(&wrapper_path, fs::Permissions::from_mode(0o755))?;
                 fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o644))?;
             }
+            #[cfg(windows)]
+            {
+                let reg_key = browser.windows_registry_key();
+                register_windows_manifest(&reg_key, &manifest_path)?;
+            }
         }
 
         #[cfg(not(windows))]
@@ -380,6 +466,7 @@ pub fn install_manifests(
             "written": !dry_run,
             "manifest": manifest,
             "registry_key": browser.windows_registry_key(),
+            "registry_written": !dry_run,
         });
         entries.push(entry);
     }
@@ -389,4 +476,73 @@ pub fn install_manifests(
         "dry_run": dry_run,
         "manifests": entries,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_windows_registry_keys_for_all_browsers() {
+        assert_eq!(
+            SingleBrowser::Chrome.windows_registry_key(),
+            r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.freshwarden.nm"
+        );
+        assert_eq!(
+            SingleBrowser::Chromium.windows_registry_key(),
+            r"HKCU\Software\Chromium\NativeMessagingHosts\com.freshwarden.nm"
+        );
+        assert_eq!(
+            SingleBrowser::Edge.windows_registry_key(),
+            r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.freshwarden.nm"
+        );
+        assert_eq!(
+            SingleBrowser::Brave.windows_registry_key(),
+            r"HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.freshwarden.nm"
+        );
+        assert_eq!(
+            SingleBrowser::Firefox.windows_registry_key(),
+            r"HKCU\Software\Mozilla\NativeMessagingHosts\com.freshwarden.nm"
+        );
+    }
+
+    #[test]
+    fn test_build_windows_reg_add_args_and_register_helper() {
+        let key = SingleBrowser::Chrome.windows_registry_key();
+        let manifest = Path::new(
+            r"C:\Users\alice\AppData\Local\FreshWarden\NativeMessagingHosts\chrome\com.freshwarden.nm.json",
+        );
+
+        let args = build_windows_reg_add_args(&key, manifest).expect("build reg args");
+        assert_eq!(
+            args,
+            vec![
+                "add",
+                r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.freshwarden.nm",
+                "/ve",
+                "/t",
+                "REG_SZ",
+                "/d",
+                r"C:\Users\alice\AppData\Local\FreshWarden\NativeMessagingHosts\chrome\com.freshwarden.nm.json",
+                "/f",
+            ]
+        );
+
+        let mut captured = Vec::new();
+        register_windows_manifest_with(&key, manifest, |passed| {
+            captured = passed.to_vec();
+            Ok(())
+        })
+        .expect("register helper ok");
+        assert_eq!(captured, args);
+
+        let err = register_windows_manifest_with(&key, manifest, |_| {
+            Err(CliError::Io(std::io::Error::other("reg failed")))
+        })
+        .expect_err("runner error must propagate");
+        assert!(err.to_string().contains("reg failed"));
+
+        assert!(build_windows_reg_add_args(&key, Path::new("bad\npath.json")).is_err());
+        assert!(build_windows_reg_add_args("", manifest).is_err());
+    }
 }

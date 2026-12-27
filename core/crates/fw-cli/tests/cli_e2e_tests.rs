@@ -1753,3 +1753,295 @@ async fn test_cli_native_messaging_passkey_does_not_block_status() {
     server.shutdown();
     let _ = task.await;
 }
+
+#[tokio::test]
+async fn test_cli_native_messaging_eof_aborts_pending_passkey_immediately() {
+    use fw_agent::{AgentClient, AgentEvent, AgentRequest, AgentResponse};
+
+    let dir = TempEndpointDir::new("fw-cli-nm-eof-abort");
+    let (server, task) = spawn_test_server(&dir).await;
+    let mut primary = AgentClient::connect(&dir.primary()).await.unwrap();
+    let mut events = AgentClient::connect(&dir.primary())
+        .await
+        .unwrap()
+        .subscribe_events()
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        primary
+            .call(AgentRequest::Unlock {
+                account_id: TEST_ACCOUNT_ID.to_string(),
+                password: TEST_PASSWORD.to_string(),
+            })
+            .await
+            .unwrap(),
+        AgentResponse::Ok(_)
+    ));
+
+    let (bridge_in_read, mut client_write) = tokio::io::duplex(64 * 1024);
+    let (_client_read, bridge_out_write) = tokio::io::duplex(64 * 1024);
+    let nm_endpoint = server.nm_endpoint().to_path_buf();
+    let bridge_task = tokio::spawn(async move {
+        native_messaging::run_stdio_bridge(bridge_in_read, bridge_out_write, &nm_endpoint).await
+    });
+
+    write_nm_frame(
+        &mut client_write,
+        &json!({
+            "version": BROWSER_PROTOCOL_VERSION,
+            "request_id": 200,
+            "request": {
+                "PasskeyCreate": {
+                    "req": {
+                        "rp_id": "example.com",
+                        "rp_name": "Example",
+                        "user_id": "dTE",
+                        "user_name": "alice",
+                        "user_display_name": "Alice",
+                        "challenge": "Y2hhbC1lb2Y",
+                        "origin": "https://example.com",
+                        "user_verification": "required"
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+
+    // Wait until the passkey UV request is pending on the daemon.
+    loop {
+        match timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("uv event timeout")
+            .unwrap()
+            .unwrap()
+        {
+            AgentEvent::PasskeyUvRequested { .. } => break,
+            AgentEvent::Unlocked => continue,
+            other => panic!("expected PasskeyUvRequested, got {other:?}"),
+        }
+    }
+
+    // Close browser stdin WITHOUT approving UV; run_stdio_bridge must abort pending tasks immediately.
+    drop(client_write);
+    timeout(Duration::from_secs(2), bridge_task)
+        .await
+        .expect("bridge must abort pending passkey task on browser stdin EOF")
+        .expect("bridge join")
+        .expect("bridge ok");
+
+    server.shutdown();
+    let _ = task.await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_agent_stop_stale_pid_never_signals_unrelated_process() {
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let custom_sock = temp.path().join("stale-agent.sock");
+    let stale_pid_file = custom_sock.with_extension("pid");
+
+    // Spawn an unrelated benign child process and record its PID in the stale PID file.
+    let mut sleeper = Command::new("sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleep");
+    let sleeper_pid = sleeper.id();
+    fs::write(&stale_pid_file, format!("{sleeper_pid}\n")).expect("write stale pid");
+
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            custom_sock.to_string_lossy().into_owned(),
+            "agent".into(),
+            "stop".into(),
+        ],
+        None,
+    )
+    .await;
+    let parsed = parse_json_stdout(&out);
+    assert_eq!(parsed["stopped"], json!(false));
+    assert_eq!(parsed["was_running"], json!(false));
+    assert!(
+        !stale_pid_file.exists(),
+        "stale PID file should be unlinked"
+    );
+
+    // The unrelated process MUST still be alive (never signaled).
+    assert!(
+        sleeper.try_wait().expect("try_wait").is_none(),
+        "fw agent stop must NEVER signal an unrelated process when was_running == false"
+    );
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_cli_custom_socket_agent_start_derives_nm_and_ssh_and_wires_debug() {
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let sock_dir = temp.path().join("custom-rt");
+    let state_dir = temp.path().join("state");
+    let db_path = temp.path().join("vault.db");
+    fs::create_dir_all(&sock_dir).expect("create sock dir");
+    fs::create_dir_all(&state_dir).expect("create state dir");
+    fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let custom_sock = sock_dir.join("custom.sock");
+    let expected_nm = sock_dir.join("custom-nm.sock");
+    let expected_ssh = sock_dir.join("custom-ssh.sock");
+
+    let fw_exe = PathBuf::from(env!("CARGO_BIN_EXE_fw"));
+    let agent_exe = fw_exe
+        .parent()
+        .expect("fw parent dir")
+        .join(format!("fw-agent{}", std::env::consts::EXE_SUFFIX));
+    if !agent_exe.exists() {
+        let status = Command::new(env!("CARGO"))
+            .args(["build", "-p", "fw-agent", "--bin", "fw-agent"])
+            .status()
+            .expect("build fw-agent binary");
+        assert!(status.success(), "cargo build -p fw-agent failed");
+    }
+
+    let start_out = tokio::task::spawn_blocking({
+        let s = state_dir.clone();
+        let sock = custom_sock.to_string_lossy().into_owned();
+        let db = db_path.to_string_lossy().into_owned();
+        move || {
+            Command::new(env!("CARGO_BIN_EXE_fw"))
+                .env("XDG_STATE_HOME", &s)
+                .args([
+                    "--json", "--debug", "--socket", &sock, "agent", "start", "--db", &db,
+                ])
+                .output()
+                .expect("run fw agent start")
+        }
+    })
+    .await
+    .expect("join");
+    let start_json = parse_json_stdout(&start_out);
+    assert_eq!(start_json["started"], json!(true));
+    assert!(
+        state_dir.join("freshwarden/logs/fw-cli.log").exists(),
+        "--debug must emit CLI debug log under XDG_STATE_HOME"
+    );
+
+    // Derived NM endpoint must be listening.
+    let mut nm_client = fw_agent::AgentClient::connect(&expected_nm)
+        .await
+        .expect("derived custom NM endpoint must be listening");
+    assert!(matches!(
+        nm_client
+            .call(fw_agent::AgentRequest::Status)
+            .await
+            .expect("nm status"),
+        fw_agent::AgentResponse::Ok(_)
+    ));
+
+    // Derived SSH socket must match `custom-ssh.sock`, and `--debug` must be active on agent.
+    let ssh_out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            custom_sock.to_string_lossy().into_owned(),
+            "ssh-agent".into(),
+            "status".into(),
+        ],
+        None,
+    )
+    .await;
+    let ssh_json = parse_json_stdout(&ssh_out);
+    assert_eq!(
+        ssh_json["socket_path"],
+        json!(expected_ssh.to_string_lossy())
+    );
+
+    let mut primary_client = fw_agent::AgentClient::connect(&custom_sock)
+        .await
+        .expect("primary client");
+    let logs = primary_client
+        .call(fw_agent::AgentRequest::GetDebugLogs { limit: Some(10) })
+        .await
+        .expect("get debug logs");
+    assert!(
+        matches!(logs, fw_agent::AgentResponse::Ok(ref v) if v["debug_mode"] == json!(true)),
+        "expected --debug to start fw-agent in debug mode, got {logs:?}"
+    );
+    drop(primary_client);
+    drop(nm_client);
+
+    // Stop via IPC and ensure PID file is unlinked and endpoint is closed.
+    let stop_out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            custom_sock.to_string_lossy().into_owned(),
+            "agent".into(),
+            "stop".into(),
+        ],
+        None,
+    )
+    .await;
+    let stop_json = parse_json_stdout(&stop_out);
+    assert_eq!(stop_json["stopped"], json!(true));
+    assert_eq!(stop_json["was_running"], json!(true));
+    assert!(!custom_sock.with_extension("pid").exists());
+    assert!(fw_agent::AgentClient::connect(&custom_sock).await.is_err());
+}
+
+#[tokio::test]
+async fn test_cli_export_to_output_file_atomic_0600() {
+    let dir = TempEndpointDir::new("fw-cli-export-file");
+    let (server, task) = spawn_test_server(&dir).await;
+    let sock = dir.primary().to_string_lossy().to_string();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let out_file = temp.path().join("vault-export.json");
+
+    let unlock_out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock.clone(),
+            "unlock".into(),
+            "--account".into(),
+            TEST_ACCOUNT_ID.into(),
+            "--password-stdin".into(),
+        ],
+        Some(format!("{TEST_PASSWORD}\n")),
+    )
+    .await;
+    assert!(unlock_out.status.success());
+
+    let export_out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "--socket".into(),
+            sock,
+            "export".into(),
+            "--format".into(),
+            "json".into(),
+            "--output".into(),
+            out_file.to_string_lossy().into_owned(),
+            "--password-stdin".into(),
+        ],
+        Some(format!("{TEST_PASSWORD}\n")),
+    )
+    .await;
+    let parsed = parse_json_stdout(&export_out);
+    assert_eq!(parsed["format"], json!("json"));
+    assert!(out_file.exists());
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&out_file).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    server.shutdown();
+    task.await.unwrap();
+}

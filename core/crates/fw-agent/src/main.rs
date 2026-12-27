@@ -1,5 +1,6 @@
 use std::env;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use fw_agent::{AgentConfig, AgentLogController, AgentServer, SshAgentConfig};
@@ -169,9 +170,10 @@ fn parse_args() -> Result<CliArgs, String> {
     })
 }
 
-async fn wait_for_parent_exit(ppid: u32) {
+async fn wait_for_parent_exit(ppid: u32, cancel: Arc<AtomicBool>) {
     #[cfg(target_os = "linux")]
     {
+        let _ = cancel;
         let stat_path = format!("/proc/{ppid}/stat");
         let mut ticker = tokio::time::interval(std::time::Duration::from_millis(500));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -190,6 +192,7 @@ async fn wait_for_parent_exit(ppid: u32) {
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
+        let _ = cancel;
         let pid_str = ppid.to_string();
         let mut ticker = tokio::time::interval(std::time::Duration::from_millis(500));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -208,8 +211,60 @@ async fn wait_for_parent_exit(ppid: u32) {
     }
     #[cfg(windows)]
     {
-        let _ = ppid;
-        std::future::pending::<()>().await;
+        use std::ffi::c_void;
+
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const WAIT_OBJECT_0: u32 = 0x0000_0000;
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+        const POLL_MS: u32 = 500;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(
+                dw_desired_access: u32,
+                b_inherit_handle: i32,
+                dw_process_id: u32,
+            ) -> *mut c_void;
+            fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+            fn CloseHandle(h_object: *mut c_void) -> i32;
+        }
+
+        struct WinHandle(*mut c_void);
+        impl Drop for WinHandle {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` is an owned Win32 handle returned by `OpenProcess`.
+                    unsafe {
+                        let _ = CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+
+        let _ = tokio::task::spawn_blocking(move || {
+            // SAFETY: `OpenProcess(SYNCHRONIZE, 0, ppid)` returns a waitable handle or null
+            // if the parent process has already exited or cannot be opened.
+            let raw = unsafe { OpenProcess(SYNCHRONIZE, 0, ppid) };
+            if raw.is_null() {
+                return;
+            }
+            let handle = WinHandle(raw);
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                // SAFETY: `handle.0` is a valid non-null process handle with `SYNCHRONIZE`.
+                let status = unsafe { WaitForSingleObject(handle.0, POLL_MS) };
+                if status == WAIT_OBJECT_0 {
+                    return;
+                }
+                if status != WAIT_TIMEOUT {
+                    tracing::warn!(ppid, status, "WaitForSingleObject on parent PID failed");
+                    return;
+                }
+            }
+        })
+        .await;
     }
 }
 
@@ -340,22 +395,26 @@ async fn main() {
         }
     });
 
+    let parent_watch_cancel = Arc::new(AtomicBool::new(false));
     let parent_watch_task = args.parent_pid.map(|ppid| {
         let server = server.clone();
+        let cancel = Arc::clone(&parent_watch_cancel);
         tokio::spawn(async move {
-            wait_for_parent_exit(ppid).await;
+            wait_for_parent_exit(ppid, cancel).await;
             server.shutdown();
         })
     });
 
     if let Err(err) = server.run().await {
         eprintln!("fw-agent error: server exited with error: {err}");
+        parent_watch_cancel.store(true, Ordering::SeqCst);
         shutdown_task.abort();
         if let Some(task) = parent_watch_task {
             task.abort();
         }
         std::process::exit(1);
     }
+    parent_watch_cancel.store(true, Ordering::SeqCst);
     shutdown_task.abort();
     if let Some(task) = parent_watch_task {
         task.abort();

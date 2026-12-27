@@ -1278,3 +1278,106 @@ async fn test_ssh_agent_until_lock_grant_persists_per_key_until_relocked() {
     server.shutdown();
     handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn test_ssh_agent_filters_unsignable_identities_and_skips_unsignable_duplicate() {
+    let dir = TempEndpointDir::new("fw-ssh-filter-dup");
+    let valid_a = generate_ed25519_key(0x51, "Signable A");
+    let unsignable_dup_a = SeededSshKey {
+        id: "ssh-item-00-pubonly-a".to_string(),
+        name: "Public-Only Duplicate A".to_string(),
+        private_pem: String::new(),
+        public_openssh: valid_a.public_openssh.clone(),
+        fingerprint: valid_a.fingerprint.clone(),
+    };
+    let pubonly_b = generate_ed25519_key(0x52, "Public-Only B");
+    let unsignable_b = SeededSshKey {
+        id: "ssh-item-01-pubonly-b".to_string(),
+        name: "Public-Only B".to_string(),
+        private_pem: "not-a-valid-openssh-private-key".to_string(),
+        public_openssh: pubonly_b.public_openssh.clone(),
+        fingerprint: pubonly_b.fingerprint.clone(),
+    };
+    // Ensure the unsignable duplicate sorts BEFORE the signable item by ID/name.
+    let signable_a = SeededSshKey {
+        id: "ssh-item-99-valid-a".to_string(),
+        ..valid_a
+    };
+
+    let expected_blob = PublicKey::from_openssh(&signable_a.public_openssh)
+        .expect("parse pub")
+        .to_bytes()
+        .expect("blob");
+
+    let (server, handle) = spawn_server_with_keys(
+        &dir,
+        &[unsignable_dup_a, unsignable_b, signable_a],
+        Duration::from_secs(10),
+    )
+    .await;
+
+    let mut ctrl = AgentClient::connect(&dir.primary()).await.expect("ctrl");
+    let mut events = AgentClient::connect(&dir.primary())
+        .await
+        .expect("sub")
+        .subscribe_events()
+        .await
+        .expect("subscribe");
+    unlock_vault(&dir.primary()).await;
+    let _ = timeout(Duration::from_secs(2), events.next()).await;
+
+    // REQUEST_IDENTITIES must filter out unsignable items and return only Signable A.
+    let mut ssh = ssh_transport::connect(&dir.ssh())
+        .await
+        .expect("connect ssh");
+    write_ssh_msg(&mut ssh, &[SSH_AGENTC_REQUEST_IDENTITIES]).await;
+    let ids = parse_identities(&read_ssh_msg(&mut ssh).await);
+    assert_eq!(
+        ids.len(),
+        1,
+        "only signable SSH identities should be listed"
+    );
+    assert_eq!(ids[0].1, "Signable A");
+    assert_eq!(ids[0].0, expected_blob);
+
+    // SIGN_REQUEST must skip the unsignable duplicate and sign using Signable A.
+    let ssh_path = dir.ssh();
+    let blob = expected_blob.clone();
+    let sign_task = tokio::spawn(async move {
+        let mut ssh = ssh_transport::connect(&ssh_path).await.expect("connect");
+        write_ssh_msg(&mut ssh, &build_sign_request(&blob, b"dup-sign-payload", 0)).await;
+        read_ssh_msg(&mut ssh).await
+    });
+
+    let ev = timeout(Duration::from_secs(5), events.next())
+        .await
+        .expect("approval event timeout")
+        .expect("ev io")
+        .expect("ev some");
+    let AgentEvent::SshApprovalRequested {
+        request_id,
+        key_name,
+        ..
+    } = ev
+    else {
+        panic!("expected SshApprovalRequested, got {ev:?}");
+    };
+    assert_eq!(key_name, "Signable A");
+
+    let approve = ctrl
+        .call(AgentRequest::RespondSshApproval {
+            request_id,
+            approved: true,
+            grace_seconds: 0,
+            until_lock: false,
+        })
+        .await
+        .expect("approve");
+    assert!(matches!(approve, AgentResponse::Ok(_)));
+
+    let resp = sign_task.await.expect("sign task join");
+    assert_eq!(resp[0], SSH_AGENT_SIGN_RESPONSE);
+
+    server.shutdown();
+    handle.await.expect("server join");
+}

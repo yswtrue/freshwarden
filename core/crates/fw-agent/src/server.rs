@@ -8,7 +8,7 @@ use fw_core::{CoreError, ExportFormat, VaultCore, VaultItemData};
 use fw_storage::AccountId;
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
-use tokio::sync::{broadcast, oneshot, watch, Mutex};
+use tokio::sync::{broadcast, oneshot, watch, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::logging::AgentLogController;
@@ -34,6 +34,10 @@ const MAX_PENDING_UV_APPROVALS: usize = 16;
 const DESKTOP_EDIT_TTL: Duration = Duration::from_secs(120);
 const MAX_PENDING_DESKTOP_EDITS: usize = 16;
 const MAX_DESKTOP_EDIT_BYTES: usize = 64 * 1024;
+const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 128;
+const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+const TRANSIENT_ACCEPT_BACKOFF: Duration = Duration::from_millis(25);
 
 struct PasskeyUvDecision {
     approved: bool,
@@ -57,6 +61,8 @@ pub(crate) struct SessionGuardState {
     pub(crate) last_ssh_unlock_request: Option<Instant>,
     pending_desktop_edits: VecDeque<PendingDesktopEdit>,
     pub(crate) primary_subscribers: usize,
+    pub(crate) unlocked_since_activity: Option<Instant>,
+    pub(crate) idle_timeout_secs: u64,
 }
 
 impl SessionGuardState {
@@ -66,6 +72,12 @@ impl SessionGuardState {
         self.session_epoch = self.session_epoch.wrapping_add(1);
         self.pending_ssh_approvals.clear();
         self.ssh_grace_grants.clear();
+        self.unlocked_since_activity = None;
+    }
+
+    pub(crate) fn note_unlocked(&mut self, idle_timeout_secs: u64) {
+        self.unlocked_since_activity = Some(Instant::now());
+        self.idle_timeout_secs = idle_timeout_secs;
     }
 
     pub(crate) fn clear_desktop_edits(&mut self) {
@@ -116,7 +128,11 @@ pub struct AgentServer {
     events_tx: broadcast::Sender<AgentEvent>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
+    lock_cancel_tx: watch::Sender<u64>,
+    lock_cancel_rx: watch::Receiver<u64>,
     lock_check_interval: Duration,
+    max_connections: usize,
+    shutdown_drain_timeout: Duration,
 }
 
 impl AgentServer {
@@ -165,9 +181,18 @@ impl AgentServer {
         let nm_listener = transport::bind(&config.nm_endpoint)?;
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (lock_cancel_tx, lock_cancel_rx) = watch::channel(0u64);
         let interval_ms = config
             .lock_check_interval_ms
             .max(MIN_LOCK_CHECK_INTERVAL_MS);
+        let initial_idle_timeout_secs = core
+            .try_lock()
+            .map(|guard| guard.idle_timeout_secs())
+            .unwrap_or(0);
+        let initial_session_state = SessionGuardState {
+            idle_timeout_secs: initial_idle_timeout_secs,
+            ..SessionGuardState::default()
+        };
 
         Ok(Self {
             primary_listener,
@@ -178,12 +203,28 @@ impl AgentServer {
             primary_endpoint: config.primary_endpoint,
             nm_endpoint: config.nm_endpoint,
             core,
-            session_state: Arc::new(Mutex::new(SessionGuardState::default())),
+            session_state: Arc::new(Mutex::new(initial_session_state)),
             events_tx,
             shutdown_tx,
             shutdown_rx,
+            lock_cancel_tx,
+            lock_cancel_rx,
             lock_check_interval: Duration::from_millis(interval_ms),
+            max_connections: DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
         })
+    }
+
+    /// Sets the maximum number of concurrent client connections accepted across IPC and SSH endpoints.
+    pub fn with_max_connections(mut self, max_connections: usize) -> Self {
+        self.max_connections = max_connections.max(1);
+        self
+    }
+
+    /// Sets the maximum grace period waited during shutdown before aborting remaining tasks.
+    pub fn with_shutdown_drain_timeout(mut self, timeout: Duration) -> Self {
+        self.shutdown_drain_timeout = timeout;
+        self
     }
 
     pub fn primary_endpoint(&self) -> &Path {
@@ -200,6 +241,7 @@ impl AgentServer {
 
     /// Signals the accept loops, background idle-lock watcher, and active connections to stop.
     pub fn shutdown(&self) {
+        signal_lock_cancel(&self.lock_cancel_tx);
         let _ = self.shutdown_tx.send(true);
     }
 
@@ -210,11 +252,13 @@ impl AgentServer {
             return Ok(());
         }
 
+        let conn_semaphore = Arc::new(Semaphore::new(self.max_connections));
         let mut tasks = JoinSet::new();
         {
             let core = self.core.clone();
             let session_state = self.session_state.clone();
             let events_tx = self.events_tx.clone();
+            let lock_cancel_tx = self.lock_cancel_tx.clone();
             let mut watcher_shutdown = self.shutdown_rx.clone();
             let interval = self.lock_check_interval;
             if !*watcher_shutdown.borrow() {
@@ -223,6 +267,7 @@ impl AgentServer {
                         core,
                         session_state,
                         events_tx,
+                        lock_cancel_tx,
                         interval,
                         &mut watcher_shutdown,
                     )
@@ -232,6 +277,7 @@ impl AgentServer {
         }
 
         loop {
+            while tasks.try_join_next().is_some() {}
             if *shutdown_rx.borrow_and_update() {
                 break;
             }
@@ -245,6 +291,16 @@ impl AgentServer {
                     }
                     match accepted {
                         Ok((stream, _peer)) => {
+                            while tasks.try_join_next().is_some() {}
+                            let Ok(permit) = conn_semaphore.clone().try_acquire_owned() else {
+                                tracing::warn!(
+                                    endpoint = ?EndpointKind::PrimaryUser,
+                                    max = self.max_connections,
+                                    "IPC connection limit reached; dropping connection"
+                                );
+                                drop(stream);
+                                continue;
+                            };
                             spawn_connection(
                                 &mut tasks,
                                 stream,
@@ -255,17 +311,37 @@ impl AgentServer {
                                 self.ssh_info.clone(),
                                 self.shutdown_tx.clone(),
                                 self.shutdown_rx.clone(),
+                                self.lock_cancel_tx.clone(),
+                                self.lock_cancel_rx.clone(),
+                                permit,
                             );
                         }
-                        Err(AgentError::PeerVerificationFailed(_)) => {
-                            // Drop unauthorized peer and continue serving legitimate clients.
+                        Err(AgentError::PeerVerificationFailed(reason)) => {
+                            tracing::warn!(
+                                endpoint = ?EndpointKind::PrimaryUser,
+                                reason = %reason,
+                                "rejected unauthorized IPC peer"
+                            );
+                        }
+                        Err(err) if is_transient_accept_error(&err) => {
+                            tracing::warn!(
+                                endpoint = ?EndpointKind::PrimaryUser,
+                                error = %err,
+                                "transient IPC accept error; continuing"
+                            );
+                            if needs_accept_backoff(&err) {
+                                tokio::select! {
+                                    _ = shutdown_rx.changed() => break,
+                                    _ = tokio::time::sleep(TRANSIENT_ACCEPT_BACKOFF) => {}
+                                }
+                            }
                         }
                         Err(err) => {
                             if *shutdown_rx.borrow() {
                                 break;
                             }
                             self.shutdown();
-                            while tasks.join_next().await.is_some() {}
+                            drain_tasks_bounded(&mut tasks, self.shutdown_drain_timeout).await;
                             return Err(err);
                         }
                     }
@@ -276,6 +352,16 @@ impl AgentServer {
                     }
                     match accepted {
                         Ok((stream, _peer)) => {
+                            while tasks.try_join_next().is_some() {}
+                            let Ok(permit) = conn_semaphore.clone().try_acquire_owned() else {
+                                tracing::warn!(
+                                    endpoint = ?EndpointKind::RestrictedNativeMessaging,
+                                    max = self.max_connections,
+                                    "NM IPC connection limit reached; dropping connection"
+                                );
+                                drop(stream);
+                                continue;
+                            };
                             spawn_connection(
                                 &mut tasks,
                                 stream,
@@ -286,17 +372,37 @@ impl AgentServer {
                                 self.ssh_info.clone(),
                                 self.shutdown_tx.clone(),
                                 self.shutdown_rx.clone(),
+                                self.lock_cancel_tx.clone(),
+                                self.lock_cancel_rx.clone(),
+                                permit,
                             );
                         }
-                        Err(AgentError::PeerVerificationFailed(_)) => {
-                            // Drop unauthorized peer and continue serving legitimate clients.
+                        Err(AgentError::PeerVerificationFailed(reason)) => {
+                            tracing::warn!(
+                                endpoint = ?EndpointKind::RestrictedNativeMessaging,
+                                reason = %reason,
+                                "rejected unauthorized NM IPC peer"
+                            );
+                        }
+                        Err(err) if is_transient_accept_error(&err) => {
+                            tracing::warn!(
+                                endpoint = ?EndpointKind::RestrictedNativeMessaging,
+                                error = %err,
+                                "transient NM IPC accept error; continuing"
+                            );
+                            if needs_accept_backoff(&err) {
+                                tokio::select! {
+                                    _ = shutdown_rx.changed() => break,
+                                    _ = tokio::time::sleep(TRANSIENT_ACCEPT_BACKOFF) => {}
+                                }
+                            }
                         }
                         Err(err) => {
                             if *shutdown_rx.borrow() {
                                 break;
                             }
                             self.shutdown();
-                            while tasks.join_next().await.is_some() {}
+                            drain_tasks_bounded(&mut tasks, self.shutdown_drain_timeout).await;
                             return Err(err);
                         }
                     }
@@ -307,6 +413,15 @@ impl AgentServer {
                     }
                     match accepted {
                         Ok((stream, _peer)) => {
+                            while tasks.try_join_next().is_some() {}
+                            let Ok(permit) = conn_semaphore.clone().try_acquire_owned() else {
+                                tracing::warn!(
+                                    max = self.max_connections,
+                                    "SSH agent connection limit reached; dropping connection"
+                                );
+                                drop(stream);
+                                continue;
+                            };
                             let core = self.core.clone();
                             let session_state = self.session_state.clone();
                             let events_tx = self.events_tx.clone();
@@ -314,6 +429,7 @@ impl AgentServer {
                             let mut conn_shutdown = self.shutdown_rx.clone();
                             if !*conn_shutdown.borrow_and_update() {
                                 tasks.spawn(async move {
+                                    let _permit = permit;
                                     let _ = ssh_agent::handle_ssh_connection(
                                         stream,
                                         core,
@@ -326,15 +442,30 @@ impl AgentServer {
                                 });
                             }
                         }
-                        Err(AgentError::PeerVerificationFailed(_)) => {
-                            // Drop unauthorized peer and continue serving legitimate clients.
+                        Err(AgentError::PeerVerificationFailed(reason)) => {
+                            tracing::warn!(
+                                reason = %reason,
+                                "rejected unauthorized SSH agent peer"
+                            );
+                        }
+                        Err(err) if is_transient_accept_error(&err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "transient SSH agent accept error; continuing"
+                            );
+                            if needs_accept_backoff(&err) {
+                                tokio::select! {
+                                    _ = shutdown_rx.changed() => break,
+                                    _ = tokio::time::sleep(TRANSIENT_ACCEPT_BACKOFF) => {}
+                                }
+                            }
                         }
                         Err(err) => {
                             if *shutdown_rx.borrow() {
                                 break;
                             }
                             self.shutdown();
-                            while tasks.join_next().await.is_some() {}
+                            drain_tasks_bounded(&mut tasks, self.shutdown_drain_timeout).await;
                             return Err(err);
                         }
                     }
@@ -342,8 +473,139 @@ impl AgentServer {
             }
         }
 
-        while tasks.join_next().await.is_some() {}
+        drain_tasks_bounded(&mut tasks, self.shutdown_drain_timeout).await;
         Ok(())
+    }
+}
+
+fn signal_lock_cancel(tx: &watch::Sender<u64>) {
+    tx.send_modify(|n| *n = n.wrapping_add(1));
+}
+
+async fn run_cancellable<T>(
+    fut: impl std::future::Future<Output = Result<T, CoreError>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    lock_cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<T, CoreError> {
+    if *shutdown_rx.borrow_and_update() {
+        return Err(CoreError::Locked);
+    }
+    let _ = *lock_cancel_rx.borrow_and_update();
+    tokio::select! {
+        biased;
+        _ = shutdown_rx.changed() => Err(CoreError::Locked),
+        _ = lock_cancel_rx.changed() => Err(CoreError::Locked),
+        res = fut => res,
+    }
+}
+
+async fn write_frame_timed<W, T>(writer: &mut W, frame: &AgentFrame<T>) -> Result<(), AgentError>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    T: serde::Serialize,
+{
+    write_frame_with_timeout(writer, frame, IPC_WRITE_TIMEOUT).await
+}
+
+async fn write_frame_with_timeout<W, T>(
+    writer: &mut W,
+    frame: &AgentFrame<T>,
+    timeout_duration: Duration,
+) -> Result<(), AgentError>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    T: serde::Serialize,
+{
+    match tokio::time::timeout(timeout_duration, write_frame(writer, frame)).await {
+        Ok(res) => res,
+        Err(_) => Err(AgentError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out writing IPC frame to client",
+        ))),
+    }
+}
+
+async fn drain_tasks_bounded(tasks: &mut JoinSet<()>, grace: Duration) {
+    let drain = async { while tasks.join_next().await.is_some() {} };
+    if tokio::time::timeout(grace, drain).await.is_err() {
+        tracing::warn!(
+            remaining = tasks.len(),
+            grace_ms = grace.as_millis() as u64,
+            "shutdown drain grace timeout exceeded; aborting remaining tasks"
+        );
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
+}
+
+fn is_transient_accept_error(err: &AgentError) -> bool {
+    match err {
+        AgentError::PeerVerificationFailed(_) => true,
+        AgentError::Io(io_err) => {
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::Interrupted
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::BrokenPipe
+            ) {
+                return true;
+            }
+            #[cfg(unix)]
+            {
+                matches!(
+                    io_err.raw_os_error(),
+                    Some(
+                        libc::EMFILE
+                            | libc::ENFILE
+                            | libc::ENOBUFS
+                            | libc::ENOMEM
+                            | libc::ECONNABORTED
+                            | libc::ECONNRESET
+                            | libc::EINTR
+                            | libc::EAGAIN
+                            | libc::ENOTCONN
+                            | libc::EPIPE
+                    )
+                )
+            }
+            #[cfg(windows)]
+            {
+                // ERROR_BROKEN_PIPE (109), ERROR_PIPE_BUSY (231), ERROR_NO_DATA (232),
+                // ERROR_PIPE_NOT_CONNECTED (233)
+                matches!(io_err.raw_os_error(), Some(109 | 231 | 232 | 233))
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn needs_accept_backoff(err: &AgentError) -> bool {
+    let AgentError::Io(io_err) = err else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        matches!(
+            io_err.raw_os_error(),
+            Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+        )
+    }
+    #[cfg(windows)]
+    {
+        matches!(io_err.raw_os_error(), Some(231))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = io_err;
+        false
     }
 }
 
@@ -367,11 +629,15 @@ fn spawn_connection(
     ssh_info: Option<SshEndpointInfo>,
     shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
+    lock_cancel_tx: watch::Sender<u64>,
+    mut lock_cancel_rx: watch::Receiver<u64>,
+    permit: OwnedSemaphorePermit,
 ) {
     if *shutdown_rx.borrow_and_update() {
         return;
     }
     tasks.spawn(async move {
+        let _permit = permit;
         let _ = handle_connection(
             stream,
             endpoint,
@@ -381,6 +647,8 @@ fn spawn_connection(
             ssh_info,
             shutdown_tx,
             &mut shutdown_rx,
+            lock_cancel_tx,
+            &mut lock_cancel_rx,
         )
         .await;
     });
@@ -390,6 +658,7 @@ async fn run_idle_lock_watcher(
     core: Arc<Mutex<VaultCore>>,
     session_state: Arc<Mutex<SessionGuardState>>,
     events_tx: broadcast::Sender<AgentEvent>,
+    lock_cancel_tx: watch::Sender<u64>,
     interval: Duration,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
@@ -402,18 +671,65 @@ async fn run_idle_lock_watcher(
         tokio::select! {
             _ = shutdown_rx.changed() => break,
             _ = ticker.tick() => {
-                let locked = {
-                    let mut guard = core.lock().await;
-                    let locked = guard.check_idle_timeout();
-                    if locked {
-                        session_state.lock().await.reset_on_lock();
+                let locked = match core.try_lock() {
+                    Ok(mut guard) => {
+                        let locked = guard.check_idle_timeout();
+                        let mut state = session_state.lock().await;
+                        state.idle_timeout_secs = guard.idle_timeout_secs();
+                        if locked {
+                            state.reset_on_lock();
+                        } else if !guard.is_unlocked() {
+                            state.unlocked_since_activity = None;
+                        }
+                        locked
                     }
-                    locked
+                    Err(_) => {
+                        let should_cancel = {
+                            let state = session_state.lock().await;
+                            state.idle_timeout_secs > 0
+                                && state.unlocked_since_activity.is_some_and(|since| {
+                                    since.elapsed() >= Duration::from_secs(state.idle_timeout_secs)
+                                })
+                        };
+                        if should_cancel {
+                            signal_lock_cancel(&lock_cancel_tx);
+                            let mut guard = core.lock().await;
+                            let locked = guard.check_idle_timeout();
+                            if locked {
+                                session_state.lock().await.reset_on_lock();
+                            }
+                            locked
+                        } else {
+                            false
+                        }
+                    }
                 };
                 if locked {
                     let _ = events_tx.send(AgentEvent::Locked);
                 }
             }
+        }
+    }
+}
+
+struct PrimarySubscriberGuard {
+    session_state: Arc<Mutex<SessionGuardState>>,
+    armed: bool,
+}
+
+impl Drop for PrimarySubscriberGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut state) = self.session_state.try_lock() {
+            state.primary_subscribers = state.primary_subscribers.saturating_sub(1);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let session_state = self.session_state.clone();
+            handle.spawn(async move {
+                let mut state = session_state.lock().await;
+                state.primary_subscribers = state.primary_subscribers.saturating_sub(1);
+            });
         }
     }
 }
@@ -428,6 +744,8 @@ async fn handle_connection(
     ssh_info: Option<SshEndpointInfo>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: &mut watch::Receiver<bool>,
+    lock_cancel_tx: watch::Sender<u64>,
+    lock_cancel_rx: &mut watch::Receiver<u64>,
 ) -> Result<(), AgentError> {
     loop {
         if *shutdown_rx.borrow_and_update() {
@@ -450,7 +768,7 @@ async fn handle_connection(
                         message: format!("frame length {len} exceeds maximum {max} bytes"),
                     },
                 };
-                let _ = write_frame(&mut stream, &err_frame).await;
+                let _ = write_frame_timed(&mut stream, &err_frame).await;
                 return Err(AgentError::FrameTooLarge { len, max });
             }
             Err(e) => return Err(e),
@@ -466,7 +784,7 @@ async fn handle_connection(
                     got: frame.protocol_version,
                 },
             };
-            write_frame(&mut stream, &mismatch).await?;
+            write_frame_timed(&mut stream, &mismatch).await?;
             continue;
         }
 
@@ -476,11 +794,13 @@ async fn handle_connection(
                 request_id,
                 payload: forbidden,
             };
-            write_frame(&mut stream, &resp_frame).await?;
+            write_frame_timed(&mut stream, &resp_frame).await?;
             continue;
         }
 
         if matches!(frame.payload, AgentRequest::Shutdown) {
+            // Cancel any in-flight slow HTTP call holding `core` before locking and shutting down.
+            signal_lock_cancel(&lock_cancel_tx);
             {
                 let mut guard = core.lock().await;
                 guard.lock();
@@ -492,7 +812,7 @@ async fn handle_connection(
                 request_id,
                 payload: AgentResponse::Ok(json!({ "shutting_down": true })),
             };
-            let _ = write_frame(&mut stream, &resp_frame).await;
+            let _ = write_frame_timed(&mut stream, &resp_frame).await;
             let _ = shutdown_tx.send(true);
             return Ok(());
         }
@@ -514,13 +834,17 @@ async fn handle_connection(
             } else {
                 (events_tx.subscribe(), Vec::new())
             };
+            let mut sub_guard = PrimarySubscriberGuard {
+                session_state: session_state.clone(),
+                armed: endpoint == EndpointKind::PrimaryUser,
+            };
             let ack = AgentFrame {
                 protocol_version: AGENT_PROTOCOL_VERSION,
                 request_id,
                 payload: AgentResponse::Ok(json!({ "subscribed": true })),
             };
             let write_res = async {
-                write_frame(&mut stream, &ack).await?;
+                write_frame_timed(&mut stream, &ack).await?;
                 for draft in replayed_drafts {
                     let frame = AgentFrame {
                         protocol_version: AGENT_PROTOCOL_VERSION,
@@ -529,7 +853,7 @@ async fn handle_connection(
                             draft,
                         })),
                     };
-                    write_frame(&mut stream, &frame).await?;
+                    write_frame_timed(&mut stream, &frame).await?;
                 }
                 stream_events(&mut stream, endpoint, request_id, &mut rx, shutdown_rx).await
             }
@@ -537,6 +861,7 @@ async fn handle_connection(
             if endpoint == EndpointKind::PrimaryUser {
                 let mut state = session_state.lock().await;
                 state.primary_subscribers = state.primary_subscribers.saturating_sub(1);
+                sub_guard.armed = false;
             }
             return write_res;
         }
@@ -549,6 +874,8 @@ async fn handle_connection(
             &events_tx,
             ssh_info.as_ref(),
             shutdown_rx,
+            &lock_cancel_tx,
+            lock_cancel_rx,
             &frame.payload,
         )
         .await;
@@ -557,7 +884,7 @@ async fn handle_connection(
             request_id,
             payload,
         };
-        write_frame(&mut stream, &resp_frame).await?;
+        write_frame_timed(&mut stream, &resp_frame).await?;
     }
 }
 
@@ -568,6 +895,7 @@ async fn stream_events(
     rx: &mut broadcast::Receiver<AgentEvent>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), AgentError> {
+    let mut probe = [0u8; 1];
     loop {
         if *shutdown_rx.borrow_and_update() {
             drain_pending_events(stream, endpoint, request_id, rx).await?;
@@ -585,7 +913,7 @@ async fn stream_events(
                         request_id,
                         payload: AgentResponse::Event(Box::new(ev)),
                     };
-                    write_frame(stream, &frame).await?;
+                    write_frame_timed(stream, &frame).await?;
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
@@ -593,6 +921,15 @@ async fn stream_events(
             _ = shutdown_rx.changed() => {
                 drain_pending_events(stream, endpoint, request_id, rx).await?;
                 return Ok(());
+            }
+            read_res = stream.read(&mut probe) => match read_res {
+                Ok(0) => return Ok(()),
+                Ok(_) => {
+                    return Err(AgentError::InvalidFrame(
+                        "unexpected client data on event stream".into(),
+                    ));
+                }
+                Err(err) => return Err(AgentError::Io(err)),
             }
         }
     }
@@ -615,7 +952,7 @@ async fn drain_pending_events(
                     request_id,
                     payload: AgentResponse::Event(Box::new(ev)),
                 };
-                write_frame(stream, &frame).await?;
+                write_frame_timed(stream, &frame).await?;
             }
             Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
             Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {
@@ -634,6 +971,8 @@ async fn dispatch_request(
     events_tx: &broadcast::Sender<AgentEvent>,
     ssh_info: Option<&SshEndpointInfo>,
     shutdown_rx: &mut watch::Receiver<bool>,
+    lock_cancel_tx: &watch::Sender<u64>,
+    lock_cancel_rx: &mut watch::Receiver<u64>,
     req: &AgentRequest,
 ) -> AgentResponse {
     let dispatch_start = Instant::now();
@@ -647,6 +986,8 @@ async fn dispatch_request(
         events_tx,
         ssh_info,
         shutdown_rx,
+        lock_cancel_tx,
+        lock_cancel_rx,
         req,
     )
     .await;
@@ -672,6 +1013,8 @@ async fn dispatch_request_inner(
     events_tx: &broadcast::Sender<AgentEvent>,
     ssh_info: Option<&SshEndpointInfo>,
     shutdown_rx: &mut watch::Receiver<bool>,
+    lock_cancel_tx: &watch::Sender<u64>,
+    lock_cancel_rx: &mut watch::Receiver<u64>,
     req: &AgentRequest,
 ) -> AgentResponse {
     match req {
@@ -744,12 +1087,16 @@ async fn dispatch_request_inner(
                 if locked_on_switch {
                     let _ = events_tx.send(AgentEvent::Locked);
                 }
-                let res = guard
-                    .login_password(email, password.as_str(), tf, new_device_otp.as_deref())
-                    .await;
+                let res = run_cancellable(
+                    guard.login_password(email, password.as_str(), tf, new_device_otp.as_deref()),
+                    shutdown_rx,
+                    lock_cancel_rx,
+                )
+                .await;
                 if let Ok(ref new_account) = res {
                     let mut state = session_state.lock().await;
                     state.reset_on_lock();
+                    state.note_unlocked(guard.idle_timeout_secs());
                     if prev_account
                         .as_ref()
                         .is_some_and(|prev| prev != new_account)
@@ -800,7 +1147,12 @@ async fn dispatch_request_inner(
                     let _ = events_tx.send(AgentEvent::Locked);
                 }
                 let was_unlocked = guard.is_unlocked();
-                let res = guard.login_api_key(client_id, client_secret.as_str()).await;
+                let res = run_cancellable(
+                    guard.login_api_key(client_id, client_secret.as_str()),
+                    shutdown_rx,
+                    lock_cancel_rx,
+                )
+                .await;
                 if let Ok(ref new_account) = res {
                     let mut state = session_state.lock().await;
                     state.reset_on_lock();
@@ -828,6 +1180,7 @@ async fn dispatch_request_inner(
             }
         }
         AgentRequest::Logout => {
+            signal_lock_cancel(lock_cancel_tx);
             let was_unlocked = {
                 let mut guard = core.lock().await;
                 let was_unlocked = guard.is_unlocked();
@@ -851,11 +1204,19 @@ async fn dispatch_request_inner(
         } => {
             let (online, result) = {
                 let mut guard = core.lock().await;
-                let res = guard
-                    .unlock_with_password_and_reconnect(&AccountId(account_id.clone()), password)
-                    .await;
+                let res = run_cancellable(
+                    guard.unlock_with_password_and_reconnect(
+                        &AccountId(account_id.clone()),
+                        password,
+                    ),
+                    shutdown_rx,
+                    lock_cancel_rx,
+                )
+                .await;
                 if res.is_ok() {
-                    session_state.lock().await.reset_on_lock();
+                    let mut state = session_state.lock().await;
+                    state.reset_on_lock();
+                    state.note_unlocked(guard.idle_timeout_secs());
                 }
                 (guard.is_online(), res)
             };
@@ -872,6 +1233,7 @@ async fn dispatch_request_inner(
             }
         }
         AgentRequest::Lock => {
+            signal_lock_cancel(lock_cancel_tx);
             let was_unlocked = {
                 let mut guard = core.lock().await;
                 let was_unlocked = guard.is_unlocked();
@@ -887,7 +1249,14 @@ async fn dispatch_request_inner(
         AgentRequest::Sync => {
             let result = {
                 let mut guard = core.lock().await;
-                guard.sync().await
+                let res = run_cancellable(guard.sync(), shutdown_rx, lock_cancel_rx).await;
+                if res.is_ok() && guard.is_unlocked() {
+                    session_state
+                        .lock()
+                        .await
+                        .note_unlocked(guard.idle_timeout_secs());
+                }
+                res
             };
             match result {
                 Ok(()) => {
@@ -1034,6 +1403,73 @@ async fn dispatch_request_inner(
                 Err(Some(err)) => core_error_to_response(err),
             }
         }
+        AgentRequest::GetItemTotp { id, url } => {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let (result, newly_locked) = {
+                let mut guard = core.lock().await;
+                let newly_locked = guard.check_idle_timeout();
+                if newly_locked {
+                    session_state.lock().await.reset_on_lock();
+                    (Err(Some(CoreError::Locked)), true)
+                } else {
+                    let res = match guard.match_uris(url) {
+                        Ok(matched) => {
+                            if !matched.iter().any(|item| item.id == *id) {
+                                Err(None)
+                            } else {
+                                match guard.get_item(id) {
+                                    Ok(item) => {
+                                        if item.deleted_date.is_some() {
+                                            Err(Some(CoreError::NotFound))
+                                        } else {
+                                            match &item.data {
+                                                VaultItemData::Login(login) => {
+                                                    match login
+                                                        .totp
+                                                        .as_deref()
+                                                        .map(str::trim)
+                                                        .filter(|s| !s.is_empty())
+                                                    {
+                                                        Some(secret) => guard
+                                                            .compute_totp(secret, now)
+                                                            .map(|code| totp_to_json(&code))
+                                                            .map_err(Some),
+                                                        None => Err(Some(CoreError::InvalidInput(
+                                                            "item has no TOTP secret configured"
+                                                                .to_string(),
+                                                        ))),
+                                                    }
+                                                }
+                                                _ => Err(Some(CoreError::InvalidInput(
+                                                    "item is not a login credential".to_string(),
+                                                ))),
+                                            }
+                                        }
+                                    }
+                                    Err(err) => Err(Some(err)),
+                                }
+                            }
+                        }
+                        Err(err) => Err(Some(err)),
+                    };
+                    (res, false)
+                }
+            };
+            if newly_locked {
+                let _ = events_tx.send(AgentEvent::Locked);
+            }
+            match result {
+                Ok(payload) => AgentResponse::Ok(payload),
+                Err(None) => AgentResponse::Err {
+                    code: "FORBIDDEN_SCOPE".to_string(),
+                    message: "item does not match requested url".to_string(),
+                },
+                Err(Some(err)) => core_error_to_response(err),
+            }
+        }
         AgentRequest::CheckCredentialSave {
             url,
             username,
@@ -1132,7 +1568,15 @@ async fn dispatch_request_inner(
             };
             let result = {
                 let mut guard = core.lock().await;
-                guard.create_item(new_item).await
+                let res =
+                    run_cancellable(guard.create_item(new_item), shutdown_rx, lock_cancel_rx).await;
+                if res.is_ok() && guard.is_unlocked() {
+                    session_state
+                        .lock()
+                        .await
+                        .note_unlocked(guard.idle_timeout_secs());
+                }
+                res
             };
             match result {
                 Ok(created) => AgentResponse::Ok(vault_item_to_json(&created)),
@@ -1146,7 +1590,16 @@ async fn dispatch_request_inner(
             };
             let result = {
                 let mut guard = core.lock().await;
-                guard.update_item(id, patch).await
+                let res =
+                    run_cancellable(guard.update_item(id, patch), shutdown_rx, lock_cancel_rx)
+                        .await;
+                if res.is_ok() && guard.is_unlocked() {
+                    session_state
+                        .lock()
+                        .await
+                        .note_unlocked(guard.idle_timeout_secs());
+                }
+                res
             };
             match result {
                 Ok(updated) => AgentResponse::Ok(vault_item_to_json(&updated)),
@@ -1161,9 +1614,24 @@ async fn dispatch_request_inner(
         } => {
             let result = {
                 let mut guard = core.lock().await;
-                guard
-                    .move_item_to_org(id, org_id, collection_ids.clone(), *confirm_v1_downgrade)
-                    .await
+                let res = run_cancellable(
+                    guard.move_item_to_org(
+                        id,
+                        org_id,
+                        collection_ids.clone(),
+                        *confirm_v1_downgrade,
+                    ),
+                    shutdown_rx,
+                    lock_cancel_rx,
+                )
+                .await;
+                if res.is_ok() && guard.is_unlocked() {
+                    session_state
+                        .lock()
+                        .await
+                        .note_unlocked(guard.idle_timeout_secs());
+                }
+                res
             };
             match result {
                 Ok(moved) => AgentResponse::Ok(vault_item_to_json(&moved)),
@@ -1173,7 +1641,7 @@ async fn dispatch_request_inner(
         AgentRequest::Trash { id } => {
             let result = {
                 let mut guard = core.lock().await;
-                guard.trash_item(id).await
+                run_cancellable(guard.trash_item(id), shutdown_rx, lock_cancel_rx).await
             };
             match result {
                 Ok(()) => AgentResponse::Ok(json!({ "trashed": true, "id": id })),
@@ -1183,7 +1651,7 @@ async fn dispatch_request_inner(
         AgentRequest::Restore { id } => {
             let result = {
                 let mut guard = core.lock().await;
-                guard.restore_item(id).await
+                run_cancellable(guard.restore_item(id), shutdown_rx, lock_cancel_rx).await
             };
             match result {
                 Ok(restored) => AgentResponse::Ok(vault_item_to_json(&restored)),
@@ -1193,7 +1661,7 @@ async fn dispatch_request_inner(
         AgentRequest::Delete { id } => {
             let result = {
                 let mut guard = core.lock().await;
-                guard.delete_item(id).await
+                run_cancellable(guard.delete_item(id), shutdown_rx, lock_cancel_rx).await
             };
             match result {
                 Ok(()) => AgentResponse::Ok(json!({ "deleted": true, "id": id })),
@@ -1215,7 +1683,7 @@ async fn dispatch_request_inner(
         AgentRequest::CreateFolder { name } => {
             let result = {
                 let mut guard = core.lock().await;
-                guard.create_folder(name).await
+                run_cancellable(guard.create_folder(name), shutdown_rx, lock_cancel_rx).await
             };
             match result {
                 Ok(folder) => AgentResponse::Ok(folder_to_json(&folder)),
@@ -1225,7 +1693,7 @@ async fn dispatch_request_inner(
         AgentRequest::UpdateFolder { id, name } => {
             let result = {
                 let mut guard = core.lock().await;
-                guard.update_folder(id, name).await
+                run_cancellable(guard.update_folder(id, name), shutdown_rx, lock_cancel_rx).await
             };
             match result {
                 Ok(folder) => AgentResponse::Ok(folder_to_json(&folder)),
@@ -1235,7 +1703,7 @@ async fn dispatch_request_inner(
         AgentRequest::DeleteFolder { id } => {
             let result = {
                 let mut guard = core.lock().await;
-                guard.delete_folder(id).await
+                run_cancellable(guard.delete_folder(id), shutdown_rx, lock_cancel_rx).await
             };
             match result {
                 Ok(()) => AgentResponse::Ok(json!({ "deleted": true, "id": id })),
@@ -1277,9 +1745,12 @@ async fn dispatch_request_inner(
             };
             let result = {
                 let mut guard = core.lock().await;
-                guard
-                    .upload_attachment(cipher_id, file_name, decoded.as_slice())
-                    .await
+                run_cancellable(
+                    guard.upload_attachment(cipher_id, file_name, decoded.as_slice()),
+                    shutdown_rx,
+                    lock_cancel_rx,
+                )
+                .await
             };
             match result {
                 Ok(updated) => AgentResponse::Ok(vault_item_to_json(&updated)),
@@ -1292,7 +1763,12 @@ async fn dispatch_request_inner(
         } => {
             let result = {
                 let mut guard = core.lock().await;
-                guard.download_attachment(cipher_id, attachment_id).await
+                run_cancellable(
+                    guard.download_attachment(cipher_id, attachment_id),
+                    shutdown_rx,
+                    lock_cancel_rx,
+                )
+                .await
             };
             match result {
                 Ok(bytes) => match encode_attachment_base64(bytes.as_slice()) {
@@ -1331,11 +1807,16 @@ async fn dispatch_request_inner(
             // verification (`LocalAuthentication` / Windows Hello / software-gated `fprintd`).
             let (online, result) = {
                 let mut guard = core.lock().await;
-                let res = guard
-                    .unlock_with_biometrics_and_reconnect(&AccountId(account_id.clone()))
-                    .await;
+                let res = run_cancellable(
+                    guard.unlock_with_biometrics_and_reconnect(&AccountId(account_id.clone())),
+                    shutdown_rx,
+                    lock_cancel_rx,
+                )
+                .await;
                 if res.is_ok() {
-                    session_state.lock().await.reset_on_lock();
+                    let mut state = session_state.lock().await;
+                    state.reset_on_lock();
+                    state.note_unlocked(guard.idle_timeout_secs());
                 }
                 (guard.is_online(), res)
             };
@@ -1567,14 +2048,25 @@ async fn dispatch_request_inner(
                         (Err(CoreError::Locked), false)
                     } else if let Some(cid) = target_cipher_id {
                         (
-                            guard.passkey_create_and_attach(parsed.request, &cid).await,
+                            run_cancellable(
+                                guard.passkey_create_and_attach(parsed.request, &cid),
+                                shutdown_rx,
+                                lock_cancel_rx,
+                            )
+                            .await,
                             false,
                         )
                     } else {
                         (
-                            guard
-                                .passkey_create_and_persist_new(parsed.request, parsed.item_name)
-                                .await,
+                            run_cancellable(
+                                guard.passkey_create_and_persist_new(
+                                    parsed.request,
+                                    parsed.item_name,
+                                ),
+                                shutdown_rx,
+                                lock_cancel_rx,
+                            )
+                            .await,
                             false,
                         )
                     }
@@ -1892,11 +2384,14 @@ async fn dispatch_request_inner(
             let (effective, newly_locked) = {
                 let mut guard = core.lock().await;
                 let newly_locked = guard.check_idle_timeout();
-                if newly_locked {
-                    session_state.lock().await.reset_on_lock();
-                }
                 guard.set_idle_timeout_secs(*idle_timeout_secs);
-                (guard.idle_timeout_secs(), newly_locked)
+                let effective = guard.idle_timeout_secs();
+                let mut state = session_state.lock().await;
+                if newly_locked {
+                    state.reset_on_lock();
+                }
+                state.idle_timeout_secs = effective;
+                (effective, newly_locked)
             };
             if newly_locked {
                 let _ = events_tx.send(AgentEvent::Locked);
@@ -2011,9 +2506,16 @@ async fn dispatch_request_inner(
         } => {
             let result = {
                 let mut guard = core.lock().await;
-                let res = guard
-                    .change_master_password(current_password, new_password, new_hint.as_deref())
-                    .await;
+                let res = run_cancellable(
+                    guard.change_master_password(
+                        current_password,
+                        new_password,
+                        new_hint.as_deref(),
+                    ),
+                    shutdown_rx,
+                    lock_cancel_rx,
+                )
+                .await;
                 if res.is_ok() {
                     let mut state = session_state.lock().await;
                     state.reset_on_lock();
@@ -2035,7 +2537,12 @@ async fn dispatch_request_inner(
         AgentRequest::DeleteAccount { master_password } => {
             let result = {
                 let mut guard = core.lock().await;
-                let res = guard.delete_account(master_password).await;
+                let res = run_cancellable(
+                    guard.delete_account(master_password),
+                    shutdown_rx,
+                    lock_cancel_rx,
+                )
+                .await;
                 if res.is_ok() {
                     let mut state = session_state.lock().await;
                     state.reset_on_lock();
@@ -2391,5 +2898,69 @@ impl EventStream {
             },
             None => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_transient_accept_error_classification() {
+        assert!(is_transient_accept_error(
+            &AgentError::PeerVerificationFailed("uid mismatch".into())
+        ));
+        assert!(is_transient_accept_error(&AgentError::Io(
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")
+        )));
+        assert!(is_transient_accept_error(&AgentError::Io(
+            std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "aborted")
+        )));
+        assert!(is_transient_accept_error(&AgentError::Io(
+            std::io::Error::new(std::io::ErrorKind::Interrupted, "eintr")
+        )));
+        #[cfg(unix)]
+        {
+            let emfile = AgentError::Io(std::io::Error::from_raw_os_error(libc::EMFILE));
+            assert!(is_transient_accept_error(&emfile));
+            assert!(needs_accept_backoff(&emfile));
+
+            let ebadf = AgentError::Io(std::io::Error::from_raw_os_error(libc::EBADF));
+            assert!(!is_transient_accept_error(&ebadf));
+            assert!(!needs_accept_backoff(&ebadf));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_write_frame_with_timeout_errors_on_stalled_peer() {
+        let (_reader, mut writer) = tokio::io::duplex(64);
+        let big_payload = "x".repeat(4096);
+        let frame = AgentFrame {
+            protocol_version: AGENT_PROTOCOL_VERSION,
+            request_id: 1,
+            payload: AgentResponse::Ok(json!({ "blob": big_payload })),
+        };
+        let err = write_frame_with_timeout(&mut writer, &frame, Duration::from_millis(50))
+            .await
+            .expect_err("stalled peer write must time out");
+        match err {
+            AgentError::Io(io_err) => assert_eq!(io_err.kind(), std::io::ErrorKind::TimedOut),
+            other => panic!("expected TimedOut IO error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_drain_tasks_bounded_aborts_stuck_tasks_after_grace_timeout() {
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async {
+            std::future::pending::<()>().await;
+        });
+        let start = Instant::now();
+        drain_tasks_bounded(&mut tasks, Duration::from_millis(50)).await;
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "bounded drain must abort hung tasks promptly"
+        );
+        assert!(tasks.is_empty());
     }
 }

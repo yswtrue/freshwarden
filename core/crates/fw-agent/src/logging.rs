@@ -274,9 +274,7 @@ impl AgentLogController {
             }
         }
         if let Ok(mut buf) = self.state.buffer.lock() {
-            if enabled {
-                buf.write_stderr = true;
-            }
+            buf.write_stderr = enabled;
             let level = if enabled { "DEBUG" } else { "INFO" };
             buf.push_line(&format!(
                 "fw_agent::logging: debug mode set to {enabled} (filter={level})"
@@ -330,5 +328,37 @@ impl AgentLogController {
         } else {
             let _ = fs::remove_file(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_set_debug_mode_resets_write_stderr() {
+        let controller = AgentLogController {
+            state: Arc::new(SharedState {
+                debug_enabled: AtomicBool::new(false),
+                buffer: Mutex::new(LogBuffer {
+                    entries: VecDeque::with_capacity(MAX_RING_ENTRIES),
+                    log_file: None,
+                    write_stderr: false,
+                }),
+                marker_path: None,
+                reload_handle: Mutex::new(None),
+            }),
+        };
+
+        assert!(!controller.is_debug_mode());
+        assert!(!controller.state.buffer.lock().unwrap().write_stderr);
+
+        controller.set_debug_mode(true);
+        assert!(controller.is_debug_mode());
+        assert!(controller.state.buffer.lock().unwrap().write_stderr);
+
+        controller.set_debug_mode(false);
+        assert!(!controller.is_debug_mode());
+        assert!(!controller.state.buffer.lock().unwrap().write_stderr);
     }
 }

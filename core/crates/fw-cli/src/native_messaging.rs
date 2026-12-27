@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use fw_agent::{
@@ -18,8 +19,15 @@ const MAX_CONCURRENT_NM_REQUESTS: usize = 8;
 /// Independent wire protocol version for browser Native Messaging exchanges.
 pub const BROWSER_PROTOCOL_VERSION: u32 = 1;
 
+static CLI_DEBUG_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables process-local CLI `--debug` diagnostic logging for the NM bridge.
+pub(crate) fn set_cli_debug(enabled: bool) {
+    CLI_DEBUG_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
 fn nm_debug_log(message: &str) {
-    if !env_or_marker_debug_enabled() {
+    if !CLI_DEBUG_ENABLED.load(Ordering::Relaxed) && !env_or_marker_debug_enabled() {
         return;
     }
     let path = default_state_dir().join("logs").join("fw-nm.log");
@@ -109,10 +117,11 @@ pub async fn run_stdio_bridge(
         }
     }
 
+    tasks.abort_all();
     while let Some(res) = tasks.join_next().await {
         match res {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(err),
+            Ok(Ok(())) | Ok(Err(_)) => {}
+            Err(join_err) if join_err.is_cancelled() => {}
             Err(join_err) => {
                 return Err(CliError::Protocol(format!(
                     "native messaging task panicked: {join_err}"
@@ -137,6 +146,8 @@ async fn connect_nm_client(nm_endpoint: &Path) -> Result<AgentClient, CliError> 
                         None,
                         None,
                         None,
+                        None,
+                        CLI_DEBUG_ENABLED.load(Ordering::Relaxed),
                     )
                     .await?;
                     return Ok(AgentClient::connect(nm_endpoint).await?);

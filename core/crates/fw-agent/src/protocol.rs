@@ -120,6 +120,10 @@ pub enum AgentRequest {
         id: String,
         url: String,
     },
+    GetItemTotp {
+        id: String,
+        url: String,
+    },
     CheckCredentialSave {
         url: String,
         username: String,
@@ -277,6 +281,7 @@ impl AgentRequest {
             Self::MatchUris { .. } => "MatchUris",
             Self::RecordItemUse { .. } => "RecordItemUse",
             Self::GetFillCredentials { .. } => "GetFillCredentials",
+            Self::GetItemTotp { .. } => "GetItemTotp",
             Self::CheckCredentialSave { .. } => "CheckCredentialSave",
             Self::Get { .. } => "Get",
             Self::Create { .. } => "Create",
@@ -420,6 +425,11 @@ impl fmt::Debug for AgentRequest {
                 .finish(),
             Self::GetFillCredentials { id, url } => f
                 .debug_struct("GetFillCredentials")
+                .field("id", id)
+                .field("url", url)
+                .finish(),
+            Self::GetItemTotp { id, url } => f
+                .debug_struct("GetItemTotp")
                 .field("id", id)
                 .field("url", url)
                 .finish(),

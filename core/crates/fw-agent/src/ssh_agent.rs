@@ -215,6 +215,9 @@ fn collect_identities(core: &VaultCore) -> Vec<(Vec<u8>, String)> {
         let Ok(blob) = pk.to_bytes() else {
             continue;
         };
+        if !can_sign_item_with_flags(ssh.private_key.as_deref(), &blob, SUPPORTED_SIGN_FLAGS) {
+            continue;
+        }
         let comment = if !item.name.is_empty() {
             item.name.clone()
         } else {
@@ -341,9 +344,10 @@ fn find_matching_key_meta(
         };
         if blob == target_blob {
             // Validate private key presence, encryption state, algorithm, modulus bounds,
-            // and sign flags before emitting an approval prompt.
+            // and sign flags before emitting an approval prompt. If this entry is unsignable
+            // (e.g. public-key-only or encrypted duplicate), keep searching for a signable item.
             if !can_sign_item_with_flags(ssh.private_key.as_deref(), target_blob, flags) {
-                return None;
+                continue;
             }
             let fingerprint = pk.fingerprint(HashAlg::Sha256).to_string();
             let key_name = if !item.name.is_empty() {
@@ -488,12 +492,24 @@ async fn read_message(
     }
 }
 
+const SSH_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 async fn write_message(stream: &mut LocalStream, payload: &[u8]) -> Result<(), AgentError> {
     let len = (payload.len() as u32).to_be_bytes();
-    stream.write_all(&len).await?;
-    stream.write_all(payload).await?;
-    stream.flush().await?;
-    Ok(())
+    let write_fut = async {
+        stream.write_all(&len).await?;
+        stream.write_all(payload).await?;
+        stream.flush().await?;
+        Ok::<(), std::io::Error>(())
+    };
+    match tokio::time::timeout(SSH_WRITE_TIMEOUT, write_fut).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(AgentError::Io(err)),
+        Err(_) => Err(AgentError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out writing SSH agent response",
+        ))),
+    }
 }
 
 async fn write_failure(stream: &mut LocalStream) -> Result<(), AgentError> {

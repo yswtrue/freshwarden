@@ -9,6 +9,7 @@ pub fn is_request_allowed(endpoint: EndpointKind, req: &AgentRequest) -> bool {
             | AgentRequest::MatchUris { .. }
             | AgentRequest::RecordItemUse { .. }
             | AgentRequest::GetFillCredentials { .. }
+            | AgentRequest::GetItemTotp { .. }
             | AgentRequest::CheckCredentialSave { .. }
             | AgentRequest::Totp { .. }
             | AgentRequest::GeneratePassword { .. }

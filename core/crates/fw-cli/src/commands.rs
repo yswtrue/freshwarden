@@ -4,11 +4,13 @@ use std::fs;
 use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use fw_agent::{
-    AgentClient, AgentError, AgentRequest, AgentResponse, TwoFactorDto, AGENT_PROTOCOL_VERSION,
+    append_line_0600, default_state_dir, env_or_marker_debug_enabled, AgentClient, AgentError,
+    AgentRequest, AgentResponse, TwoFactorDto, AGENT_PROTOCOL_VERSION,
 };
 use serde_json::{json, Map, Value};
 use zeroize::Zeroizing;
@@ -19,7 +21,17 @@ use crate::output::{print_output, OutputKind};
 use crate::CliError;
 
 const AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(3);
+const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_CA_CERT_BYTES: u64 = 1024 * 1024;
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn cli_debug_log(debug: bool, message: &str) {
+    if !debug && !env_or_marker_debug_enabled() {
+        return;
+    }
+    let path = default_state_dir().join("logs").join("fw-cli.log");
+    append_line_0600(&path, message);
+}
 
 /// Top-level `fw` CLI parser.
 #[derive(Debug, Parser)]
@@ -249,6 +261,9 @@ pub struct AddArgs {
     pub password_stdin: bool,
     #[arg(long)]
     pub totp: Option<String>,
+    /// Read TOTP secret or otpauth:// URI from stdin (line 2 when combined with --password-stdin)
+    #[arg(long, conflicts_with = "totp")]
+    pub totp_stdin: bool,
     #[arg(long = "uri")]
     pub uris: Vec<String>,
     #[arg(long)]
@@ -344,6 +359,8 @@ where
 /// Executes a parsed [`Cli`] command.
 pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
     let json_mode = cli.json;
+    let debug = cli.debug;
+    native_messaging::set_cli_debug(debug);
     let defaults = default_endpoints()?;
     let custom_socket = cli.socket.is_some();
 
@@ -359,6 +376,10 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
                 }),
             ..
         } => {
+            cli_debug_log(
+                debug,
+                &format!("fw-cli native-messaging install-manifest dry_run={dry_run}"),
+            );
             let payload = nm_manifest::install_manifests(
                 browser,
                 &extension_id,
@@ -370,6 +391,13 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
         }
         Command::NativeMessaging { action: None, .. } => {
             let nm_endpoint = cli.socket.unwrap_or_else(|| defaults.nm.clone());
+            cli_debug_log(
+                debug,
+                &format!(
+                    "fw-cli native-messaging stdio endpoint={}",
+                    nm_endpoint.display()
+                ),
+            );
             native_messaging::run_stdio_bridge(
                 tokio::io::stdin(),
                 tokio::io::stdout(),
@@ -379,18 +407,44 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
         }
         Command::Agent { action } => {
             let primary = cli.socket.unwrap_or_else(|| defaults.primary.clone());
-            run_agent_subcommand(json_mode, action, &primary, custom_socket, &defaults.nm).await
+            cli_debug_log(
+                debug,
+                &format!("fw-cli agent endpoint={} debug={debug}", primary.display()),
+            );
+            run_agent_subcommand(
+                json_mode,
+                debug,
+                action,
+                &primary,
+                custom_socket,
+                &defaults.nm,
+            )
+            .await
         }
         Command::Login(args) => {
             validate_login_args(&args)?;
             let custom_ca_pem = load_custom_ca_pem(args.ca_cert.as_deref())?;
             let primary = cli.socket.unwrap_or_else(|| defaults.primary.clone());
-            let mut client = connect_client(&primary, !custom_socket, Some(&defaults.nm)).await?;
+            cli_debug_log(
+                debug,
+                &format!(
+                    "fw-cli login endpoint={} api_key={}",
+                    primary.display(),
+                    args.api_key
+                ),
+            );
+            let mut client =
+                connect_client(&primary, !custom_socket, Some(&defaults.nm), debug).await?;
             run_login_command(json_mode, &mut client, args, custom_ca_pem).await
         }
         other => {
             let primary = cli.socket.unwrap_or_else(|| defaults.primary.clone());
-            let mut client = connect_client(&primary, !custom_socket, Some(&defaults.nm)).await?;
+            cli_debug_log(
+                debug,
+                &format!("fw-cli command endpoint={}", primary.display()),
+            );
+            let mut client =
+                connect_client(&primary, !custom_socket, Some(&defaults.nm), debug).await?;
             run_vault_command(json_mode, &mut client, other).await
         }
     }
@@ -486,8 +540,37 @@ fn load_custom_ca_pem(path: Option<&Path>) -> Result<Option<String>, CliError> {
     Ok(Some(pem))
 }
 
+/// Derives distinct custom `--nm` and `--ssh-socket` endpoints paired with a custom `--socket`.
+pub fn derive_custom_agent_endpoints(primary: &Path) -> (PathBuf, PathBuf) {
+    #[cfg(unix)]
+    {
+        let parent = primary
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let stem = primary
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("agent");
+        (
+            parent.join(format!("{stem}-nm.sock")),
+            parent.join(format!("{stem}-ssh.sock")),
+        )
+    }
+    #[cfg(windows)]
+    {
+        let base = primary.to_string_lossy();
+        (
+            PathBuf::from(format!("{base}-nm")),
+            PathBuf::from(format!("{base}-ssh")),
+        )
+    }
+}
+
 async fn run_agent_subcommand(
     json_mode: bool,
+    debug: bool,
     action: AgentSubcommand,
     primary: &Path,
     custom_socket: bool,
@@ -528,17 +611,22 @@ async fn run_agent_subcommand(
                 });
                 return print_output(json_mode, OutputKind::AgentStart, &payload);
             }
-            let nm = if custom_socket {
-                None
+            let (custom_nm, custom_ssh) = if custom_socket {
+                let (nm_path, ssh_path) = derive_custom_agent_endpoints(primary);
+                (Some(nm_path), Some(ssh_path))
             } else {
-                Some(default_nm)
+                (None, None)
             };
+            let nm_ref = custom_nm.as_deref().or(Some(default_nm));
+            let ssh_ref = custom_ssh.as_deref();
             let pid = spawn_and_wait_agent(
                 primary,
-                nm,
+                nm_ref,
+                ssh_ref,
                 db.as_deref(),
                 server_url.as_deref(),
                 idle_timeout_secs,
+                debug,
             )
             .await?;
             let payload = json!({
@@ -563,8 +651,23 @@ async fn run_agent_subcommand(
                     let _ = call_agent(&mut client, AgentRequest::Lock).await;
                 }
             }
-            let stopped_pid = stop_agent_by_pid_file(primary)?;
-            let stopped = stopped_via_ipc || stopped_pid;
+
+            let stopped = if !was_running {
+                // Never signal any PID when the IPC endpoint is not running (stale PID file).
+                let _ = fs::remove_file(pid_file_path(primary));
+                false
+            } else if stopped_via_ipc {
+                // IPC shutdown succeeded: wait for the endpoint to close and unlink the PID file
+                // without signaling any PID (avoids PID-recycling races).
+                wait_for_endpoint_close(primary, STOP_WAIT_TIMEOUT).await;
+                let _ = fs::remove_file(pid_file_path(primary));
+                true
+            } else {
+                // Fallback when IPC Shutdown failed on a live endpoint: verify executable is
+                // `fw-agent` before signaling the recorded PID.
+                stop_agent_by_pid_file(primary)?
+            };
+
             if was_running && !stopped {
                 return Err(CliError::InvalidInput(format!(
                     "fw-agent at {} is running without a managed PID file; stop it manually",
@@ -573,11 +676,27 @@ async fn run_agent_subcommand(
             }
             let payload = json!({
                 "stopped": stopped,
-                "was_running": was_running || stopped,
+                "was_running": was_running,
                 "endpoint": primary.display().to_string(),
             });
             print_output(json_mode, OutputKind::AgentStop, &payload)
         }
+    }
+}
+
+async fn wait_for_endpoint_close(primary: &Path, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let mut delay = Duration::from_millis(15);
+    loop {
+        if AgentClient::connect(primary).await.is_err() {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        tokio::time::sleep(delay.min(deadline - now)).await;
+        delay = (delay * 2).min(Duration::from_millis(100));
     }
 }
 
@@ -990,10 +1109,24 @@ fn build_new_item_json(args: AddArgs) -> Result<Value, CliError> {
 
     let data = match args.item_type.as_str() {
         "login" => {
-            let password = if args.password_stdin {
-                Some((*read_password_secure("Item password: ", true)?).clone())
-            } else {
-                None
+            let (password, totp) = match (args.password_stdin, args.totp_stdin) {
+                (true, true) => {
+                    let (pw, totp_secret) = read_two_passwords_secure(
+                        "Item password: ",
+                        "TOTP secret or otpauth URI: ",
+                        true,
+                    )?;
+                    (Some((*pw).clone()), Some((*totp_secret).clone()))
+                }
+                (true, false) => (
+                    Some((*read_password_secure("Item password: ", true)?).clone()),
+                    args.totp,
+                ),
+                (false, true) => (
+                    None,
+                    Some((*read_password_secure("TOTP secret or otpauth URI: ", true)?).clone()),
+                ),
+                (false, false) => (None, args.totp),
             };
             let uris: Vec<Value> = args
                 .uris
@@ -1004,7 +1137,7 @@ fn build_new_item_json(args: AddArgs) -> Result<Value, CliError> {
                 "type": "login",
                 "username": args.username,
                 "password": password,
-                "totp": args.totp,
+                "totp": totp,
                 "uris": uris,
                 "fido2_credentials": [],
             })
@@ -1148,29 +1281,80 @@ fn read_two_passwords_secure(
     Ok((p1, p2))
 }
 
-fn write_sensitive_file(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+pub(crate) fn write_sensitive_file(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent)?;
+
+    struct TempCleanup {
+        path: PathBuf,
+        armed: bool,
+    }
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = fs::remove_file(&self.path);
+            }
         }
     }
+
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("sensitive");
+    let pid = std::process::id();
+
+    let mut created = None;
+    for _ in 0..64 {
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let candidate = parent.join(format!(".{base_name}.tmp-{pid}-{nanos}-{seq}"));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(CliError::Io(err)),
+        }
+    }
+
+    let (tmp_path, mut file) = created.ok_or_else(|| {
+        CliError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary file for sensitive output",
+        ))
+    })?;
+    let mut cleanup = TempCleanup {
+        path: tmp_path.clone(),
+        armed: true,
+    };
+
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::fs::PermissionsExt;
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(bytes)?;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, bytes)?;
-    }
+
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+
+    fs::rename(&tmp_path, path)?;
+    cleanup.armed = false;
     Ok(())
 }
 
@@ -1345,11 +1529,12 @@ async fn connect_client(
     primary: &Path,
     allow_auto_spawn: bool,
     default_nm: Option<&Path>,
+    debug: bool,
 ) -> Result<AgentClient, CliError> {
     match AgentClient::connect(primary).await {
         Ok(client) => Ok(client),
         Err(err) if allow_auto_spawn && is_unreachable_agent_error(&err) => {
-            spawn_and_wait_agent(primary, default_nm, None, None, None).await?;
+            spawn_and_wait_agent(primary, default_nm, None, None, None, None, debug).await?;
             Ok(AgentClient::connect(primary).await?)
         }
         Err(err) => Err(CliError::Agent(err)),
@@ -1383,18 +1568,24 @@ fn find_agent_binary() -> PathBuf {
     PathBuf::from(format!("fw-agent{}", env::consts::EXE_SUFFIX))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_agent_process(
     primary: &Path,
     nm: Option<&Path>,
+    ssh_socket: Option<&Path>,
     db: Option<&Path>,
     server_url: Option<&str>,
     idle_timeout_secs: Option<u64>,
+    debug: bool,
 ) -> Result<Child, CliError> {
     let bin = find_agent_binary();
     let mut cmd = ProcessCommand::new(&bin);
     cmd.arg("--primary").arg(primary);
     if let Some(nm_path) = nm {
         cmd.arg("--nm").arg(nm_path);
+    }
+    if let Some(ssh_path) = ssh_socket {
+        cmd.arg("--ssh-socket").arg(ssh_path);
     }
     if let Some(db_path) = db {
         cmd.arg("--db").arg(db_path);
@@ -1404,6 +1595,9 @@ fn spawn_agent_process(
     }
     if let Some(timeout) = idle_timeout_secs {
         cmd.arg("--idle-timeout-secs").arg(timeout.to_string());
+    }
+    if debug {
+        cmd.arg("--debug");
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1437,14 +1631,25 @@ fn spawn_agent_process(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn_and_wait_agent(
     primary: &Path,
     nm: Option<&Path>,
+    ssh_socket: Option<&Path>,
     db: Option<&Path>,
     server_url: Option<&str>,
     idle_timeout_secs: Option<u64>,
+    debug: bool,
 ) -> Result<u32, CliError> {
-    let mut child = spawn_agent_process(primary, nm, db, server_url, idle_timeout_secs)?;
+    let mut child = spawn_agent_process(
+        primary,
+        nm,
+        ssh_socket,
+        db,
+        server_url,
+        idle_timeout_secs,
+        debug,
+    )?;
     let pid = child.id();
 
     let deadline = Instant::now() + AUTO_SPAWN_TIMEOUT;
@@ -1526,6 +1731,92 @@ fn write_pid_file(primary: &Path, pid: u32) {
     }
 }
 
+fn is_fw_agent_exe_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    let without_deleted = trimmed.strip_suffix(" (deleted)").unwrap_or(trimmed);
+    let stem = without_deleted
+        .strip_suffix(".exe")
+        .or_else(|| without_deleted.strip_suffix(".EXE"))
+        .unwrap_or(without_deleted);
+    stem == "fw-agent"
+}
+
+fn is_fw_agent_process(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) else {
+            return false;
+        };
+        exe.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_fw_agent_exe_name)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let Ok(output) = ProcessCommand::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        let comm = String::from_utf8_lossy(&output.stdout);
+        let comm = comm.trim();
+        Path::new(comm)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_fw_agent_exe_name)
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::OpenProcess;
+
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn QueryFullProcessImageNameW(
+                h_process: *mut c_void,
+                dw_flags: u32,
+                lp_exe_name: *mut u16,
+                lpdw_size: *mut u32,
+            ) -> i32;
+        }
+
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = unsafe {
+            QueryFullProcessImageNameW(handle.cast(), 0, buf.as_mut_ptr(), &mut len) != 0
+        };
+        unsafe {
+            CloseHandle(handle);
+        }
+        if !ok || len == 0 {
+            return false;
+        }
+        let image_path = String::from_utf16_lossy(&buf[..len as usize]);
+        Path::new(&image_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_fw_agent_exe_name)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 fn stop_agent_by_pid_file(primary: &Path) -> Result<bool, CliError> {
     let path = pid_file_path(primary);
     let raw = match fs::read_to_string(&path) {
@@ -1540,6 +1831,11 @@ fn stop_agent_by_pid_file(primary: &Path) -> Result<bool, CliError> {
             return Ok(false);
         }
     };
+
+    if !is_fw_agent_process(pid) {
+        let _ = fs::remove_file(&path);
+        return Ok(false);
+    }
 
     let terminated = terminate_pid(pid)?;
     let _ = fs::remove_file(&path);
@@ -1592,4 +1888,109 @@ fn terminate_pid(pid: u32) -> Result<bool, CliError> {
         return Err(CliError::Io(std::io::Error::last_os_error()));
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_fw_agent_exe_name_matches_expected_variants() {
+        assert!(is_fw_agent_exe_name("fw-agent"));
+        assert!(is_fw_agent_exe_name("fw-agent.exe"));
+        assert!(is_fw_agent_exe_name("fw-agent.EXE"));
+        assert!(is_fw_agent_exe_name("fw-agent (deleted)"));
+        assert!(!is_fw_agent_exe_name("fw"));
+        assert!(!is_fw_agent_exe_name("fw-agent-helper"));
+        assert!(!is_fw_agent_exe_name("sleep"));
+        assert!(!is_fw_agent_exe_name(""));
+    }
+
+    #[test]
+    fn test_current_test_process_is_not_fw_agent() {
+        assert!(!is_fw_agent_process(std::process::id()));
+    }
+
+    #[test]
+    fn test_derive_custom_agent_endpoints_are_distinct() {
+        #[cfg(unix)]
+        {
+            let primary = Path::new("/tmp/custom-fw/my-agent.sock");
+            let (nm, ssh) = derive_custom_agent_endpoints(primary);
+            assert_eq!(nm, PathBuf::from("/tmp/custom-fw/my-agent-nm.sock"));
+            assert_eq!(ssh, PathBuf::from("/tmp/custom-fw/my-agent-ssh.sock"));
+            assert_ne!(primary, nm);
+            assert_ne!(primary, ssh);
+            assert_ne!(nm, ssh);
+        }
+        #[cfg(windows)]
+        {
+            let primary = Path::new(r"\\.\pipe\custom-agent");
+            let (nm, ssh) = derive_custom_agent_endpoints(primary);
+            assert_eq!(nm, PathBuf::from(r"\\.\pipe\custom-agent-nm"));
+            assert_eq!(ssh, PathBuf::from(r"\\.\pipe\custom-agent-ssh"));
+        }
+    }
+
+    #[test]
+    fn test_parse_add_totp_stdin_and_conflict_with_totp() {
+        let parsed = parse_cli_from(["fw", "add", "--name", "GitHub", "--totp-stdin"])
+            .expect("parse --totp-stdin");
+        match parsed.command {
+            Command::Add(args) => {
+                assert!(args.totp_stdin);
+                assert!(args.totp.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let conflict = parse_cli_from([
+            "fw",
+            "add",
+            "--name",
+            "GitHub",
+            "--totp",
+            "JBSWY3DPEHPK3PXP",
+            "--totp-stdin",
+        ]);
+        assert!(conflict.is_err(), "--totp and --totp-stdin must conflict");
+    }
+
+    #[test]
+    fn test_write_sensitive_file_atomic_0600_and_tightens_existing_permissions() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let target = temp.path().join("export.json");
+
+        // Pre-create with permissive 0644 mode to confirm atomic replacement tightens to 0600.
+        fs::write(&target, b"old-public-content").expect("seed old file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+        }
+
+        write_sensitive_file(&target, b"top-secret-export").expect("write sensitive file");
+        assert_eq!(
+            fs::read(&target).expect("read target"),
+            b"top-secret-export"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "sensitive file must have mode 0600");
+        }
+
+        // No leftover temp files in directory.
+        let entries: Vec<_> = fs::read_dir(temp.path())
+            .expect("read_dir")
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["export.json".to_string()]);
+    }
 }
