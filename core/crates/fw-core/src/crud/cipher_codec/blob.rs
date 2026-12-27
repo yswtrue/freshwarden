@@ -325,7 +325,12 @@ pub(in crate::crud) fn patch_cipher_blob_content(
                 let old_uri_raw_indices: Vec<usize> = old_raw_uris
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, v)| v.is_object().then_some(i))
+                    .filter_map(|(i, v)| {
+                        v.as_object()
+                            .and_then(|o| o.get("uri"))
+                            .and_then(Value::as_str)
+                            .map(|_| i)
+                    })
                     .collect();
                 let mut used_uri_indices = HashSet::new();
                 let mut uri_arr = Vec::with_capacity(login.uris.len());

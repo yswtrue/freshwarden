@@ -156,12 +156,21 @@ impl VaultCore {
             let existing = session.items.get(id).ok_or(CoreError::NotFound)?;
             let original_raw = session.raw_ciphers.get(id).ok_or(CoreError::NotFound)?;
 
+            if patch.organization_id.is_some() && patch.organization_id != existing.organization_id
+            {
+                return Err(CoreError::InvalidInput(
+                    "cannot change item organization via update_item; use move_item_to_org".into(),
+                ));
+            }
+            if existing.organization_id.is_none() && !patch.collection_ids.is_empty() {
+                return Err(CoreError::InvalidInput(
+                    "personal items cannot belong to organization collections".into(),
+                ));
+            }
+
             check_collections_writable(
                 session,
-                patch
-                    .organization_id
-                    .as_deref()
-                    .or(existing.organization_id.as_deref()),
+                existing.organization_id.as_deref(),
                 &patch.collection_ids,
             )?;
 

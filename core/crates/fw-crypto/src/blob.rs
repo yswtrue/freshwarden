@@ -7,7 +7,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     error::CryptoError,
-    router::detect_profile,
+    router::{detect_profile, select_decrypt_key},
     signing::{split_signed_blob, verify_detached_if_present, DOMAIN_ENC_DATA},
     types::{CipherKey, DecryptContext, EncryptedBlob, EncryptionProfile, SignatureStatus},
     v1::KeyStoreIds,
@@ -186,7 +186,7 @@ pub(crate) fn try_unwrap_cipher_key(
     let Ok(enc) = EncString::parse_strict(base) else {
         return Ok(None);
     };
-    let Ok(sym_container) = v2::symmetric_key_from_any_bytes(ctx.container_key.as_bytes()) else {
+    let Ok(sym_container) = v2::symmetric_key_from_any_bytes(select_decrypt_key(ctx)) else {
         return Ok(None);
     };
 
@@ -389,6 +389,85 @@ mod tests {
             .unwrap_cipher_key(&wrapped_fw, &dec_ctx_v2)
             .expect("unwrap fw octet stream key");
         assert_eq!(unwrapped_fw.as_bytes(), fw_ck.as_bytes());
+    }
+
+    #[test]
+    fn test_unwrap_cipher_key_uses_cipher_key_for_cose_attachment_key() {
+        use crate::signing::{generate_signing_keypair, sign_detached_payload, DOMAIN_ENC_DATA};
+
+        let engine = DefaultCryptoEngine;
+        let store: KeyStore<KeyStoreIds> = KeyStore::default();
+        let mut ks_ctx = store.context_mut();
+
+        // Distinct user key (container) and per-cipher key; attachment key is wrapped under
+        // the per-cipher key using official Bitwarden ContentFormat::CoseKey.
+        let user_key_raw = SymmetricCryptoKey::make(SymmetricKeyAlgorithm::XAes256Gcm);
+        let cipher_key_raw = SymmetricCryptoKey::make(SymmetricKeyAlgorithm::XAes256Gcm);
+        let att_key_raw = SymmetricCryptoKey::make(SymmetricKeyAlgorithm::XAes256Gcm);
+        let expected_att_bytes = att_key_raw.to_encoded().as_ref().to_vec();
+
+        let cipher_slot = ks_ctx.add_local_symmetric_key(cipher_key_raw.clone());
+        let att_slot = ks_ctx.add_local_symmetric_key(att_key_raw);
+        let wrapped_cose_att = ks_ctx
+            .wrap_symmetric_key(cipher_slot, att_slot)
+            .expect("wrap cose attachment key under cipher key")
+            .to_string();
+
+        let v2_user_key = UserKey::new(user_key_raw.to_encoded().as_ref().to_vec());
+        let v2_cipher_key = CipherKey::new(cipher_key_raw.to_encoded().as_ref().to_vec());
+        let (sk, vk) = generate_signing_keypair();
+        let dec_ctx = DecryptContext {
+            container_key: ContainerKey::User(&v2_user_key),
+            cipher_key: Some(&v2_cipher_key),
+            verifying_key: Some(&vk),
+            require_signature_if_present: false,
+        };
+
+        // decrypt_auto returns raw unpadded ContentFormat::CoseKey bytes that fail key
+        // classification/decryption, whereas unwrap_cipher_key unwraps via KeyStore using
+        // select_decrypt_key(ctx) (ctx.cipher_key, not ctx.container_key).
+        let raw_dec = engine
+            .decrypt_auto(&EncryptedBlob(wrapped_cose_att.clone()), &dec_ctx)
+            .expect("decrypt_auto decrypts COSE_Encrypt0 payload bytes");
+        assert!(
+            matches!(
+                v2::classify_symmetric_key(&raw_dec.plaintext),
+                EncryptionProfile::Unknown(_)
+            ),
+            "raw ContentFormat::CoseKey bytes must not classify as a valid encoded key without unwrap_cipher_key"
+        );
+
+        // unwrap_cipher_key must select ctx.cipher_key (not ctx.container_key).
+        let (unwrapped, sig_missing) = engine
+            .unwrap_cipher_key(&EncryptedBlob(wrapped_cose_att.clone()), &dec_ctx)
+            .expect("unwrap cose attachment key with ctx.cipher_key");
+        assert_eq!(unwrapped.as_bytes(), expected_att_bytes.as_slice());
+        assert_eq!(
+            v2::classify_symmetric_key(unwrapped.as_bytes()),
+            EncryptionProfile::V2
+        );
+        assert_eq!(sig_missing, SignatureStatus::Missing);
+
+        // Valid detached signature verifies; tampered detached signature reports Invalid.
+        let valid_sig = sign_detached_payload(&sk, DOMAIN_ENC_DATA, &wrapped_cose_att)
+            .expect("sign cose attachment key");
+        let signed_blob = EncryptedBlob(format!("{wrapped_cose_att}|{valid_sig}"));
+        let (unwrapped_signed, sig_verified) = engine
+            .unwrap_cipher_key(&signed_blob, &dec_ctx)
+            .expect("unwrap signed cose attachment key");
+        assert_eq!(unwrapped_signed.as_bytes(), expected_att_bytes.as_slice());
+        assert_eq!(sig_verified, SignatureStatus::Verified);
+
+        let mut bad_sig_bytes = STANDARD.decode(&valid_sig).expect("decode sig");
+        bad_sig_bytes[0] ^= 0xff;
+        let tampered_blob = EncryptedBlob(format!(
+            "{wrapped_cose_att}|{}",
+            STANDARD.encode(&bad_sig_bytes)
+        ));
+        let (_, sig_invalid) = engine
+            .unwrap_cipher_key(&tampered_blob, &dec_ctx)
+            .expect("returns Invalid status when require_signature_if_present is false");
+        assert!(matches!(sig_invalid, SignatureStatus::Invalid(_)));
     }
 
     #[test]

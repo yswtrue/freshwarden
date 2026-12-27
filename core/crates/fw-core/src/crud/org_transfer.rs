@@ -272,10 +272,14 @@ impl VaultCore {
                                 &format!("attachments.{raw_idx}.key"),
                                 old_sigs,
                             );
-                            let dec_key = decrypt_strict(crypto, &att_key_blob, &old_dec_ctx)?;
+                            let (att_key, sig_status) =
+                                crypto.unwrap_cipher_key(&att_key_blob, &old_dec_ctx)?;
+                            if matches!(sig_status, SignatureStatus::Invalid(_)) {
+                                return Err(CoreError::SignatureInvalid);
+                            }
                             let reenc_key = encrypt_wire_field(
                                 crypto,
-                                dec_key.plaintext.as_slice(),
+                                att_key.as_bytes(),
                                 &field_ctx,
                                 &format!("attachments.{raw_idx}.key"),
                                 &mut sigs,

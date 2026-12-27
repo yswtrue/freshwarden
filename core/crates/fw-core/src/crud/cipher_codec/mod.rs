@@ -5,11 +5,10 @@ mod legacy;
 
 use fw_api::RawCipherJson;
 use fw_crypto::{
-    classify_symmetric_key, detect_profile, extract_blob_wrapped_cek_profile, CryptoEngine,
-    CryptoError, DecryptContext, EncryptContext, EncryptionProfile, SignatureStatus,
+    classify_symmetric_key, detect_profile, extract_blob_wrapped_cek_profile, CipherKey,
+    CryptoEngine, CryptoError, DecryptContext, EncryptContext, EncryptionProfile, SignatureStatus,
 };
 use serde_json::{Map, Value};
-use zeroize::Zeroizing;
 
 use super::guards::{
     build_signed_blob, existing_signatures_map, has_partial_data, raw_cipher_blob_str,
@@ -96,16 +95,12 @@ impl<'a> FieldDecryptor<'a> {
         }
     }
 
-    fn decrypt_bytes(
-        &mut self,
-        raw_value: &str,
-        field_path: &str,
-    ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    fn unwrap_key(&mut self, raw_value: &str, field_path: &str) -> Result<CipherKey, CoreError> {
         let blob = build_signed_blob(raw_value, field_path, self.sig_meta);
-        let dec = self.crypto.decrypt_auto(&blob, self.ctx)?;
-        merge_profile(&mut self.detected_profile, dec.profile);
-        merge_signature_status(&mut self.agg_sig, dec.signature);
-        Ok(dec.plaintext)
+        let (key, signature) = self.crypto.unwrap_cipher_key(&blob, self.ctx)?;
+        merge_profile(&mut self.detected_profile, detect_profile(raw_value));
+        merge_signature_status(&mut self.agg_sig, signature);
+        Ok(key)
     }
 
     fn into_metadata(self) -> (EncryptionProfile, SignatureStatus) {
@@ -221,8 +216,8 @@ pub(crate) fn decrypt_cipher(
                 let key = get_str(obj, "key").map(ToOwned::to_owned);
                 let mut key_profile_opt = None;
                 if let Some(ref enc_key) = key {
-                    let dec_key = dec.decrypt_bytes(enc_key, &format!("attachments.{idx}.key"))?;
-                    key_profile_opt = Some(classify_symmetric_key(dec_key.as_slice()));
+                    let dec_key = dec.unwrap_key(enc_key, &format!("attachments.{idx}.key"))?;
+                    key_profile_opt = Some(classify_symmetric_key(dec_key.as_bytes()));
                 }
                 let size = obj
                     .get("size")

@@ -1,7 +1,6 @@
 use bytes::Bytes;
 use fw_crypto::{
-    classify_symmetric_key, CipherKey, DecryptContext, EncryptContext, EncryptedBlob,
-    SignatureStatus,
+    classify_symmetric_key, DecryptContext, EncryptContext, EncryptedBlob, SignatureStatus,
 };
 use zeroize::Zeroizing;
 
@@ -12,7 +11,7 @@ use super::guards::{
 };
 use crate::error::CoreError;
 use crate::models::VaultItem;
-use crate::session::{api_call_with_refresh, decrypt_strict, VaultCore};
+use crate::session::{api_call_with_refresh, VaultCore};
 
 impl VaultCore {
     /// Encrypts and uploads an attachment for `cipher_id`, storing only encrypted bytes locally.
@@ -144,70 +143,75 @@ impl VaultCore {
             )
         };
 
-        let encrypted_bytes =
+        let (encrypted_bytes, was_cached) =
             match cached {
-                Some(bytes) => bytes,
+                Some(bytes) => (bytes, true),
                 None => {
                     let fetched = api_call_with_refresh!(self, |token| self
                         .api
                         .download_attachment(token, cipher_id, attachment_id))?;
-                    self.store.put_encrypted_attachment(
-                        &account_id,
-                        cipher_id,
-                        attachment_id,
-                        &fetched,
-                    )?;
-                    fetched
+                    (fetched, false)
                 }
             };
 
-        let session = self.require_unlocked()?;
-        let existing = session.items.get(cipher_id).ok_or(CoreError::NotFound)?;
-        let raw = session
-            .raw_ciphers
-            .get(cipher_id)
-            .ok_or(CoreError::NotFound)?;
-        let keys = session.key_context();
-        let (container_key, _) = resolve_container(&keys, existing.organization_id.as_deref())?;
-        let verifying_key = resolve_verifying_key(&keys, existing.organization_id.as_deref());
-        let (cipher_key, _) =
-            unwrap_cipher_key(self.crypto.as_ref(), raw, &container_key, verifying_key)?;
-        let (att_key, resolved_profile) = if let Some(ref enc_key) = enc_att_key {
-            let dec_ctx = DecryptContext {
-                container_key: dup_container_key(&container_key),
-                cipher_key: cipher_key.as_ref(),
+        let plaintext = {
+            let session = self.require_unlocked()?;
+            let existing = session.items.get(cipher_id).ok_or(CoreError::NotFound)?;
+            let raw = session
+                .raw_ciphers
+                .get(cipher_id)
+                .ok_or(CoreError::NotFound)?;
+            let keys = session.key_context();
+            let (container_key, _) = resolve_container(&keys, existing.organization_id.as_deref())?;
+            let verifying_key = resolve_verifying_key(&keys, existing.organization_id.as_deref());
+            let (cipher_key, _) =
+                unwrap_cipher_key(self.crypto.as_ref(), raw, &container_key, verifying_key)?;
+            let (att_key, resolved_profile) = if let Some(ref enc_key) = enc_att_key {
+                let dec_ctx = DecryptContext {
+                    container_key: dup_container_key(&container_key),
+                    cipher_key: cipher_key.as_ref(),
+                    verifying_key,
+                    require_signature_if_present: false,
+                };
+                let sig_meta = existing_signatures_map(raw);
+                let att_raw_idx = find_attachment_index_by_id(raw, attachment_id);
+                let key_blob = match att_raw_idx {
+                    Some(idx) => {
+                        build_signed_blob(enc_key, &format!("attachments.{idx}.key"), sig_meta)
+                    }
+                    None => EncryptedBlob(enc_key.clone()),
+                };
+                let (att_key, sig_status) = self.crypto.unwrap_cipher_key(&key_blob, &dec_ctx)?;
+                if matches!(sig_status, SignatureStatus::Invalid(_)) {
+                    return Err(CoreError::SignatureInvalid);
+                }
+                let key_profile = classify_symmetric_key(att_key.as_bytes());
+                (Some(att_key), key_profile)
+            } else {
+                (cipher_key, att_profile)
+            };
+
+            let att_dec_ctx = DecryptContext {
+                container_key,
+                cipher_key: att_key.as_ref(),
                 verifying_key,
                 require_signature_if_present: false,
             };
-            let sig_meta = existing_signatures_map(raw);
-            let att_raw_idx = find_attachment_index_by_id(raw, attachment_id);
-            let key_blob = match att_raw_idx {
-                Some(idx) => {
-                    build_signed_blob(enc_key, &format!("attachments.{idx}.key"), sig_meta)
-                }
-                None => EncryptedBlob(enc_key.clone()),
-            };
-            let dec_key = decrypt_strict(self.crypto.as_ref(), &key_blob, &dec_ctx)?;
-            let key_profile = classify_symmetric_key(dec_key.plaintext.as_slice());
-            (
-                Some(CipherKey::new(dec_key.plaintext.to_vec())),
-                key_profile,
-            )
-        } else {
-            (cipher_key, att_profile)
+            self.crypto.decrypt_attachment_auto(
+                &encrypted_bytes,
+                &resolved_profile,
+                &att_dec_ctx,
+            )?
         };
 
-        let att_dec_ctx = DecryptContext {
-            container_key,
-            cipher_key: att_key.as_ref(),
-            verifying_key,
-            require_signature_if_present: false,
-        };
-        let plaintext = self.crypto.decrypt_attachment_auto(
-            &encrypted_bytes,
-            &resolved_profile,
-            &att_dec_ctx,
-        )?;
+        if !was_cached {
+            self.store.put_encrypted_attachment(
+                &account_id,
+                cipher_id,
+                attachment_id,
+                &encrypted_bytes,
+            )?;
+        }
         Ok(plaintext)
     }
 }

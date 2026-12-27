@@ -410,17 +410,17 @@ pub(crate) fn build_session_from_snapshot<'a>(
             continue;
         };
         let detected = detect_profile(&enc_org_key);
-        if let Some(explicit_profile) =
-            get_json_str(obj, &["encryptionProfile", "encryption_profile"])
-                .and_then(|s| parse_profile_hint(&s))
-        {
-            if explicit_profile != detected {
-                if explicit_profile == EncryptionProfile::V2 && detected == EncryptionProfile::V1 {
-                    return Err(CoreError::Crypto(CryptoError::DowngradeBlocked));
-                }
-                return Err(CoreError::Crypto(CryptoError::UnsupportedEncryptionVersion(
-                    format!("org profile hint mismatch: hint={explicit_profile:?}, detected={detected:?}"),
-                )));
+        let explicit_profile = get_json_str(obj, &["encryptionProfile", "encryption_profile"])
+            .and_then(|s| parse_profile_hint(&s));
+        if let Some(ref ep) = explicit_profile {
+            if (*ep == EncryptionProfile::V1 && detected == EncryptionProfile::V2)
+                || matches!(detected, EncryptionProfile::Unknown(_))
+            {
+                return Err(CoreError::Crypto(
+                    CryptoError::UnsupportedEncryptionVersion(format!(
+                        "org profile hint mismatch: hint={ep:?}, detected={detected:?}"
+                    )),
+                ));
             }
         }
         let org_vk = new_org_verifying_keys.get(&org_id).or(verifying_key);
@@ -455,14 +455,25 @@ pub(crate) fn build_session_from_snapshot<'a>(
             }
         };
 
+        let actual = classify_symmetric_key(org_key.as_bytes());
+        if matches!(actual, EncryptionProfile::Unknown(_)) {
+            return Err(CoreError::Crypto(CryptoError::InvalidKey));
+        }
+        if actual == EncryptionProfile::V1
+            && (explicit_profile == Some(EncryptionProfile::V2)
+                || detected == EncryptionProfile::V2)
+        {
+            return Err(CoreError::Crypto(CryptoError::DowngradeBlocked));
+        }
+
         new_org_keys.insert(org_id.clone(), org_key);
-        new_org_profiles.insert(org_id.clone(), detected.clone());
+        new_org_profiles.insert(org_id.clone(), actual.clone());
         new_organizations.insert(
             org_id.clone(),
             OrganizationSummary {
                 id: org_id,
                 name: org_name,
-                profile: detected,
+                profile: actual,
                 enabled: org_enabled,
             },
         );

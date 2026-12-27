@@ -323,8 +323,12 @@ impl VaultCore {
         &mut self,
         req: PasskeyAssertionRequest,
     ) -> Result<(PasskeyAssertionResponse, Option<(String, i64)>), CoreError> {
+        if self.check_idle_timeout() {
+            return Err(CoreError::Locked);
+        }
         let (response, used_item_id) = {
             let session = self.require_unlocked()?;
+            passkey::validate_rp_and_origin(&req.rp_id, &req.origin)?;
             let (cred, item) =
                 find_matching_passkey(&session.items, &session.ephemeral_passkeys, &req)?;
             let resp = passkey::sign_assertion(cred, &req)?;
@@ -335,6 +339,7 @@ impl VaultCore {
                 .ok()
                 .map(|ts| (cipher_id, ts))
         });
+        self.lock_policy.touch(self.clock.as_ref());
         Ok((response, used))
     }
 }
@@ -389,12 +394,21 @@ pub(crate) fn find_matching_passkey<'a>(
     ephemeral_passkeys: &'a [Fido2Credential],
     req: &PasskeyAssertionRequest,
 ) -> Result<(&'a Fido2Credential, Option<&'a VaultItem>), CoreError> {
-    if req.credential_id.is_some() {
+    let normalized_rp = passkey::validate_rp_id(&req.rp_id)?;
+    if let Some(wanted) = req.credential_id.as_deref() {
+        if !req.allow_credential_ids.is_empty()
+            && !req
+                .allow_credential_ids
+                .iter()
+                .any(|allowed| passkey::credential_ids_match(allowed, wanted))
+        {
+            return Err(CoreError::NotFound);
+        }
         return find_matching_passkey_by_rp(
             items,
             ephemeral_passkeys,
-            &req.rp_id,
-            req.credential_id.as_deref(),
+            &normalized_rp,
+            Some(wanted),
         );
     }
     if !req.allow_credential_ids.is_empty() {
@@ -404,7 +418,7 @@ pub(crate) fn find_matching_passkey<'a>(
             }
             if let VaultItemData::Login(login) = &item.data {
                 for cred in &login.fido2_credentials {
-                    if cred.rp_id.eq_ignore_ascii_case(&req.rp_id)
+                    if cred.rp_id.eq_ignore_ascii_case(&normalized_rp)
                         && req.allow_credential_ids.iter().any(|allowed| {
                             passkey::credential_ids_match(allowed, &cred.credential_id)
                         })
@@ -418,7 +432,7 @@ pub(crate) fn find_matching_passkey<'a>(
             }
         }
         for cred in ephemeral_passkeys {
-            if cred.rp_id.eq_ignore_ascii_case(&req.rp_id)
+            if cred.rp_id.eq_ignore_ascii_case(&normalized_rp)
                 && req
                     .allow_credential_ids
                     .iter()
@@ -429,7 +443,7 @@ pub(crate) fn find_matching_passkey<'a>(
         }
         return Err(CoreError::NotFound);
     }
-    find_matching_passkey_by_rp(items, ephemeral_passkeys, &req.rp_id, None)
+    find_matching_passkey_by_rp(items, ephemeral_passkeys, &normalized_rp, None)
 }
 
 pub(crate) fn find_matching_passkey_by_rp<'a>(

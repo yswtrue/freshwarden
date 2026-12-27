@@ -66,7 +66,7 @@ fn select_encrypt_key<'a>(ctx: &'a EncryptContext<'a>) -> &'a [u8] {
         .unwrap_or_else(|| ctx.container_key.as_bytes())
 }
 
-fn select_decrypt_key<'a>(ctx: &'a DecryptContext<'a>) -> &'a [u8] {
+pub(crate) fn select_decrypt_key<'a>(ctx: &'a DecryptContext<'a>) -> &'a [u8] {
     ctx.cipher_key
         .map(|k| k.as_bytes())
         .unwrap_or_else(|| ctx.container_key.as_bytes())

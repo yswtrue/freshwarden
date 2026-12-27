@@ -8646,3 +8646,1267 @@ fn test_active_account_metadata_and_activity_state() {
     assert!(relocked_state.last_monotonic.is_none());
     assert!(relocked_state.last_wall.is_none());
 }
+
+#[tokio::test]
+async fn test_f8_v2_cose_key_attachment_decrypt_download_org_transfer_and_invalid_sig() {
+    // Official Bitwarden SDK `KeyStore::wrap_symmetric_key` ContentFormat::CoseKey vector:
+    // `ATT_KEY_B64` (XAES-256-GCM COSE key) wrapped under `CIPHER_KEY_B64` (XAES-256-GCM COSE key).
+    const CIPHER_KEY_B64: &str =
+        "pQEEAlDRvVhYEPhJ1F1IP72xHu1gAzoAARF5BIQDBAUGIFggCG3mfb02ce+06Cn1sH9rcsRgV372QzYVa2RlE3pSJ5wB";
+    const ATT_KEY_B64: &str =
+        "pQEEAlCU5Gt0WcaywxueUk3X2AJEAzoAARF5BIQDBAUGIFggrkFwsdUZMMytqrSwM2Cb6rf400oGBesGHw0kuThS6NYB";
+    const WRAPPED_COSE_ATT_KEY: &str =
+        "7.g1gcowE6AAEReQMYZQRQ0b1YWBD4SdRdSD+9sR7tYKEFWBgaTm1r9CK+9KoHhz8l2CFWzNe2WB8VsHtYVMlZgUWcacFOQEKuz2pNjg95h74IJ9Mc2bTg/F6lvVj1WUexzKhokP1B565zb4fWcOJYznlJzKYKMcwlGTVUO96HtG2z/3+WohBB3rp41pnwKZ3GfQ==";
+
+    let fixtures = V2TestFixtures::new();
+    let server = MockServer::start().await;
+    let account_id = AccountId("acct-f8-cose-att".to_string());
+    let cipher_id = "cipher-f8-cose-att";
+    let att_id = "att-f8-cose";
+    let org_id = "org-f8-v2";
+    let col_id = "col-f8-v2";
+
+    let cipher_key = fw_crypto::CipherKey::new(STANDARD.decode(CIPHER_KEY_B64).unwrap());
+    let expected_att_key_bytes = STANDARD.decode(ATT_KEY_B64).unwrap();
+    let wrapped_cipher_key = DefaultCryptoEngine
+        .encrypt_for_container(
+            cipher_key.as_bytes(),
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::User(&fixtures.user_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap()
+        .0;
+
+    let wrapped_cose_att_key = WRAPPED_COSE_ATT_KEY.to_string();
+
+    // Confirm decrypt_auto alone yields raw unpadded ContentFormat::CoseKey bytes that fail
+    // key classification (proving unwrap_cipher_key with ctx.cipher_key is required).
+    let att_unwrap_ctx = fw_crypto::DecryptContext {
+        container_key: ContainerKey::User(&fixtures.user_key),
+        cipher_key: Some(&cipher_key),
+        verifying_key: None,
+        require_signature_if_present: false,
+    };
+    let raw_dec = DefaultCryptoEngine
+        .decrypt_auto(
+            &EncryptedBlob(wrapped_cose_att_key.clone()),
+            &att_unwrap_ctx,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            fw_crypto::classify_symmetric_key(&raw_dec.plaintext),
+            EncryptionProfile::Unknown(_)
+        ),
+        "ContentFormat::CoseKey raw decrypt_auto bytes must not classify as V2"
+    );
+    let (att_key, _) = DefaultCryptoEngine
+        .unwrap_cipher_key(
+            &EncryptedBlob(wrapped_cose_att_key.clone()),
+            &att_unwrap_ctx,
+        )
+        .expect("unwrap_cipher_key must handle ContentFormat::CoseKey under cipher_key");
+    assert_eq!(att_key.as_bytes(), expected_att_key_bytes.as_slice());
+    assert_eq!(
+        fw_crypto::classify_symmetric_key(att_key.as_bytes()),
+        EncryptionProfile::V2
+    );
+
+    let att_plaintext = b"official Bitwarden v2 ContentFormat::CoseKey attachment bytes";
+    let encrypted_att_bytes = DefaultCryptoEngine
+        .encrypt_attachment_auto(
+            att_plaintext,
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::User(&fixtures.user_key),
+                existing_item_profile: Some(EncryptionProfile::V2),
+                cipher_key: Some(&att_key),
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap();
+
+    let field_ctx = EncryptContext {
+        container_profile: EncryptionProfile::V2,
+        container_key: ContainerKey::User(&fixtures.user_key),
+        existing_item_profile: Some(EncryptionProfile::V2),
+        cipher_key: Some(&cipher_key),
+        signing_key: None,
+        allow_explicit_org_v1_downgrade: false,
+    };
+    let enc_name = DefaultCryptoEngine
+        .encrypt_for_container(b"COSE Attachment Note", &field_ctx)
+        .unwrap()
+        .0;
+    let enc_att_name = DefaultCryptoEngine
+        .encrypt_for_container(b"secret.pdf", &field_ctx)
+        .unwrap()
+        .0;
+
+    let v2_org_key = OrgKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let wrapped_org_key = wrap_org_key_v2(&fixtures.user_key, &v2_org_key, None)
+        .unwrap()
+        .0;
+    let enc_col_name = DefaultCryptoEngine
+        .encrypt_for_container(
+            b"Shared V2",
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::Org(&v2_org_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap()
+        .0;
+
+    let sync_body = json!({
+        "profile": {
+            "id": account_id.0,
+            "email": TEST_EMAIL,
+            "key": fixtures.enc_user_key,
+            "privateKey": fixtures.enc_private_key,
+            "encryptionProfileHint": "v2"
+        },
+        "ciphers": [{
+            "id": cipher_id,
+            "type": 2,
+            "key": wrapped_cipher_key,
+            "name": enc_name,
+            "favorite": false,
+            "collectionIds": [],
+            "secureNote": { "type": 0 },
+            "attachments": [{
+                "id": att_id,
+                "fileName": enc_att_name,
+                "key": wrapped_cose_att_key,
+                "size": encrypted_att_bytes.len()
+            }]
+        }],
+        "folders": [],
+        "collections": [{
+            "id": col_id,
+            "organizationId": org_id,
+            "name": enc_col_name,
+            "readOnly": false
+        }],
+        "organizations": [{
+            "id": org_id,
+            "name": "Acme V2",
+            "enabled": true,
+            "key": wrapped_org_key
+        }]
+    });
+    mount_auth_and_sync(&server, &fixtures, sync_body).await;
+
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/ciphers/{cipher_id}/attachment/{att_id}"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "url": format!("{}/download/{att_id}", server.uri())
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/download/{att_id}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(encrypted_att_bytes))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(format!("/api/ciphers/{cipher_id}")))
+        .respond_with(|req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .mount(&server)
+        .await;
+
+    let mut core = make_core(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        VaultStore::open(Path::new(":memory:")).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+
+    // 1. Decrypt: attachment metadata decrypted and classified as V2.
+    let item = core.get_item(cipher_id).unwrap();
+    assert_eq!(item.attachments.len(), 1);
+    assert_eq!(item.attachments[0].file_name, "secret.pdf");
+    assert_eq!(item.attachments[0].profile, EncryptionProfile::V2);
+
+    // 2. Download: ContentFormat::CoseKey attachment unwraps and decrypts cleanly.
+    let downloaded = core.download_attachment(cipher_id, att_id).await.unwrap();
+    assert_eq!(downloaded.as_slice(), att_plaintext);
+
+    // 3. Org transfer: rotates cipher key and re-wraps the COSE attachment key cleanly.
+    let moved = core
+        .move_item_to_org(cipher_id, org_id, vec![col_id.to_string()], false)
+        .await
+        .expect("move_item_to_org must unwrap ContentFormat::CoseKey attachment key");
+    assert_eq!(moved.organization_id.as_deref(), Some(org_id));
+    assert_eq!(moved.attachments.len(), 1);
+    assert_eq!(moved.attachments[0].profile, EncryptionProfile::V2);
+    assert_ne!(
+        moved.attachments[0].key.as_deref(),
+        Some(wrapped_cose_att_key.as_str()),
+        "attachment key must be re-encrypted under rotated org cipher key"
+    );
+
+    // Re-downloading after org transfer still decrypts the same attachment payload.
+    let downloaded_after_move = core.download_attachment(cipher_id, att_id).await.unwrap();
+    assert_eq!(downloaded_after_move.as_slice(), att_plaintext);
+
+    // 4. Invalid detached signature on ContentFormat::CoseKey attachment key fails closed.
+    let (_sk, vk) = generate_signing_keypair();
+    let bad_sig_server = MockServer::start().await;
+    let bad_sync_body = json!({
+        "profile": {
+            "id": "acct-f8-bad-sig",
+            "email": TEST_EMAIL,
+            "key": fixtures.enc_user_key,
+            "privateKey": fixtures.enc_private_key,
+            "userDecryptionOptions": { "verifyingKey": STANDARD.encode(vk.as_bytes()) },
+            "encryptionProfileHint": "v2"
+        },
+        "ciphers": [{
+            "id": cipher_id,
+            "type": 2,
+            "key": wrapped_cipher_key,
+            "name": enc_name,
+            "favorite": false,
+            "collectionIds": [],
+            "secureNote": { "type": 0 },
+            "attachments": [{
+                "id": att_id,
+                "fileName": enc_att_name,
+                "key": wrapped_cose_att_key,
+                "size": 100
+            }],
+            "fwSignatures": {
+                "attachments.0.key": STANDARD.encode(b"corrupt-cose-signature-bytes")
+            }
+        }],
+        "folders": [],
+        "collections": [{
+            "id": col_id,
+            "organizationId": org_id,
+            "name": enc_col_name,
+            "readOnly": false
+        }],
+        "organizations": [{
+            "id": org_id,
+            "name": "Acme V2",
+            "enabled": true,
+            "key": wrapped_org_key
+        }]
+    });
+    mount_auth_and_sync(&bad_sig_server, &fixtures, bad_sync_body).await;
+    let mut bad_core = make_core(
+        ServerEndpoints::self_hosted(&bad_sig_server.uri(), None).unwrap(),
+        VaultStore::open(Path::new(":memory:")).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    bad_core
+        .login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+    let bad_item = bad_core.get_item(cipher_id).unwrap();
+    assert!(matches!(bad_item.signature, SignatureStatus::Invalid(_)));
+    assert_eq!(
+        bad_core.download_attachment(cipher_id, att_id).await,
+        Err(CoreError::SignatureInvalid)
+    );
+    assert_eq!(
+        bad_core
+            .move_item_to_org(cipher_id, org_id, vec![col_id.to_string()], false)
+            .await,
+        Err(CoreError::SignatureInvalid)
+    );
+}
+
+struct OverrideRsaOrgKeyCryptoEngine {
+    inner: DefaultCryptoEngine,
+    rsa_org_key: OrgKey,
+}
+
+impl CryptoEngine for OverrideRsaOrgKeyCryptoEngine {
+    fn derive_master_key(
+        &self,
+        email: &str,
+        password: &str,
+        kdf: &KdfConfig,
+    ) -> Result<fw_crypto::MasterKey, CryptoError> {
+        self.inner.derive_master_key(email, password, kdf)
+    }
+
+    fn hash_master_password(
+        &self,
+        password: &str,
+        master_key: &fw_crypto::MasterKey,
+    ) -> Result<String, CryptoError> {
+        self.inner.hash_master_password(password, master_key)
+    }
+
+    fn unwrap_user_key(
+        &self,
+        master_key: &fw_crypto::MasterKey,
+        encrypted_key: &EncryptedBlob,
+    ) -> Result<UserKey, CryptoError> {
+        self.inner.unwrap_user_key(master_key, encrypted_key)
+    }
+
+    fn wrap_user_key(
+        &self,
+        master_key: &fw_crypto::MasterKey,
+        user_key: &UserKey,
+    ) -> Result<EncryptedBlob, CryptoError> {
+        self.inner.wrap_user_key(master_key, user_key)
+    }
+
+    fn unwrap_org_key_rsa(
+        &self,
+        _private_key_der: &[u8],
+        _encrypted_org_key: &EncryptedBlob,
+    ) -> Result<OrgKey, CryptoError> {
+        Ok(OrgKey::new(self.rsa_org_key.as_bytes().to_vec()))
+    }
+
+    fn encrypt_v1(&self, plaintext: &[u8], key: &[u8]) -> Result<EncryptedBlob, CryptoError> {
+        self.inner.encrypt_v1(plaintext, key)
+    }
+
+    fn decrypt_v1(
+        &self,
+        blob: &EncryptedBlob,
+        key: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
+        self.inner.decrypt_v1(blob, key)
+    }
+
+    fn encrypt_attachment_v1(&self, data: &[u8], key: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        self.inner.encrypt_attachment_v1(data, key)
+    }
+
+    fn decrypt_attachment_v1(
+        &self,
+        data: &[u8],
+        key: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
+        self.inner.decrypt_attachment_v1(data, key)
+    }
+
+    fn unwrap_user_key_v2(
+        &self,
+        master_key: &fw_crypto::MasterKey,
+        encrypted_key: &EncryptedBlob,
+        verifying_key: Option<&fw_crypto::VerifyingKeyHandle>,
+    ) -> Result<(UserKey, SignatureStatus), CryptoError> {
+        self.inner
+            .unwrap_user_key_v2(master_key, encrypted_key, verifying_key)
+    }
+
+    fn unwrap_org_key_v2(
+        &self,
+        user_key: &UserKey,
+        private_key_bytes: &[u8],
+        encrypted_org_key: &EncryptedBlob,
+        verifying_key: Option<&fw_crypto::VerifyingKeyHandle>,
+    ) -> Result<(OrgKey, SignatureStatus), CryptoError> {
+        self.inner.unwrap_org_key_v2(
+            user_key,
+            private_key_bytes,
+            encrypted_org_key,
+            verifying_key,
+        )
+    }
+
+    fn generate_cipher_key(
+        &self,
+        profile: &EncryptionProfile,
+    ) -> Result<fw_crypto::CipherKey, CryptoError> {
+        self.inner.generate_cipher_key(profile)
+    }
+
+    fn encrypt_for_container(
+        &self,
+        plaintext: &[u8],
+        ctx: &EncryptContext<'_>,
+    ) -> Result<EncryptedBlob, CryptoError> {
+        self.inner.encrypt_for_container(plaintext, ctx)
+    }
+
+    fn decrypt_auto(
+        &self,
+        blob: &EncryptedBlob,
+        ctx: &fw_crypto::DecryptContext<'_>,
+    ) -> Result<fw_crypto::DecryptedPayload, CryptoError> {
+        self.inner.decrypt_auto(blob, ctx)
+    }
+
+    fn unwrap_cipher_key(
+        &self,
+        blob: &EncryptedBlob,
+        ctx: &fw_crypto::DecryptContext<'_>,
+    ) -> Result<(fw_crypto::CipherKey, SignatureStatus), CryptoError> {
+        self.inner.unwrap_cipher_key(blob, ctx)
+    }
+
+    fn unseal_cipher_blob(
+        &self,
+        opaque_blob: &str,
+        ctx: &fw_crypto::DecryptContext<'_>,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
+        self.inner.unseal_cipher_blob(opaque_blob, ctx)
+    }
+
+    fn seal_cipher_blob(
+        &self,
+        content_json: &[u8],
+        ctx: &EncryptContext<'_>,
+    ) -> Result<String, CryptoError> {
+        self.inner.seal_cipher_blob(content_json, ctx)
+    }
+
+    fn encrypt_attachment_auto(
+        &self,
+        data: &[u8],
+        ctx: &EncryptContext<'_>,
+    ) -> Result<Vec<u8>, CryptoError> {
+        self.inner.encrypt_attachment_auto(data, ctx)
+    }
+
+    fn decrypt_attachment_auto(
+        &self,
+        data: &[u8],
+        profile: &EncryptionProfile,
+        ctx: &fw_crypto::DecryptContext<'_>,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
+        self.inner.decrypt_attachment_auto(data, profile, ctx)
+    }
+}
+
+#[tokio::test]
+async fn test_f9_org_profile_classification_rsa_wrapped_v2_and_v2_envelope_v1_downgrade_blocked() {
+    // Official Bitwarden SDK `UnsignedSharedKey::encapsulate` RSA-OAEP-SHA1 (`4.`) wrapping
+    // a real V2 XAES-256-GCM COSE org key to `TEST_RSA_PRIVATE_KEY_PEM`.
+    const RSA_WRAPPED_V2_ORG_KEY_B64: &str =
+        "pQEEAlCU5Gt0WcaywxueUk3X2AJEAzoAARF5BIQDBAUGIFggrkFwsdUZMMytqrSwM2Cb6rf400oGBesGHw0kuThS6NYB";
+    const TEST_RSA_OAEP_SHA1_V2_COSE_ORG_KEY: &str =
+        "4.BWetAGMNzSMVSceXk5yZUcVLbN92Lp1thwvYIpqOykN4ANv+Q09HorLI/VAgDARVKL0F6lAqkV05Wpy9DcDKv2MnWkBsVtvMACG1zaEH/PIuIu4fmmFTvgE+ftznuFjz44ar/VB53zEBHskv/+CzqcD/qDvZpFoh0HXWOs8x826WyFSLaTsLLSm1nKBtzjDV7onXRMgS341QdHdZkof7h8ymRbhDgCf8tlpsrmFB7ZD2qKqDi7IhHmeeUU7e6MTo/FFVEa21KpEaOmfN7naSSW0wlzx5L4XxFUBJICEcQr5fZvhm+EBoUPvwp3jDkXfsTn8ykJ9jkIFlR+yJ86QiMA==";
+
+    let fixtures = V2TestFixtures::new();
+
+    // 1. Real RSA-wrapped (`4.`) V2 COSE org key (both without hint and with explicit "v2" hint)
+    // unwrapped via DefaultCryptoEngine::unwrap_org_key_rsa must classify as V2 in both
+    // `OrganizationSummary.profile` and `org_profiles`.
+    let v2_org_key = OrgKey::new(STANDARD.decode(RSA_WRAPPED_V2_ORG_KEY_B64).unwrap());
+    let enc_col_name = DefaultCryptoEngine
+        .encrypt_for_container(
+            b"RSA-Wrapped V2 Col",
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::Org(&v2_org_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap()
+        .0;
+
+    for explicit_hint in [None, Some("v2")] {
+        let server = MockServer::start().await;
+        let account_id = AccountId("acct-f9-rsa-v2".to_string());
+        let mut org_json = json!({
+            "id": "org-rsa-v2",
+            "name": "RSA V2 Org",
+            "enabled": true,
+            "key": TEST_RSA_OAEP_SHA1_V2_COSE_ORG_KEY
+        });
+        if let Some(hint) = explicit_hint {
+            org_json["encryptionProfile"] = json!(hint);
+        }
+        let sync_body = json!({
+            "profile": {
+                "id": account_id.0,
+                "email": TEST_EMAIL,
+                "key": fixtures.enc_user_key,
+                "privateKey": fixtures.enc_private_key,
+                "encryptionProfileHint": "v2"
+            },
+            "ciphers": [{
+                "id": "c-personal",
+                "type": 2,
+                "name": fixtures.enc_v2("Personal V2 Note"),
+                "favorite": false,
+                "collectionIds": [],
+                "secureNote": { "type": 0 }
+            }],
+            "folders": [],
+            "collections": [{
+                "id": "col-rsa-v2",
+                "organizationId": "org-rsa-v2",
+                "name": enc_col_name,
+                "readOnly": false
+            }],
+            "organizations": [org_json]
+        });
+        mount_auth_and_sync(&server, &fixtures, sync_body).await;
+        Mock::given(method("PUT"))
+            .and(path("/api/ciphers/c-personal"))
+            .respond_with(|req: &Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                ResponseTemplate::new(200).set_body_json(body)
+            })
+            .mount(&server)
+            .await;
+
+        let mut core = make_core(
+            ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+            VaultStore::open(Path::new(":memory:")).unwrap(),
+            Arc::new(InMemorySecretStore::new()),
+            Arc::new(MockClock::new(1_700_000_000)),
+            300,
+        );
+        core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+            .await
+            .expect("RSA-wrapped V2 COSE org key must unlock cleanly with DefaultCryptoEngine");
+
+        let orgs = core.list_organizations().unwrap();
+        assert_eq!(orgs.len(), 1);
+        assert_eq!(orgs[0].profile, EncryptionProfile::V2);
+
+        // Moving a V2 item into this org with confirm_v1_downgrade=false proves org_profiles is V2.
+        let moved = core
+            .move_item_to_org("c-personal", "org-rsa-v2", vec!["col-rsa-v2".into()], false)
+            .await
+            .expect("org_profiles must store V2 so V2->org transfer requires no downgrade");
+        assert_eq!(moved.profile, EncryptionProfile::V2);
+    }
+
+    // 2. V2 outer envelope (`7.`) wrapping a 64-byte V1 org key must fail closed with DowngradeBlocked.
+    let v2_env_wrapping_v1 = wrap_org_key_v2(&fixtures.user_key, &fixtures.v1_org_key, None)
+        .unwrap()
+        .0;
+    let downgrade_acct = AccountId("acct-f9-downgrade".to_string());
+    let mut downgrade_store = VaultStore::open(Path::new(":memory:")).unwrap();
+    downgrade_store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: downgrade_acct.clone(),
+                server_url: "http://127.0.0.1:9".to_string(),
+                identity_url: "http://127.0.0.1:9/identity".to_string(),
+                email: TEST_EMAIL.to_string(),
+                kdf_json: fixtures.kdf_json.clone(),
+                encrypted_profile_key: fixtures.enc_user_key.clone(),
+                encrypted_private_key: Some(fixtures.enc_private_key.clone()),
+                user_decryption_options_json: None,
+                account_revision: None,
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: None,
+            },
+            ciphers: vec![],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![(
+                "org-downgrade".to_string(),
+                json!({
+                    "id": "org-downgrade",
+                    "name": "Downgrade Org",
+                    "enabled": true,
+                    "key": v2_env_wrapping_v1
+                })
+                .to_string(),
+            )],
+        })
+        .unwrap();
+    let mut downgrade_core = make_core(
+        ServerEndpoints::self_hosted("http://127.0.0.1:9", None).unwrap(),
+        downgrade_store,
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    assert_eq!(
+        downgrade_core.unlock_with_password(&downgrade_acct, TEST_PASSWORD),
+        Err(CoreError::Crypto(CryptoError::DowngradeBlocked))
+    );
+
+    // 3. Unclassified/invalid org key bytes must fail closed with InvalidKey.
+    let invalid_acct = AccountId("acct-f9-invalid-key".to_string());
+    let mut invalid_store = VaultStore::open(Path::new(":memory:")).unwrap();
+    invalid_store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: invalid_acct.clone(),
+                server_url: "http://127.0.0.1:9".to_string(),
+                identity_url: "http://127.0.0.1:9/identity".to_string(),
+                email: TEST_EMAIL.to_string(),
+                kdf_json: fixtures.kdf_json.clone(),
+                encrypted_profile_key: fixtures.enc_user_key.clone(),
+                encrypted_private_key: Some(fixtures.enc_private_key.clone()),
+                user_decryption_options_json: None,
+                account_revision: None,
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: None,
+            },
+            ciphers: vec![],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![(
+                "org-invalid-key".to_string(),
+                json!({
+                    "id": "org-invalid-key",
+                    "name": "Bad Key Org",
+                    "enabled": true,
+                    "key": TEST_RSA_OAEP_SHA1_TYPE4
+                })
+                .to_string(),
+            )],
+        })
+        .unwrap();
+    let invalid_crypto = Arc::new(OverrideRsaOrgKeyCryptoEngine {
+        inner: DefaultCryptoEngine,
+        rsa_org_key: OrgKey::new(vec![0xaa; 16]),
+    });
+    let endpoints = ServerEndpoints::self_hosted("http://127.0.0.1:9", None).unwrap();
+    let api = BitwardenApiClient::new(endpoints, "dev-id".into(), "dev-name".into()).unwrap();
+    let mut invalid_core = VaultCore::new(
+        invalid_crypto,
+        invalid_store,
+        Arc::new(InMemorySecretStore::new()),
+        api,
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    assert_eq!(
+        invalid_core.unlock_with_password(&invalid_acct, TEST_PASSWORD),
+        Err(CoreError::Crypto(CryptoError::InvalidKey))
+    );
+}
+
+#[tokio::test]
+async fn test_update_item_rejects_org_change_and_personal_collections() {
+    let fixtures = V2TestFixtures::new();
+    let server = MockServer::start().await;
+    let org1_key = OrgKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let org2_key = OrgKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let enc_org1_key = wrap_org_key_v2(&fixtures.user_key, &org1_key, None)
+        .unwrap()
+        .0;
+    let enc_org2_key = wrap_org_key_v2(&fixtures.user_key, &org2_key, None)
+        .unwrap()
+        .0;
+    let enc_org1_item_name = DefaultCryptoEngine
+        .encrypt_for_container(
+            b"Org1 Item",
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::Org(&org1_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap()
+        .0;
+    let enc_col1 = DefaultCryptoEngine
+        .encrypt_for_container(
+            b"Col 1",
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::Org(&org1_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap()
+        .0;
+    let enc_col2 = DefaultCryptoEngine
+        .encrypt_for_container(
+            b"Col 2",
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::Org(&org2_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap()
+        .0;
+
+    let sync_body = json!({
+        "profile": {
+            "id": "acct-org-guard",
+            "email": TEST_EMAIL,
+            "key": fixtures.enc_user_key,
+            "privateKey": fixtures.enc_private_key,
+            "encryptionProfileHint": "v2"
+        },
+        "ciphers": [
+            {
+                "id": "c-personal",
+                "type": 2,
+                "name": fixtures.enc_v2("Personal Note"),
+                "favorite": false,
+                "collectionIds": [],
+                "secureNote": { "type": 0 }
+            },
+            {
+                "id": "c-org1",
+                "type": 2,
+                "organizationId": "org-1",
+                "name": enc_org1_item_name,
+                "favorite": false,
+                "collectionIds": ["col-1"],
+                "secureNote": { "type": 0 }
+            }
+        ],
+        "folders": [],
+        "collections": [
+            { "id": "col-1", "organizationId": "org-1", "name": enc_col1, "readOnly": false },
+            { "id": "col-2", "organizationId": "org-2", "name": enc_col2, "readOnly": false }
+        ],
+        "organizations": [
+            { "id": "org-1", "name": "Org 1", "enabled": true, "key": enc_org1_key },
+            { "id": "org-2", "name": "Org 2", "enabled": true, "key": enc_org2_key }
+        ]
+    });
+    mount_auth_and_sync(&server, &fixtures, sync_body).await;
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/c-org1"))
+        .respond_with(|req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .mount(&server)
+        .await;
+
+    let mut core = make_core(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        VaultStore::open(Path::new(":memory:")).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+
+    // 1. Personal item cannot set patch.organization_id = Some(...) via update_item.
+    let mut bad_personal_org = core.get_item("c-personal").unwrap();
+    bad_personal_org.organization_id = Some("org-1".to_string());
+    bad_personal_org.collection_ids = vec!["col-1".to_string()];
+    assert!(matches!(
+        core.update_item("c-personal", bad_personal_org).await,
+        Err(CoreError::InvalidInput(_))
+    ));
+
+    // 2. Personal item cannot attach non-empty collection_ids via update_item.
+    let mut bad_personal_col = core.get_item("c-personal").unwrap();
+    bad_personal_col.collection_ids = vec!["col-1".to_string()];
+    assert!(matches!(
+        core.update_item("c-personal", bad_personal_col).await,
+        Err(CoreError::InvalidInput(_))
+    ));
+
+    // 3. Org item cannot change organization_id from org-1 to org-2 via update_item.
+    let mut bad_org_change = core.get_item("c-org1").unwrap();
+    bad_org_change.organization_id = Some("org-2".to_string());
+    bad_org_change.collection_ids = vec!["col-2".to_string()];
+    assert!(matches!(
+        core.update_item("c-org1", bad_org_change).await,
+        Err(CoreError::InvalidInput(_))
+    ));
+
+    // 4. Org item with patch.organization_id = None validates collection_ids against existing org-1.
+    let mut cross_org_col = core.get_item("c-org1").unwrap();
+    cross_org_col.organization_id = None;
+    cross_org_col.collection_ids = vec!["col-2".to_string()];
+    assert_eq!(
+        core.update_item("c-org1", cross_org_col).await,
+        Err(CoreError::ReadOnlyCollection)
+    );
+
+    // 5. Org item with patch.organization_id = None and valid org-1 collection succeeds.
+    let mut valid_org_patch = core.get_item("c-org1").unwrap();
+    valid_org_patch.organization_id = None;
+    valid_org_patch.name = "Org1 Updated".to_string();
+    let updated = core.update_item("c-org1", valid_org_patch).await.unwrap();
+    assert_eq!(updated.organization_id.as_deref(), Some("org-1"));
+    assert_eq!(updated.name, "Org1 Updated");
+}
+
+#[tokio::test]
+async fn test_download_attachment_corrupt_bytes_does_not_poison_sqlite_cache() {
+    struct SequentialAttachmentResponder {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        corrupt: Vec<u8>,
+        valid: Vec<u8>,
+    }
+
+    impl Respond for SequentialAttachmentResponder {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            match self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => ResponseTemplate::new(200).set_body_bytes(self.corrupt.clone()),
+                1 => ResponseTemplate::new(200).set_body_bytes(self.valid.clone()),
+                _ => ResponseTemplate::new(500),
+            }
+        }
+    }
+
+    let fixtures = V2TestFixtures::new();
+    let server = MockServer::start().await;
+    let cipher_id = "cipher-att-poison";
+    let att_id = "att-poison";
+
+    let att_key = DefaultCryptoEngine
+        .generate_cipher_key(&EncryptionProfile::V2)
+        .unwrap();
+    let wrapped_att_key = DefaultCryptoEngine
+        .encrypt_for_container(
+            att_key.as_bytes(),
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::User(&fixtures.user_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap()
+        .0;
+    let att_plaintext = b"verified attachment content after retry";
+    let valid_enc_bytes = DefaultCryptoEngine
+        .encrypt_attachment_auto(
+            att_plaintext,
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::User(&fixtures.user_key),
+                existing_item_profile: Some(EncryptionProfile::V2),
+                cipher_key: Some(&att_key),
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap();
+    let corrupt_bytes = b"\x07corrupt-truncated-cose-attachment".to_vec();
+
+    let sync_body = json!({
+        "profile": {
+            "id": "acct-att-poison",
+            "email": TEST_EMAIL,
+            "key": fixtures.enc_user_key,
+            "privateKey": fixtures.enc_private_key,
+            "encryptionProfileHint": "v2"
+        },
+        "ciphers": [{
+            "id": cipher_id,
+            "type": 2,
+            "name": fixtures.enc_v2("Attachment Retry Note"),
+            "favorite": false,
+            "collectionIds": [],
+            "secureNote": { "type": 0 },
+            "attachments": [{
+                "id": att_id,
+                "fileName": fixtures.enc_v2("doc.txt"),
+                "key": wrapped_att_key,
+                "size": valid_enc_bytes.len()
+            }]
+        }],
+        "folders": [],
+        "collections": [],
+        "organizations": []
+    });
+    mount_auth_and_sync(&server, &fixtures, sync_body).await;
+
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/ciphers/{cipher_id}/attachment/{att_id}"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "url": format!("{}/download/{att_id}", server.uri())
+        })))
+        .mount(&server)
+        .await;
+    let download_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    Mock::given(method("GET"))
+        .and(path(format!("/download/{att_id}")))
+        .respond_with(SequentialAttachmentResponder {
+            calls: Arc::clone(&download_calls),
+            corrupt: corrupt_bytes,
+            valid: valid_enc_bytes,
+        })
+        .mount(&server)
+        .await;
+
+    let mut core = make_core(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        VaultStore::open(Path::new(":memory:")).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+
+    // 1st attempt receives corrupt bytes -> must fail and NOT poison SQLite cache.
+    assert!(matches!(
+        core.download_attachment(cipher_id, att_id).await,
+        Err(CoreError::Crypto(_))
+    ));
+    assert_eq!(download_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // 2nd attempt retries network download, decrypts validly, and populates SQLite cache.
+    let second = core
+        .download_attachment(cipher_id, att_id)
+        .await
+        .expect("retry after corrupt download must succeed because cache was not poisoned");
+    assert_eq!(second.as_slice(), att_plaintext);
+    assert_eq!(download_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // 3rd attempt reads from SQLite cache (server would return 500 if contacted).
+    let third = core
+        .download_attachment(cipher_id, att_id)
+        .await
+        .expect("valid attachment must now be served from SQLite cache");
+    assert_eq!(third.as_slice(), att_plaintext);
+    assert_eq!(download_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[test]
+fn test_passkey_assertion_idle_timeout_origin_first_touch_and_allow_list_enforcement() {
+    let fixtures = V2TestFixtures::new();
+    let account_id = AccountId("acct-passkey-guards".to_string());
+    let mut store = VaultStore::open(Path::new(":memory:")).unwrap();
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: account_id.clone(),
+                server_url: "http://127.0.0.1:9".to_string(),
+                identity_url: "http://127.0.0.1:9/identity".to_string(),
+                email: TEST_EMAIL.to_string(),
+                kdf_json: fixtures.kdf_json.clone(),
+                encrypted_profile_key: fixtures.enc_user_key.clone(),
+                encrypted_private_key: Some(fixtures.enc_private_key.clone()),
+                user_decryption_options_json: None,
+                account_revision: None,
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: None,
+            },
+            ciphers: vec![],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .unwrap();
+
+    let clock = Arc::new(MockClock::new(1_700_000_000));
+    let mut core = make_core(
+        ServerEndpoints::self_hosted("http://127.0.0.1:9", None).unwrap(),
+        store,
+        Arc::new(InMemorySecretStore::new()),
+        Arc::clone(&clock),
+        300,
+    );
+    core.unlock_with_password(&account_id, TEST_PASSWORD)
+        .unwrap();
+
+    // 1. Invalid origin/RP binding must fail BEFORE passkey lookup (no existence oracle).
+    let bad_origin_err = core
+        .passkey_get_assertion_with_usage(PasskeyAssertionRequest {
+            rp_id: "example.com".to_string(),
+            challenge: vec![1, 2, 3, 4],
+            origin: "https://evil.test".to_string(),
+            credential_id: None,
+            uv_verified: true,
+            allow_credential_ids: vec![],
+        })
+        .expect_err("origin/rp mismatch must fail before lookup");
+    assert!(
+        matches!(bad_origin_err, CoreError::InvalidInput(_)),
+        "expected InvalidInput before NotFound, got {bad_origin_err:?}"
+    );
+
+    // Create two ephemeral passkeys for example.com.
+    let created_a = core
+        .passkey_create(PasskeyCreateRequest {
+            rp_id: "example.com".to_string(),
+            rp_name: "Example".to_string(),
+            user_id: b"user-a".to_vec(),
+            user_name: "alice".to_string(),
+            user_display_name: "Alice".to_string(),
+            challenge: vec![10, 20, 30],
+            origin: "https://example.com".to_string(),
+            cipher_id: None,
+            uv_verified: true,
+            exclude_credential_ids: vec![],
+        })
+        .unwrap();
+    let created_b = core
+        .passkey_create(PasskeyCreateRequest {
+            rp_id: "example.com".to_string(),
+            rp_name: "Example".to_string(),
+            user_id: b"user-b".to_vec(),
+            user_name: "bob".to_string(),
+            user_display_name: "Bob".to_string(),
+            challenge: vec![40, 50, 60],
+            origin: "https://example.com".to_string(),
+            cipher_id: None,
+            uv_verified: true,
+            exclude_credential_ids: vec![],
+        })
+        .unwrap();
+
+    // 2. Non-empty allow_credential_ids must be enforced even when credential_id is Some(...).
+    let disallowed_err = core
+        .passkey_get_assertion_with_usage(PasskeyAssertionRequest {
+            rp_id: "example.com".to_string(),
+            challenge: vec![7, 8, 9],
+            origin: "https://example.com".to_string(),
+            credential_id: Some(created_a.credential_id.clone()),
+            uv_verified: true,
+            allow_credential_ids: vec![created_b.credential_id.clone()],
+        })
+        .expect_err("credential_id outside allow_credential_ids must be rejected");
+    assert_eq!(disallowed_err, CoreError::NotFound);
+
+    // 3. Normalized rp_id (whitespace + mixed case) matches, and success touches lock_policy.
+    clock.advance_both(Duration::from_secs(120));
+    let (assertion, _) = core
+        .passkey_get_assertion_with_usage(PasskeyAssertionRequest {
+            rp_id: "  Example.COM  ".to_string(),
+            challenge: vec![7, 8, 9],
+            origin: "https://example.com".to_string(),
+            credential_id: Some(created_a.credential_id.clone()),
+            uv_verified: true,
+            allow_credential_ids: vec![created_a.credential_id.clone()],
+        })
+        .expect("normalized rp_id with allowed credential_id must succeed");
+    assert_eq!(assertion.credential_id, created_a.credential_id);
+    assert_eq!(
+        core.activity_state().last_wall,
+        Some(1_700_000_120),
+        "passkey_get_assertion_with_usage must touch lock_policy on success"
+    );
+
+    // 4. Advancing past idle timeout must lock the session via check_idle_timeout().
+    clock.advance_both(Duration::from_secs(301));
+    let locked_err = core
+        .passkey_get_assertion_with_usage(PasskeyAssertionRequest {
+            rp_id: "example.com".to_string(),
+            challenge: vec![7, 8, 9],
+            origin: "https://example.com".to_string(),
+            credential_id: Some(created_a.credential_id),
+            uv_verified: true,
+            allow_credential_ids: vec![],
+        })
+        .expect_err("expired session must fail with Locked");
+    assert_eq!(locked_err, CoreError::Locked);
+    assert!(
+        !core.is_unlocked(),
+        "check_idle_timeout must actively drop and lock the expired session"
+    );
+}
+
+#[tokio::test]
+async fn test_legacy_cipher_update_clears_custom_field_linked_id() {
+    let fixtures = V2TestFixtures::new();
+    let server = MockServer::start().await;
+    let cipher_id = "cipher-clear-linked-id";
+
+    let sync_body = json!({
+        "profile": {
+            "id": "acct-linked-id",
+            "email": TEST_EMAIL,
+            "key": fixtures.enc_user_key,
+            "privateKey": fixtures.enc_private_key,
+            "encryptionProfileHint": "v2"
+        },
+        "ciphers": [{
+            "id": cipher_id,
+            "type": 2,
+            "name": fixtures.enc_v2("Linked Field Note"),
+            "favorite": false,
+            "collectionIds": [],
+            "secureNote": { "type": 0 },
+            "fields": [{
+                "type": 3,
+                "name": fixtures.enc_v2("Linked Username"),
+                "value": null,
+                "linkedId": 100
+            }]
+        }],
+        "folders": [],
+        "collections": [],
+        "organizations": []
+    });
+    mount_auth_and_sync(&server, &fixtures, sync_body).await;
+
+    let captured = Arc::new(Mutex::new(None::<Value>));
+    let captured_clone = Arc::clone(&captured);
+    Mock::given(method("PUT"))
+        .and(path(format!("/api/ciphers/{cipher_id}")))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            *captured_clone.lock().unwrap() = Some(body.clone());
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .mount(&server)
+        .await;
+
+    let mut core = make_core(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        VaultStore::open(Path::new(":memory:")).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+
+    let mut item = core.get_item(cipher_id).unwrap();
+    assert_eq!(item.fields.len(), 1);
+    assert_eq!(item.fields[0].linked_id, Some(100));
+
+    item.fields[0].linked_id = None;
+    let updated = core.update_item(cipher_id, item).await.unwrap();
+    assert_eq!(updated.fields[0].linked_id, None);
+
+    let sent = captured.lock().unwrap().clone().expect("PUT body captured");
+    assert_eq!(
+        sent["fields"][0]["linkedId"],
+        Value::Null,
+        "clearing linked_id must overwrite stale linkedId with null"
+    );
+}
+
+#[tokio::test]
+async fn test_sealed_blob_update_preserves_uri_extra_fields_when_null_uri_entry_precedes() {
+    let fixtures = V2TestFixtures::new();
+    let server = MockServer::start().await;
+    let cipher_id = "cipher-blob-null-uri";
+
+    let blob_content = json!({
+        "name": "Sealed Login",
+        "notes": null,
+        "typeData": {
+            "type": "login",
+            "username": "alice",
+            "password": "secret",
+            "uris": [
+                { "uri": null, "extraGhost": "must-not-bleed" },
+                { "uri": "https://example.com", "match": 0, "extraKeep": "real-meta" }
+            ]
+        }
+    });
+    let sealed_data = DefaultCryptoEngine
+        .seal_cipher_blob(
+            serde_json::to_vec(&blob_content).unwrap().as_slice(),
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::User(&fixtures.user_key),
+                existing_item_profile: Some(EncryptionProfile::V2),
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap();
+
+    let sync_body = json!({
+        "profile": {
+            "id": "acct-blob-null-uri",
+            "email": TEST_EMAIL,
+            "key": fixtures.enc_user_key,
+            "privateKey": fixtures.enc_private_key,
+            "encryptionProfileHint": "v2"
+        },
+        "ciphers": [{
+            "id": cipher_id,
+            "type": 1,
+            "favorite": false,
+            "collectionIds": [],
+            "data": sealed_data
+        }],
+        "folders": [],
+        "collections": [],
+        "organizations": []
+    });
+    mount_auth_and_sync(&server, &fixtures, sync_body).await;
+
+    let captured = Arc::new(Mutex::new(None::<Value>));
+    let captured_clone = Arc::clone(&captured);
+    Mock::given(method("PUT"))
+        .and(path(format!("/api/ciphers/{cipher_id}")))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            *captured_clone.lock().unwrap() = Some(body.clone());
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .mount(&server)
+        .await;
+
+    let mut core = make_core(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        VaultStore::open(Path::new(":memory:")).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+
+    let mut item = core.get_item(cipher_id).unwrap();
+    item.name = "Sealed Login Updated".to_string();
+    core.update_item(cipher_id, item).await.unwrap();
+
+    let sent = captured.lock().unwrap().clone().expect("PUT body captured");
+    let new_sealed = sent["data"].as_str().expect("sealed data string");
+    let unsealed = DefaultCryptoEngine
+        .unseal_cipher_blob(
+            new_sealed,
+            &fw_crypto::DecryptContext {
+                container_key: ContainerKey::User(&fixtures.user_key),
+                cipher_key: None,
+                verifying_key: None,
+                require_signature_if_present: false,
+            },
+        )
+        .unwrap();
+    let parsed: Value = serde_json::from_slice(&unsealed).unwrap();
+    let uris = parsed["typeData"]["uris"].as_array().unwrap();
+    assert_eq!(uris.len(), 1);
+    assert_eq!(uris[0]["uri"], json!("https://example.com"));
+    assert_eq!(uris[0]["extraKeep"], json!("real-meta"));
+    assert!(
+        uris[0].get("extraGhost").is_none(),
+        "null-uri entry metadata must not bleed onto subsequent valid URI"
+    );
+}

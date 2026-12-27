@@ -353,6 +353,8 @@ pub(in crate::crud) fn encode_item_into_raw(
             )?;
             if let Some(linked) = field.linked_id {
                 obj.insert("linkedId".to_string(), Value::from(linked));
+            } else {
+                obj.insert("linkedId".to_string(), Value::Null);
             }
             arr.push(Value::Object(obj));
         }
