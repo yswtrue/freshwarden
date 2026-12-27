@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../../bridge/models.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../../state/providers.dart';
+import '../approval_dialog_scaffold.dart';
 
 /// Modal dialog for exporting the vault to JSON, CSV, or encrypted JSON.
 class ExportVaultDialog extends ConsumerStatefulWidget {
@@ -79,7 +80,7 @@ class _ExportVaultDialogState extends ConsumerState<ExportVaultDialog> {
         );
         if (!mounted || !ref.read(sessionProvider).isUnlocked) {
           if (mounted) {
-            Navigator.of(context).pop();
+            safeDismissRoute(context);
           }
           return;
         }
@@ -90,7 +91,7 @@ class _ExportVaultDialogState extends ConsumerState<ExportVaultDialog> {
         msg = l10n.exportCopiedStatus(exported.format);
       }
       if (mounted) {
-        Navigator.of(context).pop(msg);
+        safeDismissRoute(context, msg);
       }
     } on FreshWardenException catch (e) {
       if (mounted) {
@@ -270,7 +271,7 @@ class _ChangePasswordDialogState extends ConsumerState<ChangePasswordDialog> {
             newHint: hint.isEmpty ? null : hint,
           );
       if (mounted) {
-        Navigator.of(context).pop(true);
+        safeDismissRoute(context, true);
       }
     } on FreshWardenException catch (e) {
       if (mounted) {
@@ -398,7 +399,7 @@ class _DeleteAccountDialogState extends ConsumerState<DeleteAccountDialog> {
           .read(sessionProvider.notifier)
           .deleteAccount(masterPassword: _passwordCtrl.text);
       if (mounted) {
-        Navigator.of(context).pop(true);
+        safeDismissRoute(context, true);
       }
     } on FreshWardenException catch (e) {
       if (mounted) {

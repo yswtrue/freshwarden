@@ -198,6 +198,7 @@ class SessionNotifier extends Notifier<SessionState> {
           state = state.copyWith(pendingPasskeyUv: event);
         }
       case DesktopUnlockRequestedEvent(:final reason):
+        _stateActionSeq++;
         state = state.copyWith(
           pendingDesktopUnlockReason: reason,
           desktopUnlockRequestSeq: state.desktopUnlockRequestSeq + 1,
@@ -244,6 +245,8 @@ class SessionNotifier extends Notifier<SessionState> {
   Future<void> _hydrateExternalUnlock() async {
     final startEpoch = _epoch;
     await refreshStatus();
+    if (_disposed || _epoch != startEpoch || !state.isUnlocked) return;
+    await refreshBiometricCapability();
     if (_disposed || _epoch != startEpoch || !state.isUnlocked) return;
     await ref.read(vaultProvider.notifier).loadAll();
   }
@@ -485,7 +488,7 @@ class SessionNotifier extends Notifier<SessionState> {
   }
 
   Future<void> logout() async {
-    _stateActionSeq++;
+    final actionSeq = ++_stateActionSeq;
     final prevAccountId = state.accountId;
     _epoch++;
     ref.read(vaultProvider.notifier).clear();
@@ -505,7 +508,10 @@ class SessionNotifier extends Notifier<SessionState> {
               .clearBiometricUserKey(accountId: prevAccountId);
         } catch (_) {}
       }
-      if (!_disposed && state.isLoggedOut) {
+      if (!_disposed &&
+          state.isLoggedOut &&
+          !state.isBusy &&
+          _stateActionSeq == actionSeq) {
         ref.read(vaultProvider.notifier).clear();
         ref.read(settingsProvider.notifier).resetBiometricUnlockEnabled();
         state = const SessionState(authState: SessionAuthState.loggedOut);
@@ -592,8 +598,7 @@ class SessionNotifier extends Notifier<SessionState> {
       online: status.online,
       isBusy: false,
       biometricCapability: biometricCapability,
-      clearBiometricCapability:
-          biometricCapability == null && shouldClearSecrets,
+      clearBiometricCapability: biometricCapability == null && clearIdentity,
       lastSyncUtc: status.lastSyncUtc,
       clearLastSyncUtc: clearIdentity && status.lastSyncUtc == null,
       encryptionProfile: status.encryptionProfile,

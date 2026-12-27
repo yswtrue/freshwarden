@@ -144,32 +144,38 @@ class VaultState {
 
 class VaultNotifier extends Notifier<VaultState> {
   int _epoch = 0;
+  int _loadSeq = 0;
+  int _selectSeq = 0;
 
   FreshWardenBridge get _bridge => ref.read(bridgeProvider);
 
   @override
   VaultState build() {
     _epoch++;
+    _loadSeq++;
+    _selectSeq++;
     return const VaultState();
   }
 
   /// Loads item summaries, folders, collections, and organizations from the bridge.
   Future<void> loadAll() async {
     final startEpoch = _epoch;
+    final loadSeq = ++_loadSeq;
+    _selectSeq++;
     state = state.copyWith(isLoading: true, clearError: true);
     try {
       // Load collections before items so bridges that derive readOnly flags from
       // cached collection metadata (e.g., FrbFreshWardenBridge) classify items
       // deterministically with no race.
       final collections = await _bridge.listCollections();
-      if (_epoch != startEpoch) return;
+      if (_epoch != startEpoch || _loadSeq != loadSeq) return;
 
       final results = await Future.wait([
         _bridge.listItems(),
         _bridge.listFolders(),
         _bridge.listOrganizations(),
       ]);
-      if (_epoch != startEpoch) return;
+      if (_epoch != startEpoch || _loadSeq != loadSeq) return;
 
       final items = results[0] as List<VaultItemSummary>;
       final folders = results[1] as List<FolderDto>;
@@ -179,22 +185,25 @@ class VaultNotifier extends Notifier<VaultState> {
       String? itemError;
       var selectedId = state.selectedItemId;
       if (selectedId != null && items.any((i) => i.id == selectedId)) {
+        final itemSelectSeq = ++_selectSeq;
         try {
           final fetched = await _bridge.getItem(selectedId);
-          if (_epoch != startEpoch) return;
-          if (state.selectedItemId == selectedId) {
+          if (_epoch != startEpoch || _loadSeq != loadSeq) return;
+          if (_selectSeq == itemSelectSeq &&
+              state.selectedItemId == selectedId) {
             refreshedSelected = fetched;
           } else {
             selectedId = state.selectedItemId;
             refreshedSelected = state.selectedItem;
           }
         } on FreshWardenException catch (e) {
-          if (_epoch != startEpoch) return;
+          if (_epoch != startEpoch || _loadSeq != loadSeq) return;
           if (e.code == FreshWardenErrorCode.locked) {
             clear();
             return;
           }
-          if (state.selectedItemId == selectedId) {
+          if (_selectSeq == itemSelectSeq &&
+              state.selectedItemId == selectedId) {
             refreshedSelected = null;
             itemError = e.message;
           } else {
@@ -221,7 +230,7 @@ class VaultNotifier extends Notifier<VaultState> {
       );
       unawaited(syncPendingMobileAutofillUsage());
     } on FreshWardenException catch (e) {
-      if (_epoch != startEpoch) return;
+      if (_epoch != startEpoch || _loadSeq != loadSeq) return;
       if (e.code == FreshWardenErrorCode.locked) {
         clear();
         return;
@@ -231,6 +240,8 @@ class VaultNotifier extends Notifier<VaultState> {
   }
 
   Future<void> selectItem(String? id) async {
+    final startEpoch = _epoch;
+    final selectSeq = ++_selectSeq;
     if (id == null) {
       state = state.copyWith(
         clearSelectedItemId: true,
@@ -239,7 +250,6 @@ class VaultNotifier extends Notifier<VaultState> {
       );
       return;
     }
-    final startEpoch = _epoch;
     final switchingIds = state.selectedItemId != id;
     state = state.copyWith(
       selectedItemId: id,
@@ -248,12 +258,12 @@ class VaultNotifier extends Notifier<VaultState> {
     );
     try {
       final detail = await _bridge.getItem(id);
-      if (_epoch != startEpoch) return;
+      if (_epoch != startEpoch || _selectSeq != selectSeq) return;
       if (state.selectedItemId == id) {
         state = state.copyWith(selectedItem: detail, clearError: true);
       }
     } on FreshWardenException catch (e) {
-      if (_epoch != startEpoch) return;
+      if (_epoch != startEpoch || _selectSeq != selectSeq) return;
       if (e.code == FreshWardenErrorCode.locked) {
         clear();
         return;
@@ -526,6 +536,8 @@ class VaultNotifier extends Notifier<VaultState> {
   /// Immediately clears all in-memory decrypted vault items, selected details, and metadata.
   void clear() {
     _epoch++;
+    _loadSeq++;
+    _selectSeq++;
     state = const VaultState();
   }
 }

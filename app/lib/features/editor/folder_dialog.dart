@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../bridge/models.dart';
 import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
+import '../desktop/approval_dialog_scaffold.dart';
 
 /// Modal dialog for creating or renaming a vault folder.
 class FolderDialog extends ConsumerStatefulWidget {
@@ -68,7 +69,7 @@ class _FolderDialogState extends ConsumerState<FolderDialog> {
         result = await notifier.createFolder(trimmed);
       }
       if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
-      Navigator.of(context).pop(result);
+      safeDismissRoute(context, result);
     } on FreshWardenException catch (e) {
       if (!mounted) return;
       setState(() {

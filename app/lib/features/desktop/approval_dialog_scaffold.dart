@@ -2,14 +2,15 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/models.dart';
 
-/// Safely dismisses the active [ModalRoute] for [context], removing it even if
-/// another route has been pushed above it.
-void safeDismissRoute(BuildContext context) {
+/// Safely dismisses the active [ModalRoute] for [context], returning [result]
+/// when it is the current route, or removing it directly when another route has
+/// been pushed above it (in which case the route resolves with `null`).
+void safeDismissRoute<T>(BuildContext context, [T? result]) {
   final route = ModalRoute.of(context);
   if (route == null || !route.isActive) return;
   final navigator = Navigator.of(context);
   if (route.isCurrent) {
-    navigator.pop();
+    navigator.pop(result);
   } else {
     navigator.removeRoute(route);
   }

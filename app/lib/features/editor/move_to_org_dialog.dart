@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../bridge/models.dart';
 import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
+import '../desktop/approval_dialog_scaffold.dart';
 import '../vault/sidebar_nav.dart';
 
 /// Displays an explicit confirmation dialog before downgrading an item from
@@ -175,7 +176,7 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
             confirmV1Downgrade: confirmV1Downgrade,
           );
       if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
-      Navigator.of(context).pop(moved);
+      safeDismissRoute(context, moved);
     } on FreshWardenException catch (e) {
       if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
       if (e.code == FreshWardenErrorCode.downgradeConfirmationRequired &&
