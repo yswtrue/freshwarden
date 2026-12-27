@@ -419,8 +419,8 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                               enabled: !session.isBusy,
                               autocorrect: false,
                               enableSuggestions: false,
-                              decoration: const InputDecoration(
-                                labelText: 'Client ID',
+                              decoration: InputDecoration(
+                                labelText: l10n.clientIdLabel,
                                 hintText: 'user.xxxxxxxx-xxxx-xxxx-xxxx',
                               ),
                             ),
@@ -433,11 +433,11 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                               enableSuggestions: false,
                               autocorrect: false,
                               decoration: InputDecoration(
-                                labelText: 'Client Secret',
+                                labelText: l10n.clientSecretLabel,
                                 suffixIcon: IconButton(
                                   tooltip: _obscureApiSecret
-                                      ? 'Show secret'
-                                      : 'Hide secret',
+                                      ? l10n.showValue
+                                      : l10n.hideValue,
                                   onPressed: () {
                                     setState(() {
                                       _obscureApiSecret = !_obscureApiSecret;

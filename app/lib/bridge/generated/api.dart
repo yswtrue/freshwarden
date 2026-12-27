@@ -295,6 +295,20 @@ Future<ExportVaultResultFfi> exportVault({
   exportPassword: exportPassword,
 );
 
+/// Exports the unlocked vault after re-verifying the master password and writes it atomically
+/// to `destination_path` with `0o600` permissions on Unix (never returning plaintext across FFI).
+Future<String> exportVaultToFile({
+  required String masterPassword,
+  required ExportFormatDto format,
+  String? exportPassword,
+  required String destinationPath,
+}) => RustLib.instance.api.crateApiExportVaultToFile(
+  masterPassword: masterPassword,
+  format: format,
+  exportPassword: exportPassword,
+  destinationPath: destinationPath,
+);
+
 /// Changes the authenticated account's master password on the server and locks the session.
 Future<void> changeMasterPassword({
   required String currentPassword,

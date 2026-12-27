@@ -187,15 +187,30 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
       StreamController<VaultUiEvent>.broadcast();
 
   StreamSubscription<ffi_events.VaultUiEvent>? _eventSub;
+  Timer? _eventReconnectTimer;
+  int _eventReconnectAttempts = 0;
   Future<void>? _initFuture;
   bool _initialized = false;
   bool _disposed = false;
+  bool _shuttingDown = false;
+  String? _lastAccountId;
 
+  bool _collectionsLoaded = false;
+  Set<String> _knownCollectionIds = const {};
   Set<String> _readOnlyCollectionIds = const {};
+  Map<String, String> _collectionOrgById = const {};
   // Caches non-secret item metadata (revisionDate, deletedDate, attachments,
   // profile, signature) from the last caller-visible fetch/save so updateItem
   // never silently refreshes and overwrites revisionDate from the server.
   final Map<String, _CachedItemMeta> _itemMetadataCache = {};
+
+  void _clearSessionCaches() {
+    _itemMetadataCache.clear();
+    _collectionsLoaded = false;
+    _knownCollectionIds = const {};
+    _readOnlyCollectionIds = const {};
+    _collectionOrgById = const {};
+  }
 
   static bool _rustLibInitialized = false;
 
@@ -223,32 +238,42 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
     return _initFuture ??= _doInitialize();
   }
 
-  String _resolveEmbeddedDbPath() {
+  Future<String> _resolveEmbeddedDbPath() async {
     final override = embeddedDbPath?.trim();
     if (override != null && override.isNotEmpty) {
       return override;
     }
-    if (!kIsWeb && Platform.isIOS) {
-      final home = Platform.environment['HOME']?.trim();
-      if (home != null && home.isNotEmpty) {
-        final normalized = home == '/'
-            ? ''
-            : (home.endsWith('/') ? home.substring(0, home.length - 1) : home);
-        return '$normalized/Documents/vault.db';
-      }
+    final noBackupDir = await _mobilePlatformHost.getNoBackupDir();
+    if (noBackupDir != null && noBackupDir.trim().isNotEmpty) {
+      final normalized = noBackupDir.trim().endsWith('/')
+          ? noBackupDir.trim().substring(0, noBackupDir.trim().length - 1)
+          : noBackupDir.trim();
+      return '$normalized/vault.db';
     }
-    return '/data/user/0/com.freshwarden/no_backup/vault.db';
+    final home = Platform.environment['HOME']?.trim();
+    if (home != null && home.isNotEmpty) {
+      final normalized = home == '/'
+          ? ''
+          : (home.endsWith('/') ? home.substring(0, home.length - 1) : home);
+      return '$normalized/Documents/vault.db';
+    }
+    throw const FreshWardenException(
+      code: FreshWardenErrorCode.platformUnavailable,
+      message: 'Unable to resolve mobile no-backup storage directory.',
+    );
   }
 
   Future<void> _doInitialize() async {
+    _shuttingDown = false;
     try {
       await _initRustLibFn();
       if (_isMobileMode) {
         final idleSecs =
             embeddedIdleTimeoutSecs < 1 ? 1 : embeddedIdleTimeoutSecs;
+        final dbPath = await _resolveEmbeddedDbPath();
         // Cross-process noBackupFilesDir/App Group CallbackSecretStore enrollment follows docs/mobile-architecture-and-signing.md §5.
         await _configureEmbeddedClientFn(
-          dbPath: _resolveEmbeddedDbPath(),
+          dbPath: dbPath,
           serverUrl: null,
           idleTimeoutSecs: BigInt.from(idleSecs),
         );
@@ -263,28 +288,60 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
     }
   }
 
+  void _scheduleEventReconnect() {
+    if (_disposed || _shuttingDown || !_initialized) return;
+    if (_eventReconnectTimer != null || _eventSub != null) return;
+    final delayMs = (250 << _eventReconnectAttempts.clamp(0, 5)).clamp(250, 8000);
+    _eventReconnectAttempts++;
+    _eventReconnectTimer = Timer(Duration(milliseconds: delayMs), () {
+      _eventReconnectTimer = null;
+      if (_disposed || _shuttingDown || !_initialized) return;
+      _startEventStream();
+    });
+  }
+
   void _startEventStream() {
-    if (_disposed || _eventSub != null) return;
+    if (_disposed || _shuttingDown || _eventSub != null) return;
+    _eventReconnectTimer?.cancel();
+    _eventReconnectTimer = null;
     try {
       _eventSub = ffi_api.subscribeEventsStream().listen(
         (event) {
+          _eventReconnectAttempts = 0;
+          if (event is ffi_events.VaultUiEvent_Locked) {
+            _clearSessionCaches();
+          }
           if (!_disposed) {
             _eventsController.add(_fromFfiEvent(event));
           }
         },
         onError: (_) {
+          _eventSub = null;
           if (!_disposed) {
             _eventsController.add(const VaultUiEvent.disconnected());
+            _scheduleEventReconnect();
           }
         },
+        onDone: () {
+          _eventSub = null;
+          if (!_disposed && !_shuttingDown) {
+            _eventsController.add(const VaultUiEvent.disconnected());
+            _scheduleEventReconnect();
+          }
+        },
+        cancelOnError: true,
       );
     } catch (_) {
-      // Event stream failures surface as offline/disconnected state on next call.
+      _eventSub = null;
+      _scheduleEventReconnect();
     }
   }
 
   Future<T> _guard<T>(Future<T> Function() action) async {
     await _ensureInitialized();
+    if (_initialized && _eventSub == null && !_disposed && !_shuttingDown) {
+      _startEventStream();
+    }
     try {
       return await action();
     } catch (err) {
@@ -332,6 +389,7 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
     String? newDeviceOtp,
   }) =>
       _guard(() async {
+        _clearSessionCaches();
         final status = await ffi_api.loginPassword(
           serverUrl: serverUrl,
           customCaPem: customCaPem,
@@ -357,6 +415,7 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
     required String clientSecret,
   }) =>
       _guard(() async {
+        _clearSessionCaches();
         final status = await ffi_api.loginApiKey(
           serverUrl: serverUrl,
           customCaPem: customCaPem,
@@ -368,9 +427,17 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
 
   @override
   Future<void> logout() => _guard(() async {
-        _readOnlyCollectionIds = const {};
-        _itemMetadataCache.clear();
+        final prevAccountId = _lastAccountId;
+        _clearSessionCaches();
+        _lastAccountId = null;
         await ffi_api.logout();
+        if (_isMobileMode &&
+            prevAccountId != null &&
+            prevAccountId.isNotEmpty) {
+          await _mobilePlatformHost.clearBiometricUserKey(
+            accountId: prevAccountId,
+          );
+        }
       });
 
   @override
@@ -429,15 +496,20 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
 
   @override
   Future<void> lock() => _guard(() async {
-        _itemMetadataCache.clear();
+        _clearSessionCaches();
         await ffi_api.lockVault();
       });
 
   @override
   Future<void> shutdownAgent() async {
-    _itemMetadataCache.clear();
+    _shuttingDown = true;
+    _clearSessionCaches();
+    _eventReconnectTimer?.cancel();
+    _eventReconnectTimer = null;
     final sub = _eventSub;
     _eventSub = null;
+    _initialized = false;
+    _initFuture = null;
     try {
       await sub?.cancel();
     } catch (_) {}
@@ -577,9 +649,14 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
   @override
   Future<List<CollectionDto>> listCollections() => _guard(() async {
         final cols = await ffi_api.listCollections();
+        _collectionsLoaded = true;
+        _knownCollectionIds = {for (final c in cols) c.id};
         _readOnlyCollectionIds = {
           for (final c in cols)
             if (c.readOnly) c.id,
+        };
+        _collectionOrgById = {
+          for (final c in cols) c.id: c.organizationId,
         };
         return cols
             .map(
@@ -588,6 +665,8 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
                 organizationId: c.organizationId,
                 name: c.name,
                 readOnly: c.readOnly,
+                hidePasswords: c.hidePasswords,
+                manage: c.manage,
               ),
             )
             .toList(growable: false);
@@ -624,7 +703,13 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
         final match = updated.attachments
                 .where((a) => a.fileName == fileName)
                 .lastOrNull ??
-            updated.attachments.last;
+            updated.attachments.lastOrNull;
+        if (match == null) {
+          throw const FreshWardenException(
+            code: FreshWardenErrorCode.internal,
+            message: 'Uploaded attachment missing from response.',
+          );
+        }
         return _fromFfiAttachment(match);
       });
 
@@ -807,7 +892,27 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
 
   @override
   Future<BiometricCapabilityDto> setBiometricEnabled(bool enabled) async {
-    await _guard(() => _setBiometricUnlockFn(enabled: enabled));
+    final status = await _guard(() => _setBiometricUnlockFn(enabled: enabled));
+    final accountId = status.accountId ?? _lastAccountId;
+    if (_isMobileMode && accountId != null && accountId.isNotEmpty) {
+      if (enabled) {
+        final enrolled = await _mobilePlatformHost.enrollBiometricUserKey(
+          accountId: accountId,
+          reason: 'Enable biometric unlock for FreshWarden',
+        );
+        if (!enrolled) {
+          try {
+            await _guard(() => _setBiometricUnlockFn(enabled: false));
+          } catch (_) {}
+          throw const FreshWardenException(
+            code: FreshWardenErrorCode.platformUnavailable,
+            message: 'Biometric key enrollment was cancelled or failed.',
+          );
+        }
+      } else {
+        await _mobilePlatformHost.clearBiometricUserKey(accountId: accountId);
+      }
+    }
     return getBiometricCapability();
   }
 
@@ -909,26 +1014,58 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
       });
 
   @override
+  Future<String> exportVaultToFile({
+    required String masterPassword,
+    required ExportFormat format,
+    String? exportPassword,
+    required String destinationPath,
+  }) =>
+      _guard(() async {
+        final ffiFormat = switch (format) {
+          ExportFormat.json => ffi_dto.ExportFormatDto.json,
+          ExportFormat.csv => ffi_dto.ExportFormatDto.csv,
+          ExportFormat.encryptedJson => ffi_dto.ExportFormatDto.encryptedJson,
+        };
+        return ffi_api.exportVaultToFile(
+          masterPassword: masterPassword,
+          format: ffiFormat,
+          exportPassword: exportPassword,
+          destinationPath: destinationPath,
+        );
+      });
+
+  @override
   Future<void> changeMasterPassword({
     required String currentPassword,
     required String newPassword,
     String? newHint,
   }) =>
-      _guard(
-        () => ffi_api.changeMasterPassword(
+      _guard(() async {
+        await ffi_api.changeMasterPassword(
           currentPassword: currentPassword,
           newPassword: newPassword,
           newHint: newHint,
-        ),
-      );
+        );
+        _clearSessionCaches();
+      });
 
   @override
   Future<void> deleteAccount({
     required String masterPassword,
   }) =>
-      _guard(
-        () => ffi_api.deleteAccount(masterPassword: masterPassword),
-      );
+      _guard(() async {
+        final prevAccountId = _lastAccountId;
+        await ffi_api.deleteAccount(masterPassword: masterPassword);
+        _clearSessionCaches();
+        _lastAccountId = null;
+        if (_isMobileMode &&
+            prevAccountId != null &&
+            prevAccountId.isNotEmpty) {
+          await _mobilePlatformHost.clearBiometricUserKey(
+            accountId: prevAccountId,
+          );
+        }
+      });
 
   @override
   Future<DebugLogsInfo> setDebugMode(bool enabled) => _guard(() async {
@@ -993,9 +1130,11 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
   @override
   void dispose() {
     _disposed = true;
+    _eventReconnectTimer?.cancel();
+    _eventReconnectTimer = null;
     _eventSub?.cancel();
     _eventSub = null;
-    _itemMetadataCache.clear();
+    _clearSessionCaches();
     _eventsController.close();
   }
 
@@ -1009,9 +1148,15 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
     );
   }
 
-  bool _isReadOnly(List<String> collectionIds) {
-    if (collectionIds.isEmpty || _readOnlyCollectionIds.isEmpty) return false;
-    return collectionIds.every(_readOnlyCollectionIds.contains);
+  bool _isReadOnly(String? organizationId, List<String> collectionIds) {
+    if (organizationId == null || organizationId.isEmpty) return false;
+    if (!_collectionsLoaded || collectionIds.isEmpty) return true;
+    return collectionIds.any(
+      (id) =>
+          !_knownCollectionIds.contains(id) ||
+          _readOnlyCollectionIds.contains(id) ||
+          _collectionOrgById[id] != organizationId,
+    );
   }
 
   SessionStatus _fromFfiSessionStatus(
@@ -1020,18 +1165,30 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
     String? serverUrl,
     DateTime? lastSyncUtc,
   }) {
+    _lastAccountId = status.accountId;
     final authState = status.unlocked
         ? SessionAuthState.unlocked
         : (status.accountId != null
             ? SessionAuthState.locked
             : SessionAuthState.loggedOut);
+    final parsedSyncUtc = lastSyncUtc ??
+        (status.lastSyncUtc != null
+            ? DateTime.fromMillisecondsSinceEpoch(
+                status.lastSyncUtc!.toInt() * 1000,
+                isUtc: true,
+              )
+            : null);
+    final profile = status.encryptionProfile != null
+        ? _fromFfiProfile(status.encryptionProfile!)
+        : EncryptionProfile.v1;
     return SessionStatus(
       authState: authState,
       accountId: status.accountId,
       email: email ?? status.email,
       serverUrl: serverUrl ?? status.serverUrl,
       online: status.online,
-      lastSyncUtc: lastSyncUtc,
+      lastSyncUtc: parsedSyncUtc,
+      encryptionProfile: profile,
     );
   }
 
@@ -1062,7 +1219,7 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
       hasPasskey: s.hasPasskey,
       profile: _fromFfiProfile(s.profile),
       signature: _fromFfiSignature(s.signature),
-      readOnly: _isReadOnly(s.collectionIds),
+      readOnly: _isReadOnly(s.organizationId, s.collectionIds),
     );
   }
 
@@ -1093,7 +1250,7 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
       data: _fromFfiItemData(item.data),
       profile: _fromFfiProfile(item.profile),
       signature: _fromFfiSignature(item.signature),
-      readOnly: _isReadOnly(item.collectionIds),
+      readOnly: _isReadOnly(item.organizationId, item.collectionIds),
     );
   }
 
@@ -1494,10 +1651,18 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
             code: FreshWardenErrorCode.networkRequired,
             message: message,
           ),
-        ffi_dto.FrbError_DowngradeConfirmationRequired(:final message) =>
+        ffi_dto.FrbError_DowngradeConfirmationRequired(
+          :final message,
+          :final downgradeFrom,
+          :final downgradeTo,
+        ) =>
           FreshWardenException(
             code: FreshWardenErrorCode.downgradeConfirmationRequired,
             message: message,
+            downgradeFrom:
+                downgradeFrom == null ? null : _fromFfiProfile(downgradeFrom),
+            downgradeTo:
+                downgradeTo == null ? null : _fromFfiProfile(downgradeTo),
           ),
         ffi_dto.FrbError_ReadOnlyCollection(:final message) =>
           FreshWardenException(
@@ -1536,6 +1701,14 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
           ),
         ffi_dto.FrbError_InvalidInput(:final message) => FreshWardenException(
             code: FreshWardenErrorCode.invalidInput,
+            message: message,
+          ),
+        ffi_dto.FrbError_NotFound(:final message) => FreshWardenException(
+            code: FreshWardenErrorCode.notFound,
+            message: message,
+          ),
+        ffi_dto.FrbError_Conflict(:final message) => FreshWardenException(
+            code: FreshWardenErrorCode.conflict,
             message: message,
           ),
         ffi_dto.FrbError_Internal(:final message) => FreshWardenException(

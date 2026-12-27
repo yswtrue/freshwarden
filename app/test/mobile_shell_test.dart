@@ -118,7 +118,11 @@ class _FakeMobilePlatformHost implements MobilePlatformHost {
     assurance: BiometricAssurance.hardwareBound,
   );
   bool nextAuthResult = true;
-  final Map<String, Uint8List> store = {};
+  bool nextEnrollResult = true;
+  String? noBackupDir = '/data/user/10/com.freshwarden/no_backup';
+  final List<String?> drainedAccountIds = [];
+  final List<({String accountId, String reason})> enrollCalls = [];
+  final List<String> clearCalls = [];
 
   @override
   Future<BiometricCapabilityDto> biometricCapability() async {
@@ -146,37 +150,33 @@ class _FakeMobilePlatformHost implements MobilePlatformHost {
     return nextScanResult;
   }
 
-  @override
-  Future<void> keystoreSet({
-    required String accountId,
-    required String key,
-    required Uint8List bytes,
-  }) async {
-    store['$accountId:$key'] = Uint8List.fromList(bytes);
-  }
-
-  @override
-  Future<Uint8List?> keystoreGet({
-    required String accountId,
-    required String key,
-  }) async =>
-      store['$accountId:$key'];
-
-  @override
-  Future<void> keystoreDelete({
-    required String accountId,
-    required String key,
-  }) async {
-    store.remove('$accountId:$key');
-  }
-
   List<Map<String, Object?>> pendingAutofillUsage = [];
 
   @override
-  Future<List<Map<String, Object?>>> drainPendingAutofillUsage() async {
+  Future<List<Map<String, Object?>>> drainPendingAutofillUsage({
+    String? accountId,
+  }) async {
+    drainedAccountIds.add(accountId);
     final drained = List<Map<String, Object?>>.from(pendingAutofillUsage);
     pendingAutofillUsage.clear();
     return drained;
+  }
+
+  @override
+  Future<String?> getNoBackupDir() async => noBackupDir;
+
+  @override
+  Future<bool> enrollBiometricUserKey({
+    required String accountId,
+    required String reason,
+  }) async {
+    enrollCalls.add((accountId: accountId, reason: reason));
+    return nextEnrollResult;
+  }
+
+  @override
+  Future<void> clearBiometricUserKey({required String accountId}) async {
+    clearCalls.add(accountId);
   }
 }
 
@@ -561,7 +561,6 @@ void main() {
       TestWidgetsFlutterBinding.ensureInitialized();
       const channel = MethodChannel('com.freshwarden/mobile_platform');
       final recorded = <MethodCall>[];
-      final sampleBytes = Uint8List.fromList([1, 2, 3, 4]);
 
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(channel, (call) async {
@@ -576,9 +575,16 @@ void main() {
           'copySensitiveClipboard' => null,
           'scanQrCode' =>
             'otpauth://totp/Test:a@b.com?secret=JBSWY3DPEHPK3PXP',
-          'keystoreSet' => null,
-          'keystoreGet' => sampleBytes,
-          'keystoreDelete' => null,
+          'drainPendingAutofillUsage' => <Map<String, Object?>>[
+              {
+                'accountId': 'acct-1',
+                'cipherId': 'cipher-1',
+                'usedAtMs': 1766570000000,
+              },
+            ],
+          'getNoBackupDir' => '/data/user/10/com.freshwarden/no_backup',
+          'enrollBiometricUserKey' => true,
+          'clearBiometricUserKey' => null,
           _ => null,
         };
       });
@@ -599,16 +605,22 @@ void main() {
         await mobile.scanQrCode(),
         'otpauth://totp/Test:a@b.com?secret=JBSWY3DPEHPK3PXP',
       );
-      await mobile.keystoreSet(
-        accountId: 'acct-1',
-        key: 'refresh',
-        bytes: sampleBytes,
+      final drained =
+          await mobile.drainPendingAutofillUsage(accountId: 'acct-1');
+      expect(drained, hasLength(1));
+      expect(drained.single['cipherId'], 'cipher-1');
+      expect(
+        await mobile.getNoBackupDir(),
+        '/data/user/10/com.freshwarden/no_backup',
       );
       expect(
-        await mobile.keystoreGet(accountId: 'acct-1', key: 'refresh'),
-        sampleBytes,
+        await mobile.enrollBiometricUserKey(
+          accountId: 'acct-1',
+          reason: 'Enroll biometrics',
+        ),
+        isTrue,
       );
-      await mobile.keystoreDelete(accountId: 'acct-1', key: 'refresh');
+      await mobile.clearBiometricUserKey(accountId: 'acct-1');
 
       expect(
         recorded.map((c) => c.method).toList(),
@@ -617,20 +629,20 @@ void main() {
           'authenticateBiometrics',
           'copySensitiveClipboard',
           'scanQrCode',
-          'keystoreSet',
-          'keystoreGet',
-          'keystoreDelete',
+          'drainPendingAutofillUsage',
+          'getNoBackupDir',
+          'enrollBiometricUserKey',
+          'clearBiometricUserKey',
         ],
       );
       expect(recorded[1].arguments, {'reason': 'Unlock'});
       expect(recorded[2].arguments, {'text': 's3cr3t', 'ttlSeconds': 30});
-      expect(recorded[4].arguments, {
+      expect(recorded[4].arguments, {'accountId': 'acct-1'});
+      expect(recorded[6].arguments, {
         'accountId': 'acct-1',
-        'key': 'refresh',
-        'bytes': sampleBytes,
+        'reason': 'Enroll biometrics',
       });
-      expect(recorded[5].arguments, {'accountId': 'acct-1', 'key': 'refresh'});
-      expect(recorded[6].arguments, {'accountId': 'acct-1', 'key': 'refresh'});
+      expect(recorded[7].arguments, {'accountId': 'acct-1'});
 
       // Fail-closed assurance parsing when assurance is missing or unrecognized.
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -668,9 +680,12 @@ void main() {
   test(
     'test_frb_bridge_mobile_mode_configures_embedded_client',
     () async {
+      final host = _FakeMobilePlatformHost()
+        ..noBackupDir = '/data/user/10/com.freshwarden/no_backup';
       final calls = <({String dbPath, String? serverUrl, BigInt idleSecs})>[];
       final defaultBridge = FrbFreshWardenBridge(
         forceMobileMode: true,
+        mobilePlatformHost: host,
         embeddedIdleTimeoutSecs: 0,
         initRustLibFn: () async {},
         configureEmbeddedClientFn: ({
@@ -694,7 +709,7 @@ void main() {
         throwsA(isA<FreshWardenException>()),
       );
       expect(calls, hasLength(1));
-      expect(calls.single.dbPath.trim(), isNotEmpty);
+      expect(calls.single.dbPath, '/data/user/10/com.freshwarden/no_backup/vault.db');
       expect(calls.single.serverUrl, isNull);
       expect(calls.single.idleSecs, BigInt.one);
 

@@ -5,6 +5,7 @@
 //! channel, and runs a background idle-lock watcher that zeroizes in-memory keys and
 //! emits [`VaultUiEvent::Locked`] automatically when the idle timeout expires.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -30,7 +31,9 @@ use fw_storage::{AccountId, SecretStore, VaultStore};
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use zeroize::Zeroizing;
 
-use crate::client::{generate_passphrase_local, generate_username_local, CoreClient};
+use crate::client::{
+    generate_passphrase_local, generate_username_local, write_export_atomic_0600, CoreClient,
+};
 use crate::dto::{
     AttachmentMetaDto, BankAccountDataDto, BiometricStatusDto, CardDataDto, CipherTypeDto,
     CollectionDto, CustomFieldDto, DebugLogsDto, DownloadedAttachmentDto, DriversLicenseDataDto,
@@ -49,6 +52,8 @@ const EVENT_BUFFER_CAPACITY: usize = 128;
 const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 const DEFAULT_IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const EMBEDDED_PROTOCOL_VERSION: u32 = 0;
+const MAX_EMBEDDED_DEBUG_LOG_ENTRIES: usize = 500;
+const MAX_EMBEDDED_DEBUG_LOG_LINE_LEN: usize = 512;
 
 const MOBILE_SSH_UNAVAILABLE_NOTICE: &str = "SSH Agent is not available on mobile platforms.";
 
@@ -141,11 +146,64 @@ impl EmbeddedCoreConfig {
     }
 }
 
+#[derive(Default)]
+struct EmbeddedDebugLogState {
+    debug_mode: bool,
+    entries: VecDeque<String>,
+}
+
+impl EmbeddedDebugLogState {
+    fn push(&mut self, msg: &str) {
+        let sanitized = redact_debug_log_line(msg);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let line = format!("[{ts}] {sanitized}");
+        if self.entries.len() >= MAX_EMBEDDED_DEBUG_LOG_ENTRIES {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(line);
+    }
+}
+
+fn redact_debug_log_line(input: &str) -> String {
+    let mut out = input.replace(['\r', '\n'], " ");
+    for marker in [
+        "password=",
+        "secret=",
+        "token=",
+        "authorization:",
+        "bearer ",
+        "otpauth://",
+        "otpauth-migration://",
+    ] {
+        let lower = out.to_ascii_lowercase();
+        if let Some(idx) = lower.find(marker) {
+            let prefix = &out[..idx + marker.len()];
+            out = format!("{prefix}[REDACTED]");
+        }
+    }
+    if out.len() > MAX_EMBEDDED_DEBUG_LOG_LINE_LEN {
+        let mut end = MAX_EMBEDDED_DEBUG_LOG_LINE_LEN;
+        while !out.is_char_boundary(end) && end > 0 {
+            end -= 1;
+        }
+        out.truncate(end);
+        out.push_str("...");
+    }
+    out
+}
+
 /// In-process [`CoreClient`] driving [`VaultCore`] directly without an IPC daemon.
 pub struct EmbeddedCoreClient {
     core: Arc<Mutex<VaultCore>>,
     events_tx: broadcast::Sender<VaultUiEvent>,
-    shutdown_tx: watch::Sender<bool>,
+    shutdown_tx: std::sync::Mutex<Option<watch::Sender<bool>>>,
+    idle_check_interval: Duration,
+    meta_store: Option<std::sync::Mutex<VaultStore>>,
+    last_sync_utc: std::sync::Mutex<Option<i64>>,
+    debug_logs: std::sync::Mutex<EmbeddedDebugLogState>,
 }
 
 impl EmbeddedCoreClient {
@@ -168,6 +226,9 @@ impl EmbeddedCoreClient {
         let store = VaultStore::open(&config.db_path).map_err(|err| FrbError::Internal {
             message: format!("failed to open vault store: {err}"),
         })?;
+        let meta_store = VaultStore::open(&config.db_path)
+            .ok()
+            .map(std::sync::Mutex::new);
         let api = BitwardenApiClient::new(
             ServerEndpoints::official_us(),
             config.device_id,
@@ -189,10 +250,9 @@ impl EmbeddedCoreClient {
             core.configure_server(url, config.custom_ca_pem.as_deref())
                 .map_err(FrbError::from)?;
         }
-        Ok(Self::from_core(
-            Arc::new(Mutex::new(core)),
-            config.idle_check_interval,
-        ))
+        let mut client = Self::from_core(Arc::new(Mutex::new(core)), config.idle_check_interval);
+        client.meta_store = meta_store;
+        Ok(client)
     }
 
     /// Wraps an existing `Arc<Mutex<VaultCore>>` and starts the background idle-lock watcher.
@@ -208,16 +268,87 @@ impl EmbeddedCoreClient {
         Self {
             core,
             events_tx,
-            shutdown_tx,
+            shutdown_tx: std::sync::Mutex::new(Some(shutdown_tx)),
+            idle_check_interval,
+            meta_store: None,
+            last_sync_utc: std::sync::Mutex::new(None),
+            debug_logs: std::sync::Mutex::new(EmbeddedDebugLogState::default()),
         }
     }
 
-    fn status_snapshot(guard: &VaultCore) -> SessionStatusDto {
+    fn ensure_idle_watcher(&self) {
+        let Ok(mut slot) = self.shutdown_tx.lock() else {
+            return;
+        };
+        if slot.is_some() {
+            return;
+        }
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        spawn_idle_watcher(
+            Arc::clone(&self.core),
+            self.events_tx.clone(),
+            self.idle_check_interval,
+            shutdown_rx,
+        );
+        *slot = Some(shutdown_tx);
+    }
+
+    fn record_debug_event(&self, message: &str) {
+        if let Ok(mut logs) = self.debug_logs.lock() {
+            if logs.debug_mode {
+                logs.push(message);
+            }
+        }
+    }
+
+    fn set_last_sync_now(&self) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        if let Ok(mut slot) = self.last_sync_utc.lock() {
+            *slot = Some(now);
+        }
+    }
+
+    fn clear_last_sync(&self) {
+        if let Ok(mut slot) = self.last_sync_utc.lock() {
+            *slot = None;
+        }
+    }
+
+    fn status_snapshot(&self, guard: &VaultCore) -> SessionStatusDto {
         let summary = guard.active_account_profile_summary();
         let (account_id, email, server_url) = match summary {
             Some((id, mail, url)) => (Some(id), Some(mail), Some(url)),
             None => (guard.active_account_id().map(|id| id.0), None, None),
         };
+        let mut encryption_profile: Option<EncryptionProfileDto> = None;
+        let mut last_sync_utc: Option<i64> = None;
+
+        if let (Some(ref store_mutex), Some(ref acct_id)) = (&self.meta_store, &account_id) {
+            if let Ok(store) = store_mutex.lock() {
+                if let Ok(Some(profile)) = store.get_account_profile(&AccountId(acct_id.clone())) {
+                    encryption_profile = parse_profile_hint_dto(&profile.encryption_profile_hint);
+                    last_sync_utc = profile.last_sync_utc;
+                }
+            }
+        }
+        if last_sync_utc.is_none() && account_id.is_some() {
+            if let Ok(slot) = self.last_sync_utc.lock() {
+                last_sync_utc = *slot;
+            }
+        }
+        if encryption_profile.is_none() && guard.is_unlocked() {
+            if let Ok(items) = guard.list_items() {
+                if let Some(personal) = items.iter().find(|item| item.organization_id.is_none()) {
+                    encryption_profile = Some(profile_to_dto(personal.profile.clone()));
+                } else if let Some(first) = items.first() {
+                    encryption_profile = Some(profile_to_dto(first.profile.clone()));
+                }
+            }
+        }
+
         SessionStatusDto {
             unlocked: guard.is_unlocked(),
             online: guard.is_online(),
@@ -225,11 +356,14 @@ impl EmbeddedCoreClient {
             account_id,
             email,
             server_url,
+            encryption_profile,
+            last_sync_utc,
         }
     }
 
     fn emit_if_locked(&self, newly_locked: bool) {
         if newly_locked {
+            self.record_debug_event("vault auto-locked after idle timeout");
             let _ = self.events_tx.send(VaultUiEvent::Locked);
         }
     }
@@ -250,7 +384,27 @@ impl EmbeddedCoreClient {
 
 impl Drop for EmbeddedCoreClient {
     fn drop(&mut self) {
-        let _ = self.shutdown_tx.send(true);
+        if let Ok(mut slot) = self.shutdown_tx.lock() {
+            if let Some(tx) = slot.take() {
+                let _ = tx.send(true);
+            }
+        }
+    }
+}
+
+fn parse_profile_hint_dto(hint: &str) -> Option<EncryptionProfileDto> {
+    let trimmed = hint.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("v1") {
+        Some(EncryptionProfileDto::V1)
+    } else if trimmed.eq_ignore_ascii_case("v2") {
+        Some(EncryptionProfileDto::V2)
+    } else {
+        Some(EncryptionProfileDto::Unknown {
+            tag: trimmed.to_string(),
+        })
     }
 }
 
@@ -292,9 +446,10 @@ impl CoreClient for EmbeddedCoreClient {
         let (snapshot, newly_locked) = {
             let mut guard = self.core.lock().await;
             let newly_locked = guard.check_idle_timeout();
-            (Self::status_snapshot(&guard), newly_locked)
+            (self.status_snapshot(&guard), newly_locked)
         };
         if newly_locked {
+            self.record_debug_event("vault auto-locked on status check");
             let _ = self.events_tx.send(VaultUiEvent::Locked);
         }
         Ok(snapshot)
@@ -322,32 +477,46 @@ impl CoreClient for EmbeddedCoreClient {
                     req.new_device_otp.as_ref().map(|s| s.as_str()),
                 )
                 .await;
-            (locked_on_switch, res, Self::status_snapshot(&guard))
+            if res.is_ok() {
+                self.set_last_sync_now();
+            }
+            (locked_on_switch, res, self.status_snapshot(&guard))
         };
         if locked_on_switch {
             let _ = self.events_tx.send(VaultUiEvent::Locked);
         }
         result.map_err(FrbError::from)?;
+        self.ensure_idle_watcher();
+        self.record_debug_event("password login completed");
         let _ = self.events_tx.send(VaultUiEvent::Unlocked);
         Ok(snapshot)
     }
 
     async fn login_api_key(&self, req: LoginApiKeyRequest) -> Result<SessionStatusDto, FrbError> {
-        let (locked_on_switch, result, snapshot) = {
+        let (locked_on_switch, was_unlocked, result, snapshot) = {
             let mut guard = self.core.lock().await;
+            let was_unlocked = guard.is_unlocked();
             let locked_on_switch = guard
                 .configure_server(&req.server_url, req.custom_ca_pem.as_deref())
                 .map_err(FrbError::from)?;
             let res = guard
                 .login_api_key(&req.client_id, req.client_secret.as_str())
                 .await;
-            (locked_on_switch, res, Self::status_snapshot(&guard))
+            (
+                locked_on_switch,
+                was_unlocked,
+                res,
+                self.status_snapshot(&guard),
+            )
         };
         if locked_on_switch {
             let _ = self.events_tx.send(VaultUiEvent::Locked);
         }
         result.map_err(FrbError::from)?;
-        let _ = self.events_tx.send(VaultUiEvent::Unlocked);
+        if was_unlocked && !locked_on_switch {
+            let _ = self.events_tx.send(VaultUiEvent::Locked);
+        }
+        self.record_debug_event("API key login completed (vault remains locked)");
         Ok(snapshot)
     }
 
@@ -356,6 +525,8 @@ impl CoreClient for EmbeddedCoreClient {
             let mut guard = self.core.lock().await;
             guard.logout();
         }
+        self.clear_last_sync();
+        self.record_debug_event("logged out");
         let _ = self.events_tx.send(VaultUiEvent::Locked);
         Ok(())
     }
@@ -369,9 +540,11 @@ impl CoreClient for EmbeddedCoreClient {
                     req.password.as_str(),
                 )
                 .await;
-            (res, Self::status_snapshot(&guard))
+            (res, self.status_snapshot(&guard))
         };
         result.map_err(FrbError::from)?;
+        self.ensure_idle_watcher();
+        self.record_debug_event("unlocked with password");
         let _ = self.events_tx.send(VaultUiEvent::Unlocked);
         Ok(snapshot)
     }
@@ -382,9 +555,11 @@ impl CoreClient for EmbeddedCoreClient {
             let res = guard
                 .unlock_with_biometrics_and_reconnect(&AccountId(account_id.to_string()))
                 .await;
-            (res, Self::status_snapshot(&guard))
+            (res, self.status_snapshot(&guard))
         };
         result.map_err(FrbError::from)?;
+        self.ensure_idle_watcher();
+        self.record_debug_event("unlocked with biometrics");
         let _ = self.events_tx.send(VaultUiEvent::Unlocked);
         Ok(snapshot)
     }
@@ -394,6 +569,7 @@ impl CoreClient for EmbeddedCoreClient {
             let mut guard = self.core.lock().await;
             guard.lock();
         }
+        self.record_debug_event("vault locked");
         let _ = self.events_tx.send(VaultUiEvent::Locked);
         Ok(())
     }
@@ -403,8 +579,13 @@ impl CoreClient for EmbeddedCoreClient {
             let mut guard = self.core.lock().await;
             guard.lock();
         }
+        self.record_debug_event("embedded core shutdown");
         let _ = self.events_tx.send(VaultUiEvent::Locked);
-        let _ = self.shutdown_tx.send(true);
+        if let Ok(mut slot) = self.shutdown_tx.lock() {
+            if let Some(tx) = slot.take() {
+                let _ = tx.send(true);
+            }
+        }
         Ok(())
     }
 
@@ -417,6 +598,8 @@ impl CoreClient for EmbeddedCoreClient {
         };
         self.emit_if_locked(newly_locked);
         result.map_err(FrbError::from)?;
+        self.set_last_sync_now();
+        self.record_debug_event("vault sync completed");
         let _ = self.events_tx.send(VaultUiEvent::SyncCompleted);
         Ok(())
     }
@@ -683,10 +866,17 @@ impl CoreClient for EmbeddedCoreClient {
     }
 
     async fn set_biometric_unlock(&self, enabled: bool) -> Result<BiometricStatusDto, FrbError> {
-        let mut guard = self.core.lock().await;
-        let status = guard
-            .set_biometric_unlock(enabled)
-            .map_err(FrbError::from)?;
+        let (result, newly_locked) = {
+            let mut guard = self.core.lock().await;
+            let newly_locked = guard.check_idle_timeout();
+            if newly_locked {
+                (Err(CoreError::Locked), true)
+            } else {
+                (guard.set_biometric_unlock(enabled), false)
+            }
+        };
+        self.emit_if_locked(newly_locked);
+        let status = result.map_err(FrbError::from)?;
         Ok(BiometricStatusDto {
             available: status.available,
             enabled_by_user: status.enabled_by_user,
@@ -855,19 +1045,47 @@ impl CoreClient for EmbeddedCoreClient {
             ExportFormatDto::Csv => ExportFormat::Csv,
             ExportFormatDto::EncryptedJson => ExportFormat::EncryptedJson,
         };
-        let data = {
+        let (result, newly_locked) = {
             let mut guard = self.core.lock().await;
-            guard.export_vault(
-                master_password.as_str(),
-                core_fmt,
-                export_password.as_deref().map(String::as_str),
-            )
-        }
-        .map_err(FrbError::from)?;
+            let was_unlocked = guard.is_unlocked();
+            let idle_locked = guard.check_idle_timeout();
+            if idle_locked {
+                (Err(CoreError::Locked), true)
+            } else {
+                let res = guard.export_vault(
+                    master_password.as_str(),
+                    core_fmt,
+                    export_password.as_deref().map(String::as_str),
+                );
+                (res, was_unlocked && !guard.is_unlocked())
+            }
+        };
+        self.emit_if_locked(newly_locked);
+        let data = result.map_err(FrbError::from)?;
+        self.record_debug_event(&format!("exported vault ({})", core_fmt.as_str()));
         Ok(ExportVaultResultDto {
             format: core_fmt.as_str().to_string(),
             data,
         })
+    }
+
+    async fn export_vault_to_file(
+        &self,
+        master_password: Zeroizing<String>,
+        format: ExportFormatDto,
+        export_password: Option<Zeroizing<String>>,
+        destination_path: &std::path::Path,
+    ) -> Result<String, FrbError> {
+        if destination_path.as_os_str().is_empty() {
+            return Err(FrbError::InvalidInput {
+                message: "destination_path must not be empty".to_string(),
+            });
+        }
+        let exported = self
+            .export_vault(master_password, format, export_password)
+            .await?;
+        write_export_atomic_0600(destination_path.to_path_buf(), exported.data).await?;
+        Ok(exported.format)
     }
 
     async fn change_master_password(
@@ -876,50 +1094,106 @@ impl CoreClient for EmbeddedCoreClient {
         new_password: Zeroizing<String>,
         new_hint: Option<String>,
     ) -> Result<(), FrbError> {
-        let res = {
+        let (res, newly_locked) = {
             let mut guard = self.core.lock().await;
-            guard
-                .change_master_password(
-                    current_password.as_str(),
-                    new_password.as_str(),
-                    new_hint.as_deref(),
-                )
-                .await
+            let was_unlocked = guard.is_unlocked();
+            let idle_locked = guard.check_idle_timeout();
+            if idle_locked {
+                (Err(CoreError::Locked), true)
+            } else {
+                let r = guard
+                    .change_master_password(
+                        current_password.as_str(),
+                        new_password.as_str(),
+                        new_hint.as_deref(),
+                    )
+                    .await;
+                (r, was_unlocked && !guard.is_unlocked())
+            }
         };
+        if res.is_ok() || newly_locked {
+            self.record_debug_event("master password changed or idle-locked");
+            let _ = self.events_tx.send(VaultUiEvent::Locked);
+        }
         res.map_err(FrbError::from)?;
-        let _ = self.events_tx.send(VaultUiEvent::Locked);
         Ok(())
     }
 
     async fn delete_account(&self, master_password: Zeroizing<String>) -> Result<(), FrbError> {
-        let res = {
+        let (res, newly_locked) = {
             let mut guard = self.core.lock().await;
-            guard.delete_account(master_password.as_str()).await
+            let was_unlocked = guard.is_unlocked();
+            let idle_locked = guard.check_idle_timeout();
+            if idle_locked {
+                (Err(CoreError::Locked), true)
+            } else {
+                let r = guard.delete_account(master_password.as_str()).await;
+                (r, was_unlocked && !guard.is_unlocked())
+            }
         };
+        if res.is_ok() {
+            self.clear_last_sync();
+        }
+        if res.is_ok() || newly_locked {
+            self.record_debug_event("account deleted or idle-locked");
+            let _ = self.events_tx.send(VaultUiEvent::Locked);
+        }
         res.map_err(FrbError::from)?;
-        let _ = self.events_tx.send(VaultUiEvent::Locked);
         Ok(())
     }
 
     async fn set_debug_mode(&self, enabled: bool) -> Result<DebugLogsDto, FrbError> {
+        let mut logs = self.debug_logs.lock().map_err(|_| FrbError::Internal {
+            message: "debug log lock poisoned".to_string(),
+        })?;
+        logs.debug_mode = enabled;
+        logs.push(&format!("embedded debug mode set to {enabled}"));
+        let entries: Vec<String> = logs
+            .entries
+            .iter()
+            .rev()
+            .take(200)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
         Ok(DebugLogsDto {
-            debug_mode: enabled,
+            debug_mode: logs.debug_mode,
             log_file_path: None,
-            entries: vec![format!("embedded debug mode set to {enabled}")],
+            entries,
         })
     }
 
-    async fn get_debug_logs(&self, _limit: u32) -> Result<DebugLogsDto, FrbError> {
+    async fn get_debug_logs(&self, limit: u32) -> Result<DebugLogsDto, FrbError> {
+        let logs = self.debug_logs.lock().map_err(|_| FrbError::Internal {
+            message: "debug log lock poisoned".to_string(),
+        })?;
+        let count = (limit as usize).min(MAX_EMBEDDED_DEBUG_LOG_ENTRIES);
+        let entries: Vec<String> = logs
+            .entries
+            .iter()
+            .rev()
+            .take(count)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
         Ok(DebugLogsDto {
-            debug_mode: false,
+            debug_mode: logs.debug_mode,
             log_file_path: None,
-            entries: Vec::new(),
+            entries,
         })
     }
 
     async fn clear_debug_logs(&self) -> Result<DebugLogsDto, FrbError> {
+        let mut logs = self.debug_logs.lock().map_err(|_| FrbError::Internal {
+            message: "debug log lock poisoned".to_string(),
+        })?;
+        logs.entries.clear();
         Ok(DebugLogsDto {
-            debug_mode: false,
+            debug_mode: logs.debug_mode,
             log_file_path: None,
             entries: Vec::new(),
         })

@@ -264,7 +264,7 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
                       key: const Key('move_org_dropdown'),
                       isExpanded: true,
                       hint: Text(l10n.selectOrganizationHint),
-                      value: _selectedOrgId,
+                      value: selectedOrg?.id,
                       onChanged: online && !_isSubmitting
                           ? (value) {
                               setState(() {

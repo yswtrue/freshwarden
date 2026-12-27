@@ -4,6 +4,8 @@ import 'package:material_ui/material_ui.dart';
 import '../../bridge/models.dart';
 import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
+import '../../state/session_notifier.dart';
+import '../../state/vault_notifier.dart';
 import '../../theme/desktop_theme.dart';
 import '../../widgets/offline_banner.dart';
 import '../common/copy_toast.dart';
@@ -23,10 +25,12 @@ class MobileShell extends ConsumerStatefulWidget {
     super.key,
     this.pickAttachmentFile,
     this.saveAttachmentFile,
+    this.onHotkeyChanged,
   });
 
   final PickAttachmentFile? pickAttachmentFile;
   final SaveAttachmentFile? saveAttachmentFile;
+  final ValueChanged<String>? onHotkeyChanged;
 
   @override
   ConsumerState<MobileShell> createState() => _MobileShellState();
@@ -35,6 +39,18 @@ class MobileShell extends ConsumerStatefulWidget {
 class _MobileShellState extends ConsumerState<MobileShell> {
   int _tabIndex = 0;
   final _searchController = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final pending = ref.read(sessionProvider).pendingDesktopEditDraftJson;
+      if (pending != null) {
+        _handleDesktopEditDraft(pending);
+      }
+    });
+  }
 
   @override
   void dispose() {
@@ -70,29 +86,15 @@ class _MobileShellState extends ConsumerState<MobileShell> {
     ref.read(vaultProvider.notifier).selectItem(summary.id);
     Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (routeContext) => Scaffold(
-          appBar: AppBar(
-            title: Text(
-              summary.name,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
+        builder: (routeContext) => _MobileItemDetailRoute(
+          itemId: summary.id,
+          initialTitle: summary.name,
+          onEditItem: (item) => _openEditor(
+            editingItem: item,
+            navigatorContext: routeContext,
           ),
-          body: Column(
-            children: [
-              const OfflineBanner(),
-              Expanded(
-                child: ItemDetailPane(
-                  onEditItem: (item) => _openEditor(
-                    editingItem: item,
-                    navigatorContext: routeContext,
-                  ),
-                  pickAttachmentFile: widget.pickAttachmentFile,
-                  saveAttachmentFile: widget.saveAttachmentFile,
-                ),
-              ),
-            ],
-          ),
+          pickAttachmentFile: widget.pickAttachmentFile,
+          saveAttachmentFile: widget.saveAttachmentFile,
         ),
       ),
     );
@@ -100,27 +102,44 @@ class _MobileShellState extends ConsumerState<MobileShell> {
 
   void _openEditor({
     VaultItem? editingItem,
+    DesktopEditDraft? draft,
     BuildContext? navigatorContext,
   }) {
+    final l10n = AppLocalizations.of(context);
     if (!ref.read(sessionProvider).online) {
       _showSnackBar(
         editingItem == null
-            ? 'Creating items is disabled in offline read-only mode.'
-            : 'Editing is disabled in offline read-only mode.',
+            ? l10n.offlineCreateDisabled
+            : l10n.offlineEditDisabled,
       );
       return;
     }
-    if (editingItem != null && !editingItem.canEdit) {
-      _showSnackBar(
-        editingItem.signature == SignatureStatus.invalid
-            ? 'Cannot edit item: signature verification failed.'
-            : 'Cannot edit item in a read-only collection.',
+    if (editingItem != null) {
+      final collections = ref.read(vaultProvider).collections;
+      final effectiveReadOnly = editingItem.readOnly ||
+          isOrgItemReadOnly(
+            organizationId: editingItem.organizationId,
+            collectionIds: editingItem.collectionIds,
+            collections: collections,
+          );
+      final hidePasswords = isItemPasswordsHidden(
+        organizationId: editingItem.organizationId,
+        collectionIds: editingItem.collectionIds,
+        collections: collections,
       );
-      return;
+      if (!editingItem.canEdit || effectiveReadOnly || hidePasswords) {
+        _showSnackBar(
+          editingItem.signature == SignatureStatus.invalid
+              ? l10n.cannotEditSignatureInvalid
+              : hidePasswords
+                  ? l10n.editorHidePasswordsMsg
+                  : l10n.cannotEditReadOnlyCollection,
+        );
+        return;
+      }
     }
 
     final nav = Navigator.of(navigatorContext ?? context);
-    final l10n = AppLocalizations.of(context);
     nav.push(
       MaterialPageRoute<void>(
         builder: (editorContext) => Scaffold(
@@ -129,9 +148,10 @@ class _MobileShellState extends ConsumerState<MobileShell> {
           ),
           body: ItemEditorPane(
             editingItem: editingItem,
+            draft: draft,
             isMobile: isMobilePlatform,
             onCancel: () => Navigator.of(editorContext).maybePop(),
-            onSaved: (_) => Navigator.of(editorContext).maybePop(),
+            onSaved: (_) => Navigator.of(editorContext).pop(),
             pickAttachmentFile: widget.pickAttachmentFile,
             saveAttachmentFile: widget.saveAttachmentFile,
           ),
@@ -140,10 +160,65 @@ class _MobileShellState extends ConsumerState<MobileShell> {
     );
   }
 
+  Future<void> _handleDesktopEditDraft(String draftJson) async {
+    final l10n = AppLocalizations.of(context);
+    ref.read(sessionProvider.notifier).consumePendingDesktopEdit();
+    final draft = parseDesktopEditDraft(draftJson);
+    if (draft == null) {
+      _showSnackBar(l10n.invalidDesktopEditDraft);
+      return;
+    }
+    VaultItem? targetItem;
+    final draftId = draft.id;
+    if (draftId != null && draftId.isNotEmpty) {
+      try {
+        final fetched = await ref.read(bridgeProvider).getItem(draftId);
+        if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
+        if (fetched.isTrashed) {
+          _showSnackBar(l10n.cannotEditTrashedItem);
+          return;
+        }
+        targetItem = fetched;
+      } on FreshWardenException catch (e) {
+        if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
+        if (e.code != FreshWardenErrorCode.notFound) {
+          _showSnackBar(e.message);
+          return;
+        }
+        targetItem = null;
+      }
+    }
+    if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
+    _openEditor(editingItem: targetItem, draft: draft);
+  }
+
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final session = ref.watch(sessionProvider);
+
+    ref.listen<SessionState>(sessionProvider, (prev, next) {
+      if (!next.isUnlocked) {
+        ScaffoldMessenger.maybeOf(context)?.hideCurrentSnackBar();
+      } else if (next.error != null && next.error != prev?.error) {
+        _showSnackBar(l10n.syncFailedNotice(next.error!.message));
+      }
+      final pending = next.pendingDesktopEditDraftJson;
+      if (pending != null && pending != prev?.pendingDesktopEditDraftJson) {
+        Future.microtask(() {
+          if (mounted) _handleDesktopEditDraft(pending);
+        });
+      }
+    });
+
+    ref.listen<String>(
+      vaultProvider.select((v) => v.filter.searchQuery),
+      (prev, next) {
+        if (next.isEmpty && _searchController.text.isNotEmpty) {
+          _searchController.clear();
+        }
+      },
+    );
 
     return Scaffold(
       appBar: _tabIndex == 0
@@ -171,7 +246,10 @@ class _MobileShellState extends ConsumerState<MobileShell> {
             onSelectItem: _openItemDetail,
           ),
         1 => const _MobileGeneratorTab(),
-        _ => const SettingsScreen(isMobile: true),
+        _ => SettingsScreen(
+            isMobile: true,
+            onHotkeyChanged: widget.onHotkeyChanged,
+          ),
       },
       floatingActionButton: _tabIndex == 0
           ? FloatingActionButton(
@@ -475,6 +553,7 @@ class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
   bool _isGenerating = false;
   int _genRequestId = 0;
   String? _statusMessage;
+  bool _statusIsError = false;
 
   @override
   void initState() {
@@ -487,6 +566,7 @@ class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
     setState(() {
       _isGenerating = true;
       _statusMessage = null;
+      _statusIsError = false;
     });
     final bridge = ref.read(bridgeProvider);
     try {
@@ -525,6 +605,7 @@ class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
       if (!mounted || requestId != _genRequestId) return;
       setState(() {
         _statusMessage = e.message;
+        _statusIsError = true;
         _isGenerating = false;
       });
     }
@@ -543,11 +624,15 @@ class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
       final msg = l10n.copiedAutoClear(clearAfter.inSeconds);
       setState(() {
         _statusMessage = msg;
+        _statusIsError = false;
       });
       showCopyToast(context, msg);
     } on FreshWardenException catch (e) {
       if (!mounted) return;
-      setState(() => _statusMessage = e.message);
+      setState(() {
+        _statusMessage = e.message;
+        _statusIsError = true;
+      });
       showCopyToast(context, e.message, isError: true);
     }
   }
@@ -626,7 +711,7 @@ class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
               Text(
                 _statusMessage!,
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: scheme.primary,
+                      color: _statusIsError ? scheme.error : scheme.primary,
                     ),
               ),
             ],
@@ -722,6 +807,86 @@ class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
             ],
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _MobileItemDetailRoute extends ConsumerStatefulWidget {
+  const _MobileItemDetailRoute({
+    required this.itemId,
+    required this.initialTitle,
+    required this.onEditItem,
+    this.pickAttachmentFile,
+    this.saveAttachmentFile,
+  });
+
+  final String itemId;
+  final String initialTitle;
+  final void Function(VaultItem item) onEditItem;
+  final PickAttachmentFile? pickAttachmentFile;
+  final SaveAttachmentFile? saveAttachmentFile;
+
+  @override
+  ConsumerState<_MobileItemDetailRoute> createState() =>
+      _MobileItemDetailRouteState();
+}
+
+class _MobileItemDetailRouteState
+    extends ConsumerState<_MobileItemDetailRoute> {
+  bool _popping = false;
+
+  void _popIfActive() {
+    if (_popping || !mounted) return;
+    final route = ModalRoute.of(context);
+    if (route == null || !route.isActive) return;
+    _popping = true;
+    final nav = Navigator.of(context);
+    if (route.isCurrent) {
+      nav.pop();
+    } else {
+      nav.removeRoute(route);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final vault = ref.watch(vaultProvider);
+    final summary =
+        vault.items.where((i) => i.id == widget.itemId).firstOrNull;
+    final liveTitle =
+        (vault.selectedItem?.id == widget.itemId ? vault.selectedItem?.name : null) ??
+            summary?.name ??
+            widget.initialTitle;
+
+    ref.listen<VaultState>(vaultProvider, (prev, next) {
+      final stillExists = next.items.any((i) => i.id == widget.itemId);
+      final unselected = next.selectedItemId == null;
+      if (!stillExists || unselected) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => _popIfActive());
+      }
+    });
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(
+          liveTitle,
+          key: const Key('mobile_detail_appbar_title'),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+      ),
+      body: Column(
+        children: [
+          const OfflineBanner(),
+          Expanded(
+            child: ItemDetailPane(
+              onEditItem: widget.onEditItem,
+              pickAttachmentFile: widget.pickAttachmentFile,
+              saveAttachmentFile: widget.saveAttachmentFile,
+            ),
+          ),
+        ],
       ),
     );
   }

@@ -155,6 +155,8 @@ sealed class FrbError with _$FrbError implements FrbException {
       FrbError_NetworkRequired;
   const factory FrbError.downgradeConfirmationRequired({
     required String message,
+    EncryptionProfileDto? downgradeFrom,
+    EncryptionProfileDto? downgradeTo,
   }) = FrbError_DowngradeConfirmationRequired;
   const factory FrbError.readOnlyCollection({required String message}) =
       FrbError_ReadOnlyCollection;
@@ -173,6 +175,10 @@ sealed class FrbError with _$FrbError implements FrbException {
       FrbError_PlatformUnavailable;
   const factory FrbError.invalidInput({required String message}) =
       FrbError_InvalidInput;
+  const factory FrbError.notFound({required String message}) =
+      FrbError_NotFound;
+  const factory FrbError.conflict({required String message}) =
+      FrbError_Conflict;
   const factory FrbError.internal({required String message}) =
       FrbError_Internal;
 }
@@ -584,6 +590,8 @@ class SessionStatusDto {
   final String? accountId;
   final String? email;
   final String? serverUrl;
+  final EncryptionProfileDto? encryptionProfile;
+  final PlatformInt64? lastSyncUtc;
 
   const SessionStatusDto({
     required this.unlocked,
@@ -592,6 +600,8 @@ class SessionStatusDto {
     this.accountId,
     this.email,
     this.serverUrl,
+    this.encryptionProfile,
+    this.lastSyncUtc,
   });
 
   @override
@@ -601,7 +611,9 @@ class SessionStatusDto {
       protocolVersion.hashCode ^
       accountId.hashCode ^
       email.hashCode ^
-      serverUrl.hashCode;
+      serverUrl.hashCode ^
+      encryptionProfile.hashCode ^
+      lastSyncUtc.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -613,7 +625,9 @@ class SessionStatusDto {
           protocolVersion == other.protocolVersion &&
           accountId == other.accountId &&
           email == other.email &&
-          serverUrl == other.serverUrl;
+          serverUrl == other.serverUrl &&
+          encryptionProfile == other.encryptionProfile &&
+          lastSyncUtc == other.lastSyncUtc;
 }
 
 @freezed

@@ -16,7 +16,11 @@ pub enum FrbError {
     #[error("network required: {message}")]
     NetworkRequired { message: String },
     #[error("downgrade confirmation required: {message}")]
-    DowngradeConfirmationRequired { message: String },
+    DowngradeConfirmationRequired {
+        message: String,
+        downgrade_from: Option<EncryptionProfileDto>,
+        downgrade_to: Option<EncryptionProfileDto>,
+    },
     #[error("read-only collection: {message}")]
     ReadOnlyCollection { message: String },
     #[error("signature invalid: {message}")]
@@ -33,6 +37,10 @@ pub enum FrbError {
     PlatformUnavailable { message: String },
     #[error("invalid input: {message}")]
     InvalidInput { message: String },
+    #[error("not found: {message}")]
+    NotFound { message: String },
+    #[error("conflict: {message}")]
+    Conflict { message: String },
     #[error("internal error: {message}")]
     Internal { message: String },
 }
@@ -52,6 +60,8 @@ impl FrbError {
             Self::VersionMismatch { .. } => "VersionMismatch",
             Self::PlatformUnavailable { .. } => "PlatformUnavailable",
             Self::InvalidInput { .. } => "InvalidInput",
+            Self::NotFound { .. } => "NotFound",
+            Self::Conflict { .. } => "Conflict",
             Self::Internal { .. } => "Internal",
         }
     }
@@ -61,7 +71,7 @@ impl FrbError {
         match self {
             Self::Locked { message }
             | Self::NetworkRequired { message }
-            | Self::DowngradeConfirmationRequired { message }
+            | Self::DowngradeConfirmationRequired { message, .. }
             | Self::ReadOnlyCollection { message }
             | Self::SignatureInvalid { message }
             | Self::TwoFactorRequired { message }
@@ -70,6 +80,8 @@ impl FrbError {
             | Self::VersionMismatch { message }
             | Self::PlatformUnavailable { message }
             | Self::InvalidInput { message }
+            | Self::NotFound { message }
+            | Self::Conflict { message }
             | Self::Internal { message } => message,
         }
     }
@@ -79,7 +91,15 @@ impl FrbError {
         match code {
             "LOCKED" => Self::Locked { message },
             "NETWORK_REQUIRED" => Self::NetworkRequired { message },
-            "DOWNGRADE_CONFIRMATION_REQUIRED" => Self::DowngradeConfirmationRequired { message },
+            "DOWNGRADE_CONFIRMATION_REQUIRED" => {
+                let (downgrade_from, downgrade_to) =
+                    parse_downgrade_profiles_from_message(&message);
+                Self::DowngradeConfirmationRequired {
+                    message,
+                    downgrade_from,
+                    downgrade_to,
+                }
+            }
             "READ_ONLY_COLLECTION" => Self::ReadOnlyCollection { message },
             "SIGNATURE_INVALID" => Self::SignatureInvalid { message },
             "TWO_FACTOR_REQUIRED" => Self::TwoFactorRequired { message },
@@ -92,12 +112,59 @@ impl FrbError {
             }
             "VERSION_MISMATCH" => Self::VersionMismatch { message },
             "INVALID_INPUT" | "INVALID_REQUEST" => Self::InvalidInput { message },
+            "NOT_FOUND" => Self::NotFound { message },
+            "CONFLICT" => Self::Conflict { message },
             "NOT_IMPLEMENTED" | "PLATFORM_UNAVAILABLE" => Self::PlatformUnavailable { message },
             other => Self::Internal {
                 message: format!("{other}: {message}"),
             },
         }
     }
+}
+
+fn parse_profile_token(token: &str) -> Option<EncryptionProfileDto> {
+    let trimmed = token
+        .trim()
+        .trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ')'));
+    if trimmed.eq_ignore_ascii_case("v1") {
+        Some(EncryptionProfileDto::V1)
+    } else if trimmed.eq_ignore_ascii_case("v2") {
+        Some(EncryptionProfileDto::V2)
+    } else if let Some(rest) = trimmed.strip_prefix("Unknown(") {
+        let tag = rest
+            .trim_matches('"')
+            .trim_end_matches(')')
+            .trim_matches('"');
+        if tag.is_empty() {
+            None
+        } else {
+            Some(EncryptionProfileDto::Unknown {
+                tag: tag.to_string(),
+            })
+        }
+    } else {
+        None
+    }
+}
+
+fn parse_downgrade_profiles_from_message(
+    message: &str,
+) -> (Option<EncryptionProfileDto>, Option<EncryptionProfileDto>) {
+    let lower = message.to_ascii_lowercase();
+    let Some(from_idx) = lower.find("from ") else {
+        return (None, None);
+    };
+    let after_from = &message[from_idx + "from ".len()..];
+    let after_from_lower = after_from.to_ascii_lowercase();
+    let Some(to_rel) = after_from_lower.find(" to ") else {
+        return (None, None);
+    };
+    let from_raw = after_from[..to_rel].trim();
+    let to_raw = after_from[to_rel + " to ".len()..]
+        .split_whitespace()
+        .next()
+        .unwrap_or("");
+    (parse_profile_token(from_raw), parse_profile_token(to_raw))
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -137,10 +204,26 @@ impl From<CoreError> for FrbError {
                 message: "network connection required".to_string(),
             },
             CoreError::DowngradeConfirmationRequired { from, to } => {
+                let downgrade_from = match &from {
+                    fw_crypto::EncryptionProfile::V1 => Some(EncryptionProfileDto::V1),
+                    fw_crypto::EncryptionProfile::V2 => Some(EncryptionProfileDto::V2),
+                    fw_crypto::EncryptionProfile::Unknown(tag) => {
+                        Some(EncryptionProfileDto::Unknown { tag: tag.clone() })
+                    }
+                };
+                let downgrade_to = match &to {
+                    fw_crypto::EncryptionProfile::V1 => Some(EncryptionProfileDto::V1),
+                    fw_crypto::EncryptionProfile::V2 => Some(EncryptionProfileDto::V2),
+                    fw_crypto::EncryptionProfile::Unknown(tag) => {
+                        Some(EncryptionProfileDto::Unknown { tag: tag.clone() })
+                    }
+                };
                 Self::DowngradeConfirmationRequired {
                     message: format!(
                         "explicit confirmation required to downgrade encryption from {from:?} to {to:?}"
                     ),
+                    downgrade_from,
+                    downgrade_to,
                 }
             }
             CoreError::ReadOnlyCollection => Self::ReadOnlyCollection {
@@ -148,6 +231,12 @@ impl From<CoreError> for FrbError {
             },
             CoreError::SignatureInvalid => Self::SignatureInvalid {
                 message: "item signature is invalid".to_string(),
+            },
+            CoreError::NotFound => Self::NotFound {
+                message: "item not found".to_string(),
+            },
+            CoreError::Conflict => Self::Conflict {
+                message: "revision conflict".to_string(),
             },
             CoreError::InvalidInput(message) => Self::InvalidInput { message },
             CoreError::Api(ApiError::TwoFactorRequired(providers)) => {
@@ -500,6 +589,8 @@ pub struct SessionStatusDto {
     pub account_id: Option<String>,
     pub email: Option<String>,
     pub server_url: Option<String>,
+    pub encryption_profile: Option<EncryptionProfileDto>,
+    pub last_sync_utc: Option<i64>,
 }
 
 /// Snapshot of runtime diagnostic logs and debug mode status.

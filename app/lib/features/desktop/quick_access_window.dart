@@ -181,6 +181,7 @@ class QuickAccessStandaloneWindow extends StatelessWidget {
     this.onHotkeyDismiss,
     this.onBeforeAutoType,
     this.onAutoTypeFailure,
+    this.onUserActivity,
   });
 
   final QuickAccessWindowHandle handle;
@@ -191,6 +192,7 @@ class QuickAccessStandaloneWindow extends StatelessWidget {
   final VoidCallback? onHotkeyDismiss;
   final Future<void> Function()? onBeforeAutoType;
   final void Function(String message)? onAutoTypeFailure;
+  final VoidCallback? onUserActivity;
 
   @override
   Widget build(BuildContext context) {
@@ -198,36 +200,42 @@ class QuickAccessStandaloneWindow extends StatelessWidget {
       controller: handle.controller,
       child: UncontrolledProviderScope(
         container: container,
-        child: MaterialApp(
-          title: 'FreshWarden — Quick Access',
-          debugShowCheckedModeBanner: false,
-          locale: locale,
-          supportedLocales: AppLocalizations.supportedLocales,
-          localizationsDelegates: const [
-            AppLocalizations.delegate,
-            ...GlobalMaterialLocalizations.delegates,
-          ],
-          theme: FreshWardenTheme.light(),
-          darkTheme: FreshWardenTheme.dark(),
-          themeMode: themeMode,
-          home: CallbackShortcuts(
-            bindings: <ShortcutActivator, VoidCallback>{
-              const SingleActivator(LogicalKeyboardKey.escape): onDismiss,
-            },
-            child: Scaffold(
-              body: Builder(
-                builder: (innerContext) => DecoratedBox(
-                  decoration: BoxDecoration(
-                    border: Border.all(
-                      color: Theme.of(innerContext).colorScheme.outlineVariant,
+        child: Listener(
+          behavior: HitTestBehavior.translucent,
+          onPointerDown: (_) => onUserActivity?.call(),
+          onPointerSignal: (_) => onUserActivity?.call(),
+          child: MaterialApp(
+            title: 'FreshWarden — Quick Access',
+            debugShowCheckedModeBanner: false,
+            locale: locale,
+            supportedLocales: AppLocalizations.supportedLocales,
+            localizationsDelegates: const [
+              AppLocalizations.delegate,
+              ...GlobalMaterialLocalizations.delegates,
+            ],
+            theme: FreshWardenTheme.light(),
+            darkTheme: FreshWardenTheme.dark(),
+            themeMode: themeMode,
+            home: CallbackShortcuts(
+              bindings: <ShortcutActivator, VoidCallback>{
+                const SingleActivator(LogicalKeyboardKey.escape): onDismiss,
+              },
+              child: Scaffold(
+                body: Builder(
+                  builder: (innerContext) => DecoratedBox(
+                    decoration: BoxDecoration(
+                      border: Border.all(
+                        color:
+                            Theme.of(innerContext).colorScheme.outlineVariant,
+                      ),
                     ),
-                  ),
-                  child: QuickAccessOverlay(
-                    onDismiss: onDismiss,
-                    onHotkeyDismiss: onHotkeyDismiss,
-                    onStartDragging: handle.startDragging,
-                    onBeforeAutoType: onBeforeAutoType,
-                    onAutoTypeFailure: onAutoTypeFailure,
+                    child: QuickAccessOverlay(
+                      onDismiss: onDismiss,
+                      onHotkeyDismiss: onHotkeyDismiss,
+                      onStartDragging: handle.startDragging,
+                      onBeforeAutoType: onBeforeAutoType,
+                      onAutoTypeFailure: onAutoTypeFailure,
+                    ),
                   ),
                 ),
               ),

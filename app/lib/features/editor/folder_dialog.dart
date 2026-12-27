@@ -39,9 +39,11 @@ class _FolderDialogState extends ConsumerState<FolderDialog> {
   }
 
   Future<void> _submit() async {
+    if (_isSaving) return;
     final l10n = AppLocalizations.of(context);
-    final online = ref.read(sessionProvider).online;
-    if (!online) {
+    final session = ref.read(sessionProvider);
+    if (!session.isUnlocked) return;
+    if (!session.online) {
       setState(() => _error = l10n.folderOfflineError);
       return;
     }
@@ -65,7 +67,7 @@ class _FolderDialogState extends ConsumerState<FolderDialog> {
       } else {
         result = await notifier.createFolder(trimmed);
       }
-      if (!mounted) return;
+      if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
       Navigator.of(context).pop(result);
     } on FreshWardenException catch (e) {
       if (!mounted) return;

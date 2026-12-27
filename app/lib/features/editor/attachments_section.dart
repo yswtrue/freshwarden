@@ -157,6 +157,24 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
     final vault = ref.read(vaultProvider);
     final summary =
         vault.items.where((i) => i.id == widget.item.id).firstOrNull;
+    final orgId = summary?.organizationId ?? widget.item.organizationId;
+    final colIds = (summary != null && summary.collectionIds.isNotEmpty)
+        ? summary.collectionIds
+        : widget.item.collectionIds;
+    if (isOrgItemReadOnly(
+      organizationId: orgId,
+      collectionIds: colIds,
+      collections: vault.collections,
+    )) {
+      return false;
+    }
+    if (isItemPasswordsHidden(
+      organizationId: orgId,
+      collectionIds: colIds,
+      collections: vault.collections,
+    )) {
+      return false;
+    }
     if (summary != null &&
         (summary.isTrashed ||
             summary.readOnly ||
@@ -178,6 +196,7 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
         confirmLabel: l10n.upload,
       ),
     );
+    if (!mounted || !ref.read(sessionProvider).isUnlocked) return null;
     if (path == null || path.isEmpty) return null;
 
     final rawSegments = path
@@ -196,11 +215,13 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
     try {
       final file = File(path);
       final length = await file.length();
+      if (!mounted || !ref.read(sessionProvider).isUnlocked) return null;
       if (length > maxAttachmentSizeBytes) {
         _showMessage(l10n.attachmentTooLargeError);
         return null;
       }
       final bytes = await file.readAsBytes();
+      if (!mounted || !ref.read(sessionProvider).isUnlocked) return null;
       if (bytes.length > maxAttachmentSizeBytes) {
         _showMessage(l10n.attachmentTooLargeError);
         return null;
@@ -208,7 +229,7 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
       final fileName = sanitizeAttachmentFileName(path);
       return PickedAttachmentFile(fileName: fileName, bytes: bytes);
     } on IOException catch (e) {
-      _showMessage('Failed to read file: ${e.toString()}');
+      _showMessage(l10n.failedToReadFile(e.toString()));
       return null;
     }
   }
@@ -233,7 +254,7 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
       await File(path).writeAsBytes(bytes, flush: true);
       return true;
     } on IOException catch (e) {
-      _showMessage('Failed to save attachment: ${e.toString()}');
+      _showMessage(l10n.failedToSaveAttachment(e.toString()));
       return false;
     }
   }
@@ -241,22 +262,24 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
   Future<void> _handleUpload() async {
     if (_isBusy || !_canUploadLive()) return;
 
-    final picker = widget.pickAttachmentFile ?? _promptLocalFileToUpload;
-    final picked = await picker();
-    if (picked == null || !mounted) return;
-
-    if (!_canUploadLive()) {
-      _showMessage(AppLocalizations.of(context).attachmentUploadDisabled);
-      return;
-    }
-    if (picked.bytes.length > maxAttachmentSizeBytes) {
-      _showMessage(AppLocalizations.of(context).attachmentTooLargeError);
-      return;
-    }
-    final safeName = sanitizeAttachmentFileName(picked.fileName);
-
     setState(() => _isBusy = true);
     try {
+      final picker = widget.pickAttachmentFile ?? _promptLocalFileToUpload;
+      final picked = await picker();
+      if (picked == null || !mounted || !ref.read(sessionProvider).isUnlocked) {
+        return;
+      }
+
+      if (!_canUploadLive()) {
+        _showMessage(AppLocalizations.of(context).attachmentUploadDisabled);
+        return;
+      }
+      if (picked.bytes.length > maxAttachmentSizeBytes) {
+        _showMessage(AppLocalizations.of(context).attachmentTooLargeError);
+        return;
+      }
+      final safeName = sanitizeAttachmentFileName(picked.fileName);
+
       await ref.read(bridgeProvider).uploadAttachment(
             cipherId: widget.item.id,
             fileName: safeName,
@@ -350,7 +373,9 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
                   contentPadding: EdgeInsets.zero,
                   leading: const Icon(Icons.attach_file, size: 18),
                   title: Text(att.fileName),
-                  subtitle: att.size != null ? Text('${att.size} bytes') : null,
+                  subtitle: att.size != null
+                      ? Text(l10n.attachmentSizeBytes(att.size!))
+                      : null,
                   trailing: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [

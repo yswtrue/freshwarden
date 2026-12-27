@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../bridge/bridge.dart';
 import '../bridge/models.dart';
+import '../features/mobile/mobile_platform_channel.dart';
 import 'debug_log.dart';
 import 'providers.dart';
 
@@ -65,6 +66,7 @@ class SessionState {
     bool? online,
     bool? isBusy,
     BiometricCapabilityDto? biometricCapability,
+    bool clearBiometricCapability = false,
     DateTime? lastSyncUtc,
     bool clearLastSyncUtc = false,
     EncryptionProfile? encryptionProfile,
@@ -90,7 +92,9 @@ class SessionState {
       serverUrl: clearServerUrl ? null : (serverUrl ?? this.serverUrl),
       online: online ?? this.online,
       isBusy: isBusy ?? this.isBusy,
-      biometricCapability: biometricCapability ?? this.biometricCapability,
+      biometricCapability: clearBiometricCapability
+          ? null
+          : (biometricCapability ?? this.biometricCapability),
       lastSyncUtc: clearLastSyncUtc ? null : (lastSyncUtc ?? this.lastSyncUtc),
       encryptionProfile: encryptionProfile ?? this.encryptionProfile,
       error: clearError ? null : (error ?? this.error),
@@ -120,12 +124,14 @@ class SessionState {
 class SessionNotifier extends Notifier<SessionState> {
   StreamSubscription<VaultUiEvent>? _eventSub;
   bool _disposed = false;
+  int _epoch = 0;
 
   FreshWardenBridge get _bridge => ref.read(bridgeProvider);
 
   @override
   SessionState build() {
     _disposed = false;
+    _epoch++;
     final bridge = ref.watch(bridgeProvider);
     _eventSub?.cancel();
     _eventSub = bridge.events.listen(_handleUiEvent);
@@ -142,12 +148,14 @@ class SessionNotifier extends Notifier<SessionState> {
     switch (event) {
       case VaultLockedEvent():
         // Security invariant: wipe all decrypted vault state in memory on lock.
+        _epoch++;
         ref.read(vaultProvider.notifier).clear();
         state = state.copyWith(
           authState: state.isLoggedOut
               ? SessionAuthState.loggedOut
               : SessionAuthState.locked,
           isBusy: false,
+          clearError: true,
           clearPendingDesktopEdit: true,
           clearPendingSshApproval: true,
           clearPendingPasskeyUv: true,
@@ -172,7 +180,9 @@ class SessionNotifier extends Notifier<SessionState> {
           ref.read(vaultProvider.notifier).applyItemUsed(id, lastUsedUtc);
         }
       case DesktopEditRequestedEvent(:final draftJson):
-        state = state.copyWith(pendingDesktopEditDraftJson: draftJson);
+        if (state.isUnlocked) {
+          state = state.copyWith(pendingDesktopEditDraftJson: draftJson);
+        }
       case SshApprovalRequestedEvent():
         if (state.isUnlocked) {
           state = state.copyWith(pendingSshApproval: event);
@@ -192,12 +202,13 @@ class SessionNotifier extends Notifier<SessionState> {
   }
 
   Future<void> initialize() async {
+    final startEpoch = _epoch;
     state = state.copyWith(isBusy: true, clearError: true);
     try {
       final status = await _bridge.getStatus();
-      if (_disposed) return;
+      if (_disposed || _epoch != startEpoch) return;
       final bio = await _safeGetBiometricCapability();
-      if (_disposed) return;
+      if (_disposed || _epoch != startEpoch) return;
       _applyStatus(status, biometricCapability: bio);
       if (status.isUnlocked) {
         await ref.read(vaultProvider.notifier).loadAll();
@@ -205,19 +216,20 @@ class SessionNotifier extends Notifier<SessionState> {
         ref.read(vaultProvider.notifier).clear();
       }
     } on FreshWardenException catch (e) {
-      if (!_disposed) {
+      if (!_disposed && _epoch == startEpoch) {
         state = state.copyWith(isBusy: false, error: e);
       }
     }
   }
 
   Future<void> refreshStatus() async {
+    final startEpoch = _epoch;
     try {
       final status = await _bridge.getStatus();
-      if (_disposed) return;
+      if (_disposed || _epoch != startEpoch) return;
       _applyStatus(status);
     } on FreshWardenException catch (e) {
-      if (!_disposed) {
+      if (!_disposed && _epoch == startEpoch) {
         state = state.copyWith(error: e);
       }
     }
@@ -231,6 +243,7 @@ class SessionNotifier extends Notifier<SessionState> {
     TwoFactorSubmission? twoFactor,
     String? newDeviceOtp,
   }) async {
+    final startEpoch = _epoch;
     state = state.copyWith(isBusy: true, clearError: true);
     try {
       final status = await _bridge.loginPassword(
@@ -241,13 +254,13 @@ class SessionNotifier extends Notifier<SessionState> {
         twoFactor: twoFactor,
         newDeviceOtp: newDeviceOtp,
       );
-      if (_disposed) return;
+      if (_disposed || _epoch != startEpoch) return;
       final bio = await _safeGetBiometricCapability();
-      if (_disposed) return;
+      if (_disposed || _epoch != startEpoch) return;
       _applyStatus(status, biometricCapability: bio);
       await ref.read(vaultProvider.notifier).loadAll();
     } on FreshWardenException catch (e) {
-      if (!_disposed) {
+      if (!_disposed && _epoch == startEpoch) {
         state = state.copyWith(isBusy: false, error: e);
       }
       rethrow;
@@ -260,6 +273,7 @@ class SessionNotifier extends Notifier<SessionState> {
     required String clientId,
     required String clientSecret,
   }) async {
+    final startEpoch = _epoch;
     state = state.copyWith(isBusy: true, clearError: true);
     try {
       final status = await _bridge.loginApiKey(
@@ -268,9 +282,9 @@ class SessionNotifier extends Notifier<SessionState> {
         clientId: clientId,
         clientSecret: clientSecret,
       );
-      if (_disposed) return;
+      if (_disposed || _epoch != startEpoch) return;
       final bio = await _safeGetBiometricCapability();
-      if (_disposed) return;
+      if (_disposed || _epoch != startEpoch) return;
       _applyStatus(status, biometricCapability: bio);
       if (status.isUnlocked) {
         await ref.read(vaultProvider.notifier).loadAll();
@@ -278,7 +292,7 @@ class SessionNotifier extends Notifier<SessionState> {
         ref.read(vaultProvider.notifier).clear();
       }
     } on FreshWardenException catch (e) {
-      if (!_disposed) {
+      if (!_disposed && _epoch == startEpoch) {
         state = state.copyWith(isBusy: false, error: e);
       }
       rethrow;
@@ -289,19 +303,20 @@ class SessionNotifier extends Notifier<SessionState> {
     required String accountId,
     required String password,
   }) async {
+    final startEpoch = _epoch;
     state = state.copyWith(isBusy: true, clearError: true);
     try {
       final status = await _bridge.unlockWithPassword(
         accountId: accountId,
         password: password,
       );
-      if (_disposed) return;
+      if (_disposed || _epoch != startEpoch) return;
       final bio = await _safeGetBiometricCapability();
-      if (_disposed) return;
+      if (_disposed || _epoch != startEpoch) return;
       _applyStatus(status, biometricCapability: bio);
       await ref.read(vaultProvider.notifier).loadAll();
     } on FreshWardenException catch (e) {
-      if (!_disposed) {
+      if (!_disposed && _epoch == startEpoch) {
         state = state.copyWith(isBusy: false, error: e);
       }
       rethrow;
@@ -309,16 +324,17 @@ class SessionNotifier extends Notifier<SessionState> {
   }
 
   Future<void> unlockWithBiometrics({required String accountId}) async {
+    final startEpoch = _epoch;
     state = state.copyWith(isBusy: true, clearError: true);
     try {
       final status = await _bridge.unlockWithBiometrics(accountId: accountId);
-      if (_disposed) return;
+      if (_disposed || _epoch != startEpoch) return;
       final bio = await _safeGetBiometricCapability();
-      if (_disposed) return;
+      if (_disposed || _epoch != startEpoch) return;
       _applyStatus(status, biometricCapability: bio);
       await ref.read(vaultProvider.notifier).loadAll();
     } on FreshWardenException catch (e) {
-      if (!_disposed) {
+      if (!_disposed && _epoch == startEpoch) {
         state = state.copyWith(isBusy: false, error: e);
       }
       rethrow;
@@ -326,8 +342,7 @@ class SessionNotifier extends Notifier<SessionState> {
   }
 
   Future<void> lock({bool manual = false}) async {
-    await _bridge.lock();
-    if (_disposed) return;
+    _epoch++;
     ref.read(vaultProvider.notifier).clear();
     state = state.copyWith(
       authState: state.isLoggedOut
@@ -336,10 +351,32 @@ class SessionNotifier extends Notifier<SessionState> {
       isBusy: false,
       suppressAutoPromptOnLock: manual,
       systemAuthPromptForce: false,
+      clearError: true,
       clearPendingDesktopEdit: true,
       clearPendingSshApproval: true,
       clearPendingPasskeyUv: true,
     );
+    try {
+      await _bridge.lock();
+    } catch (_) {
+      // Fail-closed: vault state is already cleared and locked locally even if IPC fails.
+    } finally {
+      if (!_disposed && !state.isUnlocked) {
+        ref.read(vaultProvider.notifier).clear();
+        state = state.copyWith(
+          authState: state.isLoggedOut
+              ? SessionAuthState.loggedOut
+              : SessionAuthState.locked,
+          isBusy: false,
+          suppressAutoPromptOnLock: manual,
+          systemAuthPromptForce: false,
+          clearError: true,
+          clearPendingDesktopEdit: true,
+          clearPendingSshApproval: true,
+          clearPendingPasskeyUv: true,
+        );
+      }
+    }
   }
 
   /// Signals [LockScreen] to trigger one OS system authentication prompt when
@@ -354,21 +391,43 @@ class SessionNotifier extends Notifier<SessionState> {
   }
 
   Future<void> logout() async {
-    await _bridge.logout();
-    if (_disposed) return;
+    final prevAccountId = state.accountId;
+    _epoch++;
     ref.read(vaultProvider.notifier).clear();
+    ref.read(settingsProvider.notifier).resetBiometricUnlockEnabled();
     state = const SessionState(authState: SessionAuthState.loggedOut);
+    try {
+      await _bridge.logout();
+    } catch (_) {
+      // Fail-closed: keep local session logged out even if IPC fails.
+    } finally {
+      if (isMobilePlatform &&
+          prevAccountId != null &&
+          prevAccountId.isNotEmpty) {
+        try {
+          await ref
+              .read(mobilePlatformHostProvider)
+              .clearBiometricUserKey(accountId: prevAccountId);
+        } catch (_) {}
+      }
+      if (!_disposed && state.isLoggedOut) {
+        ref.read(vaultProvider.notifier).clear();
+        ref.read(settingsProvider.notifier).resetBiometricUnlockEnabled();
+        state = const SessionState(authState: SessionAuthState.loggedOut);
+      }
+    }
   }
 
   Future<void> sync() async {
+    final startEpoch = _epoch;
     state = state.copyWith(isBusy: true, clearError: true);
     try {
       final status = await _bridge.sync();
-      if (_disposed) return;
+      if (_disposed || _epoch != startEpoch) return;
       _applyStatus(status);
       await ref.read(vaultProvider.notifier).loadAll();
     } on FreshWardenException catch (e) {
-      if (_disposed) return;
+      if (_disposed || _epoch != startEpoch) return;
       if (e.code == FreshWardenErrorCode.networkRequired) {
         state = state.copyWith(
           online: false,
@@ -383,8 +442,9 @@ class SessionNotifier extends Notifier<SessionState> {
   }
 
   Future<void> refreshBiometricCapability() async {
+    final startEpoch = _epoch;
     final bio = await _safeGetBiometricCapability();
-    if (!_disposed && bio != null) {
+    if (!_disposed && _epoch == startEpoch && bio != null) {
       state = state.copyWith(biometricCapability: bio);
     }
   }
@@ -413,11 +473,18 @@ class SessionNotifier extends Notifier<SessionState> {
     SessionStatus status, {
     BiometricCapabilityDto? biometricCapability,
   }) {
-    final accountChanged = status.accountId != null &&
-        state.accountId != null &&
-        status.accountId != state.accountId;
+    final accountChanged =
+        state.accountId != null && status.accountId != state.accountId;
     final clearIdentity =
         status.authState == SessionAuthState.loggedOut || accountChanged;
+    final shouldClearSecrets = !status.isUnlocked || accountChanged;
+
+    if (shouldClearSecrets) {
+      ref.read(vaultProvider.notifier).clear();
+    }
+    if (clearIdentity) {
+      ref.read(settingsProvider.notifier).resetBiometricUnlockEnabled();
+    }
 
     state = state.copyWith(
       authState: status.authState,
@@ -429,11 +496,16 @@ class SessionNotifier extends Notifier<SessionState> {
       clearServerUrl: clearIdentity && status.serverUrl == null,
       online: status.online,
       isBusy: false,
-      biometricCapability: biometricCapability ?? state.biometricCapability,
+      biometricCapability: biometricCapability,
+      clearBiometricCapability:
+          biometricCapability == null && shouldClearSecrets,
       lastSyncUtc: status.lastSyncUtc,
-      clearLastSyncUtc: status.lastSyncUtc == null,
+      clearLastSyncUtc: clearIdentity && status.lastSyncUtc == null,
       encryptionProfile: status.encryptionProfile,
-      clearPendingDesktopUnlockReason: status.isUnlocked,
+      clearPendingDesktopEdit: shouldClearSecrets,
+      clearPendingSshApproval: shouldClearSecrets,
+      clearPendingPasskeyUv: shouldClearSecrets,
+      clearPendingDesktopUnlockReason: status.isUnlocked || clearIdentity,
       suppressAutoPromptOnLock: (status.isUnlocked ||
               status.authState == SessionAuthState.loggedOut)
           ? false

@@ -15,12 +15,13 @@ pub use biometrics::{
     build_linux_pkcheck_process_arg, classify_linux_pkcheck_output, combine_biometric_capability,
     linux_biometric_capability, macos_biometric_capability, macos_system_biometric_capability,
     parse_linux_proc_stat_start_time, parse_linux_proc_status_uid, resolve_linux_polkit_action,
-    windows_biometric_capability, BiometricAssurance, BiometricCapability, BiometricProvider,
-    SystemBiometricProvider, LINUX_POLKIT_ACTION_ID, LINUX_POLKIT_FALLBACK_ACTION_ID,
+    validate_linux_polkit_uid, windows_biometric_capability, BiometricAssurance,
+    BiometricCapability, BiometricProvider, SystemBiometricProvider, LINUX_POLKIT_ACTION_ID,
     LINUX_SOFTWARE_GATED_NOTICE, MACOS_NATIVE_BRIDGE_PENDING_NOTICE,
 };
 pub use clipboard::{
-    ClipboardGuard, ClipboardProvider, SystemClipboardProvider, DEFAULT_CLIPBOARD_CLEAR_SECS,
+    is_wl_paste_empty_stderr, ClipboardGuard, ClipboardProvider, SystemClipboardProvider,
+    DEFAULT_CLIPBOARD_CLEAR_SECS,
 };
 pub use screenshot::{scan_qr_from_screenshot, ScreenshotProvider, SystemScreenshotProvider};
 

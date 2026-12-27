@@ -424,6 +424,7 @@ class WindowLifecycleController {
     required this.processExitHost,
     required this.closeToTrayReader,
     this.onShutdownAgent,
+    this.onDisposeTray,
   });
 
   final DesktopWindowHost windowHost;
@@ -431,6 +432,7 @@ class WindowLifecycleController {
   final ProcessExitHost processExitHost;
   final bool Function() closeToTrayReader;
   final Future<void> Function()? onShutdownAgent;
+  final Future<void> Function()? onDisposeTray;
 
   bool _initialized = false;
   bool _quitting = false;
@@ -497,6 +499,9 @@ class WindowLifecycleController {
     } catch (_) {
       // Never block app exit if fw-agent is already stopped or unreachable.
     }
+    try {
+      await onDisposeTray?.call().timeout(const Duration(seconds: 2));
+    } catch (_) {}
     try {
       await hotkeyHost.dispose();
     } catch (_) {}

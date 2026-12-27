@@ -28,6 +28,7 @@ class TotpTile extends ConsumerStatefulWidget {
 class _TotpTileState extends ConsumerState<TotpTile> {
   Timer? _timer;
   TotpCodeDto? _totp;
+  DateTime? _expiresAt;
   int _remainingSecs = 0;
   int _period = 30;
   String? _error;
@@ -49,6 +50,7 @@ class _TotpTileState extends ConsumerState<TotpTile> {
       _fetchEpoch++;
       _revealSecret = false;
       _totp = null;
+      _expiresAt = null;
       _error = null;
       _fetchTotp();
     }
@@ -73,10 +75,13 @@ class _TotpTileState extends ConsumerState<TotpTile> {
           secret != widget.totpSecretOrUri) {
         return;
       }
+      final period = result.period > 0 ? result.period : 30;
+      final remaining = result.remainingSecs.clamp(0, period);
       setState(() {
         _totp = result;
-        _period = result.period > 0 ? result.period : 30;
-        _remainingSecs = result.remainingSecs;
+        _period = period;
+        _remainingSecs = remaining;
+        _expiresAt = DateTime.now().add(Duration(seconds: remaining));
         _error = null;
       });
     } on FreshWardenException catch (e) {
@@ -97,17 +102,22 @@ class _TotpTileState extends ConsumerState<TotpTile> {
 
   void _onTick() {
     if (!mounted) return;
-    if (_totp == null) {
+    final expiresAt = _expiresAt;
+    if (_totp == null || expiresAt == null) {
       _fetchTotp();
       return;
     }
-    if (_remainingSecs <= 1) {
+    final remainingMs = expiresAt.difference(DateTime.now()).inMilliseconds;
+    if (remainingMs <= 0) {
       _fetchTotp();
       return;
     }
-    setState(() {
-      _remainingSecs -= 1;
-    });
+    final nextSecs = ((remainingMs + 999) ~/ 1000).clamp(1, _period);
+    if (nextSecs != _remainingSecs) {
+      setState(() {
+        _remainingSecs = nextSecs;
+      });
+    }
   }
 
   String _formatCode(String code) {

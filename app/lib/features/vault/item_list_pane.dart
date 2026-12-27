@@ -86,6 +86,10 @@ List<VaultItemSummary> filterAndRankVaultItems(
         item.organizationId != filter.organizationId) {
       return false;
     }
+    if (filter.collectionId != null &&
+        !item.collectionIds.contains(filter.collectionId)) {
+      return false;
+    }
     return true;
   }).toList();
 
@@ -318,7 +322,7 @@ class ItemListPane extends ConsumerWidget {
                   child: Padding(
                     padding: const EdgeInsets.all(16),
                     child: Text(
-                      'No vault items match the current filter.',
+                      l10n.noItemsMatchFilter,
                       textAlign: TextAlign.center,
                       style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                             color: scheme.onSurfaceVariant,
@@ -372,7 +376,7 @@ class ItemListPane extends ConsumerWidget {
                             Padding(
                               padding: const EdgeInsets.only(right: 4),
                               child: Tooltip(
-                                message: 'Read-only collection',
+                                message: l10n.readOnlyCollectionTooltip,
                                 child: Icon(
                                   Icons.lock_outline,
                                   color: scheme.onSurfaceVariant,

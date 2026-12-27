@@ -15,6 +15,7 @@ class VaultFilter {
     this.cipherType,
     this.folderId,
     this.organizationId,
+    this.collectionId,
     this.favoritesOnly = false,
     this.inTrash = false,
   });
@@ -23,6 +24,7 @@ class VaultFilter {
   final CipherType? cipherType;
   final String? folderId;
   final String? organizationId;
+  final String? collectionId;
   final bool favoritesOnly;
   final bool inTrash;
 
@@ -34,6 +36,8 @@ class VaultFilter {
     bool clearFolderId = false,
     String? organizationId,
     bool clearOrganizationId = false,
+    String? collectionId,
+    bool clearCollectionId = false,
     bool? favoritesOnly,
     bool? inTrash,
   }) {
@@ -43,6 +47,8 @@ class VaultFilter {
       folderId: clearFolderId ? null : (folderId ?? this.folderId),
       organizationId:
           clearOrganizationId ? null : (organizationId ?? this.organizationId),
+      collectionId:
+          clearCollectionId ? null : (collectionId ?? this.collectionId),
       favoritesOnly: favoritesOnly ?? this.favoritesOnly,
       inTrash: inTrash ?? this.inTrash,
     );
@@ -93,6 +99,10 @@ class VaultState {
       }
       if (filter.organizationId != null &&
           item.organizationId != filter.organizationId) {
+        return false;
+      }
+      if (filter.collectionId != null &&
+          !item.collectionIds.contains(filter.collectionId)) {
         return false;
       }
       if (query.isNotEmpty) {
@@ -173,10 +183,32 @@ class VaultNotifier extends Notifier<VaultState> {
       final organizations = results[2] as List<OrganizationDto>;
 
       VaultItem? refreshedSelected;
+      String? itemError;
       var selectedId = state.selectedItemId;
       if (selectedId != null && items.any((i) => i.id == selectedId)) {
-        refreshedSelected = await _bridge.getItem(selectedId);
-        if (_epoch != startEpoch) return;
+        try {
+          final fetched = await _bridge.getItem(selectedId);
+          if (_epoch != startEpoch) return;
+          if (state.selectedItemId == selectedId) {
+            refreshedSelected = fetched;
+          } else {
+            selectedId = state.selectedItemId;
+            refreshedSelected = state.selectedItem;
+          }
+        } on FreshWardenException catch (e) {
+          if (_epoch != startEpoch) return;
+          if (e.code == FreshWardenErrorCode.locked) {
+            clear();
+            return;
+          }
+          if (state.selectedItemId == selectedId) {
+            refreshedSelected = null;
+            itemError = e.message;
+          } else {
+            selectedId = state.selectedItemId;
+            refreshedSelected = state.selectedItem;
+          }
+        }
       } else {
         selectedId = null;
       }
@@ -191,6 +223,8 @@ class VaultNotifier extends Notifier<VaultState> {
         selectedItem: refreshedSelected,
         clearSelectedItem: refreshedSelected == null,
         isLoading: false,
+        error: itemError,
+        clearError: itemError == null,
       );
       unawaited(syncPendingMobileAutofillUsage());
     } on FreshWardenException catch (e) {
@@ -208,16 +242,22 @@ class VaultNotifier extends Notifier<VaultState> {
       state = state.copyWith(
         clearSelectedItemId: true,
         clearSelectedItem: true,
+        clearError: true,
       );
       return;
     }
     final startEpoch = _epoch;
-    state = state.copyWith(selectedItemId: id, clearError: true);
+    final switchingIds = state.selectedItemId != id;
+    state = state.copyWith(
+      selectedItemId: id,
+      clearSelectedItem: switchingIds,
+      clearError: true,
+    );
     try {
       final detail = await _bridge.getItem(id);
       if (_epoch != startEpoch) return;
       if (state.selectedItemId == id) {
-        state = state.copyWith(selectedItem: detail);
+        state = state.copyWith(selectedItem: detail, clearError: true);
       }
     } on FreshWardenException catch (e) {
       if (_epoch != startEpoch) return;
@@ -225,7 +265,9 @@ class VaultNotifier extends Notifier<VaultState> {
         clear();
         return;
       }
-      state = state.copyWith(error: e.message);
+      if (state.selectedItemId == id) {
+        state = state.copyWith(clearSelectedItem: true, error: e.message);
+      }
     }
   }
 
@@ -242,6 +284,7 @@ class VaultNotifier extends Notifier<VaultState> {
         clearCipherType: type == null,
         clearFolderId: true,
         clearOrganizationId: true,
+        clearCollectionId: true,
         favoritesOnly: false,
         inTrash: false,
       ),
@@ -255,6 +298,7 @@ class VaultNotifier extends Notifier<VaultState> {
         clearFolderId: folderId == null,
         clearCipherType: true,
         clearOrganizationId: true,
+        clearCollectionId: true,
         favoritesOnly: false,
         inTrash: false,
       ),
@@ -266,6 +310,20 @@ class VaultNotifier extends Notifier<VaultState> {
       filter: state.filter.copyWith(
         organizationId: orgId,
         clearOrganizationId: orgId == null,
+        clearCollectionId: true,
+        clearCipherType: true,
+        clearFolderId: true,
+        favoritesOnly: false,
+        inTrash: false,
+      ),
+    );
+  }
+
+  void setCollectionFilter(String orgId, String collectionId) {
+    state = state.copyWith(
+      filter: state.filter.copyWith(
+        organizationId: orgId,
+        collectionId: collectionId,
         clearCipherType: true,
         clearFolderId: true,
         favoritesOnly: false,
@@ -281,6 +339,7 @@ class VaultNotifier extends Notifier<VaultState> {
         clearCipherType: true,
         clearFolderId: true,
         clearOrganizationId: true,
+        clearCollectionId: true,
         inTrash: false,
       ),
     );
@@ -293,6 +352,7 @@ class VaultNotifier extends Notifier<VaultState> {
         clearCipherType: true,
         clearFolderId: true,
         clearOrganizationId: true,
+        clearCollectionId: true,
         favoritesOnly: false,
       ),
     );
@@ -391,13 +451,17 @@ class VaultNotifier extends Notifier<VaultState> {
   }
 
   Future<FolderDto> createFolder(String name) async {
+    final startEpoch = _epoch;
     final created = await _bridge.createFolder(name);
+    if (_epoch != startEpoch) return created;
     await loadAll();
     return created;
   }
 
   Future<FolderDto> updateFolder(String id, String name) async {
+    final startEpoch = _epoch;
     final updated = await _bridge.updateFolder(id, name);
+    if (_epoch != startEpoch) return updated;
     await loadAll();
     return updated;
   }
@@ -451,7 +515,8 @@ class VaultNotifier extends Notifier<VaultState> {
     if (accountId == null || accountId.isEmpty) return;
     try {
       final host = ref.read(mobilePlatformHostProvider);
-      final pending = await host.drainPendingAutofillUsage();
+      final pending =
+          await host.drainPendingAutofillUsage(accountId: accountId);
       for (final entry in pending) {
         if (entry['accountId'] != accountId) continue;
         final cipherId = entry['cipherId'];

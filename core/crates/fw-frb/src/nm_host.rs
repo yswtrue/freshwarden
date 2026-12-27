@@ -20,6 +20,7 @@ fn locate_fw_binary() -> Option<std::path::PathBuf> {
             if sibling.is_file() {
                 return Some(sibling);
             }
+            #[cfg(debug_assertions)]
             for ancestor in dir.ancestors().take(7) {
                 for profile in ["debug", "release"] {
                     let candidate = ancestor.join("target").join(profile).join(bin_name);
@@ -46,8 +47,11 @@ fn locate_fw_binary() -> Option<std::path::PathBuf> {
 fn manifest_path_for(browser: &str) -> Option<std::path::PathBuf> {
     #[cfg(target_os = "linux")]
     {
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)?;
         let config = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| home.join(".config"));
         let dir = match browser {
@@ -69,7 +73,7 @@ fn manifest_path_for(browser: &str) -> Option<std::path::PathBuf> {
             "chromium" => app_support.join("Chromium/NativeMessagingHosts"),
             "edge" => app_support.join("Microsoft Edge/NativeMessagingHosts"),
             "brave" => app_support.join("BraveSoftware/Brave-Browser/NativeMessagingHosts"),
-            "firefox" => home.join("Mozilla/NativeMessagingHosts"),
+            "firefox" => app_support.join("Mozilla/NativeMessagingHosts"),
             _ => return None,
         };
         Some(dir.join(NM_MANIFEST_FILE))

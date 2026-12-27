@@ -33,9 +33,6 @@ pub const LINUX_SOFTWARE_GATED_NOTICE: &str =
 /// Preferred Polkit action ID installed by FreshWarden Linux packages (`auth_self`).
 pub const LINUX_POLKIT_ACTION_ID: &str = "com.freshwarden.unlock";
 
-/// Built-in fallback Polkit action ID used when the FreshWarden policy file is not installed.
-pub const LINUX_POLKIT_FALLBACK_ACTION_ID: &str = "org.freedesktop.policykit.exec";
-
 /// Honest unavailability notice while macOS `LocalAuthentication` native plugin verification is pending.
 pub const MACOS_NATIVE_BRIDGE_PENDING_NOTICE: &str =
     "macOS LocalAuthentication native bridge is not yet enabled. Unlock with your master password \
@@ -84,14 +81,32 @@ pub fn linux_biometric_capability(
     }
 }
 
-/// Selects the preferred `auth_self` Polkit action when installed, else falls back to the
-/// built-in `org.freedesktop.policykit.exec` action.
-pub fn resolve_linux_polkit_action(has_custom_action: bool) -> &'static str {
+/// Requires the installed FreshWarden `auth_self` Polkit action (`com.freshwarden.unlock`).
+///
+/// Fails closed with [`FrbError::PlatformUnavailable`] when the policy is not installed;
+/// never falls back to `org.freedesktop.policykit.exec`.
+pub fn resolve_linux_polkit_action(has_custom_action: bool) -> Result<&'static str, FrbError> {
     if has_custom_action {
-        LINUX_POLKIT_ACTION_ID
+        Ok(LINUX_POLKIT_ACTION_ID)
     } else {
-        LINUX_POLKIT_FALLBACK_ACTION_ID
+        Err(FrbError::PlatformUnavailable {
+            message: format!(
+                "Polkit action `{LINUX_POLKIT_ACTION_ID}` (auth_self) is not installed"
+            ),
+        })
     }
+}
+
+/// Rejects Polkit biometric unlock when running as root (`uid == Some(0)`).
+pub fn validate_linux_polkit_uid(uid: Option<u32>) -> Result<(), FrbError> {
+    if uid == Some(0) {
+        return Err(FrbError::PlatformUnavailable {
+            message:
+                "Linux Polkit system authentication is unavailable when running as root (uid 0)"
+                    .to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Parses field 22 (`starttime`) from Linux `/proc/<pid>/stat`, tolerating spaces and
@@ -233,11 +248,30 @@ pub fn combine_biometric_capability(
 #[derive(Debug, Default)]
 pub struct SystemBiometricProvider;
 
+#[cfg(target_os = "linux")]
+fn has_linux_polkit_unlock_action() -> bool {
+    super::command_exists("pkaction")
+        && std::process::Command::new("pkaction")
+            .args(["--action-id", LINUX_POLKIT_ACTION_ID])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+}
+
 impl BiometricProvider for SystemBiometricProvider {
     fn probe_capability(&self) -> BiometricCapability {
         #[cfg(target_os = "linux")]
         {
-            let has_polkit = super::command_exists("pkcheck");
+            let uid = std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .as_deref()
+                .and_then(parse_linux_proc_status_uid);
+            let has_polkit = validate_linux_polkit_uid(uid).is_ok()
+                && super::command_exists("pkcheck")
+                && has_linux_polkit_unlock_action();
             let has_fprintd = super::command_exists("fprintd-verify");
             linux_biometric_capability(has_fprintd, has_polkit)
         }
@@ -286,21 +320,13 @@ impl BiometricProvider for SystemBiometricProvider {
                     message: "Linux system authentication requires Polkit pkcheck".to_string(),
                 });
             }
-            let has_custom_action = super::command_exists("pkaction")
-                && std::process::Command::new("pkaction")
-                    .args(["--action-id", LINUX_POLKIT_ACTION_ID])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-            let action = resolve_linux_polkit_action(has_custom_action);
-
             let stat = std::fs::read_to_string("/proc/self/stat").ok();
             let status = std::fs::read_to_string("/proc/self/status").ok();
             let start_time = stat.as_deref().and_then(parse_linux_proc_stat_start_time);
             let uid = status.as_deref().and_then(parse_linux_proc_status_uid);
+            validate_linux_polkit_uid(uid)?;
+
+            let action = resolve_linux_polkit_action(has_linux_polkit_unlock_action())?;
             let process_arg = build_linux_pkcheck_process_arg(std::process::id(), start_time, uid);
 
             // Never pass --enable-internal-agent; fail closed when no desktop Polkit agent exists.

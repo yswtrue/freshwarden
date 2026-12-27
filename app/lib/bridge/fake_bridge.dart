@@ -1197,6 +1197,33 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
     return ExportVaultResult(format: format.wireValue, data: data);
   }
 
+  String? lastExportDestinationPath;
+  String? lastExportData;
+
+  @override
+  Future<String> exportVaultToFile({
+    required String masterPassword,
+    required ExportFormat format,
+    String? exportPassword,
+    required String destinationPath,
+  }) async {
+    final trimmed = destinationPath.trim();
+    if (trimmed.isEmpty) {
+      throw const FreshWardenException(
+        code: FreshWardenErrorCode.invalidInput,
+        message: 'Destination path must not be empty',
+      );
+    }
+    final exported = await exportVault(
+      masterPassword: masterPassword,
+      format: format,
+      exportPassword: exportPassword,
+    );
+    lastExportDestinationPath = trimmed;
+    lastExportData = exported.data;
+    return exported.format;
+  }
+
   @override
   Future<void> changeMasterPassword({
     required String currentPassword,

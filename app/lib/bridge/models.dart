@@ -797,6 +797,8 @@ class CollectionDto {
     required this.organizationId,
     required this.name,
     this.readOnly = false,
+    this.hidePasswords = false,
+    this.manage = false,
     this.externalId,
   });
 
@@ -804,7 +806,61 @@ class CollectionDto {
   final String organizationId;
   final String name;
   final bool readOnly;
+  final bool hidePasswords;
+  final bool manage;
   final String? externalId;
+}
+
+/// Fail-closed check whether an item's collections prevent editing.
+///
+/// Mirrors `fw-core::crud::check_collections_writable`: personal items are
+/// writable; organization items require at least one assigned collection and
+/// every assigned collection to exist in [collections], belong to
+/// [organizationId], and not be `readOnly`.
+bool isOrgItemReadOnly({
+  required String? organizationId,
+  required List<String> collectionIds,
+  required List<CollectionDto> collections,
+}) {
+  if (organizationId == null || organizationId.isEmpty) {
+    return false;
+  }
+  if (collectionIds.isEmpty) {
+    return true;
+  }
+  for (final cid in collectionIds) {
+    final col = collections
+        .where((c) => c.id == cid && c.organizationId == organizationId)
+        .firstOrNull;
+    if (col == null || col.readOnly) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Returns `true` when any assigned collection enforces `hidePasswords`
+/// (unless the user has `manage` permission on that collection).
+bool isItemPasswordsHidden({
+  required String? organizationId,
+  required List<String> collectionIds,
+  required List<CollectionDto> collections,
+}) {
+  if (organizationId == null || organizationId.isEmpty) {
+    return false;
+  }
+  if (collectionIds.isEmpty) {
+    return false;
+  }
+  for (final cid in collectionIds) {
+    final col = collections
+        .where((c) => c.id == cid && c.organizationId == organizationId)
+        .firstOrNull;
+    if (col != null && col.hidePasswords && !col.manage) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /// Organization metadata.

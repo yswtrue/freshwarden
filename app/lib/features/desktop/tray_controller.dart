@@ -258,7 +258,7 @@ class TrayController {
         TrayMenuEntry(id: TrayActionId.quitApp, label: l10n.trayQuitApp),
       ];
 
-  Future<void> initialize() async {
+  Future<void> initialize({AppLocalizations? l10n}) async {
     trayHost.setCallbacks(
       onTrayIconClick: _openMainWindow,
       onMenuItemClick: handleMenuAction,
@@ -266,7 +266,13 @@ class TrayController {
     // tray_manager requires setIcon before setToolTip on desktop platforms.
     await trayHost.setIcon(iconAssetPath);
     await trayHost.setToolTip('FreshWarden');
-    await trayHost.setContextMenu(defaultMenuEntries);
+    await trayHost.setContextMenu(
+      l10n != null ? localizedMenuEntries(l10n) : defaultMenuEntries,
+    );
+  }
+
+  Future<void> updateLocalization(AppLocalizations l10n) {
+    return trayHost.setContextMenu(localizedMenuEntries(l10n));
   }
 
   void _openMainWindow() {

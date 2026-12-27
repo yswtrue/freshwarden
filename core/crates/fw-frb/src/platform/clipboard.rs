@@ -182,7 +182,11 @@ impl ClipboardProvider for SystemClipboardProvider {
         #[cfg(target_os = "linux")]
         {
             if is_env_nonempty("WAYLAND_DISPLAY") && super::command_exists("wl-copy") {
-                return pipe_to_command_detached("wl-copy", &[], text.as_bytes());
+                return pipe_to_command_detached(
+                    "wl-copy",
+                    &["--type", "text/plain;charset=utf-8"],
+                    text.as_bytes(),
+                );
             }
             if is_env_nonempty("DISPLAY") && super::command_exists("xclip") {
                 return pipe_to_command_detached(
@@ -241,9 +245,8 @@ impl ClipboardProvider for SystemClipboardProvider {
                         message: format!("failed to run wl-paste: {err}"),
                     })?;
                 if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-                    if stderr.contains("nothing is copied") || stderr.contains("clipboard is empty")
-                    {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    if is_wl_paste_empty_stderr(&stderr) {
                         return Ok(None);
                     }
                     return Err(FrbError::PlatformUnavailable {
@@ -383,6 +386,14 @@ impl ClipboardProvider for SystemClipboardProvider {
             })
         }
     }
+}
+
+/// Classifies `wl-paste` stderr indicating an empty or non-text clipboard selection.
+pub fn is_wl_paste_empty_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("nothing is copied")
+        || lower.contains("clipboard is empty")
+        || lower.contains("no suitable type")
 }
 
 #[cfg(target_os = "linux")]

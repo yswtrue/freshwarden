@@ -576,3 +576,260 @@ async fn test_embedded_core_set_auto_lock_timeout_zero_disables_idle_lock() {
         Err(FrbError::Locked { .. })
     ));
 }
+
+#[tokio::test]
+async fn test_embedded_core_login_api_key_never_emits_unlocked_and_locks_if_unlocked() {
+    use fw_frb::LoginApiKeyRequest;
+
+    let dir = TempDir::new("fw-embedded-apikey");
+    let mock = mount_mock_server().await;
+    let clock = Arc::new(MockClock::new(1_766_570_000));
+    let secrets = Arc::new(InMemorySecretStore::new());
+
+    let client = EmbeddedCoreClient::open(
+        EmbeddedCoreConfig {
+            db_path: dir.db_path(),
+            server_url: Some(mock.uri()),
+            custom_ca_pem: None,
+            idle_timeout_secs: 300,
+            idle_check_interval: Duration::from_secs(3600),
+            device_id: "test-mobile-apikey".to_string(),
+            device_name: "Test Mobile API Key".to_string(),
+        },
+        secrets,
+        clock,
+    )
+    .expect("open EmbeddedCoreClient");
+
+    let mut events = client.subscribe_events().await.expect("subscribe events");
+
+    // Login with password first so the vault is unlocked.
+    let status = client
+        .login_password(LoginPasswordRequest {
+            server_url: mock.uri(),
+            custom_ca_pem: None,
+            email: TEST_EMAIL.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
+            two_factor: None,
+            new_device_otp: None,
+        })
+        .await
+        .expect("login_password");
+    assert!(status.unlocked);
+    assert!(status.last_sync_utc.is_some());
+    assert!(status.encryption_profile.is_some());
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("unlocked"),
+        Some(VaultUiEvent::Unlocked)
+    );
+
+    // Same-server API key login must leave vault locked, emit Locked (since was_unlocked && !locked_on_switch),
+    // and NEVER emit Unlocked.
+    let api_status = client
+        .login_api_key(LoginApiKeyRequest {
+            server_url: mock.uri(),
+            custom_ca_pem: None,
+            client_id: "user.test-client".to_string(),
+            client_secret: Zeroizing::new("test-client-secret".to_string()),
+        })
+        .await
+        .expect("login_api_key");
+    assert!(!api_status.unlocked);
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("locked event after api key login"),
+        Some(VaultUiEvent::Locked)
+    );
+    assert!(
+        timeout(Duration::from_millis(100), events.next())
+            .await
+            .is_err(),
+        "login_api_key must NEVER emit Unlocked"
+    );
+}
+
+#[tokio::test]
+async fn test_embedded_core_export_atomic_0600_debug_logs_and_idle_timeout_guards() {
+    use fw_frb::ExportFormatDto;
+
+    let dir = TempDir::new("fw-embedded-export-debug");
+    let mock = mount_mock_server().await;
+    let clock = Arc::new(MockClock::new(1_766_570_000));
+    let secrets = Arc::new(InMemorySecretStore::new());
+
+    let client = EmbeddedCoreClient::open(
+        EmbeddedCoreConfig {
+            db_path: dir.db_path(),
+            server_url: Some(mock.uri()),
+            custom_ca_pem: None,
+            idle_timeout_secs: 60,
+            idle_check_interval: Duration::from_millis(20),
+            device_id: "test-mobile-export".to_string(),
+            device_name: "Test Mobile Export".to_string(),
+        },
+        secrets,
+        clock.clone(),
+    )
+    .expect("open EmbeddedCoreClient");
+
+    let mut events = client.subscribe_events().await.expect("subscribe events");
+
+    // Persist debug_mode and bounded redacted logs.
+    let enabled = client.set_debug_mode(true).await.expect("set_debug_mode");
+    assert!(enabled.debug_mode);
+    assert!(!enabled.entries.is_empty());
+    let fetched = client.get_debug_logs(50).await.expect("get_debug_logs");
+    assert!(fetched.debug_mode);
+    assert!(!fetched.entries.is_empty());
+    let cleared = client.clear_debug_logs().await.expect("clear_debug_logs");
+    assert!(cleared.debug_mode);
+    assert!(cleared.entries.is_empty());
+
+    // Login and export atomically with 0600 permissions.
+    client
+        .login_password(LoginPasswordRequest {
+            server_url: mock.uri(),
+            custom_ca_pem: None,
+            email: TEST_EMAIL.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
+            two_factor: None,
+            new_device_otp: None,
+        })
+        .await
+        .expect("login");
+    let _ = timeout(Duration::from_secs(2), events.next()).await;
+
+    let export_path = dir.0.join("nested").join("vault-export.json");
+    let format = client
+        .export_vault_to_file(
+            Zeroizing::new(TEST_PASSWORD.to_string()),
+            ExportFormatDto::Json,
+            None,
+            &export_path,
+        )
+        .await
+        .expect("export_vault_to_file");
+    assert_eq!(format, "json");
+    assert!(export_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&export_path)
+            .expect("stat export")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "exported vault must have 0600 permissions");
+    }
+
+    // Shutdown stops idle watcher, and unlocking again re-arms the idle watcher.
+    client.shutdown_agent().await.expect("shutdown_agent");
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("locked on shutdown"),
+        Some(VaultUiEvent::Locked)
+    );
+    client
+        .unlock(UnlockRequest {
+            account_id: TEST_ACCOUNT_ID.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
+        })
+        .await
+        .expect("unlock re-arms idle watcher");
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("unlocked"),
+        Some(VaultUiEvent::Unlocked)
+    );
+    clock.advance_both(Duration::from_secs(61));
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("re-armed idle watcher locks vault"),
+        Some(VaultUiEvent::Locked)
+    );
+
+    // Unlock and verify synchronous idle timeout emits Locked on export_vault & set_biometric_unlock.
+    let client_sync_check = EmbeddedCoreClient::open(
+        EmbeddedCoreConfig {
+            db_path: dir.db_path(),
+            server_url: Some(mock.uri()),
+            custom_ca_pem: None,
+            idle_timeout_secs: 60,
+            idle_check_interval: Duration::from_secs(3600),
+            device_id: "test-mobile-sync-idle".to_string(),
+            device_name: "Test Mobile Sync Idle".to_string(),
+        },
+        Arc::new(InMemorySecretStore::new()),
+        clock.clone(),
+    )
+    .expect("open second embedded client");
+    let mut events2 = client_sync_check.subscribe_events().await.expect("sub2");
+    client_sync_check
+        .unlock(UnlockRequest {
+            account_id: TEST_ACCOUNT_ID.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
+        })
+        .await
+        .expect("unlock2");
+    let _ = timeout(Duration::from_secs(2), events2.next()).await;
+    clock.advance_both(Duration::from_secs(61));
+    assert!(matches!(
+        client_sync_check.set_biometric_unlock(true).await,
+        Err(FrbError::Locked { .. })
+    ));
+    assert_eq!(
+        timeout(Duration::from_secs(2), events2.next())
+            .await
+            .expect("set_biometric_unlock emits Locked"),
+        Some(VaultUiEvent::Locked)
+    );
+}
+
+#[test]
+fn test_frb_error_not_found_conflict_and_downgrade_profiles() {
+    use fw_core::CoreError;
+    use fw_frb::EncryptionProfileDto;
+
+    assert!(matches!(
+        FrbError::from(CoreError::NotFound),
+        FrbError::NotFound { .. }
+    ));
+    assert!(matches!(
+        FrbError::from(CoreError::Conflict),
+        FrbError::Conflict { .. }
+    ));
+    assert!(matches!(
+        FrbError::from_agent_error_code("NOT_FOUND", "missing".to_string()),
+        FrbError::NotFound { .. }
+    ));
+    assert!(matches!(
+        FrbError::from_agent_error_code("CONFLICT", "revision conflict".to_string()),
+        FrbError::Conflict { .. }
+    ));
+
+    let dg_core = FrbError::from(CoreError::DowngradeConfirmationRequired {
+        from: EncryptionProfile::V2,
+        to: EncryptionProfile::V1,
+    });
+    assert_eq!(
+        dg_core,
+        FrbError::DowngradeConfirmationRequired {
+            message: "explicit confirmation required to downgrade encryption from V2 to V1"
+                .to_string(),
+            downgrade_from: Some(EncryptionProfileDto::V2),
+            downgrade_to: Some(EncryptionProfileDto::V1),
+        }
+    );
+
+    let dg_wire = FrbError::from_agent_error_code(
+        "DOWNGRADE_CONFIRMATION_REQUIRED",
+        "explicit confirmation required to downgrade encryption from V2 to V1".to_string(),
+    );
+    assert_eq!(dg_wire, dg_core);
+}

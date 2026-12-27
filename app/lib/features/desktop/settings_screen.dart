@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -121,6 +120,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   Future<void> _refreshDebugLogs() async {
+    if (!mounted) return;
     setState(() => _logsBusy = true);
     try {
       final logs = await ref.read(bridgeProvider).getDebugLogs(limit: 200);
@@ -141,17 +141,22 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       _statusMessage = null;
     });
     await ref.read(settingsProvider.notifier).setDebugMode(enabled);
+    if (!mounted) return;
     await _refreshDebugLogs();
   }
 
   Future<void> _copyDebugLogs() async {
     final l10n = AppLocalizations.of(context);
+    final clearAfter = ref.read(settingsProvider).clipboardClearDuration;
     final combined = [
       ...(_debugLogs?.entries ?? const <String>[]),
       ...AppDebugLog.entries(),
     ].join('\n');
     try {
-      await ref.read(bridgeProvider).copySensitive(combined);
+      await ref.read(bridgeProvider).copySensitive(
+            combined,
+            autoClearAfter: clearAfter,
+          );
       if (!mounted) return;
       setState(() {
         _errorMessage = null;
@@ -276,9 +281,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   Future<void> _showExportVaultDialog() async {
+    final clearAfter = ref.read(settingsProvider).clipboardClearDuration;
     final result = await showDialog<String>(
       context: context,
-      builder: (_) => _ExportVaultDialog(bridge: ref.read(bridgeProvider)),
+      builder: (_) => _ExportVaultDialog(
+        bridge: ref.read(bridgeProvider),
+        clipboardClearDuration: clearAfter,
+      ),
     );
     if (!mounted || result == null) return;
     setState(() {
@@ -1210,9 +1219,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 }
 
 class _ExportVaultDialog extends StatefulWidget {
-  const _ExportVaultDialog({required this.bridge});
+  const _ExportVaultDialog({
+    required this.bridge,
+    required this.clipboardClearDuration,
+  });
 
   final FreshWardenBridge bridge;
+  final Duration clipboardClearDuration;
 
   @override
   State<_ExportVaultDialog> createState() => _ExportVaultDialogState();
@@ -1260,26 +1273,26 @@ class _ExportVaultDialogState extends State<_ExportVaultDialog> {
       _dialogError = null;
     });
     try {
-      final exported = await widget.bridge.exportVault(
-        masterPassword: masterPw,
-        format: _format,
-        exportPassword: exportPw,
-      );
       final outPath = _outputPathCtrl.text.trim();
       String msg;
       if (outPath.isNotEmpty) {
-        final file = File(outPath);
-        await file.parent.create(recursive: true);
-        await file.writeAsString(exported.data);
-        if (Platform.isLinux ||
-            Platform.isMacOS ||
-            Platform.isAndroid ||
-            Platform.isIOS) {
-          await Process.run('chmod', ['600', outPath]);
-        }
-        msg = l10n.exportSavedStatus(exported.format, outPath);
+        final savedFormat = await widget.bridge.exportVaultToFile(
+          masterPassword: masterPw,
+          format: _format,
+          exportPassword: exportPw,
+          destinationPath: outPath,
+        );
+        msg = l10n.exportSavedStatus(savedFormat, outPath);
       } else {
-        await widget.bridge.copySensitive(exported.data);
+        final exported = await widget.bridge.exportVault(
+          masterPassword: masterPw,
+          format: _format,
+          exportPassword: exportPw,
+        );
+        await widget.bridge.copySensitive(
+          exported.data,
+          autoClearAfter: widget.clipboardClearDuration,
+        );
         msg = l10n.exportCopiedStatus(exported.format);
       }
       if (mounted) {

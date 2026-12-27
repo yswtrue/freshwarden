@@ -7,13 +7,13 @@ use async_trait::async_trait;
 use fw_frb::api::{unlock_with_biometrics_gated, unlock_with_host_verified_biometrics_with_client};
 use fw_frb::platform::{
     build_linux_pkcheck_process_arg, classify_linux_pkcheck_output, combine_biometric_capability,
-    detect_linux_session_type, linux_biometric_capability, macos_system_biometric_capability,
-    parse_linux_proc_stat_start_time, parse_linux_proc_status_uid, resolve_linux_autotype_backend,
-    resolve_linux_polkit_action, scan_qr_from_screenshot, AutoTypeError, AutoTypeProvider,
+    detect_linux_session_type, is_wl_paste_empty_stderr, linux_biometric_capability,
+    macos_system_biometric_capability, parse_linux_proc_stat_start_time,
+    parse_linux_proc_status_uid, resolve_linux_autotype_backend, resolve_linux_polkit_action,
+    scan_qr_from_screenshot, validate_linux_polkit_uid, AutoTypeError, AutoTypeProvider,
     BiometricAssurance, BiometricCapability, BiometricProvider, ClipboardGuard, ClipboardProvider,
     LinuxAutoTypeBackend, LinuxAutoTypeProvider, LinuxSessionType, ScreenshotProvider,
-    LINUX_POLKIT_ACTION_ID, LINUX_POLKIT_FALLBACK_ACTION_ID, LINUX_SOFTWARE_GATED_NOTICE,
-    MACOS_NATIVE_BRIDGE_PENDING_NOTICE,
+    LINUX_POLKIT_ACTION_ID, LINUX_SOFTWARE_GATED_NOTICE, MACOS_NATIVE_BRIDGE_PENDING_NOTICE,
 };
 use fw_frb::{
     BiometricStatusDto, CollectionDto, CoreClient, DownloadedAttachmentDto, FolderDto, FrbError,
@@ -255,11 +255,32 @@ fn test_linux_biometric_defaults_off_and_marks_software_gated() {
 
 #[test]
 fn test_linux_polkit_helpers_parse_proc_and_classify_output() {
-    assert_eq!(resolve_linux_polkit_action(true), LINUX_POLKIT_ACTION_ID);
     assert_eq!(
-        resolve_linux_polkit_action(false),
-        LINUX_POLKIT_FALLBACK_ACTION_ID
+        resolve_linux_polkit_action(true).expect("custom action should succeed"),
+        LINUX_POLKIT_ACTION_ID
     );
+    assert!(matches!(
+        resolve_linux_polkit_action(false),
+        Err(FrbError::PlatformUnavailable { .. })
+    ));
+
+    // Running as root (uid 0) must be rejected with PlatformUnavailable.
+    assert!(matches!(
+        validate_linux_polkit_uid(Some(0)),
+        Err(FrbError::PlatformUnavailable { .. })
+    ));
+    assert!(validate_linux_polkit_uid(Some(1000)).is_ok());
+    assert!(validate_linux_polkit_uid(None).is_ok());
+
+    // wl-paste stderr classification must treat "no suitable type" as empty/non-text.
+    assert!(is_wl_paste_empty_stderr("Nothing is copied"));
+    assert!(is_wl_paste_empty_stderr("Clipboard is empty"));
+    assert!(is_wl_paste_empty_stderr(
+        "No suitable type of content copied"
+    ));
+    assert!(!is_wl_paste_empty_stderr(
+        "Failed to connect to a compositor"
+    ));
 
     // Process comm containing spaces and nested parentheses must not break field 22 parsing.
     let stat = "1234 (fresh warden (gui)) S 1 1234 1234 0 -1 4194304 \
@@ -488,6 +509,8 @@ impl CoreClient for MockBiometricClient {
             account_id: Some(account_id.to_string()),
             email: None,
             server_url: None,
+            encryption_profile: None,
+            last_sync_utc: None,
         })
     }
     async fn lock(&self) -> Result<(), FrbError> {
@@ -581,6 +604,15 @@ impl CoreClient for MockBiometricClient {
         _format: fw_frb::ExportFormatDto,
         _export_password: Option<zeroize::Zeroizing<String>>,
     ) -> Result<fw_frb::ExportVaultResultDto, FrbError> {
+        unimplemented!()
+    }
+    async fn export_vault_to_file(
+        &self,
+        _master_password: zeroize::Zeroizing<String>,
+        _format: fw_frb::ExportFormatDto,
+        _export_password: Option<zeroize::Zeroizing<String>>,
+        _destination_path: &std::path::Path,
+    ) -> Result<String, FrbError> {
         unimplemented!()
     }
     async fn change_master_password(

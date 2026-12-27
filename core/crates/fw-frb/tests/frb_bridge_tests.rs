@@ -578,6 +578,59 @@ fn test_decode_otpauth_qr_png_valid_and_invalid() {
     assert_eq!(spec.digits, 6);
     assert_eq!(spec.period, 45);
     assert!(!spec.is_hotp);
+    assert!(spec.raw_uri.starts_with("otpauth://totp/"));
+
+    // Uppercase OTPAUTH:// URI must be canonicalized to lowercase otpauth://.
+    let upper_uri = "OTPAUTH://TOTP/AcmeCorp:alice%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=AcmeCorp&algorithm=SHA256&digits=6&period=30";
+    let upper_png = encode_qr_png(upper_uri, false);
+    let upper_spec = decode_otpauth_qr_png(&upper_png).expect("decode uppercase OTPAUTH QR");
+    assert!(
+        upper_spec.raw_uri.starts_with("otpauth://totp/"),
+        "expected canonical lowercase otpauth://, got: {}",
+        upper_spec.raw_uri.as_str()
+    );
+    assert!(!upper_spec.raw_uri.contains("OTPAUTH://"));
+
+    // Multi-account otpauth-migration:// payload must return a canonical single-account otpauth:// URI
+    // (never leaking otpauth-migration:// or the second account's secret in raw_uri).
+    let encode_entry = |secret: &[u8], name: &str, issuer: &str| -> Vec<u8> {
+        let mut e = Vec::new();
+        e.push(0x0a);
+        e.push(secret.len() as u8);
+        e.extend_from_slice(secret);
+        e.push(0x12);
+        e.push(name.len() as u8);
+        e.extend_from_slice(name.as_bytes());
+        e.push(0x1a);
+        e.push(issuer.len() as u8);
+        e.extend_from_slice(issuer.as_bytes());
+        e.extend_from_slice(&[0x20, 1, 0x28, 1, 0x30, 2]);
+        e
+    };
+    let e1 = encode_entry(b"FIRSTSECRET12345", "alice@example.com", "FirstIssuer");
+    let e2 = encode_entry(b"SECONDSECRET9999", "bob@example.com", "SecondIssuer");
+    let mut payload = Vec::new();
+    payload.push(0x0a);
+    payload.push(e1.len() as u8);
+    payload.extend_from_slice(&e1);
+    payload.push(0x0a);
+    payload.push(e2.len() as u8);
+    payload.extend_from_slice(&e2);
+    use base64::Engine as _;
+    let data_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&payload);
+    let migration_uri = format!("otpauth-migration://offline?data={data_b64}");
+    let migration_png = encode_qr_png(&migration_uri, false);
+    let migration_spec =
+        decode_otpauth_qr_png(&migration_png).expect("decode otpauth-migration QR");
+    assert!(migration_spec.raw_uri.starts_with("otpauth://totp/"));
+    assert!(!migration_spec.raw_uri.contains("otpauth-migration://"));
+    assert!(!migration_spec.raw_uri.contains("SecondIssuer"));
+    assert!(!migration_spec.raw_uri.contains("bob"));
+    assert_eq!(migration_spec.issuer.as_deref(), Some("FirstIssuer"));
+    assert_eq!(
+        migration_spec.account_name.as_deref(),
+        Some("alice@example.com")
+    );
 
     // Transparent RGBA background must composite onto white instead of turning black.
     let transparent_png = encode_qr_png(uri, true);
@@ -1097,12 +1150,12 @@ async fn test_ssh_agent_status_enabled_and_respond_ssh_approval() {
     assert_eq!(status.key_count, 0);
     assert!(status.notice.is_none());
 
-    // Unknown request ID fails cleanly.
+    // Unknown request ID fails cleanly with typed NotFound.
     let err = client
         .respond_ssh_approval("ssh-sign-missing", false, 300, false)
         .await
         .expect_err("unknown ssh request id");
-    assert!(err.message().contains("NOT_FOUND"));
+    assert!(matches!(err, FrbError::NotFound { .. }));
 
     server.shutdown();
     let _ = handle.await;

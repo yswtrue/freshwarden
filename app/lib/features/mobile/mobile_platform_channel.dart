@@ -40,24 +40,24 @@ abstract class MobilePlatformHost {
   /// (for example an `otpauth://` URI), or `null` if cancelled.
   Future<String?> scanQrCode();
 
-  Future<void> keystoreSet({
-    required String accountId,
-    required String key,
-    required Uint8List bytes,
-  });
-
-  Future<Uint8List?> keystoreGet({
-    required String accountId,
-    required String key,
-  });
-
-  Future<void> keystoreDelete({
-    required String accountId,
-    required String key,
-  });
-
   /// Drains pending non-secret AutoFill usage timestamps recorded by native extensions.
-  Future<List<Map<String, Object?>>> drainPendingAutofillUsage();
+  Future<List<Map<String, Object?>>> drainPendingAutofillUsage({
+    String? accountId,
+  });
+
+  /// Returns the host's backup-excluded local storage directory (Android `noBackupFilesDir`
+  /// or iOS Application Support/App Group container), or `null` if unavailable.
+  Future<String?> getNoBackupDir();
+
+  /// Wraps the account's native biometric user key using OS biometric authentication
+  /// strictly inside native code so secrets never cross the Dart isolate.
+  Future<bool> enrollBiometricUserKey({
+    required String accountId,
+    required String reason,
+  });
+
+  /// Removes any natively wrapped biometric user key for [accountId].
+  Future<void> clearBiometricUserKey({required String accountId});
 }
 
 /// Production [MobilePlatformHost] backed by `MethodChannel('com.freshwarden/mobile_platform')`.
@@ -148,61 +148,13 @@ class MobilePlatformChannel implements MobilePlatformHost {
   }
 
   @override
-  Future<void> keystoreSet({
-    required String accountId,
-    required String key,
-    required Uint8List bytes,
-  }) {
-    return _channel.invokeMethod<void>(
-      'keystoreSet',
-      <String, Object?>{
-        'accountId': accountId,
-        'key': key,
-        'bytes': bytes,
-      },
-    );
-  }
-
-  @override
-  Future<Uint8List?> keystoreGet({
-    required String accountId,
-    required String key,
+  Future<List<Map<String, Object?>>> drainPendingAutofillUsage({
+    String? accountId,
   }) async {
-    final result = await _channel.invokeMethod<Object?>(
-      'keystoreGet',
-      <String, Object?>{
-        'accountId': accountId,
-        'key': key,
-      },
-    );
-    if (result == null) return null;
-    if (result is Uint8List) return result;
-    if (result is List) {
-      return Uint8List.fromList(result.cast<int>());
-    }
-    return null;
-  }
-
-  @override
-  Future<void> keystoreDelete({
-    required String accountId,
-    required String key,
-  }) {
-    return _channel.invokeMethod<void>(
-      'keystoreDelete',
-      <String, Object?>{
-        'accountId': accountId,
-        'key': key,
-      },
-    );
-  }
-
-  @override
-  Future<List<Map<String, Object?>>> drainPendingAutofillUsage() async {
-    if (kIsWeb || !Platform.isAndroid) return const [];
     try {
       final raw = await _channel.invokeListMethod<dynamic>(
         'drainPendingAutofillUsage',
+        <String, Object?>{'accountId': accountId},
       );
       if (raw == null) return const [];
       final entries = <Map<String, Object?>>[];
@@ -216,6 +168,54 @@ class MobilePlatformChannel implements MobilePlatformHost {
       return const [];
     } on PlatformException {
       return const [];
+    }
+  }
+
+  @override
+  Future<String?> getNoBackupDir() async {
+    try {
+      final dir = await _channel.invokeMethod<String>('getNoBackupDir');
+      final trimmed = dir?.trim();
+      return (trimmed != null && trimmed.isNotEmpty) ? trimmed : null;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  @override
+  Future<bool> enrollBiometricUserKey({
+    required String accountId,
+    required String reason,
+  }) async {
+    try {
+      final ok = await _channel.invokeMethod<bool>(
+        'enrollBiometricUserKey',
+        <String, Object?>{
+          'accountId': accountId,
+          'reason': reason,
+        },
+      );
+      return ok ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  @override
+  Future<void> clearBiometricUserKey({required String accountId}) async {
+    try {
+      await _channel.invokeMethod<void>(
+        'clearBiometricUserKey',
+        <String, Object?>{'accountId': accountId},
+      );
+    } on MissingPluginException {
+      // Ignore on unsupported/test hosts.
+    } on PlatformException {
+      // Ignore native cleanup errors gracefully.
     }
   }
 

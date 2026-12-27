@@ -216,11 +216,25 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
 
   Future<void> _copyPassword(VaultItemSummary summary) async {
     if (_busy) return;
+    final l10n = AppLocalizations.of(context);
+    final collections = ref.read(vaultProvider).collections;
+    if (isItemPasswordsHidden(
+      organizationId: summary.organizationId,
+      collectionIds: summary.collectionIds,
+      collections: collections,
+    )) {
+      _showToast(l10n.passwordsHiddenCopyDisabled, isError: true);
+      return;
+    }
+    final bridge = ref.read(bridgeProvider);
+    final vaultNotifier = ref.read(vaultProvider.notifier);
+    final clearAfter = ref.read(settingsProvider).clipboardClearDuration;
     setState(() {
       _busy = true;
     });
     try {
-      final item = await ref.read(bridgeProvider).getItem(summary.id);
+      final item = await bridge.getItem(summary.id);
+      if (!mounted) return;
       final secret = switch (item.data) {
         LoginData(:final password) => password,
         CardData(:final number) => number,
@@ -228,21 +242,17 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
         _ => item.notes,
       };
       if (secret == null || secret.isEmpty) {
-        if (!mounted) return;
-        final l10n = AppLocalizations.of(context);
         setState(() => _busy = false);
         _showToast(l10n.quickAccessNoCopyableSecret(summary.name),
             isError: true);
         return;
       }
-      final clearAfter = ref.read(settingsProvider).clipboardClearDuration;
-      await ref.read(bridgeProvider).copySensitive(
-            secret,
-            autoClearAfter: clearAfter,
-          );
-      unawaited(ref.read(vaultProvider.notifier).recordItemUse(summary.id));
+      await bridge.copySensitive(
+        secret,
+        autoClearAfter: clearAfter,
+      );
+      unawaited(vaultNotifier.recordItemUse(summary.id));
       if (!mounted) return;
-      final l10n = AppLocalizations.of(context);
       setState(() {
         _busy = false;
         _waylandFallbackMessage = null;
@@ -260,29 +270,39 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
 
   Future<void> _copyTotp(VaultItemSummary summary) async {
     if (_busy) return;
+    final l10n = AppLocalizations.of(context);
+    final collections = ref.read(vaultProvider).collections;
+    if (isItemPasswordsHidden(
+      organizationId: summary.organizationId,
+      collectionIds: summary.collectionIds,
+      collections: collections,
+    )) {
+      _showToast(l10n.passwordsHiddenCopyDisabled, isError: true);
+      return;
+    }
+    final bridge = ref.read(bridgeProvider);
+    final vaultNotifier = ref.read(vaultProvider.notifier);
+    final clearAfter = ref.read(settingsProvider).clipboardClearDuration;
     setState(() {
       _busy = true;
     });
     try {
-      final bridge = ref.read(bridgeProvider);
       final item = await bridge.getItem(summary.id);
+      if (!mounted) return;
       final totpSecret = switch (item.data) {
         LoginData(:final totp) => totp,
         _ => null,
       };
       if (totpSecret == null || totpSecret.isEmpty) {
-        if (!mounted) return;
-        final l10n = AppLocalizations.of(context);
         setState(() => _busy = false);
         _showToast(l10n.quickAccessNoTotpSecret(summary.name), isError: true);
         return;
       }
       final totp = await bridge.computeTotp(totpSecret);
-      final clearAfter = ref.read(settingsProvider).clipboardClearDuration;
-      await bridge.copySensitive(totp.code, autoClearAfter: clearAfter);
-      unawaited(ref.read(vaultProvider.notifier).recordItemUse(summary.id));
       if (!mounted) return;
-      final l10n = AppLocalizations.of(context);
+      await bridge.copySensitive(totp.code, autoClearAfter: clearAfter);
+      unawaited(vaultNotifier.recordItemUse(summary.id));
+      if (!mounted) return;
       setState(() => _busy = false);
       _showToast(l10n.quickAccessCopiedTotp(summary.name, totp.remainingSecs));
     } on FreshWardenException catch (e) {
@@ -332,19 +352,21 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
       _waylandFallbackMessage = null;
       _waylandFallbackItem = null;
     });
+    final bridge = ref.read(bridgeProvider);
+    final vaultNotifier = ref.read(vaultProvider.notifier);
     final beforeAutoType = widget.onBeforeAutoType;
     final onAutoTypeFailure = widget.onAutoTypeFailure;
     try {
-      final bridge = ref.read(bridgeProvider);
       final item = await bridge.getItem(summary.id);
+      if (!mounted) return;
       final login = item.data;
       if (login is! LoginData) {
-        if (!mounted) return;
         setState(() => _busy = false);
         _showToast(l10n.quickAccessAutoTypeLoginOnly, isError: true);
         return;
       }
       await _waitForShiftRelease();
+      if (!mounted) return;
       if (beforeAutoType != null) {
         await beforeAutoType();
       }
@@ -353,7 +375,7 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
         password: login.password ?? '',
         submit: false,
       );
-      unawaited(ref.read(vaultProvider.notifier).recordItemUse(summary.id));
+      unawaited(vaultNotifier.recordItemUse(summary.id));
       if (!mounted) return;
       setState(() => _busy = false);
       _showToast(l10n.quickAccessAutoTyped(summary.name));

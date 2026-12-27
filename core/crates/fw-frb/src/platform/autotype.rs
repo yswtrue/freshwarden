@@ -159,10 +159,12 @@ impl LinuxAutoTypeProvider {
     #[cfg(target_os = "linux")]
     pub fn from_env() -> Self {
         let has_ydotool_socket = std::env::var_os("YDOTOOL_SOCKET")
+            .filter(|v| !v.is_empty())
             .map(std::path::PathBuf::from)
             .into_iter()
             .chain(
                 std::env::var_os("XDG_RUNTIME_DIR")
+                    .filter(|v| !v.is_empty())
                     .map(|d| std::path::PathBuf::from(d).join(".ydotool_socket")),
             )
             .chain(std::iter::once(std::path::PathBuf::from(

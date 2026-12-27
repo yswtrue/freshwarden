@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -92,6 +93,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    HardwareKeyboard.instance.addHandler(_handleHardwareKeyEvent);
     _idleTimer = IdleAutoLockTimer(
       timeoutReader: () => ref.read(settingsProvider).autoLockTimeoutDuration,
       isUnlockedReader: () => ref.read(sessionProvider).isUnlocked,
@@ -102,6 +104,11 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
       },
     );
     Future.microtask(_bootstrap);
+  }
+
+  bool _handleHardwareKeyEvent(KeyEvent event) {
+    _idleTimer?.recordActivity();
+    return false;
   }
 
   @override
@@ -152,14 +159,16 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
     final hotkeyHost = widget.hotkeyHost ?? HotkeyManagerHost();
     final exitHost = widget.processExitHost ?? const RealProcessExitHost();
 
+    late final TrayController tray;
     final lifecycle = WindowLifecycleController(
       windowHost: windowHost,
       hotkeyHost: hotkeyHost,
       processExitHost: exitHost,
       closeToTrayReader: () => ref.read(settingsProvider).closeToTray,
       onShutdownAgent: () => ref.read(bridgeProvider).shutdownAgent(),
+      onDisposeTray: () => tray.dispose(),
     );
-    final tray = TrayController(
+    tray = TrayController(
       trayHost: trayHost,
       windowHost: windowHost,
       onOpenQuickAccess: _openQuickAccessFromDesktop,
@@ -175,7 +184,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
       globalHotkey: ref.read(settingsProvider).globalHotkey,
       onQuickAccess: _toggleQuickAccessFromDesktop,
     );
-    await tray.initialize();
+    await tray.initialize(l10n: _currentL10n());
   }
 
   DesktopNotificationHost? get _effectiveNotificationHost {
@@ -541,18 +550,20 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
     }
   }
 
+  void _onHotkeyChanged(String hotkey) {
+    unawaited(
+      _lifecycle?.updateHotkey(
+        hotkey,
+        onQuickAccess: _toggleQuickAccessFromDesktop,
+      ),
+    );
+  }
+
   void _openSettings() {
     _navigatorKey.currentState?.push(
       MaterialPageRoute<void>(
         builder: (_) => SettingsScreen(
-          onHotkeyChanged: (hotkey) {
-            unawaited(
-              _lifecycle?.updateHotkey(
-                hotkey,
-                onQuickAccess: _toggleQuickAccessFromDesktop,
-              ),
-            );
-          },
+          onHotkeyChanged: _onHotkeyChanged,
         ),
       ),
     );
@@ -560,6 +571,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
 
   @override
   void dispose() {
+    HardwareKeyboard.instance.removeHandler(_handleHardwareKeyEvent);
     WidgetsBinding.instance.removeObserver(this);
     _idleTimer?.dispose();
     _quickAccessHandle?.destroy();
@@ -584,6 +596,14 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
         } else if (ref.read(sessionProvider).isUnlocked) {
           _idleTimer?.recordActivity();
         }
+      }
+      if (prev?.language != next.language) {
+        final targetLocale = next.language.toLocale() ??
+            WidgetsBinding.instance.platformDispatcher.locale;
+        final resolvedLocale = targetLocale.languageCode == 'zh'
+            ? const Locale('zh')
+            : const Locale('en');
+        unawaited(_tray?.updateLocalization(AppLocalizations(resolvedLocale)));
       }
     });
 
@@ -669,6 +689,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
               onHotkeyDismiss: _dismissQuickAccessByInAppHotkey,
               onBeforeAutoType: _prepareStandaloneQuickAccessForAutoType,
               onAutoTypeFailure: _handleQuickAccessAutoTypeFailure,
+              onUserActivity: () => _idleTimer?.recordActivity(),
             )
           : null,
       child: Listener(
@@ -695,7 +716,10 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
                 builder: (context, constraints) {
                   if (isMobilePlatform ||
                       constraints.maxWidth < kMobileBreakpointWidth) {
-                    return const MobileShell();
+                    return MobileShell(
+                      onHotkeyChanged:
+                          _shouldInitDesktopHosts ? _onHotkeyChanged : null,
+                    );
                   }
                   return DesktopShell(
                     onOpenQuickAccess: () {

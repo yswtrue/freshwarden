@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -9,11 +11,15 @@ import '../../state/providers.dart';
 Future<void> showSshApprovalDialog(
   BuildContext context, {
   required SshApprovalRequestedEvent event,
+  Duration timeout = const Duration(seconds: 60),
 }) {
   return showDialog<void>(
     context: context,
     barrierDismissible: false,
-    builder: (dialogContext) => SshApprovalDialog(event: event),
+    builder: (dialogContext) => SshApprovalDialog(
+      event: event,
+      timeout: timeout,
+    ),
   );
 }
 
@@ -22,9 +28,11 @@ class SshApprovalDialog extends ConsumerStatefulWidget {
   const SshApprovalDialog({
     super.key,
     required this.event,
+    this.timeout = const Duration(seconds: 60),
   });
 
   final SshApprovalRequestedEvent event;
+  final Duration timeout;
 
   @override
   ConsumerState<SshApprovalDialog> createState() => _SshApprovalDialogState();
@@ -34,7 +42,40 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
   static const int _graceFiveMinutesSeconds = 300;
 
   bool _busy = false;
+  bool _responded = false;
+  bool _requestExpiredOrGone = false;
   String? _errorMessage;
+  Timer? _timeoutTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.timeout > Duration.zero) {
+      _timeoutTimer = Timer(widget.timeout, _handleTimeout);
+    }
+  }
+
+  @override
+  void dispose() {
+    _timeoutTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _handleTimeout() async {
+    if (!mounted || _responded) return;
+    _requestExpiredOrGone = true;
+    if (!_busy) {
+      try {
+        await ref.read(bridgeProvider).respondSshApproval(
+              requestId: widget.event.requestId,
+              approved: false,
+              graceSeconds: 0,
+              untilLock: false,
+            );
+      } catch (_) {}
+    }
+    _dismissSelf();
+  }
 
   bool get _hasUnverifiedHost =>
       widget.event.host == 'unknown' || widget.event.host.startsWith('user:');
@@ -48,6 +89,7 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
   }
 
   void _dismissSelf() {
+    _timeoutTimer?.cancel();
     if (!mounted) return;
     final route = ModalRoute.of(context);
     if (route == null || !route.isActive) return;
@@ -57,6 +99,24 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
     } else {
       navigator.removeRoute(route);
     }
+  }
+
+  static bool _isExpiredOrNotFound(FreshWardenException e) {
+    if (e.code == FreshWardenErrorCode.notFound ||
+        e.code == FreshWardenErrorCode.locked) {
+      return true;
+    }
+    final upper = e.message.toUpperCase();
+    return upper.contains('NOT_FOUND') || upper.contains('EXPIRED');
+  }
+
+  Future<void> _handleClose() async {
+    if (_busy) return;
+    if (_requestExpiredOrGone) {
+      _dismissSelf();
+      return;
+    }
+    await _respond(approved: false, graceSeconds: 0);
   }
 
   Future<void> _respond({
@@ -76,9 +136,13 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
             graceSeconds: approved && !untilLock ? graceSeconds : 0,
             untilLock: approved && untilLock,
           );
+      _responded = true;
       _dismissSelf();
     } on FreshWardenException catch (e) {
       if (!mounted) return;
+      if (_isExpiredOrNotFound(e)) {
+        _requestExpiredOrGone = true;
+      }
       setState(() {
         _busy = false;
         _errorMessage = e.message;
@@ -92,8 +156,10 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
     final scheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
 
-    return AlertDialog(
-      actionsOverflowButtonSpacing: 8,
+    return PopScope(
+      canPop: false,
+      child: AlertDialog(
+        actionsOverflowButtonSpacing: 8,
       title: Row(
         children: [
           const Icon(Icons.terminal_outlined),
@@ -160,7 +226,7 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
         if (_errorMessage != null)
           TextButton(
             key: const Key('ssh_approval_close_button'),
-            onPressed: _busy ? null : _dismissSelf,
+            onPressed: _busy ? null : _handleClose,
             child: Text(l10n.close),
           ),
         TextButton(
@@ -197,6 +263,7 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
           child: Text(l10n.allowOnce),
         ),
       ],
+      ),
     );
   }
 }

@@ -13,17 +13,19 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, Mutex};
 use zeroize::Zeroizing;
 
-use crate::client::{generate_passphrase_local, generate_username_local, CoreClient};
+use crate::client::{
+    generate_passphrase_local, generate_username_local, write_export_atomic_0600, CoreClient,
+};
 use crate::dto::{
     biometric_status_from_wire, collection_from_wire, folder_from_wire, item_from_wire,
     item_to_wire, new_item_to_wire, organization_from_wire, ssh_agent_status_from_wire,
     summary_from_wire, totp_from_wire, BiometricStatusDto, CollectionDto, DebugLogsDto,
-    DownloadedAttachmentDto, ExportFormatDto, ExportVaultResultDto, FolderDto, FrbError,
-    LoginApiKeyRequest, LoginPasswordRequest, NewVaultItemDto, OrganizationDto,
-    PasskeyAssertionRequestDto, PasskeyAssertionResponseDto, PasskeyCreateRequestDto,
-    PasskeyCreateResponseDto, PassphraseGenOptionsDto, PasswordGenOptionsDto, SessionStatusDto,
-    SshAgentStatusDto, TotpCodeDto, UnlockRequest, UploadAttachmentRequest, UsernameGenOptionsDto,
-    VaultItemDto, VaultItemSummaryDto,
+    DownloadedAttachmentDto, EncryptionProfileDto, ExportFormatDto, ExportVaultResultDto,
+    FolderDto, FrbError, LoginApiKeyRequest, LoginPasswordRequest, NewVaultItemDto,
+    OrganizationDto, PasskeyAssertionRequestDto, PasskeyAssertionResponseDto,
+    PasskeyCreateRequestDto, PasskeyCreateResponseDto, PassphraseGenOptionsDto,
+    PasswordGenOptionsDto, SessionStatusDto, SshAgentStatusDto, TotpCodeDto, UnlockRequest,
+    UploadAttachmentRequest, UsernameGenOptionsDto, VaultItemDto, VaultItemSummaryDto,
 };
 use crate::events::{VaultEventStream, VaultUiEvent};
 
@@ -74,8 +76,13 @@ fn default_endpoint(unix_file: &str, windows_prefix: &str) -> Result<PathBuf, Fr
     {
         let _ = windows_prefix;
         let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".local/state"))
+            })
             .ok_or_else(|| FrbError::PlatformUnavailable {
                 message: "neither XDG_RUNTIME_DIR nor HOME is set".to_string(),
             })?;
@@ -330,6 +337,9 @@ impl DesktopAgentClient {
         &self,
         val: Value,
         fallback_account_id: Option<String>,
+        fallback_email: Option<String>,
+        fallback_server_url: Option<String>,
+        enrich_from_status: bool,
     ) -> Result<SessionStatusDto, FrbError> {
         let unlocked = val
             .get("unlocked")
@@ -347,14 +357,49 @@ impl DesktopAgentClient {
             .and_then(Value::as_str)
             .map(ToString::to_string)
             .or(fallback_account_id);
-        let email = val
+        let mut email = val
             .get("email")
             .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let server_url = val
+            .map(ToString::to_string)
+            .or(fallback_email);
+        let mut server_url = val
             .get("server_url")
             .and_then(Value::as_str)
-            .map(ToString::to_string);
+            .map(ToString::to_string)
+            .or(fallback_server_url);
+        let mut encryption_profile = parse_profile_json_field(val.get("encryption_profile"));
+        let mut last_sync_utc = val.get("last_sync_utc").and_then(Value::as_i64);
+
+        if enrich_from_status
+            && account_id.is_some()
+            && (email.is_none()
+                || server_url.is_none()
+                || encryption_profile.is_none()
+                || last_sync_utc.is_none())
+        {
+            if let Ok(status_val) = self.request(AgentRequest::Status).await {
+                if email.is_none() {
+                    email = status_val
+                        .get("email")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                }
+                if server_url.is_none() {
+                    server_url = status_val
+                        .get("server_url")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                }
+                if encryption_profile.is_none() {
+                    encryption_profile =
+                        parse_profile_json_field(status_val.get("encryption_profile"));
+                }
+                if last_sync_utc.is_none() {
+                    last_sync_utc = status_val.get("last_sync_utc").and_then(Value::as_i64);
+                }
+            }
+        }
+
         Ok(SessionStatusDto {
             unlocked,
             online,
@@ -362,8 +407,37 @@ impl DesktopAgentClient {
             account_id,
             email,
             server_url,
+            encryption_profile,
+            last_sync_utc,
         })
     }
+}
+
+fn parse_profile_json_field(val: Option<&Value>) -> Option<EncryptionProfileDto> {
+    let v = val?;
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        return if trimmed.eq_ignore_ascii_case("v1") {
+            Some(EncryptionProfileDto::V1)
+        } else if trimmed.eq_ignore_ascii_case("v2") {
+            Some(EncryptionProfileDto::V2)
+        } else {
+            Some(EncryptionProfileDto::Unknown {
+                tag: trimmed.to_string(),
+            })
+        };
+    }
+    if let Some(obj) = v.as_object() {
+        if let Some(tag) = obj.get("Unknown").and_then(Value::as_str) {
+            return Some(EncryptionProfileDto::Unknown {
+                tag: tag.to_string(),
+            });
+        }
+    }
+    None
 }
 
 fn is_endpoint_missing_or_refused(err: &AgentError) -> bool {
@@ -412,13 +486,15 @@ fn parse_summary_list(val: Value) -> Result<Vec<VaultItemSummaryDto>, FrbError> 
 impl CoreClient for DesktopAgentClient {
     async fn status(&self) -> Result<SessionStatusDto, FrbError> {
         let val = self.request(AgentRequest::Status).await?;
-        self.status_from_value(val, None).await
+        self.status_from_value(val, None, None, None, false).await
     }
 
     async fn login_password(
         &self,
         req: LoginPasswordRequest,
     ) -> Result<SessionStatusDto, FrbError> {
+        let email_fallback = Some(req.email.clone());
+        let server_url_fallback = Some(req.server_url.clone());
         let val = self
             .request(AgentRequest::LoginPassword {
                 server_url: req.server_url,
@@ -436,10 +512,12 @@ impl CoreClient for DesktopAgentClient {
                     .map(|otp| otp.as_str().to_string()),
             })
             .await?;
-        self.status_from_value(val, None).await
+        self.status_from_value(val, None, email_fallback, server_url_fallback, true)
+            .await
     }
 
     async fn login_api_key(&self, req: LoginApiKeyRequest) -> Result<SessionStatusDto, FrbError> {
+        let server_url_fallback = Some(req.server_url.clone());
         let val = self
             .request(AgentRequest::LoginApiKey {
                 server_url: req.server_url,
@@ -448,7 +526,8 @@ impl CoreClient for DesktopAgentClient {
                 client_secret: req.client_secret.clone(),
             })
             .await?;
-        self.status_from_value(val, None).await
+        self.status_from_value(val, None, None, server_url_fallback, true)
+            .await
     }
 
     async fn logout(&self) -> Result<(), FrbError> {
@@ -464,7 +543,8 @@ impl CoreClient for DesktopAgentClient {
                 password: req.password.as_str().to_string(),
             })
             .await?;
-        self.status_from_value(val, Some(account_id)).await
+        self.status_from_value(val, Some(account_id), None, None, true)
+            .await
     }
 
     async fn unlock_with_biometrics(&self, account_id: &str) -> Result<SessionStatusDto, FrbError> {
@@ -473,7 +553,7 @@ impl CoreClient for DesktopAgentClient {
                 account_id: account_id.to_string(),
             })
             .await?;
-        self.status_from_value(val, Some(account_id.to_string()))
+        self.status_from_value(val, Some(account_id.to_string()), None, None, true)
             .await
     }
 
@@ -903,6 +983,25 @@ impl CoreClient for DesktopAgentClient {
             format: out_format,
             data: Zeroizing::new(data.to_string()),
         })
+    }
+
+    async fn export_vault_to_file(
+        &self,
+        master_password: Zeroizing<String>,
+        format: ExportFormatDto,
+        export_password: Option<Zeroizing<String>>,
+        destination_path: &std::path::Path,
+    ) -> Result<String, FrbError> {
+        if destination_path.as_os_str().is_empty() {
+            return Err(FrbError::InvalidInput {
+                message: "destination_path must not be empty".to_string(),
+            });
+        }
+        let exported = self
+            .export_vault(master_password, format, export_password)
+            .await?;
+        write_export_atomic_0600(destination_path.to_path_buf(), exported.data).await?;
+        Ok(exported.format)
     }
 
     async fn change_master_password(

@@ -52,10 +52,11 @@ class EncryptionProfileBadge extends StatelessWidget {
         ? scheme.onPrimaryContainer
         : scheme.onSurfaceVariant;
 
+    final l10n = AppLocalizations.of(context);
     final tooltipMessage = switch (profile) {
-      EncryptionProfile.v2 => 'Authenticated v2 encryption',
-      EncryptionProfile.v1 => 'Legacy v1 encryption',
-      EncryptionProfile.unknown => 'Unknown encryption profile',
+      EncryptionProfile.v2 => l10n.profileV2Tooltip,
+      EncryptionProfile.v1 => l10n.profileV1Tooltip,
+      EncryptionProfile.unknown => l10n.profileUnknownTooltip,
     };
 
     return Tooltip(
@@ -110,7 +111,8 @@ class SidebarNav extends ConsumerWidget {
         !filter.favoritesOnly &&
         filter.cipherType == null &&
         filter.folderId == null &&
-        filter.organizationId == null;
+        filter.organizationId == null &&
+        filter.collectionId == null;
 
     return Material(
       color: scheme.surfaceContainerLow,
@@ -276,8 +278,9 @@ class SidebarNav extends ConsumerWidget {
                       icon: Icons.business_outlined,
                       label: org.name,
                       trailing: EncryptionProfileBadge(profile: org.profile),
-                      selected:
-                          filter.organizationId == org.id && !filter.inTrash,
+                      selected: filter.organizationId == org.id &&
+                          filter.collectionId == null &&
+                          !filter.inTrash,
                       onTap: () => notifier.setOrganizationFilter(org.id),
                     ),
                     for (final col in vault.collections
@@ -290,8 +293,10 @@ class SidebarNav extends ConsumerWidget {
                               ? Icons.lock_outline
                               : Icons.collections_bookmark_outlined,
                           label: col.name,
-                          selected: false,
-                          onTap: () => notifier.setOrganizationFilter(org.id),
+                          selected: filter.collectionId == col.id &&
+                              !filter.inTrash,
+                          onTap: () =>
+                              notifier.setCollectionFilter(org.id, col.id),
                         ),
                       ),
                   ],

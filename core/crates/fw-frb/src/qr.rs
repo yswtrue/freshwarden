@@ -156,16 +156,27 @@ pub fn decode_otpauth_qr_png(png_bytes: &[u8]) -> Result<OtpAuthSpecDto, FrbErro
     for grid in grids {
         if let Ok((_meta, raw_text)) = grid.decode() {
             decoded_any = true;
-            let raw_uri = Zeroizing::new(raw_text);
-            if let Ok(spec) = parse_otpauth_uri(raw_uri.as_str()) {
+            let decoded_text = Zeroizing::new(raw_text);
+            let normalized = normalize_otpauth_scheme_and_type(decoded_text.as_str());
+            if let Ok(spec) = parse_otpauth_uri(normalized.as_str()) {
                 let algorithm = match spec.algorithm {
                     OtpAlgorithm::Sha1 => OtpAlgorithmDto::Sha1,
                     OtpAlgorithm::Sha256 => OtpAlgorithmDto::Sha256,
                     OtpAlgorithm::Sha512 => OtpAlgorithmDto::Sha512,
                 };
                 let secret = Zeroizing::new(BASE32_NOPAD.encode(spec.secret.as_slice()));
+                let canonical_uri = build_canonical_otpauth_uri(
+                    spec.is_hotp,
+                    spec.issuer.as_deref(),
+                    spec.account_name.as_deref(),
+                    secret.as_str(),
+                    algorithm,
+                    spec.digits,
+                    spec.period,
+                    spec.counter,
+                );
                 return Ok(OtpAuthSpecDto {
-                    raw_uri,
+                    raw_uri: canonical_uri,
                     secret,
                     issuer: spec.issuer,
                     account_name: spec.account_name,
@@ -188,4 +199,81 @@ pub fn decode_otpauth_qr_png(png_bytes: &[u8]) -> Result<OtpAuthSpecDto, FrbErro
             message: "failed to decode QR code payload".to_string(),
         })
     }
+}
+
+fn normalize_otpauth_scheme_and_type(raw: &str) -> Zeroizing<String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .get(..20)
+        .filter(|p| p.eq_ignore_ascii_case("otpauth-migration://"))
+        .map(|_| &trimmed[20..])
+    {
+        return Zeroizing::new(format!("otpauth-migration://{rest}"));
+    }
+    if let Some(rest) = trimmed
+        .get(..10)
+        .filter(|p| p.eq_ignore_ascii_case("otpauth://"))
+        .map(|_| &trimmed[10..])
+    {
+        if let Some((host, tail)) = rest.split_once('/') {
+            return Zeroizing::new(format!("otpauth://{}/{}", host.to_ascii_lowercase(), tail));
+        }
+        return Zeroizing::new(format!("otpauth://{}", rest.to_ascii_lowercase()));
+    }
+    Zeroizing::new(trimmed.to_string())
+}
+
+fn percent_encode_uri_component(input: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_canonical_otpauth_uri(
+    is_hotp: bool,
+    issuer: Option<&str>,
+    account_name: Option<&str>,
+    secret_base32: &str,
+    algorithm: OtpAlgorithmDto,
+    digits: u32,
+    period: u64,
+    counter: Option<u64>,
+) -> Zeroizing<String> {
+    let otp_type = if is_hotp { "hotp" } else { "totp" };
+    let label = match (issuer, account_name) {
+        (Some(iss), Some(acct)) => format!(
+            "{}:{}",
+            percent_encode_uri_component(iss),
+            percent_encode_uri_component(acct)
+        ),
+        (None, Some(acct)) => percent_encode_uri_component(acct),
+        (Some(iss), None) => percent_encode_uri_component(iss),
+        (None, None) => String::new(),
+    };
+    let algo_str = match algorithm {
+        OtpAlgorithmDto::Sha1 => "SHA1",
+        OtpAlgorithmDto::Sha256 => "SHA256",
+        OtpAlgorithmDto::Sha512 => "SHA512",
+    };
+
+    let mut uri = format!("otpauth://{otp_type}/{label}?secret={secret_base32}");
+    if let Some(iss) = issuer {
+        uri.push_str("&issuer=");
+        uri.push_str(&percent_encode_uri_component(iss));
+    }
+    uri.push_str(&format!("&algorithm={algo_str}&digits={digits}"));
+    if is_hotp {
+        uri.push_str(&format!("&counter={}", counter.unwrap_or(0)));
+    } else {
+        uri.push_str(&format!("&period={period}"));
+    }
+    Zeroizing::new(uri)
 }

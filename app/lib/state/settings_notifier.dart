@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../features/desktop/window_lifecycle.dart';
+import '../features/mobile/mobile_platform_channel.dart';
 import '../l10n/app_localizations.dart';
 import 'debug_log.dart';
 import 'providers.dart';
@@ -45,13 +46,21 @@ class InMemorySettingsStorage implements SettingsStorage {
   }
 }
 
-/// JSON file-backed [SettingsStorage] for desktop user preferences.
+/// JSON file-backed [SettingsStorage] for desktop and mobile user preferences.
 class JsonFileSettingsStorage implements SettingsStorage {
-  JsonFileSettingsStorage({File? file}) : _file = file ?? _defaultFile();
+  JsonFileSettingsStorage({
+    File? file,
+    MobilePlatformHost? mobilePlatformHost,
+  })  : _explicitFile = file,
+        _mobilePlatformHost = mobilePlatformHost;
 
-  final File? _file;
+  final File? _explicitFile;
+  final MobilePlatformHost? _mobilePlatformHost;
+  File? _cachedFile;
 
-  static File? _defaultFile() {
+  Future<File?> _resolveFile() async {
+    if (_explicitFile != null) return _explicitFile;
+    if (_cachedFile != null) return _cachedFile;
     if (kIsWeb) return null;
     try {
       final env = Platform.environment;
@@ -61,25 +70,34 @@ class JsonFileSettingsStorage implements SettingsStorage {
             ? xdg
             : '${env['HOME'] ?? ''}/.config';
         if (base.startsWith('/.config')) return null;
-        return File('$base/freshwarden/settings.json');
+        return _cachedFile = File('$base/freshwarden/settings.json');
       }
       if (Platform.isMacOS) {
         final home = env['HOME'];
         if (home == null || home.isEmpty) return null;
-        return File('$home/Library/Application Support/FreshWarden/settings.json');
+        return _cachedFile =
+            File('$home/Library/Application Support/FreshWarden/settings.json');
       }
       if (Platform.isWindows) {
         final appData = env['APPDATA'];
         if (appData == null || appData.isEmpty) return null;
-        return File('$appData\\FreshWarden\\settings.json');
+        return _cachedFile = File('$appData\\FreshWarden\\settings.json');
       }
-      if (Platform.isAndroid) {
-        return File('/data/user/0/com.freshwarden/no_backup/settings.json');
-      }
-      if (Platform.isIOS) {
-        final home = env['HOME'];
-        if (home == null || home.isEmpty) return null;
-        return File('$home/Documents/settings.json');
+      if (Platform.isAndroid || Platform.isIOS) {
+        final dir = await _mobilePlatformHost?.getNoBackupDir();
+        if (dir != null && dir.trim().isNotEmpty) {
+          final normalized = dir.trim().endsWith('/')
+              ? dir.trim().substring(0, dir.trim().length - 1)
+              : dir.trim();
+          return _cachedFile = File('$normalized/settings.json');
+        }
+        if (Platform.isIOS) {
+          final home = env['HOME'];
+          if (home != null && home.isNotEmpty) {
+            return _cachedFile = File('$home/Documents/settings.json');
+          }
+        }
+        return null;
       }
     } catch (_) {
       return null;
@@ -89,7 +107,7 @@ class JsonFileSettingsStorage implements SettingsStorage {
 
   @override
   Future<Map<String, Object?>?> read() async {
-    final file = _file;
+    final file = await _resolveFile();
     if (file == null) return null;
     try {
       if (!await file.exists()) return null;
@@ -106,7 +124,7 @@ class JsonFileSettingsStorage implements SettingsStorage {
 
   @override
   Future<void> write(Map<String, Object?> values) async {
-    final file = _file;
+    final file = await _resolveFile();
     if (file == null) return;
     try {
       await file.parent.create(recursive: true);
@@ -143,6 +161,7 @@ class AppSettings {
     this.autoPromptSystemAuthOnLock = false,
     this.globalHotkey = 'Ctrl+Shift+Space',
     this.closeToTray = true,
+    this.mobileLockOnBackground = true,
     this.debugMode = false,
     this.vaultSortOrder = VaultSortOrder.nameAsc,
   });
@@ -156,6 +175,7 @@ class AppSettings {
   final bool autoPromptSystemAuthOnLock;
   final String globalHotkey;
   final bool closeToTray;
+  final bool mobileLockOnBackground;
   final bool debugMode;
   final VaultSortOrder vaultSortOrder;
 
@@ -178,6 +198,7 @@ class AppSettings {
         'autoPromptSystemAuthOnLock': autoPromptSystemAuthOnLock,
         'globalHotkey': globalHotkey,
         'closeToTray': closeToTray,
+        'mobileLockOnBackground': mobileLockOnBackground,
         'debugMode': debugMode,
         'vaultSortOrder': vaultSortOrder.name,
       };
@@ -192,6 +213,7 @@ class AppSettings {
     bool? autoPromptSystemAuthOnLock,
     String? globalHotkey,
     bool? closeToTray,
+    bool? mobileLockOnBackground,
     bool? debugMode,
     VaultSortOrder? vaultSortOrder,
   }) {
@@ -209,6 +231,8 @@ class AppSettings {
           autoPromptSystemAuthOnLock ?? this.autoPromptSystemAuthOnLock,
       globalHotkey: globalHotkey ?? this.globalHotkey,
       closeToTray: closeToTray ?? this.closeToTray,
+      mobileLockOnBackground:
+          mobileLockOnBackground ?? this.mobileLockOnBackground,
       debugMode: debugMode ?? this.debugMode,
       vaultSortOrder: vaultSortOrder ?? this.vaultSortOrder,
     );
@@ -268,6 +292,11 @@ class SettingsNotifier extends Notifier<AppSettings> {
     final closeRaw = raw['closeToTray'];
     final closeToTray = closeRaw is bool ? closeRaw : state.closeToTray;
 
+    final mobileLockRaw = raw['mobileLockOnBackground'];
+    final mobileLockOnBackground = mobileLockRaw is bool
+        ? mobileLockRaw
+        : state.mobileLockOnBackground;
+
     final debugRaw = raw['debugMode'];
     final debugMode = debugRaw is bool ? debugRaw : state.debugMode;
     final sortRaw = raw['vaultSortOrder'];
@@ -293,6 +322,7 @@ class SettingsNotifier extends Notifier<AppSettings> {
       autoPromptSystemAuthOnLock: autoPromptSystemAuthOnLock,
       globalHotkey: hotkey,
       closeToTray: closeToTray,
+      mobileLockOnBackground: mobileLockOnBackground,
       debugMode: debugMode,
       vaultSortOrder: vaultSortOrder,
     );
@@ -342,6 +372,17 @@ class SettingsNotifier extends Notifier<AppSettings> {
         await ref.read(bridgeProvider).setBiometricEnabled(enabled);
     state = state.copyWith(biometricUnlockEnabled: capability.enabledByUser);
     await ref.read(sessionProvider.notifier).refreshBiometricCapability();
+  }
+
+  void resetBiometricUnlockEnabled() {
+    if (state.biometricUnlockEnabled) {
+      state = state.copyWith(biometricUnlockEnabled: false);
+    }
+  }
+
+  void setMobileLockOnBackground(bool enabled) {
+    state = state.copyWith(mobileLockOnBackground: enabled);
+    _persist();
   }
 
   void setAutoPromptSystemAuthOnLock(bool enabled) {

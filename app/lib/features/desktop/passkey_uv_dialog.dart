@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -9,11 +11,15 @@ import '../../state/providers.dart';
 Future<void> showPasskeyUvDialog(
   BuildContext context, {
   required PasskeyUvRequestedEvent event,
+  Duration timeout = const Duration(seconds: 60),
 }) {
   return showDialog<void>(
     context: context,
     barrierDismissible: false,
-    builder: (dialogContext) => PasskeyUvDialog(event: event),
+    builder: (dialogContext) => PasskeyUvDialog(
+      event: event,
+      timeout: timeout,
+    ),
   );
 }
 
@@ -25,9 +31,11 @@ class PasskeyUvDialog extends ConsumerStatefulWidget {
   const PasskeyUvDialog({
     super.key,
     required this.event,
+    this.timeout = const Duration(seconds: 60),
   });
 
   final PasskeyUvRequestedEvent event;
+  final Duration timeout;
 
   @override
   ConsumerState<PasskeyUvDialog> createState() => _PasskeyUvDialogState();
@@ -37,20 +45,42 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
   BiometricCapabilityDto? _bioCapability;
   bool _loadingCapability = true;
   bool _busy = false;
+  bool _responded = false;
+  bool _requestExpiredOrGone = false;
   bool _showMasterPasswordFallback = false;
   String? _errorMessage;
+  Timer? _timeoutTimer;
   final TextEditingController _passwordController = TextEditingController();
 
   @override
   void initState() {
     super.initState();
     _loadCapability();
+    if (widget.timeout > Duration.zero) {
+      _timeoutTimer = Timer(widget.timeout, _handleTimeout);
+    }
   }
 
   @override
   void dispose() {
+    _timeoutTimer?.cancel();
     _passwordController.dispose();
     super.dispose();
+  }
+
+  Future<void> _handleTimeout() async {
+    if (!mounted || _responded) return;
+    _requestExpiredOrGone = true;
+    if (!_busy) {
+      try {
+        await ref.read(bridgeProvider).respondPasskeyUv(
+              requestId: widget.event.requestId,
+              approved: false,
+              uvVerified: false,
+            );
+      } catch (_) {}
+    }
+    _dismissSelf();
   }
 
   Future<void> _loadCapability() async {
@@ -142,7 +172,17 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
     await _sendResponse(approved: false, uvVerified: false);
   }
 
+  Future<void> _handleClose() async {
+    if (_busy) return;
+    if (_requestExpiredOrGone) {
+      _dismissSelf();
+      return;
+    }
+    await _deny();
+  }
+
   void _dismissSelf() {
+    _timeoutTimer?.cancel();
     if (!mounted) return;
     final route = ModalRoute.of(context);
     if (route == null || !route.isActive) return;
@@ -152,6 +192,15 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
     } else {
       navigator.removeRoute(route);
     }
+  }
+
+  static bool _isExpiredOrNotFound(FreshWardenException e) {
+    if (e.code == FreshWardenErrorCode.notFound ||
+        e.code == FreshWardenErrorCode.locked) {
+      return true;
+    }
+    final upper = e.message.toUpperCase();
+    return upper.contains('NOT_FOUND') || upper.contains('EXPIRED');
   }
 
   Future<void> _sendResponse({
@@ -170,6 +219,7 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
             uvVerified: approved && uvVerified,
             masterPassword: approved ? masterPassword : null,
           );
+      _responded = true;
       _dismissSelf();
     } on FreshWardenException catch (e) {
       if (!mounted) return;
@@ -178,6 +228,9 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
           masterPassword != null && e.code == FreshWardenErrorCode.unauthorized;
       if (isInvalidPw) {
         _passwordController.clear();
+      }
+      if (_isExpiredOrNotFound(e)) {
+        _requestExpiredOrGone = true;
       }
       setState(() {
         _busy = false;
@@ -211,8 +264,10 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
         !_loadingCapability &&
         (!_useBiometrics || _showMasterPasswordFallback);
 
-    return AlertDialog(
-      title: Row(
+    return PopScope(
+      canPop: false,
+      child: AlertDialog(
+        title: Row(
         children: [
           const Icon(Icons.fingerprint),
           const SizedBox(width: 8),
@@ -335,7 +390,7 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
         if (_errorMessage != null)
           TextButton(
             key: const Key('passkey_uv_close_button'),
-            onPressed: _busy ? null : _dismissSelf,
+            onPressed: _busy ? null : _handleClose,
             child: Text(l10n.close),
           ),
         TextButton(
@@ -388,6 +443,7 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
             ),
         ],
       ],
+      ),
     );
   }
 }

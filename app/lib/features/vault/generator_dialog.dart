@@ -52,7 +52,9 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
 
   String _output = '';
   bool _isGenerating = false;
+  int _genRequestId = 0;
   String? _statusMessage;
+  bool _statusIsError = false;
 
   @override
   void initState() {
@@ -71,9 +73,11 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
   }
 
   Future<void> _regenerate() async {
+    final requestId = ++_genRequestId;
     setState(() {
       _isGenerating = true;
       _statusMessage = null;
+      _statusIsError = false;
     });
 
     final bridge = ref.read(bridgeProvider);
@@ -118,15 +122,16 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
             },
           ),
       };
-      if (!mounted) return;
+      if (!mounted || requestId != _genRequestId) return;
       setState(() {
         _output = result;
         _isGenerating = false;
       });
     } on FreshWardenException catch (e) {
-      if (!mounted) return;
+      if (!mounted || requestId != _genRequestId) return;
       setState(() {
         _statusMessage = e.message;
+        _statusIsError = true;
         _isGenerating = false;
       });
     }
@@ -145,11 +150,15 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
       final msg = l10n.copiedToClipboardAutoClear(clearAfter.inSeconds);
       setState(() {
         _statusMessage = msg;
+        _statusIsError = false;
       });
       showCopyToast(context, msg);
     } on FreshWardenException catch (e) {
       if (!mounted) return;
-      setState(() => _statusMessage = e.message);
+      setState(() {
+        _statusMessage = e.message;
+        _statusIsError = true;
+      });
       showCopyToast(context, e.message, isError: true);
     }
   }
@@ -248,7 +257,8 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
                       Text(
                         _statusMessage!,
                         style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                              color: scheme.primary,
+                              color:
+                                  _statusIsError ? scheme.error : scheme.primary,
                             ),
                       ),
                     ],
@@ -259,7 +269,7 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
               switch (_mode) {
                 _GeneratorMode.password => _buildPasswordOptions(l10n),
                 _GeneratorMode.passphrase => _buildPassphraseOptions(l10n),
-                _GeneratorMode.username => _buildUsernameOptions(),
+                _GeneratorMode.username => _buildUsernameOptions(l10n),
               },
             ],
           ),
@@ -424,23 +434,23 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
     );
   }
 
-  Widget _buildUsernameOptions() {
+  Widget _buildUsernameOptions(AppLocalizations l10n) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         SegmentedButton<_UsernameStrategy>(
-          segments: const [
+          segments: [
             ButtonSegment(
               value: _UsernameStrategy.randomWord,
-              label: Text('Word'),
+              label: Text(l10n.generatorWordTab),
             ),
             ButtonSegment(
               value: _UsernameStrategy.plusAddressed,
-              label: Text('Plus Email'),
+              label: Text(l10n.generatorPlusEmailTab),
             ),
             ButtonSegment(
               value: _UsernameStrategy.catchAll,
-              label: Text('Catch-All'),
+              label: Text(l10n.generatorCatchAllTab),
             ),
           ],
           selected: {_usernameStrategy},
@@ -453,7 +463,7 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
         if (_usernameStrategy == _UsernameStrategy.randomWord)
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
-            title: const Text('Include trailing number'),
+            title: Text(l10n.includeTrailingNumber),
             value: _usernameIncludeNumber,
             onChanged: (v) {
               setState(() => _usernameIncludeNumber = v);
@@ -463,8 +473,8 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
         else if (_usernameStrategy == _UsernameStrategy.plusAddressed)
           TextField(
             controller: _baseEmailController,
-            decoration: const InputDecoration(
-              labelText: 'Base Email',
+            decoration: InputDecoration(
+              labelText: l10n.baseEmailLabel,
             ),
             onChanged: (_) => _regenerate(),
             onSubmitted: (_) => _regenerate(),
@@ -472,8 +482,8 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
         else
           TextField(
             controller: _catchAllDomainController,
-            decoration: const InputDecoration(
-              labelText: 'Catch-All Domain',
+            decoration: InputDecoration(
+              labelText: l10n.catchAllDomainLabel,
             ),
             onChanged: (_) => _regenerate(),
             onSubmitted: (_) => _regenerate(),

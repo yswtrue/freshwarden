@@ -17,16 +17,6 @@ class LoginUriDraft {
   void dispose() => controller.dispose();
 }
 
-String uriMatchTypeLabel(UriMatchType? matchType) => switch (matchType) {
-      null => 'Default',
-      UriMatchType.baseDomain => 'Base Domain',
-      UriMatchType.host => 'Host',
-      UriMatchType.startsWith => 'Starts With',
-      UriMatchType.exact => 'Exact',
-      UriMatchType.regex => 'Regex',
-      UriMatchType.never => 'Never',
-    };
-
 /// Login-specific editor fields: username, password + generator, TOTP + QR scan,
 /// multi-URI list with [UriMatchType] selectors, and preserved passkey indicator.
 class LoginFields extends StatefulWidget {

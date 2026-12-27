@@ -107,12 +107,49 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
     }
   }
 
+  Future<void> _confirmAndDeleteItem(VaultItem item) async {
+    final l10n = AppLocalizations.of(context);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        key: const Key('delete_item_confirm_dialog'),
+        title: Text(l10n.deleteItemConfirmTitle),
+        content: Text(l10n.deleteItemConfirmBody(item.name)),
+        actions: [
+          TextButton(
+            key: const Key('delete_item_cancel_button'),
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: Text(l10n.cancel),
+          ),
+          FilledButton(
+            key: const Key('delete_item_confirm_button'),
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(dialogContext).colorScheme.error,
+              foregroundColor: Theme.of(dialogContext).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text(l10n.delete),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await _runMutation(
+      () => ref.read(vaultProvider.notifier).deleteItem(item.id),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final session = ref.watch(sessionProvider);
     final vault = ref.watch(vaultProvider);
-    final item = vault.selectedItem;
+    final selectedId = vault.selectedItemId;
+    final rawItem = vault.selectedItem;
+    final item =
+        (rawItem != null && selectedId != null && rawItem.id == selectedId)
+            ? rawItem
+            : null;
     final scheme = Theme.of(context).colorScheme;
 
     if (_lastItemId != item?.id) {
@@ -120,7 +157,7 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
       _resetRevealFlags();
     }
 
-    if (item == null) {
+    if (selectedId == null) {
       return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -142,7 +179,62 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
       );
     }
 
-    final canMutate = session.online && item.canEdit;
+    if (item == null) {
+      if (vault.error != null) {
+        return Center(
+          key: const Key('detail_item_error_state'),
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.error_outline, size: 42, color: scheme.error),
+                const SizedBox(height: 12),
+                Text(
+                  l10n.itemLoadErrorTitle,
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  vault.error!,
+                  textAlign: TextAlign.center,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: scheme.error,
+                      ),
+                ),
+                const SizedBox(height: 12),
+                FilledButton.tonal(
+                  key: const Key('detail_item_retry_button'),
+                  onPressed: () =>
+                      ref.read(vaultProvider.notifier).selectItem(selectedId),
+                  child: Text(l10n.retryAction),
+                ),
+              ],
+            ),
+          ),
+        );
+      }
+      return const Center(
+        key: Key('detail_item_loading'),
+        child: CircularProgressIndicator(),
+      );
+    }
+
+    final effectiveReadOnly = item.readOnly ||
+        isOrgItemReadOnly(
+          organizationId: item.organizationId,
+          collectionIds: item.collectionIds,
+          collections: vault.collections,
+        );
+    final hidePasswords = isItemPasswordsHidden(
+      organizationId: item.organizationId,
+      collectionIds: item.collectionIds,
+      collections: vault.collections,
+    );
+    final canMutate = session.online &&
+        item.canEdit &&
+        !effectiveReadOnly &&
+        !hidePasswords;
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(20),
@@ -191,7 +283,7 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
               ),
             ),
           ],
-          if (item.readOnly) ...[
+          if (effectiveReadOnly) ...[
             Container(
               key: const Key('readonly_collection_badge'),
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
@@ -222,9 +314,40 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
               ),
             ),
           ],
+          if (hidePasswords) ...[
+            Container(
+              key: const Key('passwords_hidden_banner'),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              margin: const EdgeInsets.only(bottom: 16),
+              decoration: BoxDecoration(
+                color: scheme.tertiaryContainer,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: scheme.outlineVariant),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.visibility_off_outlined,
+                    size: 18,
+                    color: scheme.onTertiaryContainer,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      l10n.passwordsHiddenBanner,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: scheme.onTertiaryContainer,
+                            fontWeight: FontWeight.w600,
+                          ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
           _buildHeader(context, item, canMutate, session.online),
           const SizedBox(height: 20),
-          _buildTypePayload(context, item),
+          _buildTypePayload(context, item, hidePasswords: hidePasswords),
           if (item.data is! SecureNoteData &&
               item.notes != null &&
               item.notes!.isNotEmpty) ...[
@@ -253,7 +376,11 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
               child: Column(
                 children: [
                   for (var i = 0; i < item.fields.length; i++)
-                    _buildCustomField(item.fields[i], i),
+                    _buildCustomField(
+                      item.fields[i],
+                      i,
+                      hidePasswords: hidePasswords,
+                    ),
                 ],
               ),
             ),
@@ -373,13 +500,7 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
               ),
               OutlinedButton.icon(
                 key: const Key('detail_delete_button'),
-                onPressed: canMutate
-                    ? () => _runMutation(
-                          () => ref
-                              .read(vaultProvider.notifier)
-                              .deleteItem(item.id),
-                        )
-                    : null,
+                onPressed: canMutate ? () => _confirmAndDeleteItem(item) : null,
                 icon: const Icon(Icons.delete_forever_outlined, size: 16),
                 label: Text(l10n.delete),
               ),
@@ -400,11 +521,24 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
     );
   }
 
-  Widget _buildTypePayload(BuildContext context, VaultItem item) {
+  Widget _buildTypePayload(
+    BuildContext context,
+    VaultItem item, {
+    required bool hidePasswords,
+  }) {
     final l10n = AppLocalizations.of(context);
     return switch (item.data) {
-      LoginData data => _buildLoginDetails(context, item.id, data),
-      CardData data => _buildCardDetails(context, data),
+      LoginData data => _buildLoginDetails(
+          context,
+          item.id,
+          data,
+          hidePasswords: hidePasswords,
+        ),
+      CardData data => _buildCardDetails(
+          context,
+          data,
+          hidePasswords: hidePasswords,
+        ),
       IdentityData data => _buildIdentityDetails(context, data),
       SecureNoteData() => _SectionCard(
           title: l10n.typeSecureNote,
@@ -429,8 +563,16 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
                   ],
                 ),
         ),
-      SshKeyData data => _buildSshKeyDetails(context, data),
-      BankAccountData data => _buildBankAccountDetails(context, data),
+      SshKeyData data => _buildSshKeyDetails(
+          context,
+          data,
+          hidePasswords: hidePasswords,
+        ),
+      BankAccountData data => _buildBankAccountDetails(
+          context,
+          data,
+          hidePasswords: hidePasswords,
+        ),
       DriversLicenseData data => _buildDriversLicenseDetails(context, data),
       PassportData data => _buildPassportDetails(context, data),
     };
@@ -439,8 +581,9 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
   Widget _buildLoginDetails(
     BuildContext context,
     String itemId,
-    LoginData data,
-  ) {
+    LoginData data, {
+    required bool hidePasswords,
+  }) {
     final l10n = AppLocalizations.of(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -459,7 +602,8 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
                 _SecretFieldRow(
                   label: l10n.password,
                   value: data.password!,
-                  revealed: _revealPassword,
+                  revealed: !hidePasswords && _revealPassword,
+                  allowRevealAndCopy: !hidePasswords,
                   revealButtonKey: const Key('reveal_password_button'),
                   copyButtonKey: const Key('copy_password_button'),
                   onToggleReveal: () {
@@ -476,7 +620,7 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
             ],
           ),
         ),
-        if (data.totp != null && data.totp!.isNotEmpty) ...[
+        if (data.totp != null && data.totp!.isNotEmpty && !hidePasswords) ...[
           const SizedBox(height: 16),
           TotpTile(
             key: ValueKey(itemId),
@@ -528,7 +672,11 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
     );
   }
 
-  Widget _buildCardDetails(BuildContext context, CardData data) {
+  Widget _buildCardDetails(
+    BuildContext context,
+    CardData data, {
+    required bool hidePasswords,
+  }) {
     final l10n = AppLocalizations.of(context);
     final exp = [data.expMonth, data.expYear]
         .where((v) => v != null && v.isNotEmpty)
@@ -555,7 +703,8 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
             _SecretFieldRow(
               label: l10n.cardNumber,
               value: data.number!,
-              revealed: _revealCardNumber,
+              revealed: !hidePasswords && _revealCardNumber,
+              allowRevealAndCopy: !hidePasswords,
               onToggleReveal: () {
                 setState(() => _revealCardNumber = !_revealCardNumber);
               },
@@ -571,7 +720,8 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
             _SecretFieldRow(
               label: l10n.securityCode,
               value: data.code!,
-              revealed: _revealCardCode,
+              revealed: !hidePasswords && _revealCardCode,
+              allowRevealAndCopy: !hidePasswords,
               onToggleReveal: () {
                 setState(() => _revealCardCode = !_revealCardCode);
               },
@@ -668,7 +818,11 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
     );
   }
 
-  Widget _buildSshKeyDetails(BuildContext context, SshKeyData data) {
+  Widget _buildSshKeyDetails(
+    BuildContext context,
+    SshKeyData data, {
+    required bool hidePasswords,
+  }) {
     final l10n = AppLocalizations.of(context);
     return _SectionCard(
       title: l10n.sshKeyDetails,
@@ -693,7 +847,8 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
             _SecretFieldRow(
               label: l10n.privateKey,
               value: data.privateKey!,
-              revealed: _revealSshPrivateKey,
+              revealed: !hidePasswords && _revealSshPrivateKey,
+              allowRevealAndCopy: !hidePasswords,
               onToggleReveal: () =>
                   setState(() => _revealSshPrivateKey = !_revealSshPrivateKey),
               onCopy: () => _copySensitive(data.privateKey!, l10n.privateKey),
@@ -703,7 +858,11 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
     );
   }
 
-  Widget _buildBankAccountDetails(BuildContext context, BankAccountData data) {
+  Widget _buildBankAccountDetails(
+    BuildContext context,
+    BankAccountData data, {
+    required bool hidePasswords,
+  }) {
     final l10n = AppLocalizations.of(context);
     return _SectionCard(
       title: l10n.bankAccountDetails,
@@ -732,7 +891,8 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
             _SecretFieldRow(
               label: l10n.accountNumber,
               value: data.accountNumber!,
-              revealed: _revealAccountNumber,
+              revealed: !hidePasswords && _revealAccountNumber,
+              allowRevealAndCopy: !hidePasswords,
               onToggleReveal: () => setState(
                 () => _revealAccountNumber = !_revealAccountNumber,
               ),
@@ -743,7 +903,8 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
             _SecretFieldRow(
               label: l10n.routingNumber,
               value: data.routingNumber!,
-              revealed: _revealRoutingNumber,
+              revealed: !hidePasswords && _revealRoutingNumber,
+              allowRevealAndCopy: !hidePasswords,
               onToggleReveal: () => setState(
                 () => _revealRoutingNumber = !_revealRoutingNumber,
               ),
@@ -761,7 +922,8 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
             _SecretFieldRow(
               label: l10n.pinLabel,
               value: data.pin!,
-              revealed: _revealPin,
+              revealed: !hidePasswords && _revealPin,
+              allowRevealAndCopy: !hidePasswords,
               onToggleReveal: () => setState(() => _revealPin = !_revealPin),
               onCopy: () => _copySensitive(data.pin!, l10n.pinLabel),
             ),
@@ -776,7 +938,8 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
             _SecretFieldRow(
               label: l10n.ibanLabel,
               value: data.iban!,
-              revealed: _revealIban,
+              revealed: !hidePasswords && _revealIban,
+              allowRevealAndCopy: !hidePasswords,
               onToggleReveal: () => setState(() => _revealIban = !_revealIban),
               onCopy: () => _copySensitive(data.iban!, l10n.ibanLabel),
             ),
@@ -985,7 +1148,11 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
     );
   }
 
-  Widget _buildCustomField(CustomField field, int index) {
+  Widget _buildCustomField(
+    CustomField field,
+    int index, {
+    required bool hidePasswords,
+  }) {
     final l10n = AppLocalizations.of(context);
     final rawName = field.name?.trim();
     final label =
@@ -994,11 +1161,12 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
         ? (field.linkedId != null ? l10n.linkedFieldValue(field.linkedId!) : '')
         : (field.value ?? '');
     if (field.isHidden) {
-      final revealed = _revealedFieldIndices.contains(index);
+      final revealed = !hidePasswords && _revealedFieldIndices.contains(index);
       return _SecretFieldRow(
         label: label,
         value: value,
         revealed: revealed,
+        allowRevealAndCopy: !hidePasswords,
         onToggleReveal: () {
           setState(() {
             if (revealed) {
@@ -1110,6 +1278,7 @@ class _SecretFieldRow extends StatelessWidget {
     required this.revealed,
     required this.onToggleReveal,
     required this.onCopy,
+    this.allowRevealAndCopy = true,
     this.revealButtonKey,
     this.copyButtonKey,
   });
@@ -1119,11 +1288,13 @@ class _SecretFieldRow extends StatelessWidget {
   final bool revealed;
   final VoidCallback onToggleReveal;
   final VoidCallback onCopy;
+  final bool allowRevealAndCopy;
   final Key? revealButtonKey;
   final Key? copyButtonKey;
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
       child: Row(
@@ -1143,7 +1314,7 @@ class _SecretFieldRow extends StatelessWidget {
           const SizedBox(width: 6),
           Expanded(
             child: Text(
-              revealed ? value : '••••••••••••',
+              (allowRevealAndCopy && revealed) ? value : '••••••••••••',
               overflow: TextOverflow.ellipsis,
               maxLines: 3,
               style: FreshWardenTheme.monospace(context),
@@ -1151,10 +1322,10 @@ class _SecretFieldRow extends StatelessWidget {
           ),
           IconButton(
             key: revealButtonKey,
-            tooltip: revealed ? 'Hide $label' : 'Reveal $label',
+            tooltip: revealed ? l10n.hideValue : l10n.showValue,
             constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
             padding: const EdgeInsets.all(4),
-            onPressed: onToggleReveal,
+            onPressed: allowRevealAndCopy ? onToggleReveal : null,
             icon: Icon(
               revealed
                   ? Icons.visibility_off_outlined
@@ -1164,10 +1335,10 @@ class _SecretFieldRow extends StatelessWidget {
           ),
           IconButton(
             key: copyButtonKey,
-            tooltip: 'Copy $label',
+            tooltip: l10n.copy,
             constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
             padding: const EdgeInsets.all(4),
-            onPressed: onCopy,
+            onPressed: allowRevealAndCopy ? onCopy : null,
             icon: const Icon(Icons.copy_outlined, size: 18),
           ),
         ],

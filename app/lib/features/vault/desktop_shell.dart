@@ -116,6 +116,32 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
     return KeyEventResult.ignored;
   }
 
+  bool _isFocusedOnEditableText() {
+    final primary = FocusManager.instance.primaryFocus;
+    if (primary == null || primary == _searchFocusNode) return false;
+    final ctx = primary.context;
+    if (ctx == null) return false;
+    return ctx.widget is EditableText ||
+        ctx.findAncestorWidgetOfExactType<EditableText>() != null;
+  }
+
+  KeyEventResult _handleShellKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+      if (_isFocusedOnEditableText()) return KeyEventResult.ignored;
+      _moveSelection(1);
+      return KeyEventResult.handled;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
+      if (_isFocusedOnEditableText()) return KeyEventResult.ignored;
+      _moveSelection(-1);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
   void _focusSearch() {
     _searchFocusNode.requestFocus();
   }
@@ -137,8 +163,9 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
   }
 
   void _triggerNewItem() {
+    final l10n = AppLocalizations.of(context);
     if (!ref.read(sessionProvider).online) {
-      _showSnackBar('Creating items is disabled in offline read-only mode.');
+      _showSnackBar(l10n.offlineCreateDisabled);
       return;
     }
     if (widget.onNewItem != null) {
@@ -154,15 +181,30 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
   }
 
   void _triggerEditItem(VaultItem item) {
+    final l10n = AppLocalizations.of(context);
     if (!ref.read(sessionProvider).online) {
-      _showSnackBar('Editing is disabled in offline read-only mode.');
+      _showSnackBar(l10n.offlineEditDisabled);
       return;
     }
-    if (!item.canEdit) {
+    final vault = ref.read(vaultProvider);
+    final effectiveReadOnly = item.readOnly ||
+        isOrgItemReadOnly(
+          organizationId: item.organizationId,
+          collectionIds: item.collectionIds,
+          collections: vault.collections,
+        );
+    final hidePasswords = isItemPasswordsHidden(
+      organizationId: item.organizationId,
+      collectionIds: item.collectionIds,
+      collections: vault.collections,
+    );
+    if (!item.canEdit || effectiveReadOnly || hidePasswords) {
       _showSnackBar(
         item.signature == SignatureStatus.invalid
-            ? 'Cannot edit item: signature verification failed.'
-            : 'Cannot edit item in a read-only collection.',
+            ? l10n.cannotEditSignatureInvalid
+            : hidePasswords
+                ? l10n.editorHidePasswordsMsg
+                : l10n.cannotEditReadOnlyCollection,
       );
       return;
     }
@@ -187,10 +229,11 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
   }
 
   Future<void> _handleDesktopEditDraft(String draftJson) async {
+    final l10n = AppLocalizations.of(context);
     ref.read(sessionProvider.notifier).consumePendingDesktopEdit();
     final draft = parseDesktopEditDraft(draftJson);
     if (draft == null) {
-      _showSnackBar('Invalid desktop edit draft ignored.');
+      _showSnackBar(l10n.invalidDesktopEditDraft);
       return;
     }
 
@@ -202,28 +245,52 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
       if (summary != null &&
           (summary.isTrashed ||
               summary.readOnly ||
+              isOrgItemReadOnly(
+                organizationId: summary.organizationId,
+                collectionIds: summary.collectionIds,
+                collections: vault.collections,
+              ) ||
+              isItemPasswordsHidden(
+                organizationId: summary.organizationId,
+                collectionIds: summary.collectionIds,
+                collections: vault.collections,
+              ) ||
               summary.signature == SignatureStatus.invalid)) {
         _showSnackBar(
           summary.isTrashed
-              ? 'Cannot edit a trashed item. Restore it first.'
+              ? l10n.cannotEditTrashedItem
               : summary.signature == SignatureStatus.invalid
-                  ? 'Cannot edit item: invalid cryptographic signature.'
-                  : 'Cannot edit item: collection is read-only.',
+                  ? l10n.cannotEditSignatureInvalid
+                  : l10n.cannotEditReadOnlyCollection,
         );
         return;
       }
       try {
         final fetched = await ref.read(bridgeProvider).getItem(draftId);
         if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
+        final liveCollections = ref.read(vaultProvider).collections;
+        final fetchedReadOnly = fetched.readOnly ||
+            isOrgItemReadOnly(
+              organizationId: fetched.organizationId,
+              collectionIds: fetched.collectionIds,
+              collections: liveCollections,
+            );
+        final fetchedHidden = isItemPasswordsHidden(
+          organizationId: fetched.organizationId,
+          collectionIds: fetched.collectionIds,
+          collections: liveCollections,
+        );
         if (fetched.isTrashed) {
-          _showSnackBar('Cannot edit a trashed item. Restore it first.');
+          _showSnackBar(l10n.cannotEditTrashedItem);
           return;
         }
-        if (!fetched.canEdit) {
+        if (!fetched.canEdit || fetchedReadOnly || fetchedHidden) {
           _showSnackBar(
             fetched.signature == SignatureStatus.invalid
-                ? 'Cannot edit item: invalid cryptographic signature.'
-                : 'Cannot edit item: collection is read-only.',
+                ? l10n.cannotEditSignatureInvalid
+                : fetchedHidden
+                    ? l10n.editorHidePasswordsMsg
+                    : l10n.cannotEditReadOnlyCollection,
           );
           return;
         }
@@ -285,8 +352,13 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
     final session = ref.watch(sessionProvider);
 
     ref.listen<SessionState>(sessionProvider, (prev, next) {
-      if (!next.isUnlocked && _editorOpen) {
-        _closeEditor();
+      if (!next.isUnlocked) {
+        if (_editorOpen) {
+          _closeEditor();
+        }
+        ScaffoldMessenger.maybeOf(context)?.hideCurrentSnackBar();
+      } else if (next.error != null && next.error != prev?.error) {
+        _showSnackBar(l10n.syncFailedNotice(next.error!.message));
       }
       final pending = next.pendingDesktopEditDraftJson;
       if (pending != null && pending != prev?.pendingDesktopEditDraftJson) {
@@ -295,6 +367,15 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
         });
       }
     });
+
+    ref.listen<String>(
+      vaultProvider.select((v) => v.filter.searchQuery),
+      (prev, next) {
+        if (next.isEmpty && _searchController.text.isNotEmpty) {
+          _searchController.clear();
+        }
+      },
+    );
 
     return CallbackShortcuts(
       bindings: {
@@ -310,14 +391,11 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
             _triggerNewItem,
         const SingleActivator(LogicalKeyboardKey.keyN, meta: true):
             _triggerNewItem,
-        const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
-            _moveSelection(1),
-        const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
-            _moveSelection(-1),
       },
       child: Focus(
         focusNode: _shellFocusNode,
         autofocus: true,
+        onKeyEvent: _handleShellKeyEvent,
         child: Scaffold(
           appBar: AppBar(
             title: Text(l10n.desktopVaultUnlockedTitle),

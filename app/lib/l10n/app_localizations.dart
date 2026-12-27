@@ -461,10 +461,6 @@ class AppLocalizations {
         'OS biometric verification on this platform is software-gated.',
         '此平台上的系统生物识别验证属于软件门控。',
       );
-  String get passkeyUvUnavailableNotice => _t(
-        'Genuine user verification requires OS biometric unlock, which is currently unavailable or disabled in Settings. Master-password verification (VerifyPassword IPC) is not yet implemented. Continuing without UV will not verify this request and the agent will reject UV-required operations.',
-        '真实的用户验证需要系统生物识别解锁，但当前不可用或已在设置中关闭。主密码验证（VerifyPassword IPC）尚未实现。无 UV 继续不会通过验证，agent 将拒绝要求 UV 的操作。',
-      );
   String get verifyWithBiometrics =>
       _t('Verify with Biometrics', '使用生物识别验证');
   String get continueWithoutUv =>
@@ -1028,6 +1024,122 @@ class AppLocalizations {
   String get sortByName => _t('Name (A-Z)', '按名称');
   String get sortByRecentlyUsed => _t('Recently used', '最近使用');
   String get sortByRecentlyModified => _t('Recently modified', '最近修改');
+
+  // Remaining localized UI copy
+  String get clientIdLabel => _t('Client ID', '客户端 ID');
+  String get clientSecretLabel => _t('Client Secret', '客户端密钥');
+  String get offlineCreateDisabled => _t(
+        'Creating items is disabled in offline read-only mode.',
+        '离线只读模式下禁止创建条目。',
+      );
+  String get offlineEditDisabled => _t(
+        'Editing is disabled in offline read-only mode.',
+        '离线只读模式下禁止编辑条目。',
+      );
+  String get cannotEditSignatureInvalid => _t(
+        'Cannot edit item: signature verification failed.',
+        '无法编辑条目：签名验证失败。',
+      );
+  String get cannotEditReadOnlyCollection => _t(
+        'Cannot edit item in a read-only collection.',
+        '无法编辑只读集合中的条目。',
+      );
+  String get cannotEditTrashedItem => _t(
+        'Cannot edit a trashed item. Restore it first.',
+        '无法编辑回收站中的条目，请先恢复。',
+      );
+  String get invalidDesktopEditDraft => _t(
+        'Invalid desktop edit draft ignored.',
+        '已忽略无效的桌面编辑草稿。',
+      );
+  String get noItemsMatchFilter => _t(
+        'No vault items match the current filter.',
+        '没有符合当前筛选条件的密码库条目。',
+      );
+  String get readOnlyCollectionTooltip =>
+      _t('Read-only collection', '只读集合');
+  String get profileV2Tooltip =>
+      _t('Authenticated v2 encryption', '已认证的 v2 加密');
+  String get profileV1Tooltip => _t('Legacy v1 encryption', '传统 v1 加密');
+  String get profileUnknownTooltip =>
+      _t('Unknown encryption profile', '未知加密配置');
+  String get generatorWordTab => _t('Word', '单词');
+  String get generatorPlusEmailTab => _t('Plus Email', '加号邮箱');
+  String get generatorCatchAllTab => _t('Catch-All', '泛解析邮箱');
+  String get includeTrailingNumber =>
+      _t('Include trailing number', '包含末尾数字');
+  String get baseEmailLabel => _t('Base Email', '基础邮箱');
+  String get catchAllDomainLabel => _t('Catch-All Domain', '泛解析域名');
+  String attachmentSizeBytes(int size) => _t('$size bytes', '$size 字节');
+  String failedToReadFile(String error) =>
+      _t('Failed to read file: $error', '读取文件失败：$error');
+  String failedToSaveAttachment(String error) =>
+      _t('Failed to save attachment: $error', '保存附件失败：$error');
+  String scannedTotpQrForIssuer(String issuer) =>
+      _t('Scanned TOTP QR for $issuer.', '已扫描 $issuer 的 TOTP 二维码。');
+  String get scannedTotpQrGeneric =>
+      _t('Scanned TOTP QR code.', '已扫描 TOTP 二维码。');
+  String get scannedTotpQrFromScreen =>
+      _t('Scanned TOTP QR from screen.', '已从屏幕扫描 TOTP 二维码。');
+  String get editorDowngradeConfirmError => _t(
+        'Encryption downgrade confirmation required (v2 → v1). Your edits were kept — use "Move to Org" separately to confirm a v1 downgrade.',
+        '需要确认加密降级（v2 → v1）。您的修改已保留，请单独使用“移至组织”确认 v1 降级。',
+      );
+  String get editorTrashedBannerTitle => _t('Item in Trash', '条目在回收站中');
+  String get editorTrashedSaveMsg => _t(
+        'Restore this item from the Trash before making edits or uploading attachments.',
+        '编辑或上传附件前，请先从回收站恢复此条目。',
+      );
+  String get editorHidePasswordsTitle =>
+      _t('Passwords Hidden by Collection Policy', '集合策略已隐藏密码');
+  String get editorHidePasswordsMsg => _t(
+        'This organization collection hides passwords. Viewing, copying, and editing secrets are disabled.',
+        '该组织集合已启用隐藏密码策略，禁止查看、复制或编辑敏感凭据。',
+      );
+  String get passwordsHiddenBanner => _t(
+        'Passwords are hidden by organization collection policy.',
+        '组织集合策略已隐藏此条目的密码。',
+      );
+  String get passwordsHiddenCopyDisabled => _t(
+        'Copying secrets is disabled because this collection hides passwords.',
+        '该集合已启用隐藏密码策略，禁止复制敏感凭据。',
+      );
+  String customFieldUnknown(int type) =>
+      _t('Unknown ($type)', '未知类型 ($type)');
+  String get linkedIdInvalidError => _t(
+        'Linked ID must be an integer between 0 and 4294967295.',
+        '关联 ID 必须是 0 到 4294967295 之间的整数。',
+      );
+  String get discardChangesTitle => _t('Discard Unsaved Changes?', '放弃未保存的更改？');
+  String get discardChangesBody => _t(
+        'You have unsaved edits in this item. Discard them and leave the editor?',
+        '当前条目有未保存的更改，确定要放弃并离开编辑器吗？',
+      );
+  String get discardAction => _t('Discard', '放弃');
+  String get keepEditingAction => _t('Keep Editing', '继续编辑');
+  String get unsavedEditsMoveToOrgTitle =>
+      _t('Unsaved Changes', '存在未保存的更改');
+  String get unsavedEditsMoveToOrgBody => _t(
+        'Save your edits before moving this item to an organization, or discard unsaved edits and move the existing item.',
+        '将此条目移至组织前，您可以先保存当前修改，或放弃修改直接移动原条目。',
+      );
+  String get saveAndMoveAction => _t('Save & Move', '保存并移动');
+  String get discardAndMoveAction => _t('Discard & Move', '放弃更改并移动');
+  String get deleteItemConfirmTitle =>
+      _t('Delete Item Permanently?', '永久删除条目？');
+  String deleteItemConfirmBody(String name) => _t(
+        'Permanently delete "$name"? This action cannot be undone.',
+        '确定要永久删除“$name”吗？此操作无法撤销。',
+      );
+  String get itemLoadErrorTitle =>
+      _t('Failed to Load Item', '加载条目失败');
+  String get retryAction => _t('Retry', '重试');
+  String syncFailedNotice(String error) =>
+      _t('Sync failed: $error', '同步失败：$error');
+  String get approvalTimedOutNotice => _t(
+        'Request timed out and was denied.',
+        '请求已超时并自动拒绝。',
+      );
 }
 
 class _AppLocalizationsDelegate

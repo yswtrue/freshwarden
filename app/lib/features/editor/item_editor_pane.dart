@@ -83,7 +83,7 @@ DesktopEditDraft? parseDesktopEditDraft(String draftJson) {
     notes: _asString(decoded['notes']),
     folderId: _asString(decoded['folderId'] ?? decoded['folder_id']),
     favorite: decoded['favorite'] == true,
-    reprompt: _asInt(decoded['reprompt']) ?? 0,
+    reprompt: (_asInt(decoded['reprompt']) ?? 0).clamp(0, 1),
     fields: fields,
     data: data,
   );
@@ -469,11 +469,67 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
   final List<_CustomFieldDraft> _customFields = [];
 
   bool _isSaving = false;
+  bool _isDirty = false;
   bool _isGeneratingPassword = false;
   bool _isScanningQr = false;
   String? _error;
 
+  late final List<TextEditingController> _trackedControllers;
+
   bool get _isEditing => widget.editingItem != null;
+
+  void _markDirty() {
+    if (!_isDirty && mounted) {
+      setState(() => _isDirty = true);
+    } else {
+      _isDirty = true;
+    }
+  }
+
+  void _attachUriListeners(LoginUriDraft draft) {
+    draft.controller.addListener(_markDirty);
+  }
+
+  void _detachUriListeners(LoginUriDraft draft) {
+    draft.controller.removeListener(_markDirty);
+  }
+
+  void _attachCustomFieldListeners(_CustomFieldDraft draft) {
+    draft.nameController.addListener(_markDirty);
+    draft.valueController.addListener(_markDirty);
+    draft.linkedIdController.addListener(_markDirty);
+  }
+
+  void _detachCustomFieldListeners(_CustomFieldDraft draft) {
+    draft.nameController.removeListener(_markDirty);
+    draft.valueController.removeListener(_markDirty);
+    draft.linkedIdController.removeListener(_markDirty);
+  }
+
+  String? _preferNonEmpty(String? patch, String? base) {
+    if (patch != null && patch.isNotEmpty) return patch;
+    return base;
+  }
+
+  List<CustomField> _mergeDraftFields(
+    List<CustomField> existing,
+    List<CustomField> draftFields,
+  ) {
+    if (draftFields.isEmpty) return existing;
+    if (existing.isEmpty) return draftFields;
+    final merged = List<CustomField>.of(existing);
+    for (final df in draftFields) {
+      final idx = merged.indexWhere(
+        (f) => f.fieldType == df.fieldType && f.name == df.name,
+      );
+      if (idx >= 0) {
+        merged[idx] = df;
+      } else {
+        merged.add(df);
+      }
+    }
+    return merged;
+  }
 
   VaultItemData _overlayDraftData(
     VaultItem existing,
@@ -506,9 +562,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
           number: _preferNonBlank(patch.number, base.number),
           expMonth: _preferNonBlank(patch.expMonth, base.expMonth),
           expYear: _preferNonBlank(patch.expYear, base.expYear),
-          code: (patch.code != null && patch.code!.isNotEmpty)
-              ? patch.code
-              : base.code,
+          code: _preferNonEmpty(patch.code, base.code),
         ),
       (IdentityData base, IdentityData patch) => IdentityData(
           title: _preferNonBlank(patch.title, base.title),
@@ -532,10 +586,59 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
         ),
       (SshKeyData base, SshKeyData patch) => SshKeyData(
           publicKey: _preferNonBlank(patch.publicKey, base.publicKey),
-          privateKey: (patch.privateKey != null && patch.privateKey!.isNotEmpty)
-              ? patch.privateKey
-              : base.privateKey,
+          privateKey: _preferNonEmpty(patch.privateKey, base.privateKey),
           keyFingerprint: _preferNonBlank(patch.keyFingerprint, base.keyFingerprint),
+        ),
+      (BankAccountData base, BankAccountData patch) => BankAccountData(
+          bankName: _preferNonBlank(patch.bankName, base.bankName),
+          nameOnAccount: _preferNonBlank(patch.nameOnAccount, base.nameOnAccount),
+          accountType: _preferNonBlank(patch.accountType, base.accountType),
+          accountNumber: _preferNonEmpty(patch.accountNumber, base.accountNumber),
+          routingNumber: _preferNonEmpty(patch.routingNumber, base.routingNumber),
+          branchNumber: _preferNonBlank(patch.branchNumber, base.branchNumber),
+          pin: _preferNonEmpty(patch.pin, base.pin),
+          swiftCode: _preferNonBlank(patch.swiftCode, base.swiftCode),
+          iban: _preferNonEmpty(patch.iban, base.iban),
+          bankContactPhone:
+              _preferNonBlank(patch.bankContactPhone, base.bankContactPhone),
+        ),
+      (DriversLicenseData base, DriversLicenseData patch) => DriversLicenseData(
+          firstName: _preferNonBlank(patch.firstName, base.firstName),
+          middleName: _preferNonBlank(patch.middleName, base.middleName),
+          lastName: _preferNonBlank(patch.lastName, base.lastName),
+          dateOfBirth: _preferNonBlank(patch.dateOfBirth, base.dateOfBirth),
+          licenseNumber: _preferNonEmpty(patch.licenseNumber, base.licenseNumber),
+          issuingCountry:
+              _preferNonBlank(patch.issuingCountry, base.issuingCountry),
+          issuingState: _preferNonBlank(patch.issuingState, base.issuingState),
+          issueDate: _preferNonBlank(patch.issueDate, base.issueDate),
+          expirationDate:
+              _preferNonBlank(patch.expirationDate, base.expirationDate),
+          issuingAuthority:
+              _preferNonBlank(patch.issuingAuthority, base.issuingAuthority),
+          licenseClass: _preferNonBlank(patch.licenseClass, base.licenseClass),
+        ),
+      (PassportData base, PassportData patch) => PassportData(
+          surname: _preferNonBlank(patch.surname, base.surname),
+          givenName: _preferNonBlank(patch.givenName, base.givenName),
+          dateOfBirth: _preferNonBlank(patch.dateOfBirth, base.dateOfBirth),
+          sex: _preferNonBlank(patch.sex, base.sex),
+          birthPlace: _preferNonBlank(patch.birthPlace, base.birthPlace),
+          nationality: _preferNonBlank(patch.nationality, base.nationality),
+          issuingCountry:
+              _preferNonBlank(patch.issuingCountry, base.issuingCountry),
+          passportNumber:
+              _preferNonEmpty(patch.passportNumber, base.passportNumber),
+          passportType: _preferNonBlank(patch.passportType, base.passportType),
+          nationalIdentificationNumber: _preferNonEmpty(
+            patch.nationalIdentificationNumber,
+            base.nationalIdentificationNumber,
+          ),
+          issuingAuthority:
+              _preferNonBlank(patch.issuingAuthority, base.issuingAuthority),
+          issueDate: _preferNonBlank(patch.issueDate, base.issueDate),
+          expirationDate:
+              _preferNonBlank(patch.expirationDate, base.expirationDate),
         ),
       _ => existing.data,
     };
@@ -567,7 +670,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
     _favorite = item != null
         ? (item.favorite || (draft?.favorite ?? false))
         : (draft?.favorite ?? false);
-    _reprompt = item?.reprompt ?? draft?.reprompt ?? 0;
+    _reprompt = (item?.reprompt ?? draft?.reprompt ?? 0).clamp(0, 1);
 
     final seedData = item != null
         ? _overlayDraftData(item, draft)
@@ -700,91 +803,107 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
     _passportExpirationDateController =
         TextEditingController(text: passport.expirationDate ?? '');
 
-    final initialFields = item?.fields ?? draft?.fields ?? const [];
+    final initialFields = item != null
+        ? _mergeDraftFields(item.fields, draft?.fields ?? const [])
+        : (draft?.fields ?? const []);
     for (final field in initialFields) {
-      _customFields.add(
-        _CustomFieldDraft(
-          fieldType: field.fieldType,
-          name: field.name ?? '',
-          value: field.value ?? '',
-          linkedId: field.linkedId,
-        ),
+      final fieldDraft = _CustomFieldDraft(
+        fieldType: field.fieldType,
+        name: field.name ?? '',
+        value: field.value ?? '',
+        linkedId: field.linkedId,
       );
+      _attachCustomFieldListeners(fieldDraft);
+      _customFields.add(fieldDraft);
+    }
+    for (final uri in _uris) {
+      _attachUriListeners(uri);
+    }
+    _trackedControllers = [
+      _nameController,
+      _notesController,
+      _loginUsernameController,
+      _loginPasswordController,
+      _loginTotpController,
+      _cardHolderController,
+      _cardBrandController,
+      _cardNumberController,
+      _cardExpMonthController,
+      _cardExpYearController,
+      _cardCodeController,
+      _idTitleController,
+      _idFirstNameController,
+      _idMiddleNameController,
+      _idLastNameController,
+      _idUsernameController,
+      _idCompanyController,
+      _idEmailController,
+      _idPhoneController,
+      _idAddress1Controller,
+      _idAddress2Controller,
+      _idAddress3Controller,
+      _idCityController,
+      _idStateController,
+      _idPostalCodeController,
+      _idCountryController,
+      _idSsnController,
+      _idPassportController,
+      _idLicenseController,
+      _sshPublicKeyController,
+      _sshPrivateKeyController,
+      _sshFingerprintController,
+      _bankNameController,
+      _bankHolderController,
+      _bankTypeController,
+      _bankAccountNumberController,
+      _bankRoutingNumberController,
+      _bankBranchNumberController,
+      _bankPinController,
+      _bankSwiftController,
+      _bankIbanController,
+      _bankPhoneController,
+      _dlFirstNameController,
+      _dlMiddleNameController,
+      _dlLastNameController,
+      _dlDobController,
+      _dlNumberController,
+      _dlCountryController,
+      _dlStateController,
+      _dlIssueDateController,
+      _dlExpirationDateController,
+      _dlAuthorityController,
+      _dlClassController,
+      _passportSurnameController,
+      _passportGivenNameController,
+      _passportDobController,
+      _passportSexController,
+      _passportBirthPlaceController,
+      _passportNationalityController,
+      _passportCountryController,
+      _passportNumberController,
+      _passportTypeController,
+      _passportNationalIdController,
+      _passportAuthorityController,
+      _passportIssueDateController,
+      _passportExpirationDateController,
+    ];
+    for (final ctrl in _trackedControllers) {
+      ctrl.addListener(_markDirty);
     }
   }
 
   @override
   void dispose() {
-    _nameController.dispose();
-    _notesController.dispose();
-    _loginUsernameController.dispose();
-    _loginPasswordController.dispose();
-    _loginTotpController.dispose();
+    for (final ctrl in _trackedControllers) {
+      ctrl.removeListener(_markDirty);
+      ctrl.dispose();
+    }
     for (final uri in _uris) {
+      _detachUriListeners(uri);
       uri.dispose();
     }
-    _cardHolderController.dispose();
-    _cardBrandController.dispose();
-    _cardNumberController.dispose();
-    _cardExpMonthController.dispose();
-    _cardExpYearController.dispose();
-    _cardCodeController.dispose();
-    _idTitleController.dispose();
-    _idFirstNameController.dispose();
-    _idMiddleNameController.dispose();
-    _idLastNameController.dispose();
-    _idUsernameController.dispose();
-    _idCompanyController.dispose();
-    _idEmailController.dispose();
-    _idPhoneController.dispose();
-    _idAddress1Controller.dispose();
-    _idAddress2Controller.dispose();
-    _idAddress3Controller.dispose();
-    _idCityController.dispose();
-    _idStateController.dispose();
-    _idPostalCodeController.dispose();
-    _idCountryController.dispose();
-    _idSsnController.dispose();
-    _idPassportController.dispose();
-    _idLicenseController.dispose();
-    _sshPublicKeyController.dispose();
-    _sshPrivateKeyController.dispose();
-    _sshFingerprintController.dispose();
-    _bankNameController.dispose();
-    _bankHolderController.dispose();
-    _bankTypeController.dispose();
-    _bankAccountNumberController.dispose();
-    _bankRoutingNumberController.dispose();
-    _bankBranchNumberController.dispose();
-    _bankPinController.dispose();
-    _bankSwiftController.dispose();
-    _bankIbanController.dispose();
-    _bankPhoneController.dispose();
-    _dlFirstNameController.dispose();
-    _dlMiddleNameController.dispose();
-    _dlLastNameController.dispose();
-    _dlDobController.dispose();
-    _dlNumberController.dispose();
-    _dlCountryController.dispose();
-    _dlStateController.dispose();
-    _dlIssueDateController.dispose();
-    _dlExpirationDateController.dispose();
-    _dlAuthorityController.dispose();
-    _dlClassController.dispose();
-    _passportSurnameController.dispose();
-    _passportGivenNameController.dispose();
-    _passportDobController.dispose();
-    _passportSexController.dispose();
-    _passportBirthPlaceController.dispose();
-    _passportNationalityController.dispose();
-    _passportCountryController.dispose();
-    _passportNumberController.dispose();
-    _passportTypeController.dispose();
-    _passportNationalIdController.dispose();
-    _passportAuthorityController.dispose();
-    _passportIssueDateController.dispose();
-    _passportExpirationDateController.dispose();
     for (final field in _customFields) {
+      _detachCustomFieldListeners(field);
       field.dispose();
     }
     super.dispose();
@@ -802,6 +921,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
     bool isInvalidSig,
     bool isReadOnly,
     bool isTrashed,
+    bool isPasswordsHidden,
   }) _resolveLiveSafety(VaultState vault) {
     final existing = widget.editingItem;
     if (existing == null) {
@@ -810,6 +930,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
         isInvalidSig: false,
         isReadOnly: false,
         isTrashed: false,
+        isPasswordsHidden: false,
       );
     }
     final summary = vault.items.where((i) => i.id == existing.id).firstOrNull;
@@ -818,21 +939,42 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
     final isInvalidSig = liveItem.signature == SignatureStatus.invalid ||
         summary?.signature == SignatureStatus.invalid ||
         existing.signature == SignatureStatus.invalid;
-    final isReadOnly =
-        liveItem.readOnly || (summary?.readOnly ?? false) || existing.readOnly;
+    final orgId = liveItem.organizationId ??
+        summary?.organizationId ??
+        existing.organizationId;
+    final colIds = liveItem.collectionIds.isNotEmpty
+        ? liveItem.collectionIds
+        : (summary?.collectionIds ?? existing.collectionIds);
+    final isReadOnly = liveItem.readOnly ||
+        (summary?.readOnly ?? false) ||
+        existing.readOnly ||
+        isOrgItemReadOnly(
+          organizationId: orgId,
+          collectionIds: colIds,
+          collections: vault.collections,
+        );
     final isTrashed =
         liveItem.isTrashed || (summary?.isTrashed ?? false) || existing.isTrashed;
+    final isPasswordsHidden = isItemPasswordsHidden(
+      organizationId: orgId,
+      collectionIds: colIds,
+      collections: vault.collections,
+    );
     return (
       liveItem: liveItem,
       isInvalidSig: isInvalidSig,
       isReadOnly: isReadOnly,
       isTrashed: isTrashed,
+      isPasswordsHidden: isPasswordsHidden,
     );
   }
 
   bool _editingBlockedBySafety(VaultState vault) {
     final safety = _resolveLiveSafety(vault);
-    return safety.isInvalidSig || safety.isReadOnly || safety.isTrashed;
+    return safety.isInvalidSig ||
+        safety.isReadOnly ||
+        safety.isTrashed ||
+        safety.isPasswordsHidden;
   }
 
   Future<void> _generatePassword() async {
@@ -868,12 +1010,13 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
         _loginTotpController.text = spec.rawUri;
         final messenger = ScaffoldMessenger.maybeOf(context);
         messenger?.hideCurrentSnackBar();
+        final l10n = AppLocalizations.of(context);
         messenger?.showSnackBar(
           SnackBar(
             content: Text(
               spec.issuer != null && spec.issuer!.isNotEmpty
-                  ? 'Scanned TOTP QR for ${spec.issuer}.'
-                  : 'Scanned TOTP QR code.',
+                  ? l10n.scannedTotpQrForIssuer(spec.issuer!)
+                  : l10n.scannedTotpQrGeneric,
             ),
           ),
         );
@@ -893,14 +1036,15 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
       final spec = await ref.read(bridgeProvider).scanQrFromScreen();
       if (!mounted) return;
       _loginTotpController.text = spec.rawUri;
+      final l10n = AppLocalizations.of(context);
       final messenger = ScaffoldMessenger.maybeOf(context);
       messenger?.hideCurrentSnackBar();
       messenger?.showSnackBar(
         SnackBar(
           content: Text(
             spec.issuer != null && spec.issuer!.isNotEmpty
-                ? 'Scanned TOTP QR for ${spec.issuer}.'
-                : 'Scanned TOTP QR from screen.',
+                ? l10n.scannedTotpQrForIssuer(spec.issuer!)
+                : l10n.scannedTotpQrFromScreen,
           ),
         ),
       );
@@ -1009,37 +1153,59 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
     };
   }
 
-  List<CustomField> _buildCustomFields() {
-    return _customFields.map((f) {
-      return CustomField(
-        fieldType: f.fieldType,
-        name: _nullIfBlank(f.nameController.text),
-        value: f.fieldType == CustomFieldType.linked
-            ? null
-            : _nullIfEmpty(f.valueController.text),
-        linkedId: f.fieldType == CustomFieldType.linked
-            ? int.tryParse(f.linkedIdController.text.trim())
-            : null,
+  List<CustomField>? _buildValidatedCustomFields() {
+    final result = <CustomField>[];
+    for (final f in _customFields) {
+      int? linkedId;
+      if (f.fieldType == CustomFieldType.linked) {
+        final raw = f.linkedIdController.text.trim();
+        if (raw.isNotEmpty) {
+          final parsed = int.tryParse(raw);
+          if (parsed == null || parsed < 0 || parsed > 0xFFFFFFFF) {
+            return null;
+          }
+          linkedId = parsed;
+        }
+      }
+      result.add(
+        CustomField(
+          fieldType: f.fieldType,
+          name: _nullIfBlank(f.nameController.text),
+          value: f.fieldType == CustomFieldType.linked
+              ? null
+              : _nullIfEmpty(f.valueController.text),
+          linkedId: linkedId,
+        ),
       );
-    }).toList(growable: false);
+    }
+    return List.unmodifiable(result);
   }
 
-  Future<void> _handleSave() async {
+  Future<VaultItem?> _saveItem() async {
     final session = ref.read(sessionProvider);
     final vault = ref.read(vaultProvider);
     if (!session.isUnlocked ||
         !session.online ||
         _editingBlockedBySafety(vault) ||
         _isSaving) {
-      return;
+      return null;
     }
 
+    final l10n = AppLocalizations.of(context);
     final name = _nameController.text.trim();
     if (name.isEmpty) {
-      setState(() =>
-          _error = AppLocalizations.of(context).editorNameRequiredError);
-      return;
+      setState(() => _error = l10n.editorNameRequiredError);
+      return null;
     }
+
+    final fields = _buildValidatedCustomFields();
+    if (fields == null) {
+      setState(() => _error = l10n.linkedIdInvalidError);
+      return null;
+    }
+
+    final validFolderId =
+        vault.folders.any((f) => f.id == _folderId) ? _folderId : null;
 
     // Pin save payload metadata (including revisionDate for optimistic concurrency)
     // to the snapshot opened in the editor so background sync never refreshes it silently.
@@ -1048,13 +1214,13 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
     final payload = NewVaultItem(
       name: name,
       notes: _nullIfEmpty(_notesController.text),
-      folderId: _folderId,
+      folderId: validFolderId,
       organizationId: baseItem?.organizationId,
       collectionIds: baseItem?.collectionIds ?? const [],
       favorite: _favorite,
-      reprompt: _reprompt,
+      reprompt: _reprompt.clamp(0, 1),
       revisionDate: baseItem?.revisionDate,
-      fields: _buildCustomFields(),
+      fields: fields,
       data: _buildPayload(),
     );
 
@@ -1068,16 +1234,111 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
       final saved = baseItem == null
           ? await notifier.createItem(payload)
           : await notifier.updateItem(baseItem.id, payload);
-      if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
-      widget.onSaved(saved);
+      if (!mounted || !ref.read(sessionProvider).isUnlocked) return null;
+      _isDirty = false;
+      setState(() => _isSaving = false);
+      return saved;
     } on FreshWardenException catch (e) {
-      if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
+      if (!mounted || !ref.read(sessionProvider).isUnlocked) return null;
       setState(() {
         _isSaving = false;
         _error = e.code == FreshWardenErrorCode.downgradeConfirmationRequired
-            ? 'Encryption downgrade confirmation required (v2 → v1). Your edits were kept — use "Move to Org" separately to confirm a v1 downgrade.'
+            ? l10n.editorDowngradeConfirmError
             : e.message;
       });
+      return null;
+    }
+  }
+
+  Future<void> _handleSave() async {
+    final saved = await _saveItem();
+    if (saved != null && mounted) {
+      widget.onSaved(saved);
+    }
+  }
+
+  Future<void> _confirmDiscardAndCancel() async {
+    if (_isSaving) return;
+    if (!_isDirty) {
+      widget.onCancel();
+      return;
+    }
+    final l10n = AppLocalizations.of(context);
+    final discard = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        key: const Key('editor_discard_confirm_dialog'),
+        title: Text(l10n.discardChangesTitle),
+        content: Text(l10n.discardChangesBody),
+        actions: [
+          TextButton(
+            key: const Key('editor_discard_keep_button'),
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: Text(l10n.keepEditingAction),
+          ),
+          FilledButton(
+            key: const Key('editor_discard_confirm_button'),
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(dialogContext).colorScheme.error,
+              foregroundColor: Theme.of(dialogContext).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text(l10n.discardAction),
+          ),
+        ],
+      ),
+    );
+    if (discard == true && mounted) {
+      setState(() => _isDirty = false);
+      widget.onCancel();
+    }
+  }
+
+  Future<void> _handleMoveToOrg(VaultItem existing) async {
+    VaultItem target = existing;
+    if (_isDirty) {
+      final l10n = AppLocalizations.of(context);
+      final choice = await showDialog<String>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          key: const Key('editor_unsaved_move_dialog'),
+          title: Text(l10n.unsavedEditsMoveToOrgTitle),
+          content: Text(l10n.unsavedEditsMoveToOrgBody),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop('cancel'),
+              child: Text(l10n.cancel),
+            ),
+            OutlinedButton(
+              key: const Key('editor_move_discard_button'),
+              onPressed: () => Navigator.of(dialogContext).pop('discard'),
+              child: Text(l10n.discardAndMoveAction),
+            ),
+            FilledButton(
+              key: const Key('editor_move_save_button'),
+              onPressed: () => Navigator.of(dialogContext).pop('save'),
+              child: Text(l10n.saveAndMoveAction),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || choice == null || choice == 'cancel') return;
+      if (choice == 'save') {
+        final saved = await _saveItem();
+        if (saved == null || !mounted) return;
+        target = saved;
+      } else {
+        setState(() => _isDirty = false);
+      }
+    }
+    if (!mounted) return;
+    final moved = await showDialog<VaultItem>(
+      context: context,
+      builder: (_) => MoveToOrgDialog(item: target),
+    );
+    if (moved != null && mounted) {
+      _isDirty = false;
+      widget.onSaved(moved);
     }
   }
 
@@ -1086,6 +1347,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
     setState(() {
       final moved = _customFields.removeAt(from);
       _customFields.insert(to, moved);
+      _isDirty = true;
     });
   }
 
@@ -1101,88 +1363,111 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
     final isInvalidSig = safety.isInvalidSig;
     final isReadOnly = safety.isReadOnly;
     final isTrashed = safety.isTrashed;
+    final isPasswordsHidden = safety.isPasswordsHidden;
     final isOffline = !session.online;
-    final canEdit =
-        !isOffline && !isInvalidSig && !isReadOnly && !isTrashed && !_isSaving;
+    final canEdit = !isOffline &&
+        !isInvalidSig &&
+        !isReadOnly &&
+        !isTrashed &&
+        !isPasswordsHidden &&
+        !_isSaving;
     final liveItem = safety.liveItem;
 
     final validFolderId =
         vault.folders.any((f) => f.id == _folderId) ? _folderId : null;
 
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(20),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (isInvalidSig)
-            _GuardBanner(
-              key: const Key('editor_signature_invalid_banner'),
-              icon: Icons.gpp_bad_outlined,
-              color: scheme.errorContainer,
-              borderColor: scheme.error,
-              foregroundColor: scheme.onErrorContainer,
-              title: l10n.signatureInvalidBannerTitle,
-              message: l10n.editorSigInvalidSaveMsg,
-            ),
-          if (isReadOnly)
-            _GuardBanner(
-              key: const Key('editor_readonly_banner'),
-              icon: Icons.lock_outline,
-              color: scheme.secondaryContainer,
-              borderColor: scheme.outlineVariant,
-              foregroundColor: scheme.onSecondaryContainer,
-              title: l10n.editorReadOnlyBannerTitle,
-              message: l10n.editorReadOnlySaveMsg,
-            ),
-          if (isOffline)
-            _GuardBanner(
-              key: const Key('editor_offline_banner'),
-              icon: Icons.cloud_off_outlined,
-              color: scheme.tertiaryContainer,
-              borderColor: scheme.outlineVariant,
-              foregroundColor: scheme.onTertiaryContainer,
-              title: l10n.offlineBannerTitle,
-              message: l10n.editorOfflineSaveMsg,
-            ),
-          Row(
-            children: [
-              Icon(
-                cipherTypeIcon(_cipherType),
-                size: 24,
-                color: scheme.primary,
+    return PopScope(
+      canPop: !_isDirty || _isSaving,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) {
+          _confirmDiscardAndCancel();
+        }
+      },
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (isInvalidSig)
+              _GuardBanner(
+                key: const Key('editor_signature_invalid_banner'),
+                icon: Icons.gpp_bad_outlined,
+                color: scheme.errorContainer,
+                borderColor: scheme.error,
+                foregroundColor: scheme.onErrorContainer,
+                title: l10n.signatureInvalidBannerTitle,
+                message: l10n.editorSigInvalidSaveMsg,
               ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  _isEditing ? l10n.editItem : l10n.newItem,
-                  style: Theme.of(context).textTheme.headlineSmall,
-                ),
+            if (isReadOnly)
+              _GuardBanner(
+                key: const Key('editor_readonly_banner'),
+                icon: Icons.lock_outline,
+                color: scheme.secondaryContainer,
+                borderColor: scheme.outlineVariant,
+                foregroundColor: scheme.onSecondaryContainer,
+                title: l10n.editorReadOnlyBannerTitle,
+                message: l10n.editorReadOnlySaveMsg,
               ),
-              if (existing != null)
-                EncryptionProfileBadge(profile: existing.profile),
-              if (existing != null &&
-                  existing.organizationId == null &&
-                  !existing.isTrashed) ...[
-                const SizedBox(width: 8),
-                OutlinedButton.icon(
-                  key: const Key('editor_move_to_org_button'),
-                  onPressed: canEdit
-                      ? () async {
-                          final moved = await showDialog<VaultItem>(
-                            context: context,
-                            builder: (_) => MoveToOrgDialog(item: existing),
-                          );
-                          if (moved != null && mounted) {
-                            widget.onSaved(moved);
-                          }
-                        }
-                      : null,
-                  icon: const Icon(Icons.drive_file_move_outlined, size: 16),
-                  label: Text(l10n.moveToOrg),
+            if (isTrashed)
+              _GuardBanner(
+                key: const Key('editor_trashed_banner'),
+                icon: Icons.delete_outline,
+                color: scheme.secondaryContainer,
+                borderColor: scheme.outlineVariant,
+                foregroundColor: scheme.onSecondaryContainer,
+                title: l10n.editorTrashedBannerTitle,
+                message: l10n.editorTrashedSaveMsg,
+              ),
+            if (isPasswordsHidden)
+              _GuardBanner(
+                key: const Key('editor_hide_passwords_banner'),
+                icon: Icons.visibility_off_outlined,
+                color: scheme.tertiaryContainer,
+                borderColor: scheme.outlineVariant,
+                foregroundColor: scheme.onTertiaryContainer,
+                title: l10n.editorHidePasswordsTitle,
+                message: l10n.editorHidePasswordsMsg,
+              ),
+            if (isOffline)
+              _GuardBanner(
+                key: const Key('editor_offline_banner'),
+                icon: Icons.cloud_off_outlined,
+                color: scheme.tertiaryContainer,
+                borderColor: scheme.outlineVariant,
+                foregroundColor: scheme.onTertiaryContainer,
+                title: l10n.offlineBannerTitle,
+                message: l10n.editorOfflineSaveMsg,
+              ),
+            Row(
+              children: [
+                Icon(
+                  cipherTypeIcon(_cipherType),
+                  size: 24,
+                  color: scheme.primary,
                 ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    _isEditing ? l10n.editItem : l10n.newItem,
+                    style: Theme.of(context).textTheme.headlineSmall,
+                  ),
+                ),
+                if (existing != null)
+                  EncryptionProfileBadge(profile: existing.profile),
+                if (existing != null &&
+                    existing.organizationId == null &&
+                    !existing.isTrashed) ...[
+                  const SizedBox(width: 8),
+                  OutlinedButton.icon(
+                    key: const Key('editor_move_to_org_button'),
+                    onPressed:
+                        canEdit ? () => _handleMoveToOrg(existing) : null,
+                    icon: const Icon(Icons.drive_file_move_outlined, size: 16),
+                    label: Text(l10n.moveToOrg),
+                  ),
+                ],
               ],
-            ],
-          ),
+            ),
           const SizedBox(height: 16),
           Card(
             margin: EdgeInsets.zero,
@@ -1212,7 +1497,10 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                               onChanged: !_isEditing && canEdit
                                   ? (value) {
                                       if (value != null) {
-                                        setState(() => _cipherType = value);
+                                        setState(() {
+                                          _cipherType = value;
+                                          _isDirty = true;
+                                        });
                                       }
                                     }
                                   : null,
@@ -1261,7 +1549,10 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                               isDense: true,
                               value: validFolderId,
                               onChanged: canEdit
-                                  ? (value) => setState(() => _folderId = value)
+                                  ? (value) => setState(() {
+                                        _folderId = value;
+                                        _isDirty = true;
+                                      })
                                   : null,
                               items: [
                                 DropdownMenuItem<String?>(
@@ -1291,7 +1582,10 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                             key: const Key('editor_favorite_switch'),
                             value: _favorite,
                             onChanged: canEdit
-                                ? (value) => setState(() => _favorite = value)
+                                ? (value) => setState(() {
+                                      _favorite = value;
+                                      _isDirty = true;
+                                    })
                                 : null,
                           ),
                         ],
@@ -1317,15 +1611,27 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                     isGeneratingPassword: _isGeneratingPassword,
                     isScanningQr: _isScanningQr,
                     passkeyCount: _preservedPasskeys.length,
-                    onAddUri: () => setState(() => _uris.add(LoginUriDraft())),
+                    onAddUri: () => setState(() {
+                      final added = LoginUriDraft();
+                      _attachUriListeners(added);
+                      _uris.add(added);
+                      _isDirty = true;
+                    }),
                     onRemoveUri: (index) {
                       setState(() {
                         final removed = _uris.removeAt(index);
-                        removed.dispose();
+                        _detachUriListeners(removed);
+                        _isDirty = true;
+                        WidgetsBinding.instance.addPostFrameCallback(
+                          (_) => removed.dispose(),
+                        );
                       });
                     },
                     onUriMatchTypeChanged: (index, matchType) {
-                      setState(() => _uris[index].matchType = matchType);
+                      setState(() {
+                        _uris[index].matchType = matchType;
+                        _isDirty = true;
+                      });
                     },
                     onGeneratePassword: _generatePassword,
                     onScanQr: _scanQr,
@@ -1471,24 +1777,25 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
             ),
           ],
           const SizedBox(height: 20),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.end,
-            children: [
-              TextButton(
-                key: const Key('editor_cancel_button'),
-                onPressed: _isSaving ? null : widget.onCancel,
-                child: Text(l10n.cancel),
-              ),
-              const SizedBox(width: 8),
-              FilledButton.icon(
-                key: const Key('editor_save_button'),
-                onPressed: canEdit ? _handleSave : null,
-                icon: const Icon(Icons.save_outlined, size: 16),
-                label: Text(_isEditing ? l10n.saveChanges : l10n.createItem),
-              ),
-            ],
-          ),
-        ],
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                TextButton(
+                  key: const Key('editor_cancel_button'),
+                  onPressed: _isSaving ? null : _confirmDiscardAndCancel,
+                  child: Text(l10n.cancel),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.icon(
+                  key: const Key('editor_save_button'),
+                  onPressed: canEdit ? _handleSave : null,
+                  icon: const Icon(Icons.save_outlined, size: 16),
+                  label: Text(_isEditing ? l10n.saveChanges : l10n.createItem),
+                ),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -1521,11 +1828,12 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                   onPressed: canEdit
                       ? () {
                           setState(() {
-                            _customFields.add(
-                              _CustomFieldDraft(
-                                fieldType: CustomFieldType.text,
-                              ),
+                            final added = _CustomFieldDraft(
+                              fieldType: CustomFieldType.text,
                             );
+                            _attachCustomFieldListeners(added);
+                            _customFields.add(added);
+                            _isDirty = true;
                           });
                         }
                       : null,
@@ -1586,6 +1894,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                                 field.valueController.text != 'false') {
                               field.valueController.text = 'false';
                             }
+                            _isDirty = true;
                           });
                         }
                       : null,
@@ -1610,6 +1919,13 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                       value: CustomFieldType.linked,
                       child: Text(l10n.customFieldLinked),
                     ),
+                    if (field.fieldType < CustomFieldType.text ||
+                        field.fieldType > CustomFieldType.linked)
+                      DropdownMenuItem<int>(
+                        key: Key('custom_field_type_option_${field.fieldType}'),
+                        value: field.fieldType,
+                        child: Text(l10n.customFieldUnknown(field.fieldType)),
+                      ),
                   ],
                 ),
               ),
@@ -1717,7 +2033,11 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                 ? () {
                     setState(() {
                       final removed = _customFields.removeAt(index);
-                      removed.dispose();
+                      _detachCustomFieldListeners(removed);
+                      _isDirty = true;
+                      WidgetsBinding.instance.addPostFrameCallback(
+                        (_) => removed.dispose(),
+                      );
                     });
                   }
                 : null,

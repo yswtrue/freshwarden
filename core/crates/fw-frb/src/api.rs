@@ -411,8 +411,8 @@ pub async fn lock_vault() -> Result<(), FrbError> {
 /// Gracefully locks and shuts down the backing `fw-agent` daemon (or stops the embedded core watcher).
 pub async fn shutdown_agent() -> Result<(), FrbError> {
     let existing = {
-        let guard = client_slot().read().await;
-        guard.as_ref().map(Arc::clone)
+        let mut guard = client_slot().write().await;
+        guard.take()
     };
     if let Some(client) = existing {
         return client.shutdown_agent().await;
@@ -790,6 +790,29 @@ pub async fn export_vault(
         .export_vault(master_password, format, export_password)
         .await?;
     Ok(ExportVaultResultFfi::from(res))
+}
+
+/// Exports the unlocked vault after re-verifying the master password and writes it atomically
+/// to `destination_path` with `0o600` permissions on Unix (never returning plaintext across FFI).
+pub async fn export_vault_to_file(
+    master_password: String,
+    format: ExportFormatDto,
+    export_password: Option<String>,
+    destination_path: String,
+) -> Result<String, FrbError> {
+    let trimmed_dest = destination_path.trim();
+    if trimmed_dest.is_empty() {
+        return Err(FrbError::InvalidInput {
+            message: "destination_path must not be empty".to_string(),
+        });
+    }
+    let master_password = Zeroizing::new(master_password);
+    let export_password = export_password.map(Zeroizing::new);
+    let dest = PathBuf::from(trimmed_dest);
+    get_client()
+        .await?
+        .export_vault_to_file(master_password, format, export_password, &dest)
+        .await
 }
 
 /// Changes the authenticated account's master password on the server and locks the session.

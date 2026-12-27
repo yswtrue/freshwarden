@@ -36,9 +36,11 @@ final settingsProvider = NotifierProvider<SettingsNotifier, AppSettings>(
   SettingsNotifier.new,
 );
 
-/// Persistence backend for non-secret desktop preferences.
+/// Persistence backend for non-secret desktop and mobile preferences.
 final settingsStorageProvider = Provider<SettingsStorage>(
-  (ref) => JsonFileSettingsStorage(),
+  (ref) => JsonFileSettingsStorage(
+    mobilePlatformHost: ref.watch(mobilePlatformHostProvider),
+  ),
 );
 
 /// Provides current OS Auto-Type availability and Wayland restriction status.
@@ -68,13 +70,15 @@ final mobilePlatformHostProvider = Provider<MobilePlatformHost>(
 );
 
 /// Controls whether the vault locks automatically when the mobile app moves to
-/// the background (`AppLifecycleState.paused` / `hidden`). Defaults to `true`.
+/// the background (`AppLifecycleState.paused` / `hidden`). Defaults to `true`
+/// and persists through [settingsProvider].
 class MobileLockOnBackgroundNotifier extends Notifier<bool> {
   @override
-  bool build() => true;
+  bool build() =>
+      ref.watch(settingsProvider.select((s) => s.mobileLockOnBackground));
 
   void setEnabled(bool enabled) {
-    state = enabled;
+    ref.read(settingsProvider.notifier).setMobileLockOnBackground(enabled);
   }
 }
 

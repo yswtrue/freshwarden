@@ -178,6 +178,15 @@ abstract class FreshWardenBridge {
     String? exportPassword,
   });
 
+  /// Exports the unlocked vault atomically to [destinationPath] with `0600`
+  /// permissions on Unix inside Rust (never returning plaintext across FFI).
+  Future<String> exportVaultToFile({
+    required String masterPassword,
+    required ExportFormat format,
+    String? exportPassword,
+    required String destinationPath,
+  });
+
   /// Changes the authenticated account's master password and locks the session.
   Future<void> changeMasterPassword({
     required String currentPassword,

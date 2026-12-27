@@ -12,7 +12,11 @@ class _FakeMobileHost implements MobilePlatformHost {
     assurance: BiometricAssurance.hardwareBound,
   );
   bool nextAuthResult = false;
+  bool nextEnrollResult = true;
+  String? noBackupDir = '/data/user/10/com.freshwarden/no_backup';
   int authCalls = 0;
+  final List<({String accountId, String reason})> enrollCalls = [];
+  final List<String> clearCalls = [];
 
   @override
   Future<BiometricCapabilityDto> biometricCapability() async => nextCapability;
@@ -33,28 +37,27 @@ class _FakeMobileHost implements MobilePlatformHost {
   Future<String?> scanQrCode() async => null;
 
   @override
-  Future<void> keystoreSet({
-    required String accountId,
-    required String key,
-    required Uint8List bytes,
-  }) async {}
-
-  @override
-  Future<Uint8List?> keystoreGet({
-    required String accountId,
-    required String key,
+  Future<List<Map<String, Object?>>> drainPendingAutofillUsage({
+    String? accountId,
   }) async =>
-      null;
-
-  @override
-  Future<void> keystoreDelete({
-    required String accountId,
-    required String key,
-  }) async {}
-
-  @override
-  Future<List<Map<String, Object?>>> drainPendingAutofillUsage() async =>
       const [];
+
+  @override
+  Future<String?> getNoBackupDir() async => noBackupDir;
+
+  @override
+  Future<bool> enrollBiometricUserKey({
+    required String accountId,
+    required String reason,
+  }) async {
+    enrollCalls.add((accountId: accountId, reason: reason));
+    return nextEnrollResult;
+  }
+
+  @override
+  Future<void> clearBiometricUserKey({required String accountId}) async {
+    clearCalls.add(accountId);
+  }
 }
 
 class _FakeMacOsHost implements MacOsBiometricHost {
@@ -143,10 +146,35 @@ void main() {
     expect(mobileHost.authCalls, 0);
     expect(hostUnlockCalls, 0);
 
-    // Opt in -> returns merged capability with enabledByUser=true.
+    // Opt in -> invokes native enrollBiometricUserKey and returns enabledByUser=true.
     final enabled = await bridge.setBiometricEnabled(true);
     expect(enabled.available, isTrue);
     expect(enabled.enabledByUser, isTrue);
+    expect(mobileHost.enrollCalls, hasLength(1));
+    expect(mobileHost.enrollCalls.single.accountId, 'acct-1');
+
+    // Disabling invokes native clearBiometricUserKey.
+    final disabled = await bridge.setBiometricEnabled(false);
+    expect(disabled.enabledByUser, isFalse);
+    expect(mobileHost.clearCalls, ['acct-1']);
+
+    // Failed native enrollment rolls back Rust opt-in and throws PlatformUnavailable.
+    mobileHost.nextEnrollResult = false;
+    await expectLater(
+      bridge.setBiometricEnabled(true),
+      throwsA(
+        isA<FreshWardenException>().having(
+          (e) => e.code,
+          'code',
+          FreshWardenErrorCode.platformUnavailable,
+        ),
+      ),
+    );
+    expect(rustStatus.enabledByUser, isFalse);
+
+    // Re-enable cleanly for unlock assertions below.
+    mobileHost.nextEnrollResult = true;
+    await bridge.setBiometricEnabled(true);
 
     // Cancelled/failed native auth must NOT call host-verified Rust unlock.
     mobileHost.nextAuthResult = false;

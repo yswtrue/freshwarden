@@ -97,6 +97,13 @@ pub trait CoreClient: Send + Sync {
         format: ExportFormatDto,
         export_password: Option<zeroize::Zeroizing<String>>,
     ) -> Result<ExportVaultResultDto, FrbError>;
+    async fn export_vault_to_file(
+        &self,
+        master_password: zeroize::Zeroizing<String>,
+        format: ExportFormatDto,
+        export_password: Option<zeroize::Zeroizing<String>>,
+        destination_path: &std::path::Path,
+    ) -> Result<String, FrbError>;
     async fn change_master_password(
         &self,
         current_password: zeroize::Zeroizing<String>,
@@ -111,6 +118,117 @@ pub trait CoreClient: Send + Sync {
     async fn get_debug_logs(&self, limit: u32) -> Result<DebugLogsDto, FrbError>;
     async fn clear_debug_logs(&self) -> Result<DebugLogsDto, FrbError>;
     async fn subscribe_events(&self) -> Result<VaultEventStream, FrbError>;
+}
+
+pub(crate) async fn write_export_atomic_0600(
+    destination_path: std::path::PathBuf,
+    data: zeroize::Zeroizing<String>,
+) -> Result<(), FrbError> {
+    tokio::task::spawn_blocking(move || {
+        write_export_atomic_0600_sync(&destination_path, data.as_bytes())
+    })
+    .await
+    .map_err(|err| FrbError::Internal {
+        message: format!("vault export file write task failed: {err}"),
+    })?
+}
+
+pub(crate) fn write_export_atomic_0600_sync(
+    destination_path: &std::path::Path,
+    data: &[u8],
+) -> Result<(), FrbError> {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+
+    if destination_path.as_os_str().is_empty() {
+        return Err(FrbError::InvalidInput {
+            message: "destination_path must not be empty".to_string(),
+        });
+    }
+    if destination_path.is_dir() {
+        return Err(FrbError::InvalidInput {
+            message: "destination_path must be a file path, not a directory".to_string(),
+        });
+    }
+    let file_name = destination_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| FrbError::InvalidInput {
+            message: "destination_path must include a file name".to_string(),
+        })?;
+    let parent = destination_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    fs::create_dir_all(parent).map_err(|err| FrbError::Internal {
+        message: format!("failed to create export directory: {err}"),
+    })?;
+
+    let rng = SystemRandom::new();
+    let mut rand_bytes = [0u8; 16];
+    rng.fill(&mut rand_bytes)
+        .map_err(|_| FrbError::PlatformUnavailable {
+            message: "OS CSPRNG unavailable".to_string(),
+        })?;
+    let mut hex = String::with_capacity(32);
+    for b in rand_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    let tmp_path = parent.join(format!(".{file_name}.fw-export-{hex}.tmp"));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts.open(&tmp_path).map_err(|err| FrbError::Internal {
+        message: format!("failed to create temporary export file: {err}"),
+    })?;
+
+    let write_outcome: Result<(), std::io::Error> = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(data)?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+
+    if let Err(err) = write_outcome {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(FrbError::Internal {
+            message: format!("failed to write export file: {err}"),
+        });
+    }
+
+    let rename_res = fs::rename(&tmp_path, destination_path);
+    #[cfg(windows)]
+    let rename_res = match rename_res {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(destination_path);
+            fs::rename(&tmp_path, destination_path)
+        }
+        Err(err) => Err(err),
+    };
+
+    if let Err(err) = rename_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(FrbError::Internal {
+            message: format!("failed to finalize export file: {err}"),
+        });
+    }
+
+    Ok(())
 }
 
 const MAX_PASSPHRASE_WORDS: usize = 64;

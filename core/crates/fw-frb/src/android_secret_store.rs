@@ -29,7 +29,10 @@ pub extern "system" fn Java_com_freshwarden_FreshWardenSecretStoreBridge_nativeR
     _class: JClass<'caller>,
     store: JObject<'caller>,
 ) -> jboolean {
-    let outcome = unowned_env.with_env(|env| -> Result<(), jni::errors::Error> {
+    let outcome = unowned_env.with_env(|env| -> Result<bool, jni::errors::Error> {
+        if store.is_null() {
+            return Ok(false);
+        }
         let vm = Arc::new(env.get_java_vm()?);
         let global_store = Arc::new(env.new_global_ref(store)?);
 
@@ -58,7 +61,16 @@ pub extern "system" fn Java_com_freshwarden_FreshWardenSecretStoreBridge_nativeR
                             return Ok(None);
                         }
                         let byte_array = env.cast_local::<JByteArray>(result)?;
-                        let bytes = env.convert_byte_array(byte_array)?;
+                        let len = env.get_array_length(&byte_array).unwrap_or(0);
+                        let bytes_res = env.convert_byte_array(&byte_array);
+                        if len > 0 {
+                            if env.exception_check() {
+                                env.exception_clear();
+                            }
+                            let zeros = vec![0i8; len as usize];
+                            let _ = env.set_byte_array_region(&byte_array, 0, &zeros);
+                        }
+                        let bytes = bytes_res?;
                         Ok(Some(bytes))
                     })
                     .map_err(|err| StorageError::SecretStore(err.0))
@@ -69,7 +81,7 @@ pub extern "system" fn Java_com_freshwarden_FreshWardenSecretStoreBridge_nativeR
                         let j_account = env.new_string(account_id.0.as_str())?;
                         let j_key = env.new_string(key)?;
                         let j_value = env.byte_array_from_slice(value)?;
-                        env.call_method(
+                        let call_res = env.call_method(
                             set_store.as_obj(),
                             jni_str!("setSecret"),
                             jni_sig!("(Ljava/lang/String;Ljava/lang/String;[B)V"),
@@ -78,7 +90,15 @@ pub extern "system" fn Java_com_freshwarden_FreshWardenSecretStoreBridge_nativeR
                                 JValue::Object(&j_key),
                                 JValue::Object(&j_value),
                             ],
-                        )?;
+                        );
+                        if !value.is_empty() {
+                            if env.exception_check() {
+                                env.exception_clear();
+                            }
+                            let zeros = vec![0i8; value.len()];
+                            let _ = env.set_byte_array_region(&j_value, 0, &zeros);
+                        }
+                        call_res?;
                         Ok(())
                     })
                     .map_err(|err| StorageError::SecretStore(err.0))
@@ -101,11 +121,11 @@ pub extern "system" fn Java_com_freshwarden_FreshWardenSecretStoreBridge_nativeR
         );
 
         crate::embedded_core::register_mobile_secret_store(Arc::new(callback_store));
-        Ok(())
+        Ok(true)
     });
 
     match outcome.into_outcome() {
-        jni::Outcome::Ok(()) => true,
+        jni::Outcome::Ok(registered) => registered,
         jni::Outcome::Err(_) | jni::Outcome::Panic(_) => false,
     }
 }
