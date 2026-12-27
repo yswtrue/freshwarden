@@ -15,9 +15,51 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect Nix Build Changes
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    outputs:
+      nix: ${{ steps.detect.outputs.nix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
+          fetch-depth: 0
+
+      - name: Check whether Nix build inputs changed
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            python3 scripts/detect-ci-changes.py --all
+            exit 0
+          fi
+
+          BASE_SHA="$(
+            gh api "repos/${GH_REPO}/actions/workflows/nix-cache.yml/runs?branch=main&status=success&per_page=1" \
+              --jq '.workflow_runs[0].head_sha // ""' 2>/dev/null || true
+          )"
+          if [[ -n "${BASE_SHA}" ]] && ! git merge-base --is-ancestor "${BASE_SHA}" HEAD 2>/dev/null; then
+            BASE_SHA=""
+          fi
+          if [[ -z "${BASE_SHA}" ]] && git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            BASE_SHA="$(git rev-parse HEAD~1)"
+          fi
+          echo "Comparing ${BASE_SHA:-<missing>}..HEAD"
+          python3 scripts/detect-ci-changes.py --base "${BASE_SHA}" --head HEAD
+
   build-and-cache:
     name: Build & Push (${{ matrix.system }})
-    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    needs: changes
+    if: ${{ needs.changes.outputs.nix == 'true' }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false

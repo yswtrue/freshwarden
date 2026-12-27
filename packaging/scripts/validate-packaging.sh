@@ -54,6 +54,8 @@ REQUIRED_FILES=(
   "scripts/test_bitwarden_tools.py"
   "scripts/publish-browser-extension.py"
   "scripts/test_publish_browser_extension.py"
+  "scripts/detect-ci-changes.py"
+  "scripts/test_detect_ci_changes.py"
   ".github/workflows/ci.yml"
   ".github/workflows/release.yml"
   "browser/manifest.chrome.json"
@@ -670,6 +672,12 @@ if python3 -m unittest "${REPO_ROOT}/scripts/test_publish_browser_extension.py";
   ok "scripts/test_publish_browser_extension.py unit tests"
 else
   fail "scripts/test_publish_browser_extension.py failed"
+fi
+
+if python3 -m unittest "${REPO_ROOT}/scripts/test_detect_ci_changes.py"; then
+  ok "scripts/test_detect_ci_changes.py unit tests"
+else
+  fail "scripts/test_detect_ci_changes.py failed"
 fi
 
 if [[ "${ERRORS}" -gt 0 ]]; then
