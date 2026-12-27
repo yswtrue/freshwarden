@@ -95,6 +95,10 @@ class _SpyBridge implements FreshWardenBridge {
   Future<List<VaultItemSummary>> listItems() => inner.listItems();
 
   @override
+  Future<int> recordItemUse(String id, {int? usedAtMs}) =>
+      inner.recordItemUse(id, usedAtMs: usedAtMs);
+
+  @override
   Future<VaultItem> getItem(String id) {
     final override = getItemOverride;
     if (override != null) {

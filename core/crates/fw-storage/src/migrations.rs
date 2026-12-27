@@ -1,7 +1,7 @@
 use crate::error::StorageError;
 use rusqlite::Connection;
 
-const CURRENT_SCHEMA_VERSION: i32 = 1;
+const CURRENT_SCHEMA_VERSION: i32 = 2;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS accounts (
@@ -60,6 +60,19 @@ CREATE TABLE IF NOT EXISTS encrypted_attachments (
 );
 ";
 
+const SCHEMA_V2: &str = "
+CREATE TABLE IF NOT EXISTS cipher_usage (
+    account_id TEXT NOT NULL,
+    cipher_id TEXT NOT NULL,
+    last_used_utc INTEGER NOT NULL,
+    PRIMARY KEY (account_id, cipher_id),
+    FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_cipher_usage_account_last_used
+    ON cipher_usage (account_id, last_used_utc DESC);
+";
+
 /// Applies all pending SQLite schema migrations inside a transaction.
 pub fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
     let version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
@@ -70,6 +83,9 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
     let tx = conn.transaction()?;
     if version < 1 {
         tx.execute_batch(SCHEMA_V1)?;
+    }
+    if version < 2 {
+        tx.execute_batch(SCHEMA_V2)?;
     }
     tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
     tx.commit()?;

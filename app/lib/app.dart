@@ -120,8 +120,13 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
     }
     if (state == AppLifecycleState.resumed && _wasBackgrounded) {
       _wasBackgrounded = false;
-      if (ref.read(sessionProvider).isLocked) {
+      final session = ref.read(sessionProvider);
+      if (session.isLocked) {
         ref.read(sessionProvider.notifier).requestSystemAuthAutoPrompt();
+      } else if (session.isUnlocked) {
+        unawaited(
+          ref.read(vaultProvider.notifier).syncPendingMobileAutofillUsage(),
+        );
       }
     }
   }

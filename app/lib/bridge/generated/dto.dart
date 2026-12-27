@@ -690,7 +690,9 @@ class VaultItemSummaryDto {
   final String? organizationId;
   final List<String> collectionIds;
   final bool favorite;
+  final String? revisionDate;
   final String? deletedDate;
+  final PlatformInt64? lastUsedUtc;
   final bool hasTotp;
   final bool hasPasskey;
   final EncryptionProfileDto profile;
@@ -706,7 +708,9 @@ class VaultItemSummaryDto {
     this.organizationId,
     required this.collectionIds,
     required this.favorite,
+    this.revisionDate,
     this.deletedDate,
+    this.lastUsedUtc,
     required this.hasTotp,
     required this.hasPasskey,
     required this.profile,
@@ -724,7 +728,9 @@ class VaultItemSummaryDto {
       organizationId.hashCode ^
       collectionIds.hashCode ^
       favorite.hashCode ^
+      revisionDate.hashCode ^
       deletedDate.hashCode ^
+      lastUsedUtc.hashCode ^
       hasTotp.hashCode ^
       hasPasskey.hashCode ^
       profile.hashCode ^
@@ -744,7 +750,9 @@ class VaultItemSummaryDto {
           organizationId == other.organizationId &&
           collectionIds == other.collectionIds &&
           favorite == other.favorite &&
+          revisionDate == other.revisionDate &&
           deletedDate == other.deletedDate &&
+          lastUsedUtc == other.lastUsedUtc &&
           hasTotp == other.hasTotp &&
           hasPasskey == other.hasPasskey &&
           profile == other.profile &&

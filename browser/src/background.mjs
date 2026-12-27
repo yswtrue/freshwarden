@@ -337,9 +337,106 @@ function forbidden(message) {
   };
 }
 
+function callSettingApi(setting, method, arg) {
+  return new Promise((resolve, reject) => {
+    const fn = setting?.[method];
+    if (typeof fn !== "function") {
+      reject(new Error(`privacy setting API missing ${method}`));
+      return;
+    }
+    let settled = false;
+    const done = (value) => {
+      if (!settled) {
+        settled = true;
+        resolve(value);
+      }
+    };
+    const fail = (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    };
+    try {
+      const maybePromise = fn.call(setting, arg, (result) => done(result));
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then(done, fail);
+      } else if (fn.length < 2) {
+        done(maybePromise);
+      }
+    } catch (err) {
+      fail(err);
+    }
+  });
+}
+
+function getPasswordSavingSetting(ext) {
+  return ext?.privacy?.services?.passwordSavingEnabled ?? null;
+}
+
+export async function getDefaultPasswordManagerState(ext) {
+  const setting = getPasswordSavingSetting(ext);
+  if (!setting || typeof setting.get !== "function") {
+    return {
+      supported: false,
+      enabled: false,
+      controllable: false,
+      levelOfControl: "not_controllable",
+    };
+  }
+  try {
+    const details = await callSettingApi(setting, "get", {});
+    const levelOfControl =
+      typeof details?.levelOfControl === "string"
+        ? details.levelOfControl
+        : "not_controllable";
+    const controllable =
+      levelOfControl === "controllable_by_this_extension" ||
+      levelOfControl === "controlled_by_this_extension";
+    const enabled =
+      levelOfControl === "controlled_by_this_extension" &&
+      details?.value === false;
+    return { supported: true, enabled, controllable, levelOfControl };
+  } catch {
+    return {
+      supported: false,
+      enabled: false,
+      controllable: false,
+      levelOfControl: "not_controllable",
+    };
+  }
+}
+
+export async function setDefaultPasswordManager(ext, enabled) {
+  const setting = getPasswordSavingSetting(ext);
+  if (!setting) {
+    return {
+      supported: false,
+      enabled: false,
+      controllable: false,
+      levelOfControl: "not_controllable",
+    };
+  }
+  const current = await getDefaultPasswordManagerState(ext);
+  if (!current.supported || !current.controllable) {
+    return current;
+  }
+  try {
+    if (enabled) {
+      await callSettingApi(setting, "set", { value: false });
+    } else {
+      await callSettingApi(setting, "clear", {});
+    }
+  } catch {
+    return current;
+  }
+  return getDefaultPasswordManagerState(ext);
+}
+
 export function createMessageRouter({
   bridge,
   extensionId,
+  ext = globalThis.chrome ?? globalThis.browser,
   pendingSaveTtlMs = 60000,
   setTimeoutFn = globalThis.setTimeout?.bind(globalThis),
   clearTimeoutFn = globalThis.clearTimeout?.bind(globalThis),
@@ -426,6 +523,30 @@ export function createMessageRouter({
         }
         return bridge.send(requests.matchUris(message.url));
 
+      case "freshwarden:record-item-use":
+        if (typeof message.id !== "string" || message.id.length === 0) {
+          return {
+            ok: false,
+            error: classifyError({
+              code: ERROR_CODES.INVALID_REQUEST,
+              message: "id must be a non-empty string",
+            }),
+          };
+        }
+        return bridge.send(requests.recordItemUse(message.id));
+
+      case "freshwarden:get-default-pm-status":
+        return {
+          ok: true,
+          data: await getDefaultPasswordManagerState(ext),
+        };
+
+      case "freshwarden:set-default-pm":
+        return {
+          ok: true,
+          data: await setDefaultPasswordManager(ext, Boolean(message.enabled)),
+        };
+
       case "freshwarden:get-fill-credentials":
         if (
           typeof message.id !== "string" ||
@@ -494,7 +615,6 @@ export function createMessageRouter({
               !item.deleted_date &&
               (item.cipher_type === undefined || item.cipher_type === 1),
           )
-          .sort((a, b) => Number(Boolean(b.favorite)) - Number(Boolean(a.favorite)))
           .map((item) => ({
             id: String(item.id ?? ""),
             name: String(item.name ?? "未命名登录项"),
@@ -502,8 +622,27 @@ export function createMessageRouter({
             has_totp: Boolean(item.has_totp),
             has_passkey: Boolean(item.has_passkey),
             favorite: Boolean(item.favorite),
+            last_used_utc:
+              typeof item.last_used_utc === "number" &&
+              Number.isFinite(item.last_used_utc)
+                ? item.last_used_utc
+                : null,
           }))
-          .filter((item) => item.id.length > 0);
+          .filter((item) => item.id.length > 0)
+          .sort((a, b) => {
+            if (a.last_used_utc !== null && b.last_used_utc !== null) {
+              if (b.last_used_utc !== a.last_used_utc) {
+                return b.last_used_utc - a.last_used_utc;
+              }
+            } else if (a.last_used_utc !== null) {
+              return -1;
+            } else if (b.last_used_utc !== null) {
+              return 1;
+            }
+            const byFav = Number(b.favorite) - Number(a.favorite);
+            if (byFav !== 0) return byFav;
+            return a.name.localeCompare(b.name);
+          });
         return {
           ok: true,
           data: { unlocked: true, origin: targetOrigin, items },
@@ -886,6 +1025,7 @@ export function initBackground(ext = globalThis.chrome ?? globalThis.browser) {
   const router = createMessageRouter({
     bridge,
     extensionId: ext.runtime.id,
+    ext,
   });
 
   // Always register context menu clicks at top-level startup so MV3 wakeups stay wired.
@@ -907,8 +1047,11 @@ export function initBackground(ext = globalThis.chrome ?? globalThis.browser) {
   });
 
   if (ext.runtime.onInstalled) {
-    ext.runtime.onInstalled.addListener(() => {
+    ext.runtime.onInstalled.addListener((details) => {
       setupContextMenus(ext);
+      if (details?.reason === "install") {
+        void setDefaultPasswordManager(ext, true);
+      }
     });
   }
 

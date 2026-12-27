@@ -1092,7 +1092,9 @@ pub struct VaultItemSummaryDto {
     pub organization_id: Option<String>,
     pub collection_ids: Vec<String>,
     pub favorite: bool,
+    pub revision_date: Option<String>,
     pub deleted_date: Option<String>,
+    pub last_used_utc: Option<i64>,
     pub has_totp: bool,
     pub has_passkey: bool,
     pub profile: EncryptionProfileDto,
@@ -1826,7 +1828,9 @@ mod wire {
                 .get("favorite")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            revision_date: opt_str(value, "revision_date"),
             deleted_date: opt_str(value, "deleted_date"),
+            last_used_utc: value.get("last_used_utc").and_then(Value::as_i64),
             has_totp: value
                 .get("has_totp")
                 .and_then(Value::as_bool)

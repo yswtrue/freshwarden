@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -65,13 +67,21 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
     _revealedFieldIndices.clear();
   }
 
-  Future<void> _copySensitive(String value, String label) async {
+  Future<void> _copySensitive(
+    String value,
+    String label, {
+    String? itemId,
+  }) async {
+    final targetItemId = itemId ?? ref.read(vaultProvider).selectedItem?.id;
     final clearAfter = ref.read(settingsProvider).clipboardClearDuration;
     try {
       await ref.read(bridgeProvider).copySensitive(
             value,
             autoClearAfter: clearAfter,
           );
+      if (targetItemId != null) {
+        unawaited(ref.read(vaultProvider.notifier).recordItemUse(targetItemId));
+      }
       if (!mounted) return;
       final l10n = AppLocalizations.of(context);
       showCopyToast(
@@ -471,6 +481,13 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
           TotpTile(
             key: ValueKey(itemId),
             totpSecretOrUri: data.totp!,
+            onCopied: (_, clearAfter) {
+              unawaited(ref.read(vaultProvider.notifier).recordItemUse(itemId));
+              showCopyToast(
+                context,
+                l10n.totpCopiedAutoClear(clearAfter.inSeconds),
+              );
+            },
           ),
         ],
         if (data.uris.isNotEmpty) ...[

@@ -485,7 +485,9 @@ class VaultItemSummary {
     this.organizationId,
     this.collectionIds = const [],
     this.favorite = false,
+    this.revisionDate,
     this.deletedDate,
+    this.lastUsedUtc,
     this.hasTotp = false,
     this.hasPasskey = false,
     this.profile = EncryptionProfile.v1,
@@ -502,7 +504,9 @@ class VaultItemSummary {
   final String? organizationId;
   final List<String> collectionIds;
   final bool favorite;
+  final String? revisionDate;
   final String? deletedDate;
+  final int? lastUsedUtc;
   final bool hasTotp;
   final bool hasPasskey;
   final EncryptionProfile profile;
@@ -510,6 +514,46 @@ class VaultItemSummary {
   final bool readOnly;
 
   bool get isTrashed => deletedDate != null;
+
+  VaultItemSummary copyWith({
+    String? id,
+    CipherType? cipherType,
+    String? name,
+    String? subtitle,
+    List<String>? uris,
+    String? folderId,
+    String? organizationId,
+    List<String>? collectionIds,
+    bool? favorite,
+    String? revisionDate,
+    String? deletedDate,
+    int? lastUsedUtc,
+    bool? hasTotp,
+    bool? hasPasskey,
+    EncryptionProfile? profile,
+    SignatureStatus? signature,
+    bool? readOnly,
+  }) {
+    return VaultItemSummary(
+      id: id ?? this.id,
+      cipherType: cipherType ?? this.cipherType,
+      name: name ?? this.name,
+      subtitle: subtitle ?? this.subtitle,
+      uris: uris ?? this.uris,
+      folderId: folderId ?? this.folderId,
+      organizationId: organizationId ?? this.organizationId,
+      collectionIds: collectionIds ?? this.collectionIds,
+      favorite: favorite ?? this.favorite,
+      revisionDate: revisionDate ?? this.revisionDate,
+      deletedDate: deletedDate ?? this.deletedDate,
+      lastUsedUtc: lastUsedUtc ?? this.lastUsedUtc,
+      hasTotp: hasTotp ?? this.hasTotp,
+      hasPasskey: hasPasskey ?? this.hasPasskey,
+      profile: profile ?? this.profile,
+      signature: signature ?? this.signature,
+      readOnly: readOnly ?? this.readOnly,
+    );
+  }
 }
 
 /// Full decrypted vault item representation returned by `FreshWardenBridge`.
@@ -640,6 +684,7 @@ class VaultItem {
       organizationId: organizationId,
       collectionIds: collectionIds,
       favorite: favorite,
+      revisionDate: revisionDate,
       deletedDate: deletedDate,
       hasTotp: hasTotp,
       hasPasskey: hasPasskey,
@@ -956,6 +1001,10 @@ sealed class VaultUiEvent {
   const factory VaultUiEvent.locked() = VaultLockedEvent;
   const factory VaultUiEvent.unlocked() = VaultUnlockedEvent;
   const factory VaultUiEvent.syncCompleted() = VaultSyncCompletedEvent;
+  const factory VaultUiEvent.itemUsed({
+    required String id,
+    required int lastUsedUtc,
+  }) = VaultItemUsedEvent;
   const factory VaultUiEvent.desktopEditRequested(String draftJson) =
       DesktopEditRequestedEvent;
   const factory VaultUiEvent.sshApprovalRequested({
@@ -985,6 +1034,16 @@ final class VaultUnlockedEvent extends VaultUiEvent {
 
 final class VaultSyncCompletedEvent extends VaultUiEvent {
   const VaultSyncCompletedEvent();
+}
+
+final class VaultItemUsedEvent extends VaultUiEvent {
+  const VaultItemUsedEvent({
+    required this.id,
+    required this.lastUsedUtc,
+  });
+
+  final String id;
+  final int lastUsedUtc;
 }
 
 final class DesktopEditRequestedEvent extends VaultUiEvent {

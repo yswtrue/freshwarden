@@ -138,6 +138,7 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
     final vault = ref.read(vaultProvider);
     return filterAndRankVaultItems(
       vault.copyWith(filter: VaultFilter(searchQuery: _query)),
+      sortOrder: ref.read(settingsProvider).vaultSortOrder,
     );
   }
 
@@ -239,6 +240,7 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
             secret,
             autoClearAfter: clearAfter,
           );
+      unawaited(ref.read(vaultProvider.notifier).recordItemUse(summary.id));
       if (!mounted) return;
       final l10n = AppLocalizations.of(context);
       setState(() {
@@ -278,6 +280,7 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
       final totp = await bridge.computeTotp(totpSecret);
       final clearAfter = ref.read(settingsProvider).clipboardClearDuration;
       await bridge.copySensitive(totp.code, autoClearAfter: clearAfter);
+      unawaited(ref.read(vaultProvider.notifier).recordItemUse(summary.id));
       if (!mounted) return;
       final l10n = AppLocalizations.of(context);
       setState(() => _busy = false);
@@ -350,6 +353,7 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
         password: login.password ?? '',
         submit: false,
       );
+      unawaited(ref.read(vaultProvider.notifier).recordItemUse(summary.id));
       if (!mounted) return;
       setState(() => _busy = false);
       _showToast(l10n.quickAccessAutoTyped(summary.name));
@@ -438,8 +442,11 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
       );
     }
 
+    final sortOrder =
+        ref.watch(settingsProvider.select((s) => s.vaultSortOrder));
     final items = filterAndRankVaultItems(
       vault.copyWith(filter: VaultFilter(searchQuery: _query)),
+      sortOrder: sortOrder,
     );
     final selected = _currentSelected(items);
 

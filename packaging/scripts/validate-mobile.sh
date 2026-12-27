@@ -434,7 +434,7 @@ if not android_hits:
 else:
     fail(f"forbidden JNI tokens found in app/android/: {android_hits}")
 
-# --- Exact 7-method com.freshwarden/mobile_platform parity ---
+# --- Exact 8-method com.freshwarden/mobile_platform parity ---
 EXPECTED_METHODS = {
     "biometricCapability",
     "authenticateBiometrics",
@@ -443,6 +443,7 @@ EXPECTED_METHODS = {
     "keystoreSet",
     "keystoreGet",
     "keystoreDelete",
+    "drainPendingAutofillUsage",
 }
 CHANNEL_NAME = "com.freshwarden/mobile_platform"
 
@@ -452,9 +453,9 @@ swift_ch_path = root / "app/ios/Runner/AppDelegate.swift"
 
 if dart_ch_path.is_file():
     dart_code = strip_c_like_comments(dart_ch_path.read_text(encoding="utf-8"))
-    dart_methods = set(re.findall(r"invoke(?:Map)?Method(?:<[^>]+>)?\(\s*'([A-Za-z0-9_]+)'", dart_code))
+    dart_methods = set(re.findall(r"invoke(?:Map|List)?Method(?:<[^>]+>)?\(\s*'([A-Za-z0-9_]+)'", dart_code))
     if CHANNEL_NAME in dart_code and dart_methods == EXPECTED_METHODS:
-        ok(f"Dart mobile_platform channel parity (7/7): {dart_ch_path.relative_to(root)}")
+        ok(f"Dart mobile_platform channel parity (8/8): {dart_ch_path.relative_to(root)}")
     else:
         fail(
             f"Dart mobile_platform mismatch: channel_ok={CHANNEL_NAME in dart_code}, "
@@ -465,7 +466,7 @@ if kt_ch_path.is_file():
     kt_code = strip_c_like_comments(kt_ch_path.read_text(encoding="utf-8"))
     kt_methods = set(re.findall(r'"([A-Za-z0-9_]+)"\s*->', kt_code))
     if CHANNEL_NAME in kt_code and kt_methods == EXPECTED_METHODS:
-        ok(f"Android mobile_platform channel parity (7/7): {kt_ch_path.relative_to(root)}")
+        ok(f"Android mobile_platform channel parity (8/8): {kt_ch_path.relative_to(root)}")
     else:
         fail(
             f"Android mobile_platform mismatch: channel_ok={CHANNEL_NAME in kt_code}, "
@@ -476,7 +477,7 @@ if swift_ch_path.is_file():
     swift_code = strip_c_like_comments(swift_ch_path.read_text(encoding="utf-8"))
     swift_methods = set(re.findall(r'\bcase\s+"([A-Za-z0-9_]+)"\s*:', swift_code))
     if CHANNEL_NAME in swift_code and swift_methods == EXPECTED_METHODS:
-        ok(f"iOS mobile_platform channel parity (7/7): {swift_ch_path.relative_to(root)}")
+        ok(f"iOS mobile_platform channel parity (8/8): {swift_ch_path.relative_to(root)}")
     else:
         fail(
             f"iOS mobile_platform mismatch: channel_ok={CHANNEL_NAME in swift_code}, "

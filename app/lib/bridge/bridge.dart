@@ -52,6 +52,9 @@ abstract class FreshWardenBridge {
   /// Lists decrypted non-secret summaries for all items in the unlocked vault.
   Future<List<VaultItemSummary>> listItems();
 
+  /// Records a local last-used timestamp (ms) for an item without contacting the server.
+  Future<int> recordItemUse(String id, {int? usedAtMs});
+
   /// Fetches the full decrypted payload for a single vault item.
   Future<VaultItem> getItem(String id);
 

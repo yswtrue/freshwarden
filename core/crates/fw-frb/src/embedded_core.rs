@@ -454,6 +454,25 @@ impl CoreClient for EmbeddedCoreClient {
         .await
     }
 
+    async fn record_item_use(&self, id: &str, used_at_ms: Option<i64>) -> Result<i64, FrbError> {
+        let (result, newly_locked) = {
+            let mut guard = self.core.lock().await;
+            let newly_locked = guard.check_idle_timeout();
+            if newly_locked {
+                (Err(CoreError::Locked), true)
+            } else {
+                (guard.record_item_use(id, used_at_ms), false)
+            }
+        };
+        self.emit_if_locked(newly_locked);
+        let last_used_utc = result.map_err(FrbError::from)?;
+        let _ = self.events_tx.send(VaultUiEvent::ItemUsed {
+            id: id.to_string(),
+            last_used_utc,
+        });
+        Ok(last_used_utc)
+    }
+
     async fn get_item(&self, id: &str) -> Result<VaultItemDto, FrbError> {
         self.read_with_idle_check(|guard| Ok(item_to_dto(guard.get_item(id)?)))
             .await
@@ -762,13 +781,19 @@ impl CoreClient for EmbeddedCoreClient {
             if newly_locked {
                 (Err(CoreError::Locked), true)
             } else {
-                (guard.passkey_get_assertion(core_req), false)
+                (guard.passkey_get_assertion_with_usage(core_req), false)
             }
         };
         if newly_locked {
             let _ = self.events_tx.send(VaultUiEvent::Locked);
         }
-        let resp = result.map_err(FrbError::from)?;
+        let (resp, used) = result.map_err(FrbError::from)?;
+        if let Some((used_id, last_used_utc)) = used {
+            let _ = self.events_tx.send(VaultUiEvent::ItemUsed {
+                id: used_id,
+                last_used_utc,
+            });
+        }
         Ok(passkey_assertion_to_dto(&resp))
     }
 
@@ -1028,7 +1053,9 @@ fn summary_to_dto(s: VaultItemSummary) -> VaultItemSummaryDto {
         organization_id: s.organization_id,
         collection_ids: s.collection_ids,
         favorite: s.favorite,
+        revision_date: s.revision_date,
         deleted_date: s.deleted_date,
+        last_used_utc: s.last_used_utc,
         has_totp: s.has_totp,
         has_passkey: s.has_passkey,
         profile: profile_to_dto(s.profile),

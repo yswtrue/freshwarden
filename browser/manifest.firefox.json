@@ -13,7 +13,8 @@
     "nativeMessaging",
     "activeTab",
     "clipboardWrite",
-    "contextMenus"
+    "contextMenus",
+    "privacy"
   ],
   "background": {
     "scripts": [

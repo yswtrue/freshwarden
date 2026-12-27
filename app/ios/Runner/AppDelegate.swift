@@ -59,6 +59,11 @@ import UniformTypeIdentifiers
     case "keystoreDelete":
       handleKeystoreDelete(call, result: result)
 
+    case "drainPendingAutofillUsage":
+      DispatchQueue.main.async {
+        result([])
+      }
+
     default:
       DispatchQueue.main.async {
         result(FlutterMethodNotImplemented)

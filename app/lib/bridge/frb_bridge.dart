@@ -463,6 +463,15 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
       });
 
   @override
+  Future<int> recordItemUse(String id, {int? usedAtMs}) => _guard(() async {
+        final persisted = await ffi_api.recordItemUse(
+          id: id,
+          usedAtMs: usedAtMs,
+        );
+        return persisted.toInt();
+      });
+
+  @override
   Future<VaultItem> getItem(String id) => _guard(() async {
         final item = await ffi_api.getItem(id: id);
         _cacheItemMeta(item);
@@ -1044,7 +1053,9 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
       organizationId: s.organizationId,
       collectionIds: s.collectionIds,
       favorite: s.favorite,
+      revisionDate: s.revisionDate,
       deletedDate: s.deletedDate,
+      lastUsedUtc: s.lastUsedUtc?.toInt(),
       hasTotp: s.hasTotp,
       hasPasskey: s.hasPasskey,
       profile: _fromFfiProfile(s.profile),
@@ -1425,6 +1436,11 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
         ffi_events.VaultUiEvent_Unlocked() => const VaultUiEvent.unlocked(),
         ffi_events.VaultUiEvent_SyncCompleted() =>
           const VaultUiEvent.syncCompleted(),
+        ffi_events.VaultUiEvent_ItemUsed(:final id, :final lastUsedUtc) =>
+          VaultUiEvent.itemUsed(
+            id: id,
+            lastUsedUtc: lastUsedUtc.toInt(),
+          ),
         ffi_events.VaultUiEvent_DesktopEditRequested(:final draftJson) =>
           VaultUiEvent.desktopEditRequested(draftJson),
         ffi_events.VaultUiEvent_SshApprovalRequested(

@@ -169,6 +169,15 @@ class _FakeMobilePlatformHost implements MobilePlatformHost {
   }) async {
     store.remove('$accountId:$key');
   }
+
+  List<Map<String, Object?>> pendingAutofillUsage = [];
+
+  @override
+  Future<List<Map<String, Object?>>> drainPendingAutofillUsage() async {
+    final drained = List<Map<String, Object?>>.from(pendingAutofillUsage);
+    pendingAutofillUsage.clear();
+    return drained;
+  }
 }
 
 void _setViewport(WidgetTester tester, Size size) {

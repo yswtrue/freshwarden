@@ -444,6 +444,10 @@ pub async fn match_uris(url: String) -> Result<Vec<VaultItemSummaryDto>, FrbErro
     get_client().await?.match_uris(&url).await
 }
 
+pub async fn record_item_use(id: String, used_at_ms: Option<i64>) -> Result<i64, FrbError> {
+    get_client().await?.record_item_use(&id, used_at_ms).await
+}
+
 pub async fn get_item(id: String) -> Result<VaultItemFfi, FrbError> {
     get_client()
         .await?

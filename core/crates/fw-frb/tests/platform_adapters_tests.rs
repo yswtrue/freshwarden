@@ -508,6 +508,9 @@ impl CoreClient for MockBiometricClient {
     async fn match_uris(&self, _url: &str) -> Result<Vec<VaultItemSummaryDto>, FrbError> {
         unimplemented!()
     }
+    async fn record_item_use(&self, _id: &str, _used_at_ms: Option<i64>) -> Result<i64, FrbError> {
+        unimplemented!()
+    }
     async fn get_item(&self, _id: &str) -> Result<VaultItemDto, FrbError> {
         unimplemented!()
     }

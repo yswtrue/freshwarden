@@ -226,7 +226,8 @@ class _MobileVaultTab extends ConsumerWidget {
     final l10n = AppLocalizations.of(context);
     final vault = ref.watch(vaultProvider);
     final filter = vault.filter;
-    final items = filterAndRankVaultItems(vault);
+    final sortOrder = ref.watch(settingsProvider.select((s) => s.vaultSortOrder));
+    final items = filterAndRankVaultItems(vault, sortOrder: sortOrder);
     final scheme = Theme.of(context).colorScheme;
     final notifier = ref.read(vaultProvider.notifier);
 
@@ -235,24 +236,35 @@ class _MobileVaultTab extends ConsumerWidget {
         const OfflineBanner(),
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-          child: TextField(
-            key: const Key('mobile_search_field'),
-            controller: searchController,
-            decoration: InputDecoration(
-              hintText: l10n.searchVault,
-              prefixIcon: const Icon(Icons.search, size: 20),
-              suffixIcon: filter.searchQuery.isNotEmpty
-                  ? IconButton(
-                      tooltip: l10n.close,
-                      onPressed: () {
-                        searchController.clear();
-                        notifier.setSearchQuery('');
-                      },
-                      icon: const Icon(Icons.clear, size: 18),
-                    )
-                  : null,
-            ),
-            onChanged: notifier.setSearchQuery,
+          child: Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  key: const Key('mobile_search_field'),
+                  controller: searchController,
+                  decoration: InputDecoration(
+                    hintText: l10n.searchVault,
+                    prefixIcon: const Icon(Icons.search, size: 20),
+                    suffixIcon: filter.searchQuery.isNotEmpty
+                        ? IconButton(
+                            tooltip: l10n.close,
+                            onPressed: () {
+                              searchController.clear();
+                              notifier.setSearchQuery('');
+                            },
+                            icon: const Icon(Icons.clear, size: 18),
+                          )
+                        : null,
+                  ),
+                  onChanged: notifier.setSearchQuery,
+                ),
+              ),
+              const SizedBox(width: 4),
+              VaultSortMenuButton(
+                key: const Key('mobile_vault_sort_button'),
+                sortOrder: sortOrder,
+              ),
+            ],
           ),
         ),
         SizedBox(

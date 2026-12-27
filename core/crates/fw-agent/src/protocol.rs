@@ -111,6 +111,11 @@ pub enum AgentRequest {
     MatchUris {
         url: String,
     },
+    RecordItemUse {
+        id: String,
+        #[serde(default)]
+        used_at_ms: Option<i64>,
+    },
     GetFillCredentials {
         id: String,
         url: String,
@@ -256,6 +261,7 @@ impl AgentRequest {
             Self::List => "List",
             Self::Search { .. } => "Search",
             Self::MatchUris { .. } => "MatchUris",
+            Self::RecordItemUse { .. } => "RecordItemUse",
             Self::GetFillCredentials { .. } => "GetFillCredentials",
             Self::CheckCredentialSave { .. } => "CheckCredentialSave",
             Self::Get { .. } => "Get",
@@ -391,6 +397,11 @@ impl fmt::Debug for AgentRequest {
             Self::List => f.write_str("List"),
             Self::Search { query } => f.debug_struct("Search").field("query", query).finish(),
             Self::MatchUris { url } => f.debug_struct("MatchUris").field("url", url).finish(),
+            Self::RecordItemUse { id, used_at_ms } => f
+                .debug_struct("RecordItemUse")
+                .field("id", id)
+                .field("used_at_ms", used_at_ms)
+                .finish(),
             Self::GetFillCredentials { id, url } => f
                 .debug_struct("GetFillCredentials")
                 .field("id", id)
@@ -554,6 +565,10 @@ pub enum AgentEvent {
     Locked,
     Unlocked,
     SyncCompleted,
+    ItemUsed {
+        id: String,
+        last_used_utc: i64,
+    },
     SshApprovalRequested {
         request_id: String,
         key_name: String,
@@ -579,6 +594,11 @@ impl fmt::Debug for AgentEvent {
             Self::Locked => f.write_str("Locked"),
             Self::Unlocked => f.write_str("Unlocked"),
             Self::SyncCompleted => f.write_str("SyncCompleted"),
+            Self::ItemUsed { id, last_used_utc } => f
+                .debug_struct("ItemUsed")
+                .field("id", id)
+                .field("last_used_utc", last_used_utc)
+                .finish(),
             Self::SshApprovalRequested {
                 request_id,
                 key_name,
@@ -926,7 +946,9 @@ pub(crate) fn summary_to_json(summary: &VaultItemSummary) -> Value {
         "organization_id": summary.organization_id,
         "collection_ids": summary.collection_ids,
         "favorite": summary.favorite,
+        "revision_date": summary.revision_date,
         "deleted_date": summary.deleted_date,
+        "last_used_utc": summary.last_used_utc,
         "has_totp": summary.has_totp,
         "has_passkey": summary.has_passkey,
         "profile": profile_to_json(&summary.profile),

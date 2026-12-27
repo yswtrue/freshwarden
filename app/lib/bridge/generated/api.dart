@@ -102,6 +102,11 @@ Future<List<VaultItemSummaryDto>> searchItems({required String query}) =>
 Future<List<VaultItemSummaryDto>> matchUris({required String url}) =>
     RustLib.instance.api.crateApiMatchUris(url: url);
 
+Future<PlatformInt64> recordItemUse({
+  required String id,
+  PlatformInt64? usedAtMs,
+}) => RustLib.instance.api.crateApiRecordItemUse(id: id, usedAtMs: usedAtMs);
+
 Future<VaultItemFfi> getItem({required String id}) =>
     RustLib.instance.api.crateApiGetItem(id: id);
 

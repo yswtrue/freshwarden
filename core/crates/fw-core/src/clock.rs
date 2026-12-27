@@ -7,6 +7,10 @@ pub trait Clock: Send + Sync {
     fn monotonic_now(&self) -> Instant;
     /// Returns the current Unix timestamp in seconds.
     fn wall_now(&self) -> i64;
+    /// Returns the current Unix timestamp in milliseconds.
+    fn wall_now_ms(&self) -> i64 {
+        self.wall_now().saturating_mul(1000)
+    }
 }
 
 /// Production clock backed by `std::time::Instant` and `std::time::SystemTime`.
@@ -22,6 +26,13 @@ impl Clock for SystemClock {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    }
+
+    fn wall_now_ms(&self) -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
             .unwrap_or(0)
     }
 }

@@ -401,6 +401,7 @@ class AutofillUnlockActivity : FragmentActivity() {
             activeFfi = ffi
             ffi.unlockWithWrappedKey(accountId, userKey)
 
+            val usageStore = AutofillUsageStore(this)
             val matchesById = LinkedHashMap<String, FfiItemSummary>()
             for (url in target.candidateUrls) {
                 for (summary in ffi.matchDomain(url)) {
@@ -409,11 +410,31 @@ class AutofillUnlockActivity : FragmentActivity() {
                     }
                 }
             }
-            val matches = matchesById.values.toList()
+            val matches = matchesById.values.sortedWith { a, b ->
+                val aUsed = listOfNotNull(a.lastUsedUtc, usageStore.getLastUsedUtc(accountId, a.id)).maxOrNull()
+                val bUsed = listOfNotNull(b.lastUsedUtc, usageStore.getLastUsedUtc(accountId, b.id)).maxOrNull()
+                val byUsed = when {
+                    aUsed != null && bUsed != null -> bUsed.compareTo(aUsed)
+                    aUsed != null -> -1
+                    bUsed != null -> 1
+                    else -> 0
+                }
+                if (byUsed != 0) {
+                    byUsed
+                } else {
+                    val byFav = b.favorite.compareTo(a.favorite)
+                    if (byFav != 0) {
+                        byFav
+                    } else {
+                        val byName = a.name.compareTo(b.name)
+                        if (byName != 0) byName else a.id.compareTo(b.id)
+                    }
+                }
+            }
             when {
                 matches.isEmpty() -> finishCanceled()
-                matches.size == 1 -> fillCredential(ffi, matches[0].id, target)
-                else -> showPicker(ffi, matches, target)
+                matches.size == 1 -> fillCredential(ffi, accountId, matches[0].id, target)
+                else -> showPicker(ffi, accountId, matches, target)
             }
         } catch (_: Exception) {
             finishCanceled()
@@ -424,6 +445,7 @@ class AutofillUnlockActivity : FragmentActivity() {
 
     private fun showPicker(
         ffi: FreshWardenFfi,
+        accountId: String,
         matches: List<FfiItemSummary>,
         target: AutofillTarget,
     ) {
@@ -435,13 +457,18 @@ class AutofillUnlockActivity : FragmentActivity() {
         AlertDialog.Builder(this)
             .setTitle("Select Login")
             .setItems(labels) { _, which ->
-                fillCredential(ffi, matches[which].id, target)
+                fillCredential(ffi, accountId, matches[which].id, target)
             }
             .setOnCancelListener { finishCanceled() }
             .show()
     }
 
-    private fun fillCredential(ffi: FreshWardenFfi, cipherId: String, target: AutofillTarget) {
+    private fun fillCredential(
+        ffi: FreshWardenFfi,
+        accountId: String,
+        cipherId: String,
+        target: AutofillTarget,
+    ) {
         try {
             val credential = ffi.getCredential(cipherId)
             if (credential.signature.isInvalid || credential.dataType != "login") {
@@ -477,6 +504,8 @@ class AutofillUnlockActivity : FragmentActivity() {
                 finishCanceled()
                 return
             }
+
+            AutofillUsageStore(this).recordUse(accountId, cipherId, System.currentTimeMillis())
 
             val reply = Intent().apply {
                 putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, datasetBuilder.build())

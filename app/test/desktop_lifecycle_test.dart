@@ -208,6 +208,10 @@ class _SpyBridge extends FakeFreshWardenBridge {
   Future<List<VaultItemSummary>> listItems() => _inner.listItems();
 
   @override
+  Future<int> recordItemUse(String id, {int? usedAtMs}) =>
+      _inner.recordItemUse(id, usedAtMs: usedAtMs);
+
+  @override
   Future<VaultItem> getItem(String id) => _inner.getItem(id);
 
   @override

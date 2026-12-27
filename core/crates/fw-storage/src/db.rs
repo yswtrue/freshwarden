@@ -2,6 +2,7 @@ use crate::error::StorageError;
 use crate::migrations::run_migrations;
 use crate::models::{AccountId, StoredAccountProfile, SyncSnapshot};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
+use std::collections::HashMap;
 use std::path::Path;
 
 const UPSERT_ACCOUNT_SQL: &str = "
@@ -181,6 +182,12 @@ impl VaultStore {
             account_id,
             &snapshot.ciphers,
         )?;
+        tx.execute(
+            "DELETE FROM cipher_usage
+             WHERE account_id = ?1
+               AND cipher_id NOT IN (SELECT cipher_id FROM ciphers WHERE account_id = ?1)",
+            params![account_id],
+        )?;
         replace_partition_items(
             &tx,
             "DELETE FROM folders WHERE account_id = ?1",
@@ -238,16 +245,79 @@ impl VaultStore {
         cipher_id: &str,
     ) -> Result<(), StorageError> {
         self.conn.execute(
+            "DELETE FROM cipher_usage WHERE account_id = ?1 AND cipher_id = ?2",
+            params![account_id.0, cipher_id],
+        )?;
+        self.conn.execute(
             "DELETE FROM ciphers WHERE account_id = ?1 AND cipher_id = ?2",
             params![account_id.0, cipher_id],
         )?;
         Ok(())
     }
 
+    /// Records the last-used Unix timestamp (ms) for a cipher using monotonic MAX semantics.
+    pub fn record_cipher_use(
+        &self,
+        account_id: &AccountId,
+        cipher_id: &str,
+        last_used_utc: i64,
+    ) -> Result<i64, StorageError> {
+        self.conn.execute(
+            "INSERT INTO cipher_usage (account_id, cipher_id, last_used_utc)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(account_id, cipher_id) DO UPDATE SET
+                 last_used_utc = MAX(cipher_usage.last_used_utc, excluded.last_used_utc)",
+            params![account_id.0, cipher_id, last_used_utc],
+        )?;
+        let stored: i64 = self.conn.query_row(
+            "SELECT last_used_utc FROM cipher_usage WHERE account_id = ?1 AND cipher_id = ?2",
+            params![account_id.0, cipher_id],
+            |row| row.get(0),
+        )?;
+        Ok(stored)
+    }
+
+    /// Lists recorded last-used timestamps (ms) for all ciphers belonging to `account_id`.
+    ///
+    /// Gracefully returns an empty map if the `cipher_usage` table does not yet exist
+    /// (e.g., an unmigrated v1 mirror opened via [`Self::open_read_only`]).
+    pub fn list_cipher_usage(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<HashMap<String, i64>, StorageError> {
+        let has_table: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cipher_usage'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if has_table.is_none() {
+            return Ok(HashMap::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT cipher_id, last_used_utc FROM cipher_usage WHERE account_id = ?1")?;
+        let rows = stmt.query_map(params![account_id.0], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut usage = HashMap::new();
+        for row in rows {
+            let (id, ts) = row?;
+            usage.insert(id, ts);
+        }
+        Ok(usage)
+    }
+
     /// Atomically deletes an account and all of its partitioned local rows across every table.
     pub fn delete_account(&mut self, account_id: &AccountId) -> Result<(), StorageError> {
         let tx = self.conn.transaction()?;
         let id = &account_id.0;
+        tx.execute(
+            "DELETE FROM cipher_usage WHERE account_id = ?1",
+            params![id],
+        )?;
         tx.execute(
             "DELETE FROM encrypted_attachments WHERE account_id = ?1",
             params![id],

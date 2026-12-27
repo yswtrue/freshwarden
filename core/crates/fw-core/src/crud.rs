@@ -683,6 +683,7 @@ impl VaultCore {
         let session = self.session.as_mut().ok_or(CoreError::Locked)?;
         session.raw_ciphers.remove(id);
         session.items.remove(id);
+        session.item_usage.remove(id);
         self.lock_policy.touch(self.clock.as_ref());
         Ok(())
     }

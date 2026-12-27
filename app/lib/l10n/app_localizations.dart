@@ -990,6 +990,12 @@ class AppLocalizations {
   String get noLogsYet =>
       _t('No diagnostic logs recorded yet.', '暂无诊断日志。');
   String logFileLabel(String path) => _t('Log file: $path', '日志文件：$path');
+
+  // Vault sorting
+  String get sortItemsTooltip => _t('Sort items', '排序方式');
+  String get sortByName => _t('Name (A-Z)', '按名称');
+  String get sortByRecentlyUsed => _t('Recently used', '最近使用');
+  String get sortByRecentlyModified => _t('Recently modified', '最近修改');
 }
 
 class _AppLocalizationsDelegate

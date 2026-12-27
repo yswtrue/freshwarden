@@ -61,6 +61,7 @@ class MobilePlatformChannel(
             "keystoreSet" -> handleKeystoreSet(call, result)
             "keystoreGet" -> handleKeystoreGet(call, result)
             "keystoreDelete" -> handleKeystoreDelete(call, result)
+            "drainPendingAutofillUsage" -> result.success(AutofillUsageStore(activity).drainPending())
             else -> result.notImplemented()
         }
     }

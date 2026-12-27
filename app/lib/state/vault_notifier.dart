@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -189,6 +192,7 @@ class VaultNotifier extends Notifier<VaultState> {
         clearSelectedItem: refreshedSelected == null,
         isLoading: false,
       );
+      unawaited(syncPendingMobileAutofillUsage());
     } on FreshWardenException catch (e) {
       if (_epoch != startEpoch) return;
       if (e.code == FreshWardenErrorCode.locked) {
@@ -408,6 +412,57 @@ class VaultNotifier extends Notifier<VaultState> {
       );
     }
     await loadAll();
+  }
+
+  /// Applies a known local last-used timestamp (ms) to the matching item summary in memory.
+  void applyItemUsed(String id, int lastUsedUtc) {
+    final idx = state.items.indexWhere((item) => item.id == id);
+    if (idx < 0) return;
+    final current = state.items[idx];
+    final existing = current.lastUsedUtc;
+    if (existing != null && existing >= lastUsedUtc) return;
+    final updated = List<VaultItemSummary>.of(state.items);
+    updated[idx] = current.copyWith(lastUsedUtc: lastUsedUtc);
+    state = state.copyWith(items: List.unmodifiable(updated));
+  }
+
+  /// Records item usage via the backing bridge and updates in-memory state immediately.
+  ///
+  /// Errors are swallowed so clipboard copy and autofill UX never fail on metadata writes.
+  Future<void> recordItemUse(String id, {int? usedAtMs}) async {
+    final startEpoch = _epoch;
+    try {
+      final persisted = await _bridge.recordItemUse(id, usedAtMs: usedAtMs);
+      if (_epoch != startEpoch) return;
+      applyItemUsed(id, persisted);
+    } on FreshWardenException catch (e) {
+      if (e.code == FreshWardenErrorCode.locked) {
+        clear();
+      }
+    } catch (_) {
+      // Non-fatal metadata error.
+    }
+  }
+
+  /// Drains pending Android AutoFill usage timestamps into `fw-core`'s SQLite mirror.
+  Future<void> syncPendingMobileAutofillUsage() async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    final accountId = ref.read(sessionProvider).accountId;
+    if (accountId == null || accountId.isEmpty) return;
+    try {
+      final host = ref.read(mobilePlatformHostProvider);
+      final pending = await host.drainPendingAutofillUsage();
+      for (final entry in pending) {
+        if (entry['accountId'] != accountId) continue;
+        final cipherId = entry['cipherId'];
+        final usedAtMs = entry['usedAtMs'];
+        if (cipherId is String && cipherId.isNotEmpty && usedAtMs is num) {
+          await recordItemUse(cipherId, usedAtMs: usedAtMs.toInt());
+        }
+      }
+    } catch (_) {
+      // Ignore platform channel errors gracefully.
+    }
   }
 
   /// Immediately clears all in-memory decrypted vault items, selected details, and metadata.

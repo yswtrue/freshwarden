@@ -4,8 +4,10 @@ import test from "node:test";
 import {
   createMessageRouter,
   createNativeBridge,
+  getDefaultPasswordManagerState,
   initBackground,
   sanitizePasskeyPayload,
+  setDefaultPasswordManager,
 } from "../src/background.mjs";
 import {
   WEBAUTHN_CHANNEL,
@@ -1209,4 +1211,115 @@ test("post-login pending save/update survives navigation, checks same-site, dedu
   const spaBar = doc.getElementById("freshwarden-save-update-bar");
   assert.ok(spaBar, "SPA login button click must show save/update bar");
   assert.match(spaBar.children[0].children[0].textContent, /spa@example\.com/);
+});
+
+test("inline-matches sorts by last_used_utc DESC then favorite DESC", async () => {
+  const bridge = {
+    async send(req) {
+      if (req === "Status") return { ok: true, data: { unlocked: true } };
+      if (req.MatchUris) {
+        return {
+          ok: true,
+          data: [
+            { id: "fav-unused", cipher_type: 1, name: "Fav Unused", favorite: true },
+            { id: "old-used", cipher_type: 1, name: "Old Used", favorite: false, last_used_utc: 1000 },
+            { id: "new-used", cipher_type: 1, name: "New Used", favorite: false, last_used_utc: 5000 },
+            { id: "plain-unused", cipher_type: 1, name: "Plain Unused", favorite: false },
+          ],
+        };
+      }
+      if (req.RecordItemUse) {
+        return { ok: true, data: { id: req.RecordItemUse.id, last_used_utc: 9000 } };
+      }
+      return { ok: false, error: { code: "UNKNOWN_ERROR", message: "unexpected" } };
+    },
+  };
+  const router = createMessageRouter({ bridge, extensionId: "ext-freshwarden" });
+
+  const resp = await router.handleMessage(
+    { type: "freshwarden:inline-matches", url: "https://example.com/login" },
+    { id: "ext-freshwarden", tab: { id: 1 }, origin: "https://example.com", url: "https://example.com/login" },
+  );
+  assert.equal(resp.ok, true);
+  assert.deepEqual(
+    resp.data.items.map((item) => item.id),
+    ["new-used", "old-used", "fav-unused", "plain-unused"],
+  );
+
+  // Content script cannot invoke popup-only record-item-use.
+  const denied = await router.handleMessage(
+    { type: "freshwarden:record-item-use", id: "new-used" },
+    { id: "ext-freshwarden", tab: { id: 1 }, origin: "https://example.com", url: "https://example.com/login" },
+  );
+  assert.equal(denied.ok, false);
+  assert.equal(denied.error.code, "FORBIDDEN_SCOPE");
+
+  // Popup can invoke record-item-use.
+  const allowed = await router.handleMessage(
+    { type: "freshwarden:record-item-use", id: "new-used" },
+    { id: "ext-freshwarden" },
+  );
+  assert.equal(allowed.ok, true);
+  assert.equal(allowed.data.last_used_utc, 9000);
+});
+
+test("default password manager binding toggles privacy.services.passwordSavingEnabled", async () => {
+  let state = { value: true, levelOfControl: "controllable_by_this_extension" };
+  const calls = [];
+  const ext = {
+    privacy: {
+      services: {
+        passwordSavingEnabled: {
+          async get() {
+            calls.push(["get"]);
+            return { ...state };
+          },
+          async set(arg) {
+            calls.push(["set", arg]);
+            state = { value: arg.value, levelOfControl: "controlled_by_this_extension" };
+          },
+          async clear() {
+            calls.push(["clear"]);
+            state = { value: true, levelOfControl: "controllable_by_this_extension" };
+          },
+        },
+      },
+    },
+  };
+
+  const initial = await getDefaultPasswordManagerState(ext);
+  assert.deepEqual(initial, {
+    supported: true,
+    enabled: false,
+    controllable: true,
+    levelOfControl: "controllable_by_this_extension",
+  });
+
+  const enabled = await setDefaultPasswordManager(ext, true);
+  assert.equal(enabled.enabled, true);
+  assert.deepEqual(calls.find((c) => c[0] === "set"), ["set", { value: false }]);
+
+  const disabled = await setDefaultPasswordManager(ext, false);
+  assert.equal(disabled.enabled, false);
+  assert.ok(calls.some((c) => c[0] === "clear"));
+
+  const router = createMessageRouter({
+    bridge: { async send() { return { ok: true, data: {} }; } },
+    extensionId: "ext-freshwarden",
+    ext,
+  });
+  const setResp = await router.handleMessage(
+    { type: "freshwarden:set-default-pm", enabled: true },
+    { id: "ext-freshwarden" },
+  );
+  assert.equal(setResp.ok, true);
+  assert.equal(setResp.data.enabled, true);
+
+  // Content script cannot change default password manager setting.
+  const denied = await router.handleMessage(
+    { type: "freshwarden:set-default-pm", enabled: false },
+    { id: "ext-freshwarden", tab: { id: 1 }, origin: "https://example.com", url: "https://example.com/login" },
+  );
+  assert.equal(denied.ok, false);
+  assert.equal(denied.error.code, "FORBIDDEN_SCOPE");
 });

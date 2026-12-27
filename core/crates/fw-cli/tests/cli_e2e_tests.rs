@@ -1590,3 +1590,51 @@ async fn test_cli_export_and_delete_account_confirm_guard() {
     server.shutdown();
     task.await.unwrap();
 }
+
+#[test]
+fn test_sort_summary_list_recent_and_modified() {
+    use fw_cli::{sort_summary_list, ListSort};
+
+    let mut items = json!([
+        {
+            "id": "c1",
+            "name": "Alpha",
+            "revision_date": "2026-12-01T00:00:00Z",
+            "last_used_utc": null
+        },
+        {
+            "id": "c2",
+            "name": "Beta",
+            "revision_date": "2026-12-10T00:00:00Z",
+            "last_used_utc": 1000
+        },
+        {
+            "id": "c3",
+            "name": "Gamma",
+            "revision_date": "2026-12-05T00:00:00Z",
+            "last_used_utc": 2000
+        }
+    ]);
+
+    sort_summary_list(&mut items, ListSort::Recent);
+    assert_eq!(
+        items
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["c3", "c2", "c1"]
+    );
+
+    sort_summary_list(&mut items, ListSort::Modified);
+    assert_eq!(
+        items
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["c2", "c3", "c1"]
+    );
+}

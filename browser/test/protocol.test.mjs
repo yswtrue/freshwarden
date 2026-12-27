@@ -208,3 +208,11 @@ test("base64url round-trip matches unpadded RFC 4648 URL-safe encoding", () => {
   assert.equal(encoded.includes("/"), false);
   assert.deepEqual(base64UrlToBytes(encoded), sample);
 });
+
+test("requests.recordItemUse formats RecordItemUse command", () => {
+  assert.deepEqual(buildRequest(7, requests.recordItemUse("cipher-42")), {
+    version: 1,
+    request_id: 7,
+    request: { RecordItemUse: { id: "cipher-42" } },
+  });
+});

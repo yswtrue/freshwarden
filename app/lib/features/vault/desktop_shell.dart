@@ -250,7 +250,10 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
 
   void _moveSelection(int delta) {
     final vault = ref.read(vaultProvider);
-    final items = filterAndRankVaultItems(vault);
+    final items = filterAndRankVaultItems(
+      vault,
+      sortOrder: ref.read(settingsProvider).vaultSortOrder,
+    );
     if (items.isEmpty) return;
 
     final currentId = vault.selectedItemId;

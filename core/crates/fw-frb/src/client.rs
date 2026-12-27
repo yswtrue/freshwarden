@@ -32,6 +32,7 @@ pub trait CoreClient: Send + Sync {
     async fn list_items(&self) -> Result<Vec<VaultItemSummaryDto>, FrbError>;
     async fn search_items(&self, query: &str) -> Result<Vec<VaultItemSummaryDto>, FrbError>;
     async fn match_uris(&self, url: &str) -> Result<Vec<VaultItemSummaryDto>, FrbError>;
+    async fn record_item_use(&self, id: &str, used_at_ms: Option<i64>) -> Result<i64, FrbError>;
     async fn get_item(&self, id: &str) -> Result<VaultItemDto, FrbError>;
     async fn create_item(&self, item: NewVaultItemDto) -> Result<VaultItemDto, FrbError>;
     async fn update_item(&self, id: &str, item: VaultItemDto) -> Result<VaultItemDto, FrbError>;

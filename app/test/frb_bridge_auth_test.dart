@@ -51,6 +51,10 @@ class _FakeMobileHost implements MobilePlatformHost {
     required String accountId,
     required String key,
   }) async {}
+
+  @override
+  Future<List<Map<String, Object?>>> drainPendingAutofillUsage() async =>
+      const [];
 }
 
 class _FakeMacOsHost implements MacOsBiometricHost {

@@ -999,3 +999,150 @@ async fn test_logout_clears_pending_desktop_edits_before_next_subscriber() {
     lock_server.shutdown();
     lock_handle.await.expect("lock server join");
 }
+
+#[tokio::test]
+async fn test_nm_record_item_use_and_fill_emit_item_used_event() {
+    let dir = TempEndpointDir::new("fw-agent-item-use");
+    let (server, handle) = spawn_server(&dir).await;
+    let mut primary = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect primary");
+    let mut events = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect events")
+        .subscribe_events()
+        .await
+        .expect("subscribe events");
+    let mut nm = AgentClient::connect(&dir.nm()).await.expect("connect nm");
+
+    let mock_bw = wiremock::MockServer::start().await;
+    let crypto = fw_crypto::DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let mk = crypto
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .unwrap();
+    let uk = fw_crypto::UserKey::new(vec![0x33u8; 64]);
+    let wrapped_uk = crypto.wrap_user_key(&mk, &uk).unwrap();
+    let enc_name = crypto.encrypt_v1(b"Example Login", uk.as_bytes()).unwrap();
+    let enc_user = crypto.encrypt_v1(b"alice", uk.as_bytes()).unwrap();
+    let enc_pass = crypto.encrypt_v1(b"secret", uk.as_bytes()).unwrap();
+    let enc_uri = crypto
+        .encrypt_v1(b"https://example.com/login", uk.as_bytes())
+        .unwrap();
+
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/identity/accounts/prelogin"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&mock_bw)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/identity/connect/token"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok",
+            "expires_in": 3600,
+            "token_type": "Bearer",
+            "Key": wrapped_uk.0,
+            "Kdf": 0,
+            "KdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&mock_bw)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/api/sync"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": "acct-nm-use",
+                "email": TEST_EMAIL,
+                "key": wrapped_uk.0
+            },
+            "folders": [],
+            "collections": [],
+            "organizations": [],
+            "ciphers": [{
+                "id": "cipher-1",
+                "type": 1,
+                "name": enc_name.0,
+                "revisionDate": "2026-12-20T00:00:00Z",
+                "login": {
+                    "username": enc_user.0,
+                    "password": enc_pass.0,
+                    "uris": [{ "uri": enc_uri.0 }]
+                }
+            }]
+        })))
+        .mount(&mock_bw)
+        .await;
+
+    let resp = primary
+        .call(AgentRequest::LoginPassword {
+            server_url: mock_bw.uri(),
+            custom_ca_pem: None,
+            email: TEST_EMAIL.to_string(),
+            password: zeroize::Zeroizing::new(TEST_PASSWORD.to_string()),
+            two_factor: None,
+            new_device_otp: None,
+        })
+        .await
+        .expect("login");
+    assert!(matches!(resp, AgentResponse::Ok(_)), "got {resp:?}");
+
+    // Drain Unlocked event.
+    let _ = timeout(Duration::from_secs(2), events.next()).await;
+
+    // NM RecordItemUse is allowed and ignores bogus far-future client timestamps.
+    let resp = nm
+        .call(AgentRequest::RecordItemUse {
+            id: "cipher-1".to_string(),
+            used_at_ms: Some(9_999_999_999_999),
+        })
+        .await
+        .expect("nm record_item_use");
+    let ts_nm = match resp {
+        AgentResponse::Ok(v) => v["last_used_utc"].as_i64().expect("last_used_utc"),
+        other => panic!("expected Ok from NM RecordItemUse, got {other:?}"),
+    };
+    assert!(
+        ts_nm < 9_000_000_000_000,
+        "NM must ignore client used_at_ms"
+    );
+
+    let ev = timeout(Duration::from_secs(2), events.next())
+        .await
+        .expect("ItemUsed event timeout")
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(ev, AgentEvent::ItemUsed { ref id, last_used_utc } if id == "cipher-1" && last_used_utc == ts_nm),
+        "expected ItemUsed for cipher-1, got {ev:?}"
+    );
+
+    // GetFillCredentials also records usage and emits ItemUsed.
+    let fill_resp = nm
+        .call(AgentRequest::GetFillCredentials {
+            id: "cipher-1".to_string(),
+            url: "https://example.com/login".to_string(),
+        })
+        .await
+        .expect("nm fill");
+    assert!(
+        matches!(fill_resp, AgentResponse::Ok(_)),
+        "got {fill_resp:?}"
+    );
+    let ev2 = timeout(Duration::from_secs(2), events.next())
+        .await
+        .expect("ItemUsed after fill timeout")
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(ev2, AgentEvent::ItemUsed { ref id, .. } if id == "cipher-1"),
+        "expected ItemUsed after GetFillCredentials, got {ev2:?}"
+    );
+
+    server.shutdown();
+    handle.await.expect("server join");
+}

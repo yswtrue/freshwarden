@@ -167,6 +167,10 @@ class SessionNotifier extends Notifier<SessionState> {
           unawaited(refreshStatus());
           unawaited(ref.read(vaultProvider.notifier).loadAll());
         }
+      case VaultItemUsedEvent(:final id, :final lastUsedUtc):
+        if (state.isUnlocked) {
+          ref.read(vaultProvider.notifier).applyItemUsed(id, lastUsedUtc);
+        }
       case DesktopEditRequestedEvent(:final draftJson):
         state = state.copyWith(pendingDesktopEditDraftJson: draftJson);
       case SshApprovalRequestedEvent():

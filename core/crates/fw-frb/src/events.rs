@@ -10,6 +10,10 @@ pub enum VaultUiEvent {
     Locked,
     Unlocked,
     SyncCompleted,
+    ItemUsed {
+        id: String,
+        last_used_utc: i64,
+    },
     DesktopEditRequested {
         draft_json: String,
     },
@@ -36,6 +40,11 @@ impl fmt::Debug for VaultUiEvent {
             Self::Locked => f.write_str("Locked"),
             Self::Unlocked => f.write_str("Unlocked"),
             Self::SyncCompleted => f.write_str("SyncCompleted"),
+            Self::ItemUsed { id, last_used_utc } => f
+                .debug_struct("ItemUsed")
+                .field("id", id)
+                .field("last_used_utc", last_used_utc)
+                .finish(),
             Self::DesktopEditRequested { .. } => f
                 .debug_struct("DesktopEditRequested")
                 .field("draft_json", &"[REDACTED]")
@@ -79,6 +88,9 @@ impl VaultUiEvent {
             AgentEvent::Locked => Some(Self::Locked),
             AgentEvent::Unlocked => Some(Self::Unlocked),
             AgentEvent::SyncCompleted => Some(Self::SyncCompleted),
+            AgentEvent::ItemUsed { id, last_used_utc } => {
+                Some(Self::ItemUsed { id, last_used_utc })
+            }
             AgentEvent::DesktopEditRequested { draft } => Some(Self::DesktopEditRequested {
                 draft_json: serde_json::to_string(&draft).unwrap_or_else(|_| "{}".to_string()),
             }),

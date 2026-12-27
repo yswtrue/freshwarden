@@ -56,13 +56,14 @@ extension VaultUiEventPatterns on VaultUiEvent {
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( VaultUiEvent_Locked value)?  locked,TResult Function( VaultUiEvent_Unlocked value)?  unlocked,TResult Function( VaultUiEvent_SyncCompleted value)?  syncCompleted,TResult Function( VaultUiEvent_DesktopEditRequested value)?  desktopEditRequested,TResult Function( VaultUiEvent_SshApprovalRequested value)?  sshApprovalRequested,TResult Function( VaultUiEvent_PasskeyUvRequested value)?  passkeyUvRequested,TResult Function( VaultUiEvent_DesktopUnlockRequested value)?  desktopUnlockRequested,TResult Function( VaultUiEvent_Disconnected value)?  disconnected,required TResult orElse(),}){
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( VaultUiEvent_Locked value)?  locked,TResult Function( VaultUiEvent_Unlocked value)?  unlocked,TResult Function( VaultUiEvent_SyncCompleted value)?  syncCompleted,TResult Function( VaultUiEvent_ItemUsed value)?  itemUsed,TResult Function( VaultUiEvent_DesktopEditRequested value)?  desktopEditRequested,TResult Function( VaultUiEvent_SshApprovalRequested value)?  sshApprovalRequested,TResult Function( VaultUiEvent_PasskeyUvRequested value)?  passkeyUvRequested,TResult Function( VaultUiEvent_DesktopUnlockRequested value)?  desktopUnlockRequested,TResult Function( VaultUiEvent_Disconnected value)?  disconnected,required TResult orElse(),}){
 final _that = this;
 switch (_that) {
 case VaultUiEvent_Locked() when locked != null:
 return locked(_that);case VaultUiEvent_Unlocked() when unlocked != null:
 return unlocked(_that);case VaultUiEvent_SyncCompleted() when syncCompleted != null:
-return syncCompleted(_that);case VaultUiEvent_DesktopEditRequested() when desktopEditRequested != null:
+return syncCompleted(_that);case VaultUiEvent_ItemUsed() when itemUsed != null:
+return itemUsed(_that);case VaultUiEvent_DesktopEditRequested() when desktopEditRequested != null:
 return desktopEditRequested(_that);case VaultUiEvent_SshApprovalRequested() when sshApprovalRequested != null:
 return sshApprovalRequested(_that);case VaultUiEvent_PasskeyUvRequested() when passkeyUvRequested != null:
 return passkeyUvRequested(_that);case VaultUiEvent_DesktopUnlockRequested() when desktopUnlockRequested != null:
@@ -85,13 +86,14 @@ return disconnected(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( VaultUiEvent_Locked value)  locked,required TResult Function( VaultUiEvent_Unlocked value)  unlocked,required TResult Function( VaultUiEvent_SyncCompleted value)  syncCompleted,required TResult Function( VaultUiEvent_DesktopEditRequested value)  desktopEditRequested,required TResult Function( VaultUiEvent_SshApprovalRequested value)  sshApprovalRequested,required TResult Function( VaultUiEvent_PasskeyUvRequested value)  passkeyUvRequested,required TResult Function( VaultUiEvent_DesktopUnlockRequested value)  desktopUnlockRequested,required TResult Function( VaultUiEvent_Disconnected value)  disconnected,}){
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( VaultUiEvent_Locked value)  locked,required TResult Function( VaultUiEvent_Unlocked value)  unlocked,required TResult Function( VaultUiEvent_SyncCompleted value)  syncCompleted,required TResult Function( VaultUiEvent_ItemUsed value)  itemUsed,required TResult Function( VaultUiEvent_DesktopEditRequested value)  desktopEditRequested,required TResult Function( VaultUiEvent_SshApprovalRequested value)  sshApprovalRequested,required TResult Function( VaultUiEvent_PasskeyUvRequested value)  passkeyUvRequested,required TResult Function( VaultUiEvent_DesktopUnlockRequested value)  desktopUnlockRequested,required TResult Function( VaultUiEvent_Disconnected value)  disconnected,}){
 final _that = this;
 switch (_that) {
 case VaultUiEvent_Locked():
 return locked(_that);case VaultUiEvent_Unlocked():
 return unlocked(_that);case VaultUiEvent_SyncCompleted():
-return syncCompleted(_that);case VaultUiEvent_DesktopEditRequested():
+return syncCompleted(_that);case VaultUiEvent_ItemUsed():
+return itemUsed(_that);case VaultUiEvent_DesktopEditRequested():
 return desktopEditRequested(_that);case VaultUiEvent_SshApprovalRequested():
 return sshApprovalRequested(_that);case VaultUiEvent_PasskeyUvRequested():
 return passkeyUvRequested(_that);case VaultUiEvent_DesktopUnlockRequested():
@@ -110,13 +112,14 @@ return disconnected(_that);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( VaultUiEvent_Locked value)?  locked,TResult? Function( VaultUiEvent_Unlocked value)?  unlocked,TResult? Function( VaultUiEvent_SyncCompleted value)?  syncCompleted,TResult? Function( VaultUiEvent_DesktopEditRequested value)?  desktopEditRequested,TResult? Function( VaultUiEvent_SshApprovalRequested value)?  sshApprovalRequested,TResult? Function( VaultUiEvent_PasskeyUvRequested value)?  passkeyUvRequested,TResult? Function( VaultUiEvent_DesktopUnlockRequested value)?  desktopUnlockRequested,TResult? Function( VaultUiEvent_Disconnected value)?  disconnected,}){
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( VaultUiEvent_Locked value)?  locked,TResult? Function( VaultUiEvent_Unlocked value)?  unlocked,TResult? Function( VaultUiEvent_SyncCompleted value)?  syncCompleted,TResult? Function( VaultUiEvent_ItemUsed value)?  itemUsed,TResult? Function( VaultUiEvent_DesktopEditRequested value)?  desktopEditRequested,TResult? Function( VaultUiEvent_SshApprovalRequested value)?  sshApprovalRequested,TResult? Function( VaultUiEvent_PasskeyUvRequested value)?  passkeyUvRequested,TResult? Function( VaultUiEvent_DesktopUnlockRequested value)?  desktopUnlockRequested,TResult? Function( VaultUiEvent_Disconnected value)?  disconnected,}){
 final _that = this;
 switch (_that) {
 case VaultUiEvent_Locked() when locked != null:
 return locked(_that);case VaultUiEvent_Unlocked() when unlocked != null:
 return unlocked(_that);case VaultUiEvent_SyncCompleted() when syncCompleted != null:
-return syncCompleted(_that);case VaultUiEvent_DesktopEditRequested() when desktopEditRequested != null:
+return syncCompleted(_that);case VaultUiEvent_ItemUsed() when itemUsed != null:
+return itemUsed(_that);case VaultUiEvent_DesktopEditRequested() when desktopEditRequested != null:
 return desktopEditRequested(_that);case VaultUiEvent_SshApprovalRequested() when sshApprovalRequested != null:
 return sshApprovalRequested(_that);case VaultUiEvent_PasskeyUvRequested() when passkeyUvRequested != null:
 return passkeyUvRequested(_that);case VaultUiEvent_DesktopUnlockRequested() when desktopUnlockRequested != null:
@@ -138,12 +141,13 @@ return disconnected(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function()?  locked,TResult Function()?  unlocked,TResult Function()?  syncCompleted,TResult Function( String draftJson)?  desktopEditRequested,TResult Function( String requestId,  String keyName,  String host)?  sshApprovalRequested,TResult Function( String requestId,  String rpId,  String origin,  String action)?  passkeyUvRequested,TResult Function( String reason)?  desktopUnlockRequested,TResult Function()?  disconnected,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function()?  locked,TResult Function()?  unlocked,TResult Function()?  syncCompleted,TResult Function( String id,  PlatformInt64 lastUsedUtc)?  itemUsed,TResult Function( String draftJson)?  desktopEditRequested,TResult Function( String requestId,  String keyName,  String host)?  sshApprovalRequested,TResult Function( String requestId,  String rpId,  String origin,  String action)?  passkeyUvRequested,TResult Function( String reason)?  desktopUnlockRequested,TResult Function()?  disconnected,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case VaultUiEvent_Locked() when locked != null:
 return locked();case VaultUiEvent_Unlocked() when unlocked != null:
 return unlocked();case VaultUiEvent_SyncCompleted() when syncCompleted != null:
-return syncCompleted();case VaultUiEvent_DesktopEditRequested() when desktopEditRequested != null:
+return syncCompleted();case VaultUiEvent_ItemUsed() when itemUsed != null:
+return itemUsed(_that.id,_that.lastUsedUtc);case VaultUiEvent_DesktopEditRequested() when desktopEditRequested != null:
 return desktopEditRequested(_that.draftJson);case VaultUiEvent_SshApprovalRequested() when sshApprovalRequested != null:
 return sshApprovalRequested(_that.requestId,_that.keyName,_that.host);case VaultUiEvent_PasskeyUvRequested() when passkeyUvRequested != null:
 return passkeyUvRequested(_that.requestId,_that.rpId,_that.origin,_that.action);case VaultUiEvent_DesktopUnlockRequested() when desktopUnlockRequested != null:
@@ -166,12 +170,13 @@ return disconnected();case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function()  locked,required TResult Function()  unlocked,required TResult Function()  syncCompleted,required TResult Function( String draftJson)  desktopEditRequested,required TResult Function( String requestId,  String keyName,  String host)  sshApprovalRequested,required TResult Function( String requestId,  String rpId,  String origin,  String action)  passkeyUvRequested,required TResult Function( String reason)  desktopUnlockRequested,required TResult Function()  disconnected,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function()  locked,required TResult Function()  unlocked,required TResult Function()  syncCompleted,required TResult Function( String id,  PlatformInt64 lastUsedUtc)  itemUsed,required TResult Function( String draftJson)  desktopEditRequested,required TResult Function( String requestId,  String keyName,  String host)  sshApprovalRequested,required TResult Function( String requestId,  String rpId,  String origin,  String action)  passkeyUvRequested,required TResult Function( String reason)  desktopUnlockRequested,required TResult Function()  disconnected,}) {final _that = this;
 switch (_that) {
 case VaultUiEvent_Locked():
 return locked();case VaultUiEvent_Unlocked():
 return unlocked();case VaultUiEvent_SyncCompleted():
-return syncCompleted();case VaultUiEvent_DesktopEditRequested():
+return syncCompleted();case VaultUiEvent_ItemUsed():
+return itemUsed(_that.id,_that.lastUsedUtc);case VaultUiEvent_DesktopEditRequested():
 return desktopEditRequested(_that.draftJson);case VaultUiEvent_SshApprovalRequested():
 return sshApprovalRequested(_that.requestId,_that.keyName,_that.host);case VaultUiEvent_PasskeyUvRequested():
 return passkeyUvRequested(_that.requestId,_that.rpId,_that.origin,_that.action);case VaultUiEvent_DesktopUnlockRequested():
@@ -190,12 +195,13 @@ return disconnected();}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function()?  locked,TResult? Function()?  unlocked,TResult? Function()?  syncCompleted,TResult? Function( String draftJson)?  desktopEditRequested,TResult? Function( String requestId,  String keyName,  String host)?  sshApprovalRequested,TResult? Function( String requestId,  String rpId,  String origin,  String action)?  passkeyUvRequested,TResult? Function( String reason)?  desktopUnlockRequested,TResult? Function()?  disconnected,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function()?  locked,TResult? Function()?  unlocked,TResult? Function()?  syncCompleted,TResult? Function( String id,  PlatformInt64 lastUsedUtc)?  itemUsed,TResult? Function( String draftJson)?  desktopEditRequested,TResult? Function( String requestId,  String keyName,  String host)?  sshApprovalRequested,TResult? Function( String requestId,  String rpId,  String origin,  String action)?  passkeyUvRequested,TResult? Function( String reason)?  desktopUnlockRequested,TResult? Function()?  disconnected,}) {final _that = this;
 switch (_that) {
 case VaultUiEvent_Locked() when locked != null:
 return locked();case VaultUiEvent_Unlocked() when unlocked != null:
 return unlocked();case VaultUiEvent_SyncCompleted() when syncCompleted != null:
-return syncCompleted();case VaultUiEvent_DesktopEditRequested() when desktopEditRequested != null:
+return syncCompleted();case VaultUiEvent_ItemUsed() when itemUsed != null:
+return itemUsed(_that.id,_that.lastUsedUtc);case VaultUiEvent_DesktopEditRequested() when desktopEditRequested != null:
 return desktopEditRequested(_that.draftJson);case VaultUiEvent_SshApprovalRequested() when sshApprovalRequested != null:
 return sshApprovalRequested(_that.requestId,_that.keyName,_that.host);case VaultUiEvent_PasskeyUvRequested() when passkeyUvRequested != null:
 return passkeyUvRequested(_that.requestId,_that.rpId,_that.origin,_that.action);case VaultUiEvent_DesktopUnlockRequested() when desktopUnlockRequested != null:
@@ -303,6 +309,76 @@ String toString() {
 
 
 
+
+/// @nodoc
+
+
+class VaultUiEvent_ItemUsed extends VaultUiEvent {
+  const VaultUiEvent_ItemUsed({required this.id, required this.lastUsedUtc}): super._();
+  
+
+ final  String id;
+ final  PlatformInt64 lastUsedUtc;
+
+/// Create a copy of VaultUiEvent
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$VaultUiEvent_ItemUsedCopyWith<VaultUiEvent_ItemUsed> get copyWith => _$VaultUiEvent_ItemUsedCopyWithImpl<VaultUiEvent_ItemUsed>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is VaultUiEvent_ItemUsed&&(identical(other.id, id) || other.id == id)&&(identical(other.lastUsedUtc, lastUsedUtc) || other.lastUsedUtc == lastUsedUtc));
+}
+
+
+@override
+int get hashCode {
+    return Object.hash(runtimeType,id,lastUsedUtc);
+}
+
+@override
+String toString() {
+    return 'VaultUiEvent.itemUsed(id: $id, lastUsedUtc: $lastUsedUtc)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $VaultUiEvent_ItemUsedCopyWith<$Res> implements $VaultUiEventCopyWith<$Res> {
+  factory $VaultUiEvent_ItemUsedCopyWith(VaultUiEvent_ItemUsed value, $Res Function(VaultUiEvent_ItemUsed) _then) = _$VaultUiEvent_ItemUsedCopyWithImpl;
+@useResult
+$Res call({
+ String id, PlatformInt64 lastUsedUtc
+});
+
+
+
+
+}
+/// @nodoc
+class _$VaultUiEvent_ItemUsedCopyWithImpl<$Res>
+    implements $VaultUiEvent_ItemUsedCopyWith<$Res> {
+  _$VaultUiEvent_ItemUsedCopyWithImpl(this._self, this._then);
+
+  final VaultUiEvent_ItemUsed _self;
+  final $Res Function(VaultUiEvent_ItemUsed) _then;
+
+/// Create a copy of VaultUiEvent
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? id = null,Object? lastUsedUtc = null,}) {
+  return _then(VaultUiEvent_ItemUsed(
+id: null == id ? _self.id : id // ignore: cast_nullable_to_non_nullable
+as String,lastUsedUtc: null == lastUsedUtc ? _self.lastUsedUtc : lastUsedUtc // ignore: cast_nullable_to_non_nullable
+as PlatformInt64,
+  ));
+}
+
+
+}
 
 /// @nodoc
 

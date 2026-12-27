@@ -546,6 +546,20 @@ impl CoreClient for DesktopAgentClient {
         parse_summary_list(val)
     }
 
+    async fn record_item_use(&self, id: &str, used_at_ms: Option<i64>) -> Result<i64, FrbError> {
+        let val = self
+            .request(AgentRequest::RecordItemUse {
+                id: id.to_string(),
+                used_at_ms,
+            })
+            .await?;
+        val.get("last_used_utc")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| FrbError::Internal {
+                message: "missing last_used_utc in response".to_string(),
+            })
+    }
+
     async fn get_item(&self, id: &str) -> Result<VaultItemDto, FrbError> {
         let val = self
             .request(AgentRequest::Get { id: id.to_string() })

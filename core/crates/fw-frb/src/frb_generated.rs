@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 358330594;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -560029356;
 
 // Section: executor
 
@@ -1541,6 +1541,43 @@ fn wire__crate__api__perform_autotype_impl(
         },
     )
 }
+fn wire__crate__api__record_item_use_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "record_item_use",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_id = <String>::sse_decode(&mut deserializer);
+            let api_used_at_ms = <Option<i64>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::dto::FrbError>(
+                    (move || async move {
+                        let output_ok = crate::api::record_item_use(api_id, api_used_at_ms).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__respond_passkey_uv_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -2695,6 +2732,13 @@ impl SseDecode for i32 {
     }
 }
 
+impl SseDecode for i64 {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        deserializer.cursor.read_i64::<NativeEndian>().unwrap()
+    }
+}
+
 impl SseDecode for crate::ffi_types::IdentityDataFfi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2972,6 +3016,17 @@ impl SseDecode for Option<String> {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         if (<bool>::sse_decode(deserializer)) {
             return Some(<String>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<i64> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<i64>::sse_decode(deserializer));
         } else {
             return None;
         }
@@ -3533,7 +3588,9 @@ impl SseDecode for crate::dto::VaultItemSummaryDto {
         let mut var_organizationId = <Option<String>>::sse_decode(deserializer);
         let mut var_collectionIds = <Vec<String>>::sse_decode(deserializer);
         let mut var_favorite = <bool>::sse_decode(deserializer);
+        let mut var_revisionDate = <Option<String>>::sse_decode(deserializer);
         let mut var_deletedDate = <Option<String>>::sse_decode(deserializer);
+        let mut var_lastUsedUtc = <Option<i64>>::sse_decode(deserializer);
         let mut var_hasTotp = <bool>::sse_decode(deserializer);
         let mut var_hasPasskey = <bool>::sse_decode(deserializer);
         let mut var_profile = <crate::dto::EncryptionProfileDto>::sse_decode(deserializer);
@@ -3548,7 +3605,9 @@ impl SseDecode for crate::dto::VaultItemSummaryDto {
             organization_id: var_organizationId,
             collection_ids: var_collectionIds,
             favorite: var_favorite,
+            revision_date: var_revisionDate,
             deleted_date: var_deletedDate,
+            last_used_utc: var_lastUsedUtc,
             has_totp: var_hasTotp,
             has_passkey: var_hasPasskey,
             profile: var_profile,
@@ -3572,12 +3631,20 @@ impl SseDecode for crate::events::VaultUiEvent {
                 return crate::events::VaultUiEvent::SyncCompleted;
             }
             3 => {
+                let mut var_id = <String>::sse_decode(deserializer);
+                let mut var_lastUsedUtc = <i64>::sse_decode(deserializer);
+                return crate::events::VaultUiEvent::ItemUsed {
+                    id: var_id,
+                    last_used_utc: var_lastUsedUtc,
+                };
+            }
+            4 => {
                 let mut var_draftJson = <String>::sse_decode(deserializer);
                 return crate::events::VaultUiEvent::DesktopEditRequested {
                     draft_json: var_draftJson,
                 };
             }
-            4 => {
+            5 => {
                 let mut var_requestId = <String>::sse_decode(deserializer);
                 let mut var_keyName = <String>::sse_decode(deserializer);
                 let mut var_host = <String>::sse_decode(deserializer);
@@ -3587,7 +3654,7 @@ impl SseDecode for crate::events::VaultUiEvent {
                     host: var_host,
                 };
             }
-            5 => {
+            6 => {
                 let mut var_requestId = <String>::sse_decode(deserializer);
                 let mut var_rpId = <String>::sse_decode(deserializer);
                 let mut var_origin = <String>::sse_decode(deserializer);
@@ -3599,11 +3666,11 @@ impl SseDecode for crate::events::VaultUiEvent {
                     action: var_action,
                 };
             }
-            6 => {
+            7 => {
                 let mut var_reason = <String>::sse_decode(deserializer);
                 return crate::events::VaultUiEvent::DesktopUnlockRequested { reason: var_reason };
             }
-            7 => {
+            8 => {
                 return crate::events::VaultUiEvent::Disconnected;
             }
             _ => {
@@ -3677,30 +3744,31 @@ fn pde_ffi_dispatcher_primary_impl(
         39 => wire__crate__api__passkey_assert_impl(port, ptr, rust_vec_len, data_len),
         40 => wire__crate__api__passkey_create_impl(port, ptr, rust_vec_len, data_len),
         41 => wire__crate__api__perform_autotype_impl(port, ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__respond_passkey_uv_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__respond_ssh_approval_impl(port, ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__restore_item_impl(port, ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__scan_qr_from_screenshot_impl(port, ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__search_items_impl(port, ptr, rust_vec_len, data_len),
-        47 => wire__crate__api__set_auto_lock_timeout_impl(port, ptr, rust_vec_len, data_len),
-        48 => wire__crate__api__set_biometric_unlock_impl(port, ptr, rust_vec_len, data_len),
-        49 => wire__crate__api__set_debug_mode_impl(port, ptr, rust_vec_len, data_len),
-        50 => wire__crate__api__shutdown_agent_impl(port, ptr, rust_vec_len, data_len),
-        51 => wire__crate__api__ssh_agent_status_impl(port, ptr, rust_vec_len, data_len),
-        52 => wire__crate__api__subscribe_events_stream_impl(port, ptr, rust_vec_len, data_len),
-        53 => wire__crate__api__sync_vault_impl(port, ptr, rust_vec_len, data_len),
-        54 => wire__crate__api__trash_item_impl(port, ptr, rust_vec_len, data_len),
-        55 => wire__crate__api__unlock_with_biometrics_impl(port, ptr, rust_vec_len, data_len),
-        56 => wire__crate__api__unlock_with_host_verified_biometrics_impl(
+        42 => wire__crate__api__record_item_use_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__respond_passkey_uv_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__respond_ssh_approval_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__restore_item_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__scan_qr_from_screenshot_impl(port, ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__search_items_impl(port, ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__set_auto_lock_timeout_impl(port, ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__set_biometric_unlock_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__set_debug_mode_impl(port, ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__shutdown_agent_impl(port, ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__ssh_agent_status_impl(port, ptr, rust_vec_len, data_len),
+        53 => wire__crate__api__subscribe_events_stream_impl(port, ptr, rust_vec_len, data_len),
+        54 => wire__crate__api__sync_vault_impl(port, ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__trash_item_impl(port, ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__unlock_with_biometrics_impl(port, ptr, rust_vec_len, data_len),
+        57 => wire__crate__api__unlock_with_host_verified_biometrics_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        57 => wire__crate__api__unlock_with_password_impl(port, ptr, rust_vec_len, data_len),
-        58 => wire__crate__api__update_folder_impl(port, ptr, rust_vec_len, data_len),
-        59 => wire__crate__api__update_item_impl(port, ptr, rust_vec_len, data_len),
-        60 => wire__crate__api__upload_attachment_impl(port, ptr, rust_vec_len, data_len),
+        58 => wire__crate__api__unlock_with_password_impl(port, ptr, rust_vec_len, data_len),
+        59 => wire__crate__api__update_folder_impl(port, ptr, rust_vec_len, data_len),
+        60 => wire__crate__api__update_item_impl(port, ptr, rust_vec_len, data_len),
+        61 => wire__crate__api__upload_attachment_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -4856,7 +4924,9 @@ impl flutter_rust_bridge::IntoDart for crate::dto::VaultItemSummaryDto {
             self.organization_id.into_into_dart().into_dart(),
             self.collection_ids.into_into_dart().into_dart(),
             self.favorite.into_into_dart().into_dart(),
+            self.revision_date.into_into_dart().into_dart(),
             self.deleted_date.into_into_dart().into_dart(),
+            self.last_used_utc.into_into_dart().into_dart(),
             self.has_totp.into_into_dart().into_dart(),
             self.has_passkey.into_into_dart().into_dart(),
             self.profile.into_into_dart().into_dart(),
@@ -4883,15 +4953,21 @@ impl flutter_rust_bridge::IntoDart for crate::events::VaultUiEvent {
             crate::events::VaultUiEvent::Locked => [0.into_dart()].into_dart(),
             crate::events::VaultUiEvent::Unlocked => [1.into_dart()].into_dart(),
             crate::events::VaultUiEvent::SyncCompleted => [2.into_dart()].into_dart(),
+            crate::events::VaultUiEvent::ItemUsed { id, last_used_utc } => [
+                3.into_dart(),
+                id.into_into_dart().into_dart(),
+                last_used_utc.into_into_dart().into_dart(),
+            ]
+            .into_dart(),
             crate::events::VaultUiEvent::DesktopEditRequested { draft_json } => {
-                [3.into_dart(), draft_json.into_into_dart().into_dart()].into_dart()
+                [4.into_dart(), draft_json.into_into_dart().into_dart()].into_dart()
             }
             crate::events::VaultUiEvent::SshApprovalRequested {
                 request_id,
                 key_name,
                 host,
             } => [
-                4.into_dart(),
+                5.into_dart(),
                 request_id.into_into_dart().into_dart(),
                 key_name.into_into_dart().into_dart(),
                 host.into_into_dart().into_dart(),
@@ -4903,7 +4979,7 @@ impl flutter_rust_bridge::IntoDart for crate::events::VaultUiEvent {
                 origin,
                 action,
             } => [
-                5.into_dart(),
+                6.into_dart(),
                 request_id.into_into_dart().into_dart(),
                 rp_id.into_into_dart().into_dart(),
                 origin.into_into_dart().into_dart(),
@@ -4911,9 +4987,9 @@ impl flutter_rust_bridge::IntoDart for crate::events::VaultUiEvent {
             ]
             .into_dart(),
             crate::events::VaultUiEvent::DesktopUnlockRequested { reason } => {
-                [6.into_dart(), reason.into_into_dart().into_dart()].into_dart()
+                [7.into_dart(), reason.into_into_dart().into_dart()].into_dart()
             }
-            crate::events::VaultUiEvent::Disconnected => [7.into_dart()].into_dart(),
+            crate::events::VaultUiEvent::Disconnected => [8.into_dart()].into_dart(),
             _ => {
                 unimplemented!("");
             }
@@ -5253,6 +5329,13 @@ impl SseEncode for i32 {
     }
 }
 
+impl SseEncode for i64 {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        serializer.cursor.write_i64::<NativeEndian>(self).unwrap();
+    }
+}
+
 impl SseEncode for crate::ffi_types::IdentityDataFfi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -5447,6 +5530,16 @@ impl SseEncode for Option<String> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <String>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<i64> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <i64>::sse_encode(value, serializer);
         }
     }
 }
@@ -5865,7 +5958,9 @@ impl SseEncode for crate::dto::VaultItemSummaryDto {
         <Option<String>>::sse_encode(self.organization_id, serializer);
         <Vec<String>>::sse_encode(self.collection_ids, serializer);
         <bool>::sse_encode(self.favorite, serializer);
+        <Option<String>>::sse_encode(self.revision_date, serializer);
         <Option<String>>::sse_encode(self.deleted_date, serializer);
+        <Option<i64>>::sse_encode(self.last_used_utc, serializer);
         <bool>::sse_encode(self.has_totp, serializer);
         <bool>::sse_encode(self.has_passkey, serializer);
         <crate::dto::EncryptionProfileDto>::sse_encode(self.profile, serializer);
@@ -5886,8 +5981,13 @@ impl SseEncode for crate::events::VaultUiEvent {
             crate::events::VaultUiEvent::SyncCompleted => {
                 <i32>::sse_encode(2, serializer);
             }
-            crate::events::VaultUiEvent::DesktopEditRequested { draft_json } => {
+            crate::events::VaultUiEvent::ItemUsed { id, last_used_utc } => {
                 <i32>::sse_encode(3, serializer);
+                <String>::sse_encode(id, serializer);
+                <i64>::sse_encode(last_used_utc, serializer);
+            }
+            crate::events::VaultUiEvent::DesktopEditRequested { draft_json } => {
+                <i32>::sse_encode(4, serializer);
                 <String>::sse_encode(draft_json, serializer);
             }
             crate::events::VaultUiEvent::SshApprovalRequested {
@@ -5895,7 +5995,7 @@ impl SseEncode for crate::events::VaultUiEvent {
                 key_name,
                 host,
             } => {
-                <i32>::sse_encode(4, serializer);
+                <i32>::sse_encode(5, serializer);
                 <String>::sse_encode(request_id, serializer);
                 <String>::sse_encode(key_name, serializer);
                 <String>::sse_encode(host, serializer);
@@ -5906,18 +6006,18 @@ impl SseEncode for crate::events::VaultUiEvent {
                 origin,
                 action,
             } => {
-                <i32>::sse_encode(5, serializer);
+                <i32>::sse_encode(6, serializer);
                 <String>::sse_encode(request_id, serializer);
                 <String>::sse_encode(rp_id, serializer);
                 <String>::sse_encode(origin, serializer);
                 <String>::sse_encode(action, serializer);
             }
             crate::events::VaultUiEvent::DesktopUnlockRequested { reason } => {
-                <i32>::sse_encode(6, serializer);
+                <i32>::sse_encode(7, serializer);
                 <String>::sse_encode(reason, serializer);
             }
             crate::events::VaultUiEvent::Disconnected => {
-                <i32>::sse_encode(7, serializer);
+                <i32>::sse_encode(8, serializer);
             }
             _ => {
                 unimplemented!("");

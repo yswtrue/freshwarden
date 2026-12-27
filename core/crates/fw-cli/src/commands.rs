@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::time::{Duration, Instant};
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use fw_agent::{
     AgentClient, AgentError, AgentRequest, AgentResponse, TwoFactorDto, AGENT_PROTOCOL_VERSION,
 };
@@ -45,6 +45,14 @@ pub struct Cli {
     pub command: Command,
 }
 
+/// Sort ordering for `fw list` and `fw search`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ListSort {
+    Name,
+    Recent,
+    Modified,
+}
+
 /// Supported `fw` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -61,9 +69,16 @@ pub enum Command {
     /// Sync encrypted vault state with the server
     Sync,
     /// List decrypted vault item summaries
-    List,
+    List {
+        #[arg(long, value_enum, default_value_t = ListSort::Name)]
+        sort: ListSort,
+    },
     /// Search decrypted vault items
-    Search { query: String },
+    Search {
+        query: String,
+        #[arg(long, value_enum, default_value_t = ListSort::Name)]
+        sort: ListSort,
+    },
     /// Fetch full details of a single vault item by ID
     Get { id: String },
     /// Add a new vault item
@@ -645,16 +660,26 @@ async fn run_vault_command(
             let val = call_agent(client, AgentRequest::Sync).await?;
             print_output(json_mode, OutputKind::Sync, &val)
         }
-        Command::List => {
-            let val = call_agent(client, AgentRequest::List).await?;
+        Command::List { sort } => {
+            let mut val = call_agent(client, AgentRequest::List).await?;
+            sort_summary_list(&mut val, sort);
             print_output(json_mode, OutputKind::List, &val)
         }
-        Command::Search { query } => {
-            let val = call_agent(client, AgentRequest::Search { query }).await?;
+        Command::Search { query, sort } => {
+            let mut val = call_agent(client, AgentRequest::Search { query }).await?;
+            sort_summary_list(&mut val, sort);
             print_output(json_mode, OutputKind::List, &val)
         }
         Command::Get { id } => {
-            let val = call_agent(client, AgentRequest::Get { id }).await?;
+            let val = call_agent(client, AgentRequest::Get { id: id.clone() }).await?;
+            let _ = call_agent(
+                client,
+                AgentRequest::RecordItemUse {
+                    id,
+                    used_at_ms: None,
+                },
+            )
+            .await;
             print_output(json_mode, OutputKind::Item, &val)
         }
         Command::Add(args) => {
@@ -682,8 +707,19 @@ async fn run_vault_command(
             print_output(json_mode, OutputKind::Restore, &val)
         }
         Command::Totp { target, secret } => {
-            let secret_or_uri = resolve_totp_target(client, target, secret).await?;
+            let (secret_or_uri, matched_item_id) =
+                resolve_totp_target(client, target, secret).await?;
             let val = call_agent(client, AgentRequest::Totp { secret_or_uri }).await?;
+            if let Some(id) = matched_item_id {
+                let _ = call_agent(
+                    client,
+                    AgentRequest::RecordItemUse {
+                        id,
+                        used_at_ms: None,
+                    },
+                )
+                .await;
+            }
             print_output(json_mode, OutputKind::Totp, &val)
         }
         Command::Gen(args) => {
@@ -851,13 +887,43 @@ async fn call_agent(client: &mut AgentClient, req: AgentRequest) -> Result<Value
     }
 }
 
+pub fn sort_summary_list(value: &mut Value, sort: ListSort) {
+    let Some(items) = value.as_array_mut() else {
+        return;
+    };
+    let name_id_cmp = |a: &Value, b: &Value| {
+        let a_name = a.get("name").and_then(Value::as_str).unwrap_or("");
+        let b_name = b.get("name").and_then(Value::as_str).unwrap_or("");
+        let a_id = a.get("id").and_then(Value::as_str).unwrap_or("");
+        let b_id = b.get("id").and_then(Value::as_str).unwrap_or("");
+        a_name.cmp(b_name).then_with(|| a_id.cmp(b_id))
+    };
+    match sort {
+        ListSort::Name => {}
+        ListSort::Recent => {
+            items.sort_by(|a, b| {
+                let a_used = a.get("last_used_utc").and_then(Value::as_i64);
+                let b_used = b.get("last_used_utc").and_then(Value::as_i64);
+                b_used.cmp(&a_used).then_with(|| name_id_cmp(a, b))
+            });
+        }
+        ListSort::Modified => {
+            items.sort_by(|a, b| {
+                let a_rev = a.get("revision_date").and_then(Value::as_str);
+                let b_rev = b.get("revision_date").and_then(Value::as_str);
+                b_rev.cmp(&a_rev).then_with(|| name_id_cmp(a, b))
+            });
+        }
+    }
+}
+
 async fn resolve_totp_target(
     client: &mut AgentClient,
     target: String,
     force_secret: bool,
-) -> Result<String, CliError> {
+) -> Result<(String, Option<String>), CliError> {
     if force_secret || target.starts_with("otpauth://") {
-        return Ok(target);
+        return Ok((target, None));
     }
 
     match call_agent(client, AgentRequest::Get { id: target.clone() }).await {
@@ -867,11 +933,11 @@ async fn resolve_totp_target(
                 .and_then(|d| d.get("totp"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            totp.ok_or_else(|| {
+            totp.map(|s| (s, Some(target.clone()))).ok_or_else(|| {
                 CliError::InvalidInput(format!("item `{target}` has no TOTP secret configured"))
             })
         }
-        Err(CliError::Remote { code, .. }) if code == "NOT_FOUND" => Ok(target),
+        Err(CliError::Remote { code, .. }) if code == "NOT_FOUND" => Ok((target, None)),
         Err(err) => Err(err),
     }
 }

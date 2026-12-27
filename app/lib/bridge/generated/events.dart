@@ -15,6 +15,10 @@ sealed class VaultUiEvent with _$VaultUiEvent {
   const factory VaultUiEvent.locked() = VaultUiEvent_Locked;
   const factory VaultUiEvent.unlocked() = VaultUiEvent_Unlocked;
   const factory VaultUiEvent.syncCompleted() = VaultUiEvent_SyncCompleted;
+  const factory VaultUiEvent.itemUsed({
+    required String id,
+    required PlatformInt64 lastUsedUtc,
+  }) = VaultUiEvent_ItemUsed;
   const factory VaultUiEvent.desktopEditRequested({required String draftJson}) =
       VaultUiEvent_DesktopEditRequested;
   const factory VaultUiEvent.sshApprovalRequested({

@@ -58,6 +58,7 @@ pub(crate) struct UnlockedSession {
     pub(crate) online: bool,
     pub(crate) raw_ciphers: HashMap<String, RawCipherJson>,
     pub(crate) items: HashMap<String, VaultItem>,
+    pub(crate) item_usage: HashMap<String, i64>,
     pub(crate) ephemeral_passkeys: Vec<Fido2Credential>,
 }
 
@@ -67,9 +68,22 @@ impl Drop for UnlockedSession {
             item.zeroize();
         }
         self.items.clear();
+        self.item_usage.clear();
         self.ephemeral_passkeys.zeroize();
         self.ephemeral_passkeys.clear();
     }
+}
+
+/// Orders URI-matching summaries by most recently used first, then favorites, name, and ID.
+pub(crate) fn compare_match_summaries(
+    a: &VaultItemSummary,
+    b: &VaultItemSummary,
+) -> std::cmp::Ordering {
+    b.last_used_utc
+        .cmp(&a.last_used_utc)
+        .then_with(|| b.favorite.cmp(&a.favorite))
+        .then_with(|| a.name.cmp(&b.name))
+        .then_with(|| a.id.cmp(&b.id))
 }
 
 /// Primary FreshWarden domain orchestrator managing session state, locking, sync, CRUD,
@@ -474,6 +488,7 @@ impl VaultCore {
         };
 
         let _ = self.store.replace_sync_snapshot(&snapshot);
+        let refreshed_usage = self.store.list_cipher_usage(account_id).unwrap_or_default();
         let _ = self.secrets.set_secret(
             account_id,
             SECRET_ACCESS_TOKEN,
@@ -487,6 +502,7 @@ impl VaultCore {
 
         if let Some(session) = self.session.as_mut() {
             staged.apply_to(session);
+            session.item_usage = refreshed_usage;
             session.access_token = Some(Zeroizing::new(tokens.access_token));
             session.refresh_token = tokens.refresh_token.map(Zeroizing::new);
             session.online = true;
@@ -673,8 +689,13 @@ impl VaultCore {
         };
 
         let _ = self.store.replace_sync_snapshot(&snapshot);
+        let refreshed_usage = self
+            .store
+            .list_cipher_usage(&account_id)
+            .unwrap_or_default();
         if let Some(session) = self.session.as_mut() {
             staged.apply_to(session);
+            session.item_usage = refreshed_usage;
             session.access_token = active_access;
             session.refresh_token = active_refresh;
             session.online = true;
@@ -1126,18 +1147,46 @@ impl VaultCore {
             )?
         };
         self.store.replace_sync_snapshot(&snapshot)?;
+        let account_id = snapshot.profile.account_id.clone();
+        let refreshed_usage = self.store.list_cipher_usage(&account_id)?;
 
         let session = self.session.as_mut().ok_or(CoreError::Locked)?;
         staged.apply_to(session);
+        session.item_usage = refreshed_usage;
         self.lock_policy.touch(self.clock.as_ref());
         Ok(())
+    }
+
+    /// Records a local last-used timestamp (ms) for `id` without touching the remote server.
+    ///
+    /// Works both online and offline. Returns the persisted monotonic timestamp (ms).
+    pub fn record_item_use(&mut self, id: &str, used_at_ms: Option<i64>) -> Result<i64, CoreError> {
+        let account_id = {
+            let session = self.session.as_ref().ok_or(CoreError::Locked)?;
+            if !session.items.contains_key(id) {
+                return Err(CoreError::NotFound);
+            }
+            session.account_id.clone()
+        };
+        let ts = used_at_ms
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| self.clock.wall_now_ms());
+        let persisted = self.store.record_cipher_use(&account_id, id, ts)?;
+        if let Some(session) = self.session.as_mut() {
+            session.item_usage.insert(id.to_string(), persisted);
+        }
+        self.lock_policy.touch(self.clock.as_ref());
+        Ok(persisted)
     }
 
     /// Lists lightweight summaries for all decrypted items in the unlocked vault.
     pub fn list_items(&self) -> Result<Vec<VaultItemSummary>, CoreError> {
         let session = self.require_unlocked()?;
-        let mut summaries: Vec<VaultItemSummary> =
-            session.items.values().map(VaultItem::to_summary).collect();
+        let mut summaries: Vec<VaultItemSummary> = session
+            .items
+            .values()
+            .map(|item| item.to_summary_with_usage(session.item_usage.get(&item.id).copied()))
+            .collect();
         summaries.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
         Ok(summaries)
     }
@@ -1251,13 +1300,14 @@ impl VaultCore {
                     VaultItemData::SecureNote(_) => false,
                 }
             })
-            .map(VaultItem::to_summary)
+            .map(|item| item.to_summary_with_usage(session.item_usage.get(&item.id).copied()))
             .collect();
         matches.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
         Ok(matches)
     }
 
-    /// Returns summaries for login items matching `url` under Bitwarden URI match rules.
+    /// Returns summaries for login items matching `url` under Bitwarden URI match rules,
+    /// ranked by most recently used first, then favorites, then name and ID.
     pub fn match_uris(&self, url: &str) -> Result<Vec<VaultItemSummary>, CoreError> {
         let session = self.require_unlocked()?;
         let mut matches = Vec::new();
@@ -1269,11 +1319,13 @@ impl VaultCore {
                 if login.uris.iter().any(|u| {
                     uri_match::uris_match(url, &u.uri, u.match_type, &self.extra_equivalent_domains)
                 }) {
-                    matches.push(item.to_summary());
+                    matches.push(
+                        item.to_summary_with_usage(session.item_usage.get(&item.id).copied()),
+                    );
                 }
             }
         }
-        matches.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        matches.sort_by(compare_match_summaries);
         Ok(matches)
     }
 
@@ -1379,12 +1431,31 @@ impl VaultCore {
 
     /// Signs a WebAuthn ES256 assertion using a matching passkey in the unlocked session.
     pub fn passkey_get_assertion(
-        &self,
+        &mut self,
         req: PasskeyAssertionRequest,
     ) -> Result<PasskeyAssertionResponse, CoreError> {
-        let session = self.require_unlocked()?;
-        let (cred, _item) = find_matching_passkey(session, &req)?;
-        passkey::sign_assertion(cred, &req)
+        let (response, _) = self.passkey_get_assertion_with_usage(req)?;
+        Ok(response)
+    }
+
+    /// Signs a WebAuthn ES256 assertion and returns any matched vault cipher ID plus its
+    /// recorded local last-used timestamp (ms) so agents can broadcast `ItemUsed`.
+    pub fn passkey_get_assertion_with_usage(
+        &mut self,
+        req: PasskeyAssertionRequest,
+    ) -> Result<(PasskeyAssertionResponse, Option<(String, i64)>), CoreError> {
+        let (response, used_item_id) = {
+            let session = self.require_unlocked()?;
+            let (cred, item) = find_matching_passkey(session, &req)?;
+            let resp = passkey::sign_assertion(cred, &req)?;
+            (resp, item.map(|v| v.id.clone()))
+        };
+        let used = used_item_id.and_then(|cipher_id| {
+            self.record_item_use(&cipher_id, None)
+                .ok()
+                .map(|ts| (cipher_id, ts))
+        });
+        Ok((response, used))
     }
 
     /// Exports the unlocked vault after re-verifying the user's master password locally.
@@ -1751,6 +1822,7 @@ impl VaultCore {
             online: false,
             raw_ciphers: HashMap::new(),
             items: HashMap::new(),
+            item_usage: self.store.list_cipher_usage(&profile.account_id)?,
             ephemeral_passkeys: Vec::new(),
         };
 
@@ -2127,6 +2199,7 @@ pub(crate) fn build_session_from_snapshot<'a>(
         online: session.online,
         raw_ciphers: HashMap::new(),
         items: HashMap::new(),
+        item_usage: HashMap::new(),
         ephemeral_passkeys: Vec::new(),
     };
 

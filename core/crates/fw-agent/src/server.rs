@@ -936,14 +936,39 @@ async fn dispatch_request_inner(
                 Err(err) => core_error_to_response(err),
             }
         }
+        AgentRequest::RecordItemUse { id, used_at_ms } => {
+            // Never trust client-supplied timestamps from the restricted NM endpoint.
+            let effective_ts = if endpoint == EndpointKind::RestrictedNativeMessaging {
+                None
+            } else {
+                *used_at_ms
+            };
+            let result = {
+                let mut guard = core.lock().await;
+                guard.record_item_use(id, effective_ts)
+            };
+            match result {
+                Ok(last_used_utc) => {
+                    let _ = events_tx.send(AgentEvent::ItemUsed {
+                        id: id.clone(),
+                        last_used_utc,
+                    });
+                    AgentResponse::Ok(json!({
+                        "id": id,
+                        "last_used_utc": last_used_utc,
+                    }))
+                }
+                Err(err) => core_error_to_response(err),
+            }
+        }
         AgentRequest::GetFillCredentials { id, url } => {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs() as i64;
-            let result = {
-                let guard = core.lock().await;
-                match guard.match_uris(url) {
+            let (result, recorded_use) = {
+                let mut guard = core.lock().await;
+                let res = match guard.match_uris(url) {
                     Ok(matched) => {
                         if !matched.iter().any(|item| item.id == *id) {
                             Err(None)
@@ -984,8 +1009,20 @@ async fn dispatch_request_inner(
                         }
                     }
                     Err(err) => Err(Some(err)),
-                }
+                };
+                let recorded = if res.is_ok() {
+                    guard.record_item_use(id, None).ok()
+                } else {
+                    None
+                };
+                (res, recorded)
             };
+            if let Some(last_used_utc) = recorded_use {
+                let _ = events_tx.send(AgentEvent::ItemUsed {
+                    id: id.clone(),
+                    last_used_utc,
+                });
+            }
             match result {
                 Ok(payload) => AgentResponse::Ok(payload),
                 Err(None) => AgentResponse::Err {
@@ -1473,14 +1510,25 @@ async fn dispatch_request_inner(
                 } else if state.session_epoch != captured_epoch || !guard.is_unlocked() {
                     (Err(CoreError::Locked), false)
                 } else {
-                    (guard.passkey_get_assertion(parsed.request), false)
+                    (
+                        guard.passkey_get_assertion_with_usage(parsed.request),
+                        false,
+                    )
                 }
             };
             if newly_locked {
                 let _ = events_tx.send(AgentEvent::Locked);
             }
             match result {
-                Ok(resp) => AgentResponse::Ok(passkey_assertion_response_to_json(&resp)),
+                Ok((resp, used)) => {
+                    if let Some((used_id, last_used_utc)) = used {
+                        let _ = events_tx.send(AgentEvent::ItemUsed {
+                            id: used_id,
+                            last_used_utc,
+                        });
+                    }
+                    AgentResponse::Ok(passkey_assertion_response_to_json(&resp))
+                }
                 Err(err) => core_error_to_response(err),
             }
         }

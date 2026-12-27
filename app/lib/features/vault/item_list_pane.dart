@@ -5,12 +5,67 @@ import '../../bridge/models.dart';
 import '../../l10n/app_localizations.dart';
 import '../../l10n/platform_copy.dart';
 import '../../state/providers.dart';
+import '../../state/settings_notifier.dart';
 import '../../state/vault_notifier.dart';
 import 'sidebar_nav.dart';
 
-/// Computes the filtered and fuzzy-ranked list of [VaultItemSummary] entries
+int _compareVaultItemsBySortOrder(
+  VaultItemSummary a,
+  VaultItemSummary b,
+  VaultSortOrder sortOrder,
+) {
+  int compareNameAndId() {
+    final byLower = a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    if (byLower != 0) return byLower;
+    final byName = a.name.compareTo(b.name);
+    return byName != 0 ? byName : a.id.compareTo(b.id);
+  }
+
+  switch (sortOrder) {
+    case VaultSortOrder.nameAsc:
+      return compareNameAndId();
+    case VaultSortOrder.recentlyUsed:
+      final aUsed = a.lastUsedUtc;
+      final bUsed = b.lastUsedUtc;
+      if (aUsed != null && bUsed != null) {
+        final byUsed = bUsed.compareTo(aUsed);
+        if (byUsed != 0) return byUsed;
+      } else if (aUsed != null) {
+        return -1;
+      } else if (bUsed != null) {
+        return 1;
+      }
+      return compareNameAndId();
+    case VaultSortOrder.recentlyModified:
+      final aRev = a.revisionDate;
+      final bRev = b.revisionDate;
+      final aDt = aRev != null ? DateTime.tryParse(aRev)?.toUtc() : null;
+      final bDt = bRev != null ? DateTime.tryParse(bRev)?.toUtc() : null;
+      if (aDt != null && bDt != null) {
+        final byDt = bDt.compareTo(aDt);
+        if (byDt != 0) return byDt;
+      } else if (aDt != null) {
+        return -1;
+      } else if (bDt != null) {
+        return 1;
+      } else if (aRev != null && bRev != null) {
+        final byStr = bRev.compareTo(aRev);
+        if (byStr != 0) return byStr;
+      } else if (aRev != null) {
+        return -1;
+      } else if (bRev != null) {
+        return 1;
+      }
+      return compareNameAndId();
+  }
+}
+
+/// Computes the filtered, sorted, and fuzzy-ranked list of [VaultItemSummary] entries
 /// for the active [VaultState].
-List<VaultItemSummary> filterAndRankVaultItems(VaultState vault) {
+List<VaultItemSummary> filterAndRankVaultItems(
+  VaultState vault, {
+  VaultSortOrder sortOrder = VaultSortOrder.nameAsc,
+}) {
   final filter = vault.filter;
   final query = filter.searchQuery.trim().toLowerCase();
 
@@ -32,27 +87,100 @@ List<VaultItemSummary> filterAndRankVaultItems(VaultState vault) {
       return false;
     }
     return true;
-  }).toList(growable: false);
+  }).toList();
 
   if (query.isEmpty) {
+    baseFiltered.sort((a, b) => _compareVaultItemsBySortOrder(a, b, sortOrder));
     return baseFiltered;
   }
 
-  final scored = <({VaultItemSummary item, int score, int index})>[];
+  final scored = <({VaultItemSummary item, int score})>[];
   for (var i = 0; i < baseFiltered.length; i++) {
     final item = baseFiltered[i];
     final score = _scoreItem(item, query);
     if (score >= 0) {
-      scored.add((item: item, score: score, index: i));
+      scored.add((item: item, score: score));
     }
   }
 
   scored.sort((a, b) {
     final byScore = b.score.compareTo(a.score);
-    return byScore != 0 ? byScore : a.index.compareTo(b.index);
+    return byScore != 0
+        ? byScore
+        : _compareVaultItemsBySortOrder(a.item, b.item, sortOrder);
   });
 
   return scored.map((entry) => entry.item).toList(growable: false);
+}
+
+/// Compact sort-order menu button shared by desktop and mobile vault lists.
+class VaultSortMenuButton extends ConsumerWidget {
+  const VaultSortMenuButton({
+    super.key,
+    required this.sortOrder,
+  });
+
+  final VaultSortOrder sortOrder;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l10n = AppLocalizations.of(context);
+    final scheme = Theme.of(context).colorScheme;
+
+    PopupMenuItem<VaultSortOrder> buildItem(
+      VaultSortOrder order,
+      String label,
+      Key itemKey,
+    ) {
+      final active = order == sortOrder;
+      return PopupMenuItem<VaultSortOrder>(
+        key: itemKey,
+        value: order,
+        child: Row(
+          children: [
+            SizedBox(
+              width: 20,
+              child: active
+                  ? Icon(Icons.check, size: 16, color: scheme.primary)
+                  : null,
+            ),
+            const SizedBox(width: 8),
+            Flexible(
+              child: Text(
+                label,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return PopupMenuButton<VaultSortOrder>(
+      tooltip: l10n.sortItemsTooltip,
+      initialValue: sortOrder,
+      onSelected: (next) =>
+          ref.read(settingsProvider.notifier).setVaultSortOrder(next),
+      icon: const Icon(Icons.sort, size: 18),
+      itemBuilder: (_) => [
+        buildItem(
+          VaultSortOrder.nameAsc,
+          l10n.sortByName,
+          const Key('vault_sort_option_name'),
+        ),
+        buildItem(
+          VaultSortOrder.recentlyUsed,
+          l10n.sortByRecentlyUsed,
+          const Key('vault_sort_option_recent'),
+        ),
+        buildItem(
+          VaultSortOrder.recentlyModified,
+          l10n.sortByRecentlyModified,
+          const Key('vault_sort_option_modified'),
+        ),
+      ],
+    );
+  }
 }
 
 int _scoreItem(VaultItemSummary item, String query) {
@@ -118,7 +246,8 @@ class ItemListPane extends ConsumerWidget {
     final platform = Theme.of(context).platform;
     final session = ref.watch(sessionProvider);
     final vault = ref.watch(vaultProvider);
-    final items = filterAndRankVaultItems(vault);
+    final sortOrder = ref.watch(settingsProvider.select((s) => s.vaultSortOrder));
+    final items = filterAndRankVaultItems(vault, sortOrder: sortOrder);
     final scheme = Theme.of(context).colorScheme;
 
     return Column(
@@ -154,7 +283,12 @@ class ItemListPane extends ConsumerWidget {
                       ref.read(vaultProvider.notifier).setSearchQuery(value),
                 ),
               ),
-              const SizedBox(width: 6),
+              const SizedBox(width: 4),
+              VaultSortMenuButton(
+                key: const Key('vault_sort_button'),
+                sortOrder: sortOrder,
+              ),
+              const SizedBox(width: 4),
               Tooltip(
                 message: session.online
                     ? l10n.createNewItemWithShortcut(

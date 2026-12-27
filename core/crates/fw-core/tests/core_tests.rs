@@ -5568,3 +5568,172 @@ async fn test_legacy_type0_cipher_field_and_deprecated_org_keys_fail_closed() {
 
     let _ = std::fs::remove_file(&temp_db);
 }
+
+#[tokio::test]
+async fn test_record_item_use_persists_offline_and_ranks_match_uris() {
+    let server = MockServer::start().await;
+    let crypto = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let master_key = crypto
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .unwrap();
+    let user_key = UserKey::new(vec![0x42u8; 64]);
+    let wrapped_user_key = crypto.wrap_user_key(&master_key, &user_key).unwrap();
+    let enc_name_a = crypto
+        .encrypt_v1(b"Alpha Login", user_key.as_bytes())
+        .unwrap();
+    let enc_name_b = crypto
+        .encrypt_v1(b"Beta Login", user_key.as_bytes())
+        .unwrap();
+    let enc_uri = crypto
+        .encrypt_v1(b"https://example.com/login", user_key.as_bytes())
+        .unwrap();
+    let enc_user = crypto.encrypt_v1(b"alice", user_key.as_bytes()).unwrap();
+    let enc_pass = crypto.encrypt_v1(b"pw", user_key.as_bytes()).unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-usage",
+            "refresh_token": "ref-usage",
+            "expires_in": 3600,
+            "token_type": "Bearer",
+            "Key": wrapped_user_key.0,
+            "Kdf": 0,
+            "KdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&server)
+        .await;
+
+    let cipher_a = json!({
+        "id": "cipher-a",
+        "type": 1,
+        "name": enc_name_a.0,
+        "revisionDate": "2026-12-01T00:00:00Z",
+        "login": {
+            "username": enc_user.0,
+            "password": enc_pass.0,
+            "uris": [{ "uri": enc_uri.0 }]
+        }
+    });
+    let cipher_b = json!({
+        "id": "cipher-b",
+        "type": 1,
+        "name": enc_name_b.0,
+        "revisionDate": "2026-12-10T00:00:00Z",
+        "login": {
+            "username": enc_user.0,
+            "password": enc_pass.0,
+            "uris": [{ "uri": enc_uri.0 }]
+        }
+    });
+
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": "acct-usage",
+                "email": TEST_EMAIL,
+                "key": wrapped_user_key.0
+            },
+            "folders": [],
+            "collections": [],
+            "organizations": [],
+            "ciphers": [cipher_a, cipher_b]
+        })))
+        .mount(&server)
+        .await;
+
+    let temp_db = std::env::temp_dir().join(format!("fw-core-usage-{}.db", uuid::Uuid::new_v4()));
+    let clock = Arc::new(MockClock::new(1_700_000_000));
+    let api = BitwardenApiClient::new(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        "dev-usage".to_string(),
+        "FreshWarden".to_string(),
+    )
+    .unwrap();
+    let mut core = VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        VaultStore::open(&temp_db).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        api,
+        clock.clone(),
+        300,
+    );
+
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+
+    // Unknown ID fails with NotFound.
+    assert_eq!(
+        core.record_item_use("missing-id", None),
+        Err(CoreError::NotFound)
+    );
+
+    // Before usage recording, match_uris falls back to (favorite, name, id).
+    let initial = core.match_uris("https://example.com/signin").unwrap();
+    assert_eq!(
+        initial.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+        vec!["cipher-a", "cipher-b"]
+    );
+    assert_eq!(
+        initial[0].revision_date.as_deref(),
+        Some("2026-12-01T00:00:00Z")
+    );
+    assert_eq!(initial[0].last_used_utc, None);
+
+    // Record usage for cipher-b and verify match_uris puts it first.
+    let ts_b = core.record_item_use("cipher-b", None).unwrap();
+    assert_eq!(ts_b, 1_700_000_000_000);
+    let after_b = core.match_uris("https://example.com/signin").unwrap();
+    assert_eq!(after_b[0].id, "cipher-b");
+    assert_eq!(after_b[0].last_used_utc, Some(ts_b));
+
+    // Sync preserves usage for surviving ciphers.
+    core.sync().await.unwrap();
+    let after_sync = core.match_uris("https://example.com/signin").unwrap();
+    assert_eq!(after_sync[0].id, "cipher-b");
+    assert_eq!(after_sync[0].last_used_utc, Some(ts_b));
+
+    // Offline unlock retains usage and allows offline record_item_use.
+    core.lock();
+    let account_id = AccountId("acct-usage".to_string());
+    core.unlock_with_password(&account_id, TEST_PASSWORD)
+        .unwrap();
+    assert!(!core.is_online());
+    clock.advance_wall(60);
+    let ts_a = core.record_item_use("cipher-a", None).unwrap();
+    assert_eq!(ts_a, 1_700_000_060_000);
+    let after_offline = core.match_uris("https://example.com/signin").unwrap();
+    assert_eq!(after_offline[0].id, "cipher-a");
+    assert_eq!(after_offline[1].id, "cipher-b");
+
+    // ReadOnlyVaultSession shares the same recently-used ranking.
+    let ro_store = VaultStore::open_read_only(&temp_db).unwrap();
+    let ro_session = ReadOnlyVaultSession::unlock_with_user_key(
+        &DefaultCryptoEngine,
+        &ro_store,
+        &account_id,
+        user_key,
+    )
+    .unwrap();
+    let ro_matches = ro_session.match_uris("https://example.com/signin");
+    assert_eq!(ro_matches[0].id, "cipher-a");
+    assert_eq!(ro_matches[0].last_used_utc, Some(ts_a));
+    assert_eq!(ro_matches[1].id, "cipher-b");
+    assert_eq!(ro_matches[1].last_used_utc, Some(ts_b));
+
+    let _ = std::fs::remove_file(&temp_db);
+}

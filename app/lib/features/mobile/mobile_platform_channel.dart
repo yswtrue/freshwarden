@@ -55,6 +55,9 @@ abstract class MobilePlatformHost {
     required String accountId,
     required String key,
   });
+
+  /// Drains pending non-secret AutoFill usage timestamps recorded by native extensions.
+  Future<List<Map<String, Object?>>> drainPendingAutofillUsage();
 }
 
 /// Production [MobilePlatformHost] backed by `MethodChannel('com.freshwarden/mobile_platform')`.
@@ -192,6 +195,28 @@ class MobilePlatformChannel implements MobilePlatformHost {
         'key': key,
       },
     );
+  }
+
+  @override
+  Future<List<Map<String, Object?>>> drainPendingAutofillUsage() async {
+    if (kIsWeb || !Platform.isAndroid) return const [];
+    try {
+      final raw = await _channel.invokeListMethod<dynamic>(
+        'drainPendingAutofillUsage',
+      );
+      if (raw == null) return const [];
+      final entries = <Map<String, Object?>>[];
+      for (final item in raw) {
+        if (item is Map) {
+          entries.add(item.map((k, v) => MapEntry(k.toString(), v)));
+        }
+      }
+      return entries;
+    } on MissingPluginException {
+      return const [];
+    } on PlatformException {
+      return const [];
+    }
   }
 
   static BiometricAssurance _parseAssurance(

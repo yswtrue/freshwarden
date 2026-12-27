@@ -704,7 +704,9 @@ pub struct VaultItemSummary {
     pub organization_id: Option<String>,
     pub collection_ids: Vec<String>,
     pub favorite: bool,
+    pub revision_date: Option<String>,
     pub deleted_date: Option<String>,
+    pub last_used_utc: Option<i64>,
     pub has_totp: bool,
     pub has_passkey: bool,
     pub profile: EncryptionProfile,
@@ -714,6 +716,11 @@ pub struct VaultItemSummary {
 impl VaultItem {
     /// Builds a non-secret summary view for list and search UIs.
     pub fn to_summary(&self) -> VaultItemSummary {
+        self.to_summary_with_usage(None)
+    }
+
+    /// Builds a non-secret summary view enriched with the item's local last-used timestamp (ms).
+    pub fn to_summary_with_usage(&self, last_used_utc: Option<i64>) -> VaultItemSummary {
         let (subtitle, uris, has_totp, has_passkey) = match &self.data {
             VaultItemData::Login(login) => (
                 login.username.clone(),
@@ -786,7 +793,9 @@ impl VaultItem {
             organization_id: self.organization_id.clone(),
             collection_ids: self.collection_ids.clone(),
             favorite: self.favorite,
+            revision_date: self.revision_date.clone(),
             deleted_date: self.deleted_date.clone(),
+            last_used_utc,
             has_totp,
             has_passkey,
             profile: self.profile.clone(),

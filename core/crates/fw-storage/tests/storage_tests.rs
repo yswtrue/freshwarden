@@ -608,3 +608,187 @@ fn test_delete_account_purges_only_target_account_rows() {
         Some(b"enc-bytes".as_slice())
     );
 }
+
+#[test]
+fn test_cipher_usage_migration_monotonic_prune_and_readonly_v1_compat() {
+    let dir = TempDir::new("cipher-usage");
+    let db_path = dir.path().join("vault.db");
+
+    // Seed a legacy v1 database (without `cipher_usage` table) and verify open_read_only compat.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("create v1 db");
+        conn.execute_batch(
+            "CREATE TABLE accounts (
+                account_id TEXT PRIMARY KEY,
+                server_url TEXT NOT NULL,
+                identity_url TEXT NOT NULL,
+                email TEXT NOT NULL,
+                kdf_json TEXT NOT NULL,
+                encrypted_profile_key TEXT NOT NULL,
+                encrypted_private_key TEXT,
+                user_decryption_options_json TEXT,
+                account_revision TEXT,
+                encryption_profile_hint TEXT NOT NULL,
+                last_sync_utc INTEGER
+            );
+            CREATE TABLE ciphers (
+                account_id TEXT NOT NULL,
+                cipher_id TEXT NOT NULL,
+                raw_json TEXT NOT NULL,
+                PRIMARY KEY (account_id, cipher_id),
+                FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
+            );
+            CREATE TABLE folders (
+                account_id TEXT NOT NULL,
+                folder_id TEXT NOT NULL,
+                raw_json TEXT NOT NULL,
+                PRIMARY KEY (account_id, folder_id),
+                FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
+            );
+            CREATE TABLE collections (
+                account_id TEXT NOT NULL,
+                collection_id TEXT NOT NULL,
+                raw_json TEXT NOT NULL,
+                PRIMARY KEY (account_id, collection_id),
+                FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
+            );
+            CREATE TABLE organizations (
+                account_id TEXT NOT NULL,
+                organization_id TEXT NOT NULL,
+                raw_json TEXT NOT NULL,
+                PRIMARY KEY (account_id, organization_id),
+                FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
+            );
+            CREATE TABLE encrypted_attachments (
+                account_id TEXT NOT NULL,
+                cipher_id TEXT NOT NULL,
+                attachment_id TEXT NOT NULL,
+                encrypted_bytes BLOB NOT NULL,
+                PRIMARY KEY (account_id, cipher_id, attachment_id),
+                FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
+            );
+            PRAGMA user_version = 1;",
+        )
+        .expect("init v1 schema");
+    }
+
+    let acct_a = AccountId("acct-a".to_string());
+    let acct_b = AccountId("acct-b".to_string());
+
+    // Opening v1 DB read-only returns empty usage without error.
+    {
+        let ro = VaultStore::open_read_only(&db_path).expect("open v1 readonly");
+        assert!(ro
+            .list_cipher_usage(&acct_a)
+            .expect("list empty")
+            .is_empty());
+    }
+
+    // Opening writable migrates v1 -> v2 cleanly.
+    let mut store = VaultStore::open(&db_path).expect("migrate v1 to v2");
+    let profile_for = |acct: &AccountId, email: &str| StoredAccountProfile {
+        account_id: acct.clone(),
+        server_url: "https://vw.example.com".to_string(),
+        identity_url: "https://vw.example.com/identity".to_string(),
+        email: email.to_string(),
+        kdf_json: r#"{"kdf":0,"kdfIterations":600000}"#.to_string(),
+        encrypted_profile_key: "2.a|b|c".to_string(),
+        encrypted_private_key: None,
+        user_decryption_options_json: None,
+        account_revision: None,
+        encryption_profile_hint: "v1".to_string(),
+        last_sync_utc: Some(1_700_000_000),
+    };
+
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: profile_for(&acct_a, "a@example.com"),
+            ciphers: vec![
+                ("c1".to_string(), r#"{"id":"c1"}"#.to_string()),
+                ("c2".to_string(), r#"{"id":"c2"}"#.to_string()),
+                ("c3".to_string(), r#"{"id":"c3"}"#.to_string()),
+            ],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .expect("seed acct a");
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: profile_for(&acct_b, "b@example.com"),
+            ciphers: vec![("c1".to_string(), r#"{"id":"c1"}"#.to_string())],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .expect("seed acct b");
+
+    // Monotonic MAX semantics.
+    assert_eq!(
+        store.record_cipher_use(&acct_a, "c1", 5_000).unwrap(),
+        5_000
+    );
+    assert_eq!(
+        store.record_cipher_use(&acct_a, "c1", 3_000).unwrap(),
+        5_000
+    );
+    assert_eq!(
+        store.record_cipher_use(&acct_a, "c1", 9_000).unwrap(),
+        9_000
+    );
+    assert_eq!(
+        store.record_cipher_use(&acct_a, "c2", 7_000).unwrap(),
+        7_000
+    );
+    assert_eq!(
+        store.record_cipher_use(&acct_a, "c3", 6_000).unwrap(),
+        6_000
+    );
+    assert_eq!(
+        store.record_cipher_use(&acct_b, "c1", 4_000).unwrap(),
+        4_000
+    );
+
+    // Sync pruning retains surviving ciphers and drops removed ciphers.
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: profile_for(&acct_a, "a@example.com"),
+            ciphers: vec![
+                ("c1".to_string(), r#"{"id":"c1"}"#.to_string()),
+                ("c3".to_string(), r#"{"id":"c3"}"#.to_string()),
+            ],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .expect("sync acct a without c2");
+    let usage_a = store.list_cipher_usage(&acct_a).unwrap();
+    assert_eq!(usage_a.get("c1"), Some(&9_000));
+    assert_eq!(usage_a.get("c2"), None);
+    assert_eq!(usage_a.get("c3"), Some(&6_000));
+
+    // Read-only view on v2 DB sees recorded timestamps.
+    {
+        let ro = VaultStore::open_read_only(&db_path).expect("open v2 readonly");
+        assert_eq!(
+            ro.list_cipher_usage(&acct_a).unwrap().get("c1"),
+            Some(&9_000)
+        );
+    }
+
+    // delete_raw_cipher removes its usage row.
+    store.delete_raw_cipher(&acct_a, "c3").unwrap();
+    assert_eq!(store.list_cipher_usage(&acct_a).unwrap().get("c3"), None);
+    assert_eq!(
+        store.list_cipher_usage(&acct_a).unwrap().get("c1"),
+        Some(&9_000)
+    );
+
+    // delete_account purges only target account's usage rows.
+    store.delete_account(&acct_a).unwrap();
+    assert!(store.list_cipher_usage(&acct_a).unwrap().is_empty());
+    assert_eq!(
+        store.list_cipher_usage(&acct_b).unwrap().get("c1"),
+        Some(&4_000)
+    );
+}

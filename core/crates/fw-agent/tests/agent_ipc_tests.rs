@@ -639,6 +639,17 @@ async fn test_restricted_nm_endpoint_rejects_privileged_requests() {
         .expect("nm request_desktop_edit");
     assert!(matches!(edit_resp, AgentResponse::Ok(_)));
 
+    // Earlier GetFillCredentials emitted ItemUsed on PrimaryUser only (never on NM).
+    let item_used_ev = timeout(Duration::from_secs(2), primary_events.next())
+        .await
+        .expect("primary item used timeout")
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(item_used_ev, AgentEvent::ItemUsed { ref id, .. } if id == "cipher-agent-1"),
+        "expected ItemUsed for cipher-agent-1, got {item_used_ev:?}"
+    );
+
     let primary_ev = timeout(Duration::from_secs(2), primary_events.next())
         .await
         .expect("primary desktop edit timeout")

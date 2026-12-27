@@ -128,10 +128,14 @@ export function createPopupController({
     genOutput: doc.getElementById("fw-gen-output"),
     genBtn: doc.getElementById("fw-gen-btn"),
     genCopyBtn: doc.getElementById("fw-gen-copy-btn"),
+    defaultPmCard: doc.getElementById("fw-default-pm-card"),
+    defaultPmToggle: doc.getElementById("fw-default-pm-toggle"),
+    defaultPmStatus: doc.getElementById("fw-default-pm-status"),
   };
 
   let activeTab = null;
   let currentTotpCode = "";
+  let currentTotpItemId = null;
   let currentGenerated = "";
   let totpTimer = null;
 
@@ -276,8 +280,14 @@ export function createPopupController({
         copyUserBtn.type = "button";
         copyUserBtn.className = "fw-btn fw-btn-secondary";
         copyUserBtn.textContent = "复制用户名";
-        copyUserBtn.addEventListener("click", () => {
-          void copyText(item.subtitle);
+        copyUserBtn.addEventListener("click", async () => {
+          const ok = await copyText(item.subtitle);
+          if (ok && item.id) {
+            void sendMessage(runtime, {
+              type: "freshwarden:record-item-use",
+              id: item.id,
+            });
+          }
         });
         actions.appendChild(copyUserBtn);
       }
@@ -293,6 +303,7 @@ export function createPopupController({
             secret_or_uri: item.totp,
           });
           if (resp?.ok) {
+            currentTotpItemId = item.id || null;
             renderTotp(resp.data);
           } else {
             showError(resp?.error);
@@ -306,10 +317,45 @@ export function createPopupController({
     }
   }
 
+  function renderDefaultPmState(state) {
+    if (!els.defaultPmCard) return;
+    if (!state?.supported) {
+      els.defaultPmCard.hidden = true;
+      return;
+    }
+    els.defaultPmCard.hidden = false;
+    if (els.defaultPmToggle) {
+      els.defaultPmToggle.checked = Boolean(state.enabled);
+      els.defaultPmToggle.disabled = !state.controllable;
+    }
+    if (els.defaultPmStatus) {
+      if (!state.controllable) {
+        els.defaultPmStatus.textContent = "受策略限制";
+      } else {
+        els.defaultPmStatus.textContent = state.enabled ? "已接管" : "未接管";
+      }
+    }
+  }
+
+  async function refreshDefaultPmState() {
+    if (!els.defaultPmCard) return;
+    const resp = await sendMessage(runtime, {
+      type: "freshwarden:get-default-pm-status",
+    });
+    if (resp?.ok) {
+      renderDefaultPmState(resp.data);
+    } else {
+      els.defaultPmCard.hidden = true;
+    }
+  }
+
   async function refresh() {
     clearBanners();
     stopTotpTimer();
+    currentTotpItemId = null;
     if (els.totpSection) els.totpSection.hidden = true;
+
+    void refreshDefaultPmState();
 
     activeTab = await queryActiveTab(tabs);
     const url = activeTab?.url || "";
@@ -409,8 +455,26 @@ export function createPopupController({
         },
       });
     });
-    els.totpCopyBtn?.addEventListener("click", () => {
-      void copyText(currentTotpCode);
+    els.totpCopyBtn?.addEventListener("click", async () => {
+      const ok = await copyText(currentTotpCode);
+      if (ok && currentTotpItemId) {
+        void sendMessage(runtime, {
+          type: "freshwarden:record-item-use",
+          id: currentTotpItemId,
+        });
+      }
+    });
+    els.defaultPmToggle?.addEventListener("change", async () => {
+      const desired = Boolean(els.defaultPmToggle.checked);
+      const resp = await sendMessage(runtime, {
+        type: "freshwarden:set-default-pm",
+        enabled: desired,
+      });
+      if (resp?.ok) {
+        renderDefaultPmState(resp.data);
+      } else {
+        showError(resp?.error);
+      }
     });
     els.genLength?.addEventListener("input", () => {
       if (els.genLengthLabel) {

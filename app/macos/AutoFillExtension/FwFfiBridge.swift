@@ -144,7 +144,9 @@ struct FfiItemSummary: Decodable, Equatable {
     let organizationId: String?
     let collectionIds: [String]
     let favorite: Bool
+    let revisionDate: String?
     let deletedDate: String?
+    let lastUsedUtc: Int64?
     let hasTotp: Bool
     let hasPasskey: Bool
     let profile: FfiEncryptionProfile
@@ -160,7 +162,9 @@ struct FfiItemSummary: Decodable, Equatable {
         case organizationId = "organization_id"
         case collectionIds = "collection_ids"
         case favorite
+        case revisionDate = "revision_date"
         case deletedDate = "deleted_date"
+        case lastUsedUtc = "last_used_utc"
         case hasTotp = "has_totp"
         case hasPasskey = "has_passkey"
         case profile

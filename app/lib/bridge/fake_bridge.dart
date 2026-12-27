@@ -69,6 +69,7 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
 
   int _nextId = 100;
   final Map<String, VaultItem> _items = {};
+  final Map<String, int> _lastUsedUtcById = {};
   final Map<String, FolderDto> _folders = {};
   final Map<String, OrganizationDto> _organizations = {};
   final Map<String, CollectionDto> _collections = {};
@@ -293,6 +294,7 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
       case VaultDisconnectedEvent():
         _online = false;
       case VaultSyncCompletedEvent():
+      case VaultItemUsedEvent():
       case DesktopEditRequestedEvent():
       case SshApprovalRequestedEvent():
       case PasskeyUvRequestedEvent():
@@ -581,7 +583,31 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
   @override
   Future<List<VaultItemSummary>> listItems() async {
     _requireUnlocked();
-    return _items.values.map((item) => item.toSummary()).toList(growable: false);
+    return _items.values
+        .map(
+          (item) => item.toSummary().copyWith(
+                lastUsedUtc: _lastUsedUtcById[item.id],
+              ),
+        )
+        .toList(growable: false);
+  }
+
+  @override
+  Future<int> recordItemUse(String id, {int? usedAtMs}) async {
+    _requireUnlocked();
+    if (!_items.containsKey(id)) {
+      throw FreshWardenException(
+        code: FreshWardenErrorCode.notFound,
+        message: 'Item "$id" not found',
+      );
+    }
+    final candidate =
+        (usedAtMs != null && usedAtMs > 0) ? usedAtMs : DateTime.now().millisecondsSinceEpoch;
+    final existing = _lastUsedUtcById[id];
+    final next = (existing != null && existing > candidate) ? existing : candidate;
+    _lastUsedUtcById[id] = next;
+    emitEvent(VaultUiEvent.itemUsed(id: id, lastUsedUtc: next));
+    return next;
   }
 
   @override
@@ -792,6 +818,7 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
     }
     _requireMutableItem(existing);
     _items.remove(id);
+    _lastUsedUtcById.remove(id);
   }
 
   @override

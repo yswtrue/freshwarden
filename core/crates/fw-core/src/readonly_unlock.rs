@@ -16,9 +16,9 @@ use crate::error::CoreError;
 use crate::models::{VaultItem, VaultItemData, VaultItemSummary};
 use crate::passkey::{self, PasskeyAssertionRequest, PasskeyAssertionResponse};
 use crate::session::{
-    build_session_from_snapshot, finalize_user_profile, find_matching_passkey,
-    find_matching_passkey_by_rp, load_verifying_key_from_options, validate_outer_envelope_profile,
-    UnlockedSession,
+    build_session_from_snapshot, compare_match_summaries, finalize_user_profile,
+    find_matching_passkey, find_matching_passkey_by_rp, load_verifying_key_from_options,
+    validate_outer_envelope_profile, UnlockedSession,
 };
 use crate::uri_match;
 
@@ -98,6 +98,7 @@ impl ReadOnlyVaultSession {
             online: false,
             raw_ciphers: HashMap::new(),
             items: HashMap::new(),
+            item_usage: store.list_cipher_usage(account_id)?,
             ephemeral_passkeys: Vec::new(),
         };
 
@@ -165,11 +166,13 @@ impl ReadOnlyVaultSession {
                 if login.uris.iter().any(|u| {
                     uri_match::uris_match(url, &u.uri, u.match_type, &self.extra_equivalent_domains)
                 }) {
-                    matches.push(item.to_summary());
+                    matches.push(
+                        item.to_summary_with_usage(self.session.item_usage.get(&item.id).copied()),
+                    );
                 }
             }
         }
-        matches.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        matches.sort_by(compare_match_summaries);
         matches
     }
 

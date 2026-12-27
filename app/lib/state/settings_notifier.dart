@@ -16,6 +16,12 @@ enum AppThemeMode {
   dark,
 }
 
+enum VaultSortOrder {
+  nameAsc,
+  recentlyUsed,
+  recentlyModified,
+}
+
 /// Abstract persistence backend for non-secret desktop preferences.
 ///
 /// Secrets (master passwords, keys, tokens, biometric opt-in) must never be
@@ -138,6 +144,7 @@ class AppSettings {
     this.globalHotkey = 'Ctrl+Shift+Space',
     this.closeToTray = true,
     this.debugMode = false,
+    this.vaultSortOrder = VaultSortOrder.nameAsc,
   });
 
   final AppThemeMode themeMode;
@@ -150,6 +157,7 @@ class AppSettings {
   final String globalHotkey;
   final bool closeToTray;
   final bool debugMode;
+  final VaultSortOrder vaultSortOrder;
 
   Duration get clipboardClearDuration =>
       Duration(seconds: clipboardClearSeconds);
@@ -171,6 +179,7 @@ class AppSettings {
         'globalHotkey': globalHotkey,
         'closeToTray': closeToTray,
         'debugMode': debugMode,
+        'vaultSortOrder': vaultSortOrder.name,
       };
 
   AppSettings copyWith({
@@ -184,6 +193,7 @@ class AppSettings {
     String? globalHotkey,
     bool? closeToTray,
     bool? debugMode,
+    VaultSortOrder? vaultSortOrder,
   }) {
     return AppSettings(
       themeMode: themeMode ?? this.themeMode,
@@ -200,6 +210,7 @@ class AppSettings {
       globalHotkey: globalHotkey ?? this.globalHotkey,
       closeToTray: closeToTray ?? this.closeToTray,
       debugMode: debugMode ?? this.debugMode,
+      vaultSortOrder: vaultSortOrder ?? this.vaultSortOrder,
     );
   }
 }
@@ -259,6 +270,11 @@ class SettingsNotifier extends Notifier<AppSettings> {
 
     final debugRaw = raw['debugMode'];
     final debugMode = debugRaw is bool ? debugRaw : state.debugMode;
+    final sortRaw = raw['vaultSortOrder'];
+    final vaultSortOrder = VaultSortOrder.values
+            .where((o) => o.name == sortRaw)
+            .firstOrNull ??
+        state.vaultSortOrder;
     AppDebugLog.debugMode.value = debugMode;
     if (debugMode) {
       try {
@@ -278,6 +294,7 @@ class SettingsNotifier extends Notifier<AppSettings> {
       globalHotkey: hotkey,
       closeToTray: closeToTray,
       debugMode: debugMode,
+      vaultSortOrder: vaultSortOrder,
     );
   }
 
@@ -341,6 +358,11 @@ class SettingsNotifier extends Notifier<AppSettings> {
 
   void setCloseToTray(bool closeToTray) {
     state = state.copyWith(closeToTray: closeToTray);
+    _persist();
+  }
+
+  void setVaultSortOrder(VaultSortOrder order) {
+    state = state.copyWith(vaultSortOrder: order);
     _persist();
   }
 

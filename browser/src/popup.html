@@ -70,6 +70,17 @@
           <button id="fw-gen-copy-btn" type="button" class="fw-btn fw-btn-secondary">复制</button>
         </div>
       </section>
+
+      <section id="fw-default-pm-card" class="fw-card" hidden>
+        <div class="fw-section-head">
+          <h2>浏览器默认密码管理器</h2>
+          <label class="fw-switch-label">
+            <input id="fw-default-pm-toggle" type="checkbox" />
+            <span id="fw-default-pm-status" class="fw-mono">检测中…</span>
+          </label>
+        </div>
+        <p class="fw-hint">启用后会接管浏览器内置密码保存与自动填充提示（不存储任何密文）。</p>
+      </section>
     </main>
 
     <script type="module" src="popup.mjs"></script>
