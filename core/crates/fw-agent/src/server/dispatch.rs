@@ -19,9 +19,33 @@ use crate::ssh_agent::{self, SshApprovalDecision};
 use crate::transport::LocalStream;
 
 use super::passkey_uv::{handle_passkey_assert, handle_passkey_create, handle_respond_passkey_uv};
-use super::{run_cancellable, signal_lock_cancel, snapshot_lock_cancel, ServerContext};
+use super::{
+    run_cancellable, run_cancellable_tracked, signal_lock_cancel, snapshot_lock_cancel,
+    ServerContext,
+};
 
 const MAX_DESKTOP_EDIT_BYTES: usize = 64 * 1024;
+
+pub(crate) struct DispatchOutcome {
+    pub(crate) payload: AgentResponse,
+    pub(crate) close_connection: bool,
+}
+
+impl DispatchOutcome {
+    pub(crate) fn keep_open(payload: AgentResponse) -> Self {
+        Self {
+            payload,
+            close_connection: false,
+        }
+    }
+
+    pub(crate) fn close(payload: AgentResponse) -> Self {
+        Self {
+            payload,
+            close_connection: true,
+        }
+    }
+}
 
 struct AccountStatusFields {
     account_id: Option<String>,
@@ -58,14 +82,23 @@ pub(crate) async fn dispatch_request(
     shutdown_rx: &mut watch::Receiver<bool>,
     lock_cancel_rx: &mut watch::Receiver<u64>,
     req: &AgentRequest,
-) -> AgentResponse {
+) -> DispatchOutcome {
     let dispatch_start = Instant::now();
     let req_kind = req.kind_name();
     tracing::debug!(?endpoint, request = req_kind, "ipc request start");
-    let response =
-        dispatch_request_inner(stream, endpoint, ctx, shutdown_rx, lock_cancel_rx, req).await;
+    let outcome = match req {
+        AgentRequest::PasskeyCreate { req } => {
+            handle_passkey_create(stream, endpoint, ctx, shutdown_rx, lock_cancel_rx, req).await
+        }
+        AgentRequest::PasskeyAssert { req } => {
+            handle_passkey_assert(stream, endpoint, ctx, shutdown_rx, req).await
+        }
+        other => DispatchOutcome::keep_open(
+            dispatch_request_inner(endpoint, ctx, shutdown_rx, lock_cancel_rx, other).await,
+        ),
+    };
     let elapsed_ms = dispatch_start.elapsed().as_millis() as u64;
-    match &response {
+    match &outcome.payload {
         AgentResponse::Ok(_) => {
             tracing::debug!(?endpoint, request = req_kind, elapsed_ms, "ipc request ok");
         }
@@ -74,11 +107,76 @@ pub(crate) async fn dispatch_request(
         }
         _ => {}
     }
-    response
+    outcome
+}
+
+async fn run_unlock_and_reconnect<F>(
+    ctx: &ServerContext,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    lock_cancel_rx: &mut watch::Receiver<u64>,
+    account_id: &str,
+    op: F,
+) -> AgentResponse
+where
+    F: AsyncFnOnce(&mut VaultCore) -> Result<(), CoreError>,
+{
+    let cancel_baseline = snapshot_lock_cancel(lock_cancel_rx);
+    let (unlocked, online, fields, result, emit_locked) = {
+        let mut guard = ctx.core.lock().await;
+        let was_unlocked = guard.is_unlocked();
+        {
+            let mut state = ctx.session_state.lock().await;
+            state.sync_activity(guard.activity_state());
+            state.mark_unlock_in_flight();
+        }
+        let (res, cancelled) =
+            run_cancellable_tracked(op(&mut guard), shutdown_rx, lock_cancel_rx, cancel_baseline)
+                .await;
+        let locked_on_cancel = if cancelled && guard.is_unlocked() {
+            guard.lock();
+            true
+        } else {
+            false
+        };
+        let unlocked = guard.is_unlocked();
+        let expired_during_unlock = res.is_ok() && !unlocked;
+        let emit_locked = locked_on_cancel || expired_during_unlock || (was_unlocked && !unlocked);
+        {
+            let mut state = ctx.session_state.lock().await;
+            if res.is_ok() || emit_locked {
+                state.reset_on_lock();
+            }
+            state.sync_activity(guard.activity_state());
+        }
+        let fields = account_status_fields(&guard);
+        let result = if expired_during_unlock {
+            Err(CoreError::Locked)
+        } else {
+            res
+        };
+        (unlocked, guard.is_online(), fields, result, emit_locked)
+    };
+    if emit_locked {
+        let _ = ctx.events_tx.send(AgentEvent::Locked);
+    }
+    match result {
+        Ok(()) => {
+            let _ = ctx.events_tx.send(AgentEvent::Unlocked);
+            AgentResponse::Ok(json!({
+                "account_id": account_id,
+                "unlocked": unlocked,
+                "online": online,
+                "email": fields.email,
+                "server_url": fields.server_url,
+                "encryption_profile": fields.encryption_profile,
+                "last_sync_utc": fields.last_sync_utc,
+            }))
+        }
+        Err(err) => core_error_to_response(err),
+    }
 }
 
 async fn dispatch_request_inner(
-    stream: &mut LocalStream,
     endpoint: EndpointKind,
     ctx: &ServerContext,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -293,49 +391,21 @@ async fn dispatch_request_inner(
             account_id,
             password,
         } => {
-            let cancel_baseline = snapshot_lock_cancel(lock_cancel_rx);
-            let (online, fields, result) = {
-                let mut guard = ctx.core.lock().await;
-                if guard.is_unlocked() {
-                    let mut state = ctx.session_state.lock().await;
-                    state.sync_activity(guard.activity_state());
-                    state.mark_active_now();
-                }
-                let res = run_cancellable(
-                    guard.unlock_with_password_and_reconnect(
-                        &AccountId(account_id.clone()),
-                        password.as_str(),
-                    ),
-                    shutdown_rx,
-                    lock_cancel_rx,
-                    cancel_baseline,
-                )
-                .await;
-                {
-                    let mut state = ctx.session_state.lock().await;
-                    if res.is_ok() {
-                        state.reset_on_lock();
-                    }
-                    state.sync_activity(guard.activity_state());
-                }
-                let fields = account_status_fields(&guard);
-                (guard.is_online(), fields, res)
-            };
-            match result {
-                Ok(()) => {
-                    let _ = ctx.events_tx.send(AgentEvent::Unlocked);
-                    AgentResponse::Ok(json!({
-                        "account_id": account_id,
-                        "unlocked": true,
-                        "online": online,
-                        "email": fields.email,
-                        "server_url": fields.server_url,
-                        "encryption_profile": fields.encryption_profile,
-                        "last_sync_utc": fields.last_sync_utc,
-                    }))
-                }
-                Err(err) => core_error_to_response(err),
-            }
+            run_unlock_and_reconnect(
+                ctx,
+                shutdown_rx,
+                lock_cancel_rx,
+                account_id,
+                async |guard| {
+                    guard
+                        .unlock_with_password_and_reconnect(
+                            &AccountId(account_id.clone()),
+                            password.as_str(),
+                        )
+                        .await
+                },
+            )
+            .await
         }
         AgentRequest::Lock => {
             signal_lock_cancel(&ctx.lock_cancel_tx);
@@ -828,46 +898,18 @@ async fn dispatch_request_inner(
             // only and is NOT a standalone OS biometric barrier. Desktop callers (`fw-frb` /
             // Flutter shell) must gate this IPC request behind genuine platform biometric
             // verification (`LocalAuthentication` / Windows Hello / software-gated `fprintd`).
-            let cancel_baseline = snapshot_lock_cancel(lock_cancel_rx);
-            let (online, fields, result) = {
-                let mut guard = ctx.core.lock().await;
-                if guard.is_unlocked() {
-                    let mut state = ctx.session_state.lock().await;
-                    state.sync_activity(guard.activity_state());
-                    state.mark_active_now();
-                }
-                let res = run_cancellable(
-                    guard.unlock_with_biometrics_and_reconnect(&AccountId(account_id.clone())),
-                    shutdown_rx,
-                    lock_cancel_rx,
-                    cancel_baseline,
-                )
-                .await;
-                {
-                    let mut state = ctx.session_state.lock().await;
-                    if res.is_ok() {
-                        state.reset_on_lock();
-                    }
-                    state.sync_activity(guard.activity_state());
-                }
-                let fields = account_status_fields(&guard);
-                (guard.is_online(), fields, res)
-            };
-            match result {
-                Ok(()) => {
-                    let _ = ctx.events_tx.send(AgentEvent::Unlocked);
-                    AgentResponse::Ok(json!({
-                        "unlocked": true,
-                        "online": online,
-                        "account_id": account_id,
-                        "email": fields.email,
-                        "server_url": fields.server_url,
-                        "encryption_profile": fields.encryption_profile,
-                        "last_sync_utc": fields.last_sync_utc,
-                    }))
-                }
-                Err(err) => core_error_to_response(err),
-            }
+            run_unlock_and_reconnect(
+                ctx,
+                shutdown_rx,
+                lock_cancel_rx,
+                account_id,
+                async |guard| {
+                    guard
+                        .unlock_with_biometrics_and_reconnect(&AccountId(account_id.clone()))
+                        .await
+                },
+            )
+            .await
         }
         AgentRequest::Totp { secret_or_uri } => {
             let now = SystemTime::now()
@@ -925,11 +967,8 @@ async fn dispatch_request_inner(
                 Err(err) => core_error_to_response(err),
             }
         }
-        AgentRequest::PasskeyCreate { req } => {
-            handle_passkey_create(stream, endpoint, ctx, shutdown_rx, lock_cancel_rx, req).await
-        }
-        AgentRequest::PasskeyAssert { req } => {
-            handle_passkey_assert(stream, endpoint, ctx, shutdown_rx, req).await
+        AgentRequest::PasskeyCreate { .. } | AgentRequest::PasskeyAssert { .. } => {
+            unreachable!("PasskeyCreate/PasskeyAssert are dispatched in dispatch_request")
         }
         AgentRequest::RespondPasskeyUv {
             request_id,

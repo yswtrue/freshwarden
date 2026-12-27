@@ -1079,3 +1079,172 @@ async fn test_embedded_core_login_api_key_clears_last_sync() {
     assert!(!follow_up.unlocked);
     assert_eq!(follow_up.last_sync_utc, Some(1_700_005_000));
 }
+
+#[tokio::test]
+async fn test_embedded_core_unlock_and_biometric_unlock_idle_expiry_mid_reconnect_fail_closed() {
+    use std::sync::atomic::AtomicBool;
+
+    let mock = MockServer::start().await;
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let master_key = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .expect("derive master key");
+    let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let enc_user_key = wrap_user_key_v2(&master_key, &user_key, None)
+        .expect("wrap user key v2")
+        .0;
+
+    let clock = Arc::new(MockClock::new(1_700_000_000));
+    let advance_on_sync = Arc::new(AtomicBool::new(false));
+    let sync_body = json!({
+        "profile": {
+            "id": TEST_ACCOUNT_ID,
+            "email": TEST_EMAIL,
+            "key": enc_user_key
+        },
+        "ciphers": [],
+        "folders": [],
+        "collections": [],
+        "organizations": []
+    });
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "emb-mid-access",
+            "refresh_token": "emb-mid-refresh",
+            "expires_in": 3600,
+            "Key": enc_user_key,
+            "Kdf": 0,
+            "KdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with({
+            let clock = Arc::clone(&clock);
+            let advance_on_sync = Arc::clone(&advance_on_sync);
+            let sync_body = sync_body.clone();
+            move |_req: &Request| {
+                if advance_on_sync.load(Ordering::SeqCst) {
+                    clock.advance_both(Duration::from_secs(61));
+                }
+                ResponseTemplate::new(200).set_body_json(sync_body.clone())
+            }
+        })
+        .mount(&mock)
+        .await;
+
+    let dir = TempDir::new("fw-emb-unlock-mid-idle");
+    let client = EmbeddedCoreClient::open(
+        EmbeddedCoreConfig {
+            db_path: dir.db_path(),
+            server_url: Some(mock.uri()),
+            custom_ca_pem: None,
+            idle_timeout_secs: 60,
+            idle_check_interval: Duration::from_secs(60),
+            device_id: "test-mobile-mid-idle".to_string(),
+            device_name: "Test Mobile Mid Idle".to_string(),
+        },
+        Arc::new(InMemorySecretStore::new()),
+        clock.clone(),
+    )
+    .expect("open embedded client");
+
+    let mut events = client.subscribe_events().await.expect("subscribe events");
+
+    let login_status = client
+        .login_password(LoginPasswordRequest {
+            server_url: mock.uri(),
+            custom_ca_pem: None,
+            email: TEST_EMAIL.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
+            two_factor: None,
+            new_device_otp: None,
+        })
+        .await
+        .expect("login");
+    assert!(login_status.unlocked);
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .unwrap()
+            .unwrap(),
+        VaultUiEvent::Unlocked
+    );
+
+    client
+        .set_biometric_unlock(true)
+        .await
+        .expect("enable biometric unlock");
+    client.lock().await.expect("lock");
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .unwrap()
+            .unwrap(),
+        VaultUiEvent::Locked
+    );
+
+    // Expire idle timeout during reconnect `/api/sync`.
+    advance_on_sync.store(true, Ordering::SeqCst);
+
+    // 1. Password unlock must return FrbError::Locked and emit VaultUiEvent::Locked.
+    let pw_err = client
+        .unlock(UnlockRequest {
+            account_id: TEST_ACCOUNT_ID.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
+        })
+        .await
+        .expect_err("password unlock must fail closed when auto-locked mid-reconnect");
+    assert!(
+        matches!(pw_err, FrbError::Locked { .. }),
+        "expected FrbError::Locked, got {pw_err:?}"
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("locked event timeout")
+            .expect("event present"),
+        VaultUiEvent::Locked
+    );
+    assert!(
+        !client.status().await.expect("status").unlocked,
+        "vault must remain locked"
+    );
+
+    // 2. Biometric unlock must return FrbError::Locked and emit VaultUiEvent::Locked.
+    let bio_err = client
+        .unlock_with_biometrics(TEST_ACCOUNT_ID)
+        .await
+        .expect_err("biometric unlock must fail closed when auto-locked mid-reconnect");
+    assert!(
+        matches!(bio_err, FrbError::Locked { .. }),
+        "expected FrbError::Locked, got {bio_err:?}"
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("locked event timeout")
+            .expect("event present"),
+        VaultUiEvent::Locked
+    );
+    assert!(
+        !client.status().await.expect("status").unlocked,
+        "vault must remain locked"
+    );
+}

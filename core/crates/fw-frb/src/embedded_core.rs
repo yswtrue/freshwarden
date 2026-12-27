@@ -550,17 +550,30 @@ impl CoreClient for EmbeddedCoreClient {
     }
 
     async fn unlock(&self, req: UnlockRequest) -> Result<SessionStatusDto, FrbError> {
-        let (result, snapshot) = {
+        let (was_unlocked, result, unlocked, snapshot) = {
             let mut guard = self.core.lock().await;
+            let was_unlocked = guard.is_unlocked();
             let res = guard
                 .unlock_with_password_and_reconnect(
                     &AccountId(req.account_id),
                     req.password.as_str(),
                 )
                 .await;
-            (res, self.status_snapshot(&guard))
+            let unlocked = guard.is_unlocked();
+            (was_unlocked, res, unlocked, self.status_snapshot(&guard))
         };
-        result.map_err(FrbError::from)?;
+        if let Err(err) = result {
+            if was_unlocked && !unlocked {
+                self.record_debug_event("vault locked during password unlock attempt");
+                let _ = self.events_tx.send(VaultUiEvent::Locked);
+            }
+            return Err(FrbError::from(err));
+        }
+        if !unlocked {
+            self.record_debug_event("vault auto-locked during password unlock reconnect");
+            let _ = self.events_tx.send(VaultUiEvent::Locked);
+            return Err(FrbError::from(CoreError::Locked));
+        }
         self.ensure_idle_watcher();
         self.record_debug_event("unlocked with password");
         let _ = self.events_tx.send(VaultUiEvent::Unlocked);
@@ -568,14 +581,27 @@ impl CoreClient for EmbeddedCoreClient {
     }
 
     async fn unlock_with_biometrics(&self, account_id: &str) -> Result<SessionStatusDto, FrbError> {
-        let (result, snapshot) = {
+        let (was_unlocked, result, unlocked, snapshot) = {
             let mut guard = self.core.lock().await;
+            let was_unlocked = guard.is_unlocked();
             let res = guard
                 .unlock_with_biometrics_and_reconnect(&AccountId(account_id.to_string()))
                 .await;
-            (res, self.status_snapshot(&guard))
+            let unlocked = guard.is_unlocked();
+            (was_unlocked, res, unlocked, self.status_snapshot(&guard))
         };
-        result.map_err(FrbError::from)?;
+        if let Err(err) = result {
+            if was_unlocked && !unlocked {
+                self.record_debug_event("vault locked during biometric unlock attempt");
+                let _ = self.events_tx.send(VaultUiEvent::Locked);
+            }
+            return Err(FrbError::from(err));
+        }
+        if !unlocked {
+            self.record_debug_event("vault auto-locked during biometric unlock reconnect");
+            let _ = self.events_tx.send(VaultUiEvent::Locked);
+            return Err(FrbError::from(CoreError::Locked));
+        }
         self.ensure_idle_watcher();
         self.record_debug_event("unlocked with biometrics");
         let _ = self.events_tx.send(VaultUiEvent::Unlocked);

@@ -55,6 +55,7 @@ pub(crate) struct SessionGuardState {
     pub(crate) pending_desktop_edits: VecDeque<PendingDesktopEdit>,
     pub(crate) primary_subscribers: usize,
     pub(crate) unlocked: bool,
+    pub(crate) unlock_in_flight_started: Option<(Instant, i64)>,
     pub(crate) last_monotonic: Option<Instant>,
     pub(crate) last_wall: Option<i64>,
     pub(crate) idle_timeout_secs: u64,
@@ -69,6 +70,7 @@ impl SessionGuardState {
         self.ssh_grace_grants.clear();
         self.ssh_identity_cache = None;
         self.unlocked = false;
+        self.unlock_in_flight_started = None;
         self.last_monotonic = None;
         self.last_wall = None;
     }
@@ -77,6 +79,7 @@ impl SessionGuardState {
     /// [`VaultCore::activity_state`] so the background idle watcher never drifts from `LockPolicy`.
     pub(crate) fn sync_activity(&mut self, activity: VaultActivityState) {
         self.unlocked = activity.unlocked;
+        self.unlock_in_flight_started = None;
         self.idle_timeout_secs = activity.idle_timeout_secs;
         self.last_monotonic = activity.last_monotonic;
         self.last_wall = activity.last_wall;
@@ -96,13 +99,37 @@ impl SessionGuardState {
         }
     }
 
+    /// Tracks an in-flight unlock/reconnect call while `core` is locked by the unlock task so
+    /// `run_idle_lock_watcher` can cancel a stalled reconnect once `idle_timeout_secs` elapses.
+    pub(crate) fn mark_unlock_in_flight(&mut self) {
+        let now_mono = Instant::now();
+        let now_wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        if self.unlocked {
+            self.last_monotonic = Some(now_mono);
+            self.last_wall = Some(now_wall);
+            self.unlock_in_flight_started = None;
+        } else {
+            self.unlock_in_flight_started = Some((now_mono, now_wall));
+        }
+    }
+
     /// Dual-clock idle check mirroring `LockPolicy::is_expired` while `core` is locked by another
-    /// task (e.g. a slow HTTP request).
+    /// task (e.g. a slow HTTP request or unlock reconnect).
     pub(crate) fn is_idle_expired(&self) -> bool {
-        if !self.unlocked || self.idle_timeout_secs == 0 {
+        if self.idle_timeout_secs == 0 {
             return false;
         }
-        let (Some(last_mono), Some(last_wall)) = (self.last_monotonic, self.last_wall) else {
+        let (last_mono, last_wall) = if self.unlocked {
+            let (Some(m), Some(w)) = (self.last_monotonic, self.last_wall) else {
+                return false;
+            };
+            (m, w)
+        } else if let Some((m, w)) = self.unlock_in_flight_started {
+            (m, w)
+        } else {
             return false;
         };
         let mono_elapsed = last_mono.elapsed().as_secs();
@@ -615,24 +642,35 @@ pub(crate) fn snapshot_lock_cancel(lock_cancel_rx: &mut watch::Receiver<u64>) ->
     *lock_cancel_rx.borrow_and_update()
 }
 
+pub(crate) async fn run_cancellable_tracked<T>(
+    fut: impl Future<Output = Result<T, CoreError>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    lock_cancel_rx: &mut watch::Receiver<u64>,
+    cancel_baseline: u64,
+) -> (Result<T, CoreError>, bool) {
+    if *shutdown_rx.borrow_and_update() {
+        return (Err(CoreError::Locked), true);
+    }
+    if *lock_cancel_rx.borrow_and_update() != cancel_baseline {
+        return (Err(CoreError::Locked), true);
+    }
+    tokio::select! {
+        biased;
+        _ = shutdown_rx.changed() => (Err(CoreError::Locked), true),
+        _ = lock_cancel_rx.changed() => (Err(CoreError::Locked), true),
+        res = fut => (res, false),
+    }
+}
+
 pub(crate) async fn run_cancellable<T>(
     fut: impl Future<Output = Result<T, CoreError>>,
     shutdown_rx: &mut watch::Receiver<bool>,
     lock_cancel_rx: &mut watch::Receiver<u64>,
     cancel_baseline: u64,
 ) -> Result<T, CoreError> {
-    if *shutdown_rx.borrow_and_update() {
-        return Err(CoreError::Locked);
-    }
-    if *lock_cancel_rx.borrow_and_update() != cancel_baseline {
-        return Err(CoreError::Locked);
-    }
-    tokio::select! {
-        biased;
-        _ = shutdown_rx.changed() => Err(CoreError::Locked),
-        _ = lock_cancel_rx.changed() => Err(CoreError::Locked),
-        res = fut => res,
-    }
+    run_cancellable_tracked(fut, shutdown_rx, lock_cancel_rx, cancel_baseline)
+        .await
+        .0
 }
 
 async fn drain_tasks_bounded(tasks: &mut JoinSet<()>, grace: Duration) {
@@ -887,7 +925,7 @@ async fn handle_connection(
             .await;
         }
 
-        let payload = dispatch_request(
+        let outcome = dispatch_request(
             &mut stream,
             endpoint,
             &ctx,
@@ -899,8 +937,12 @@ async fn handle_connection(
         let resp_frame = AgentFrame {
             protocol_version: AGENT_PROTOCOL_VERSION,
             request_id,
-            payload,
+            payload: outcome.payload,
         };
+        if outcome.close_connection {
+            let _ = write_frame_timed(&mut stream, &resp_frame).await;
+            return Ok(());
+        }
         write_frame_timed(&mut stream, &resp_frame).await?;
     }
 }

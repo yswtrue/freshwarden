@@ -1086,17 +1086,21 @@ impl CoreClient for DesktopAgentClient {
 
         tokio::spawn(async move {
             loop {
-                match stream.next().await {
-                    Ok(Some(ev)) => {
-                        if let Some(ui_ev) = VaultUiEvent::from_agent_event(ev) {
-                            if tx.send(ui_ev).await.is_err() {
-                                return;
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    next = stream.next() => match next {
+                        Ok(Some(ev)) => {
+                            if let Some(ui_ev) = VaultUiEvent::from_agent_event(ev) {
+                                if tx.send(ui_ev).await.is_err() {
+                                    return;
+                                }
                             }
                         }
-                    }
-                    Ok(None) | Err(_) => {
-                        let _ = tx.send(VaultUiEvent::Disconnected).await;
-                        return;
+                        Ok(None) | Err(_) => {
+                            let _ = tx.send(VaultUiEvent::Disconnected).await;
+                            return;
+                        }
                     }
                 }
             }
@@ -1290,6 +1294,59 @@ mod tests {
             "connect_lock serialized spawns; expected at most 2 sequential spawns, got {lines}"
         );
         assert!(lines >= 1, "expected at least 1 spawn");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_subscribe_events_drop_immediately_closes_ipc_socket() {
+        use fw_agent::protocol::{read_frame, write_frame};
+        use fw_agent::{AgentFrame, AGENT_PROTOCOL_VERSION};
+        use tokio::io::AsyncReadExt;
+
+        let dir = unique_test_dir("subscribe-drop-eof");
+        let endpoint = dir.join("events.sock");
+        let listener = tokio::net::UnixListener::bind(&endpoint).expect("bind events socket");
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600 events socket");
+
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept subscriber");
+            let req = read_frame::<_, AgentRequest>(&mut stream)
+                .await
+                .expect("read subscribe frame")
+                .expect("subscribe request frame");
+            assert!(matches!(req.payload, AgentRequest::SubscribeEvents));
+
+            let ack = AgentFrame {
+                protocol_version: AGENT_PROTOCOL_VERSION,
+                request_id: req.request_id,
+                payload: AgentResponse::Ok(serde_json::json!({ "subscribed": true })),
+            };
+            write_frame(&mut stream, &ack)
+                .await
+                .expect("write subscribe ack");
+
+            // Never send any event frame: dropping `VaultEventStream` must immediately close the
+            // client socket and surface EOF on this probe read.
+            let mut probe = [0u8; 1];
+            stream.read(&mut probe).await
+        });
+
+        let client = DesktopAgentClient::with_endpoint(&endpoint);
+        let events = client
+            .subscribe_events()
+            .await
+            .expect("subscribe_events ok");
+
+        drop(events);
+
+        let eof = tokio::time::timeout(Duration::from_secs(1), server_task)
+            .await
+            .expect("dropping VaultEventStream must close IPC socket promptly")
+            .expect("join server task")
+            .expect("read probe");
+        assert_eq!(eof, 0, "expected EOF (0 bytes read) after dropping stream");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

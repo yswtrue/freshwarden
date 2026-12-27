@@ -1390,3 +1390,97 @@ async fn test_desktop_agent_control_connection_locks_promptly_during_slow_sync()
     server.shutdown();
     let _ = handle.await;
 }
+
+#[tokio::test]
+async fn test_desktop_agent_subscribe_events_drop_decrements_primary_subscribers_and_queues_edits()
+{
+    let dir = TempEndpointDir::new("fw-frb-sub-drop");
+    let (_mock, server, handle) = setup_mocked_agent(&dir).await;
+
+    let client = DesktopAgentClient::with_endpoint(dir.primary());
+    let mut nm = AgentClient::connect(&dir.nm()).await.expect("connect nm");
+
+    let events = client
+        .subscribe_events()
+        .await
+        .expect("subscribe_events initial");
+
+    // While `events` is alive, `fw-agent` sees `primary_subscribers == 1`.
+    match nm
+        .call(AgentRequest::RequestDesktopUnlock {
+            reason: "check-connected".to_string(),
+        })
+        .await
+        .expect("request desktop unlock while subscribed")
+    {
+        fw_agent::AgentResponse::Ok(v) => {
+            assert_eq!(v["primary_connected"], json!(true));
+        }
+        other => panic!("expected Ok response, got {other:?}"),
+    }
+
+    // Drop `VaultEventStream` without emitting any further events. The forwarding task must select
+    // on `tx.closed()`, drop `EventStream`, trigger EOF on `fw-agent`, and decrement
+    // `primary_subscribers` to 0 immediately.
+    drop(events);
+
+    let mut disconnected = false;
+    for _ in 0..40 {
+        match nm
+            .call(AgentRequest::RequestDesktopUnlock {
+                reason: "check-disconnected".to_string(),
+            })
+            .await
+            .expect("request desktop unlock after drop")
+        {
+            fw_agent::AgentResponse::Ok(v) if v["primary_connected"] == json!(false) => {
+                disconnected = true;
+                break;
+            }
+            fw_agent::AgentResponse::Ok(_) => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            other => panic!("unexpected response polling primary_connected: {other:?}"),
+        }
+    }
+    assert!(
+        disconnected,
+        "dropping VaultEventStream must promptly decrement fw-agent primary_subscribers to 0"
+    );
+
+    // Because `primary_subscribers == 0`, `RequestDesktopEdit` must queue the draft instead of
+    // broadcasting it to a dead subscriber task, so the next subscriber replays it intact.
+    let draft = json!({
+        "name": "Queued Draft After Drop",
+        "username": "alice@example.com",
+        "uri": "https://queued.example.com"
+    });
+    assert!(matches!(
+        nm.call(AgentRequest::RequestDesktopEdit {
+            draft: draft.clone()
+        })
+        .await
+        .expect("request desktop edit"),
+        fw_agent::AgentResponse::Ok(_)
+    ));
+
+    let mut reconnected_events = client
+        .subscribe_events()
+        .await
+        .expect("subscribe_events reconnect");
+    let replayed = timeout(Duration::from_secs(2), reconnected_events.next())
+        .await
+        .expect("replayed desktop edit timeout")
+        .expect("replayed event present");
+    match replayed {
+        VaultUiEvent::DesktopEditRequested { draft_json } => {
+            let parsed: Value = serde_json::from_str(&draft_json).expect("valid draft json");
+            assert_eq!(parsed, draft);
+        }
+        other => panic!("expected replayed DesktopEditRequested, got {other:?}"),
+    }
+
+    drop(reconnected_events);
+    server.shutdown();
+    let _ = handle.await;
+}

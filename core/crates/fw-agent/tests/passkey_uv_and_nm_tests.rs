@@ -1509,3 +1509,204 @@ async fn test_nm_persistent_passkey_create_approval_and_master_password_retry() 
     server.shutdown();
     handle.await.expect("server join");
 }
+
+#[tokio::test]
+async fn test_passkey_uv_unexpected_client_bytes_returns_invalid_request_and_closes_connection() {
+    use fw_agent::protocol::{read_frame, write_frame};
+    use fw_agent::{AgentFrame, AGENT_PROTOCOL_VERSION};
+    use tokio::io::AsyncWriteExt;
+
+    let dir = TempEndpointDir::new("fw-agent-uv-desync-close");
+    let (server, handle) = spawn_server(&dir).await;
+
+    let mut primary = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect primary");
+    let mut primary_events = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect primary events")
+        .subscribe_events()
+        .await
+        .expect("subscribe primary events");
+
+    assert!(matches!(
+        primary
+            .call(AgentRequest::Unlock {
+                account_id: TEST_ACCOUNT_ID.to_string(),
+                password: zeroize::Zeroizing::new(TEST_PASSWORD.to_string()),
+            })
+            .await
+            .expect("unlock"),
+        AgentResponse::Ok(_)
+    ));
+    assert_eq!(
+        timeout(Duration::from_secs(2), primary_events.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        AgentEvent::Unlocked
+    );
+
+    // Seed a passkey for `example.com` so `PasskeyAssert` passes precondition checks and enters
+    // `await_passkey_uv`.
+    assert!(matches!(
+        primary
+            .call(AgentRequest::PasskeyCreate {
+                req: json!({
+                    "rp_id": "example.com",
+                    "rp_name": "Example",
+                    "user_id": URL_SAFE_NO_PAD.encode(b"user-seed-assert"),
+                    "user_name": "alice@example.com",
+                    "user_display_name": "Alice",
+                    "challenge": URL_SAFE_NO_PAD.encode(b"challenge-seed-assert"),
+                    "origin": "https://example.com",
+                    "cipher_id": TEST_CIPHER_ID,
+                    "uv_verified": true
+                }),
+            })
+            .await
+            .expect("seed passkey"),
+        AgentResponse::Ok(_)
+    ));
+
+    let cases: [(&str, AgentRequest, bool); 2] = [
+        (
+            "PasskeyCreate",
+            AgentRequest::PasskeyCreate {
+                req: json!({
+                    "rp_id": "example.com",
+                    "rp_name": "Example",
+                    "user_id": URL_SAFE_NO_PAD.encode(b"user-desync"),
+                    "user_name": "alice@example.com",
+                    "user_display_name": "Alice",
+                    "challenge": URL_SAFE_NO_PAD.encode(b"challenge-desync-create"),
+                    "origin": "https://example.com",
+                    "user_verification": "required"
+                }),
+            },
+            true,
+        ),
+        (
+            "PasskeyAssert",
+            AgentRequest::PasskeyAssert {
+                req: json!({
+                    "rp_id": "example.com",
+                    "challenge": URL_SAFE_NO_PAD.encode(b"challenge-desync-assert"),
+                    "origin": "https://example.com",
+                    "allow_credential_ids": [],
+                    "user_verification": "required"
+                }),
+            },
+            false,
+        ),
+    ];
+
+    for (label, uv_req, send_full_frame) in cases {
+        let mut raw_stream = fw_agent::transport::connect(&dir.nm())
+            .await
+            .expect("connect raw nm");
+
+        let req_frame = AgentFrame {
+            protocol_version: AGENT_PROTOCOL_VERSION,
+            request_id: 77,
+            payload: uv_req,
+        };
+        write_frame(&mut raw_stream, &req_frame)
+            .await
+            .expect("write uv request");
+
+        let uv_req_id = match timeout(Duration::from_secs(2), primary_events.next())
+            .await
+            .expect("uv event timeout")
+            .expect("event stream ok")
+            .expect("event")
+        {
+            AgentEvent::PasskeyUvRequested { request_id, .. } => request_id,
+            other => panic!("{label}: expected PasskeyUvRequested, got {other:?}"),
+        };
+
+        // Write unexpected client bytes while UV approval is pending.
+        if send_full_frame {
+            let unexpected = AgentFrame {
+                protocol_version: AGENT_PROTOCOL_VERSION,
+                request_id: 78,
+                payload: AgentRequest::Status,
+            };
+            write_frame(&mut raw_stream, &unexpected)
+                .await
+                .expect("write unexpected pipelined frame");
+        } else {
+            raw_stream
+                .write_all(&[0xFF])
+                .await
+                .expect("write single unexpected byte");
+            raw_stream.flush().await.expect("flush single byte");
+        }
+
+        // Server must return INVALID_REQUEST for request 77...
+        let resp = timeout(
+            Duration::from_secs(2),
+            read_frame::<_, AgentResponse>(&mut raw_stream),
+        )
+        .await
+        .expect("response timeout")
+        .expect("read response ok")
+        .expect("response frame present");
+        assert_eq!(resp.request_id, 77, "{label}: response request_id mismatch");
+        assert!(
+            matches!(resp.payload, AgentResponse::Err { ref code, .. } if code == "INVALID_REQUEST"),
+            "{label}: expected INVALID_REQUEST, got {:?}",
+            resp.payload
+        );
+
+        // ...and immediately close the connection (EOF or peer reset when unread pipelined bytes
+        // remain in the kernel receive buffer) instead of looping with a 1-byte-desynced buffer.
+        let after = timeout(
+            Duration::from_secs(2),
+            read_frame::<_, AgentResponse>(&mut raw_stream),
+        )
+        .await
+        .expect("connection close timeout");
+        if send_full_frame {
+            match after {
+                Ok(None) => {}
+                Err(fw_agent::AgentError::Io(ref io_err))
+                    if matches!(
+                        io_err.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::UnexpectedEof
+                    ) => {}
+                other => {
+                    panic!(
+                        "{label}: expected server to close connection after INVALID_REQUEST, got {other:?}"
+                    );
+                }
+            }
+        } else {
+            assert!(
+                matches!(after, Ok(None)),
+                "{label}: expected clean EOF after 1-byte unexpected probe, got {after:?}"
+            );
+        }
+
+        // Pending UV slot must also be evicted.
+        let stale = primary
+            .call(AgentRequest::RespondPasskeyUv {
+                request_id: uv_req_id,
+                approved: true,
+                uv_verified: true,
+                master_password: None,
+            })
+            .await
+            .expect("respond stale uv");
+        assert!(
+            matches!(stale, AgentResponse::Err { ref code, .. } if code == "NOT_FOUND"),
+            "{label}: expected pending UV slot evicted (NOT_FOUND), got {stale:?}"
+        );
+    }
+
+    server.shutdown();
+    handle.await.expect("server join");
+}

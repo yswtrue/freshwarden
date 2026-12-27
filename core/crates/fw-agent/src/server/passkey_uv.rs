@@ -14,6 +14,7 @@ use crate::protocol::{
 };
 use crate::transport::LocalStream;
 
+use super::dispatch::DispatchOutcome;
 use super::{run_cancellable, snapshot_lock_cancel, ServerContext, SessionGuardState};
 
 const MAX_EPHEMERAL_PASSKEYS_PER_SESSION: usize = 64;
@@ -95,21 +96,21 @@ async fn await_passkey_uv(
     ctx: &ServerContext,
     shutdown_rx: &mut watch::Receiver<bool>,
     prompt: PasskeyUvPrompt<'_>,
-) -> Result<bool, AgentResponse> {
+) -> Result<bool, DispatchOutcome> {
     let (tx, mut rx) = oneshot::channel();
     let request_id = {
         let mut state = ctx.session_state.lock().await;
         if state.primary_subscribers == 0 {
-            return Err(AgentResponse::err(
+            return Err(DispatchOutcome::keep_open(AgentResponse::err(
                 "NO_APPROVER",
                 "no desktop client connected to perform user verification",
-            ));
+            )));
         }
         if state.pending_uv_approvals.len() >= MAX_PENDING_UV_APPROVALS {
-            return Err(AgentResponse::err(
+            return Err(DispatchOutcome::keep_open(AgentResponse::err(
                 "RATE_LIMITED",
                 "too many pending passkey verification requests",
-            ));
+            )));
         }
         state.next_uv_request_id = state.next_uv_request_id.wrapping_add(1);
         let id = format!("pk-uv-{}", state.next_uv_request_id);
@@ -137,50 +138,52 @@ async fn await_passkey_uv(
         res = &mut rx => {
             guard.armed = false;
             match res {
-                Ok(PasskeyUvDecision { approved: false, .. }) => Err(AgentResponse::err(
-                    "USER_CANCELLED",
-                    "passkey user verification was cancelled",
+                Ok(PasskeyUvDecision { approved: false, .. }) => Err(DispatchOutcome::keep_open(
+                    AgentResponse::err(
+                        "USER_CANCELLED",
+                        "passkey user verification was cancelled",
+                    ),
                 )),
                 Ok(PasskeyUvDecision { approved: true, uv_verified: false }) => {
                     if prompt.uv_required {
-                        Err(AgentResponse::err(
+                        Err(DispatchOutcome::keep_open(AgentResponse::err(
                             "UV_REQUIRED",
                             "passkey operation requires completed user verification",
-                        ))
+                        )))
                     } else {
                         Ok(false)
                     }
                 }
                 Ok(PasskeyUvDecision { approved: true, uv_verified: true }) => Ok(true),
-                Err(_) => Err(core_error_to_response(CoreError::Locked)),
+                Err(_) => Err(DispatchOutcome::keep_open(core_error_to_response(CoreError::Locked))),
             }
         }
         read_res = stream.read(&mut probe) => {
             ctx.session_state.lock().await.pending_uv_approvals.remove(&request_id);
             guard.armed = false;
             match read_res {
-                Ok(0) | Err(_) => Err(AgentResponse::err(
+                Ok(0) | Err(_) => Err(DispatchOutcome::close(AgentResponse::err(
                     "CLIENT_DISCONNECTED",
                     "caller disconnected while awaiting passkey user verification",
-                )),
-                Ok(_) => Err(AgentResponse::err(
+                ))),
+                Ok(_) => Err(DispatchOutcome::close(AgentResponse::err(
                     "INVALID_REQUEST",
                     "unexpected data received while awaiting passkey user verification",
-                )),
+                ))),
             }
         }
         _ = tokio::time::sleep(PASSKEY_UV_TIMEOUT) => {
             ctx.session_state.lock().await.pending_uv_approvals.remove(&request_id);
             guard.armed = false;
-            Err(AgentResponse::err(
+            Err(DispatchOutcome::keep_open(AgentResponse::err(
                 "UV_TIMEOUT",
                 "timed out awaiting passkey user verification",
-            ))
+            )))
         }
         _ = shutdown_rx.changed() => {
             ctx.session_state.lock().await.pending_uv_approvals.remove(&request_id);
             guard.armed = false;
-            Err(AgentResponse::err("LOCKED", "agent is shutting down"))
+            Err(DispatchOutcome::close(AgentResponse::err("LOCKED", "agent is shutting down")))
         }
     }
 }
@@ -192,10 +195,10 @@ pub(crate) async fn handle_passkey_create(
     shutdown_rx: &mut watch::Receiver<bool>,
     lock_cancel_rx: &mut watch::Receiver<u64>,
     req: &Value,
-) -> AgentResponse {
+) -> DispatchOutcome {
     let mut parsed = match parse_passkey_create_request(req.clone()) {
         Ok(r) => r,
-        Err(err) => return core_error_to_response(err),
+        Err(err) => return DispatchOutcome::keep_open(core_error_to_response(err)),
     };
     let persist_mode = parsed
         .persist_mode
@@ -206,10 +209,10 @@ pub(crate) async fn handle_passkey_create(
         // Never trust client-supplied UV verification claims from the NM endpoint.
         parsed.request.uv_verified = false;
         if persist_mode == "ephemeral" && parsed.request.cipher_id.is_some() {
-            return AgentResponse::err(
+            return DispatchOutcome::keep_open(AgentResponse::err(
                 "FORBIDDEN_SCOPE",
                 "restricted native messaging endpoint cannot attach passkeys to existing items",
-            );
+            ));
         }
     }
     if persist_mode == "create_new" || persist_mode == "attach_existing" {
@@ -223,15 +226,17 @@ pub(crate) async fn handle_passkey_create(
             {
                 Some(cid) => Some(cid.to_string()),
                 None => {
-                    return core_error_to_response(CoreError::InvalidInput(
-                        "attach_existing requires non-empty cipher_id".to_string(),
+                    return DispatchOutcome::keep_open(core_error_to_response(
+                        CoreError::InvalidInput(
+                            "attach_existing requires non-empty cipher_id".to_string(),
+                        ),
                     ));
                 }
             }
         } else {
             if parsed.request.cipher_id.is_some() {
-                return core_error_to_response(CoreError::InvalidInput(
-                    "create_new must not specify cipher_id".to_string(),
+                return DispatchOutcome::keep_open(core_error_to_response(
+                    CoreError::InvalidInput("create_new must not specify cipher_id".to_string()),
                 ));
             }
             None
@@ -264,7 +269,7 @@ pub(crate) async fn handle_passkey_create(
         };
         let (captured_epoch, existing_item_name) = match pre_res {
             Ok(pair) => pair,
-            Err(err_resp) => return err_resp,
+            Err(err_resp) => return DispatchOutcome::keep_open(err_resp),
         };
 
         let target_item_name = if persist_mode == "attach_existing" {
@@ -364,13 +369,13 @@ pub(crate) async fn handle_passkey_create(
         if newly_locked {
             let _ = ctx.events_tx.send(AgentEvent::Locked);
         }
-        return match result {
+        return DispatchOutcome::keep_open(match result {
             Ok((resp, _item)) => {
                 let _ = ctx.events_tx.send(AgentEvent::SyncCompleted);
                 AgentResponse::Ok(passkey_create_response_to_json(&resp))
             }
             Err(err) => core_error_to_response(err),
-        };
+        });
     }
 
     let is_ephemeral = parsed.request.cipher_id.is_none();
@@ -380,18 +385,18 @@ pub(crate) async fn handle_passkey_create(
     .await
     {
         Ok(epoch) => epoch,
-        Err(err_resp) => return err_resp,
+        Err(err_resp) => return DispatchOutcome::keep_open(err_resp),
     };
     if is_ephemeral
         && ctx.session_state.lock().await.ephemeral_passkeys_created
             >= MAX_EPHEMERAL_PASSKEYS_PER_SESSION
     {
-        return AgentResponse::err(
+        return DispatchOutcome::keep_open(AgentResponse::err(
             "RATE_LIMITED",
             format!(
                 "ephemeral passkey creation limit ({MAX_EPHEMERAL_PASSKEYS_PER_SESSION}) reached for this session"
             ),
-        );
+        ));
     }
     if requires_uv(parsed.user_verification.as_deref())
         && (endpoint == EndpointKind::RestrictedNativeMessaging || !parsed.request.uv_verified)
@@ -433,12 +438,12 @@ pub(crate) async fn handle_passkey_create(
             && state.ephemeral_passkeys_created >= MAX_EPHEMERAL_PASSKEYS_PER_SESSION
         {
             state.sync_activity(guard.activity_state());
-            return AgentResponse::err(
+            return DispatchOutcome::keep_open(AgentResponse::err(
                 "RATE_LIMITED",
                 format!(
                     "ephemeral passkey creation limit ({MAX_EPHEMERAL_PASSKEYS_PER_SESSION}) reached for this session"
                 ),
-            );
+            ));
         } else {
             let res = guard.passkey_create(parsed.request);
             if res.is_ok() && is_ephemeral {
@@ -451,10 +456,10 @@ pub(crate) async fn handle_passkey_create(
     if newly_locked {
         let _ = ctx.events_tx.send(AgentEvent::Locked);
     }
-    match result {
+    DispatchOutcome::keep_open(match result {
         Ok(resp) => AgentResponse::Ok(passkey_create_response_to_json(&resp)),
         Err(err) => core_error_to_response(err),
-    }
+    })
 }
 
 pub(crate) async fn handle_passkey_assert(
@@ -463,10 +468,10 @@ pub(crate) async fn handle_passkey_assert(
     ctx: &ServerContext,
     shutdown_rx: &mut watch::Receiver<bool>,
     req: &Value,
-) -> AgentResponse {
+) -> DispatchOutcome {
     let mut parsed = match parse_passkey_assertion_request(req.clone()) {
         Ok(r) => r,
-        Err(err) => return core_error_to_response(err),
+        Err(err) => return DispatchOutcome::keep_open(core_error_to_response(err)),
     };
     if endpoint == EndpointKind::RestrictedNativeMessaging {
         parsed.request.uv_verified = false;
@@ -477,7 +482,7 @@ pub(crate) async fn handle_passkey_assert(
     .await
     {
         Ok(epoch) => epoch,
-        Err(err_resp) => return err_resp,
+        Err(err_resp) => return DispatchOutcome::keep_open(err_resp),
     };
     if requires_uv(parsed.user_verification.as_deref())
         && (endpoint == EndpointKind::RestrictedNativeMessaging || !parsed.request.uv_verified)
@@ -522,7 +527,7 @@ pub(crate) async fn handle_passkey_assert(
     if newly_locked {
         let _ = ctx.events_tx.send(AgentEvent::Locked);
     }
-    match result {
+    DispatchOutcome::keep_open(match result {
         Ok((resp, used)) => {
             if let Some((used_id, last_used_utc)) = used {
                 let _ = ctx.events_tx.send(AgentEvent::ItemUsed {
@@ -533,7 +538,7 @@ pub(crate) async fn handle_passkey_assert(
             AgentResponse::Ok(passkey_assertion_response_to_json(&resp))
         }
         Err(err) => core_error_to_response(err),
-    }
+    })
 }
 
 pub(crate) async fn handle_respond_passkey_uv(

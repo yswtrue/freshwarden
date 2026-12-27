@@ -2813,3 +2813,560 @@ async fn test_idle_expired_sync_calls_fail_closed_and_broadcast_locked() {
     server.shutdown();
     handle.await.expect("server join");
 }
+
+#[tokio::test]
+async fn test_unlock_and_biometric_unlock_idle_expiry_mid_reconnect_emit_locked_and_fail_closed() {
+    use std::sync::atomic::AtomicBool;
+    use wiremock::Request;
+
+    let dir = TempEndpointDir::new("fw-agent-unlock-idle-mid");
+    let mock = MockServer::start().await;
+    let mock_url = mock.uri();
+
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let master_key = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .expect("derive master key");
+    let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let enc_user_key = wrap_user_key_v2(&master_key, &user_key, None)
+        .expect("wrap user key v2")
+        .0;
+
+    let clock = Arc::new(MockClock::new(1_700_000_000));
+    let advance_on_sync = Arc::new(AtomicBool::new(false));
+    let sync_body = json!({
+        "profile": {
+            "id": TEST_ACCOUNT_ID,
+            "email": TEST_EMAIL,
+            "key": enc_user_key,
+        },
+        "folders": [],
+        "collections": [],
+        "ciphers": [],
+        "organizations": []
+    });
+
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with({
+            let clock = Arc::clone(&clock);
+            let advance_on_sync = Arc::clone(&advance_on_sync);
+            let sync_body = sync_body.clone();
+            move |_req: &Request| {
+                if advance_on_sync.load(Ordering::SeqCst) {
+                    // Simulate idle timeout expiring while the reconnect HTTP await is in flight.
+                    clock.advance_both(Duration::from_secs(61));
+                }
+                ResponseTemplate::new(200).set_body_json(sync_body.clone())
+            }
+        })
+        .mount(&mock)
+        .await;
+
+    let mut store = VaultStore::open(Path::new(":memory:")).expect("open store");
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: AccountId(TEST_ACCOUNT_ID.to_string()),
+                server_url: format!("{mock_url}/api"),
+                identity_url: format!("{mock_url}/identity"),
+                email: TEST_EMAIL.to_string(),
+                kdf_json: json!({
+                    "kdf": 0,
+                    "kdfIterations": TEST_KDF_ITERATIONS
+                })
+                .to_string(),
+                encrypted_profile_key: enc_user_key,
+                encrypted_private_key: None,
+                user_decryption_options_json: None,
+                account_revision: Some("2026-12-24T00:00:00.000Z".to_string()),
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: Some(1_700_000_000),
+            },
+            ciphers: vec![],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .expect("seed snapshot");
+
+    let secrets = Arc::new(InMemorySecretStore::new());
+    secrets
+        .set_secret(
+            &AccountId(TEST_ACCOUNT_ID.to_string()),
+            "access_token",
+            b"stored-access-token",
+        )
+        .expect("seed access token");
+
+    let endpoints = ServerEndpoints::self_hosted(&mock_url, None).expect("endpoints");
+    let api = BitwardenApiClient::new(endpoints, "agent-mid-dev".into(), "FreshWarden".into())
+        .expect("api");
+    let core = Arc::new(Mutex::new(VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        store,
+        secrets,
+        api,
+        clock.clone(),
+        60,
+    )));
+
+    // Use a very long watcher interval so `fw-core`'s own `check_idle_timeout()` inside
+    // `try_reconnect_online()` is what locks the vault and returns `Ok(())`.
+    let server = Arc::new(
+        AgentServer::bind(
+            AgentConfig {
+                primary_endpoint: dir.primary(),
+                nm_endpoint: dir.nm(),
+                lock_check_interval_ms: 60_000,
+            },
+            core,
+        )
+        .expect("bind"),
+    );
+    let handle = tokio::spawn({
+        let server = server.clone();
+        async move {
+            let _ = server.run().await;
+        }
+    });
+
+    let mut primary = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect primary");
+    let mut events = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect events")
+        .subscribe_events()
+        .await
+        .expect("subscribe events");
+
+    // Initial clean unlock so we can enroll biometric unlock, then lock again.
+    assert!(matches!(
+        primary
+            .call(AgentRequest::Unlock {
+                account_id: TEST_ACCOUNT_ID.to_string(),
+                password: Zeroizing::new(TEST_PASSWORD.to_string()),
+            })
+            .await
+            .expect("initial unlock"),
+        AgentResponse::Ok(_)
+    ));
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        AgentEvent::Unlocked
+    );
+    assert!(matches!(
+        primary
+            .call(AgentRequest::SetBiometricUnlock { enabled: true })
+            .await
+            .expect("enable biometric"),
+        AgentResponse::Ok(_)
+    ));
+    assert!(matches!(
+        primary.call(AgentRequest::Lock).await.expect("lock"),
+        AgentResponse::Ok(_)
+    ));
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        AgentEvent::Locked
+    );
+
+    // Now expire idle timeout during `/api/sync` inside reconnect.
+    advance_on_sync.store(true, Ordering::SeqCst);
+
+    // 1. Password Unlock must NOT lie with `unlocked: true` or broadcast `Unlocked`.
+    let pw_resp = primary
+        .call(AgentRequest::Unlock {
+            account_id: TEST_ACCOUNT_ID.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
+        })
+        .await
+        .expect("password unlock call");
+    assert!(
+        matches!(pw_resp, AgentResponse::Err { ref code, .. } if code == "LOCKED"),
+        "expected LOCKED when idle timeout expired mid-reconnect, got {pw_resp:?}"
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("locked event timeout")
+            .expect("stream ok")
+            .expect("event"),
+        AgentEvent::Locked,
+        "password unlock mid-reconnect expiry must emit Locked, never Unlocked"
+    );
+    match primary.call(AgentRequest::Status).await.expect("status") {
+        AgentResponse::Ok(v) => assert_eq!(v["unlocked"], json!(false)),
+        other => panic!("expected status Ok, got {other:?}"),
+    }
+
+    // 2. Biometric Unlock must NOT lie with `unlocked: true` or broadcast `Unlocked`.
+    let bio_resp = primary
+        .call(AgentRequest::UnlockWithBiometrics {
+            account_id: TEST_ACCOUNT_ID.to_string(),
+        })
+        .await
+        .expect("biometric unlock call");
+    assert!(
+        matches!(bio_resp, AgentResponse::Err { ref code, .. } if code == "LOCKED"),
+        "expected LOCKED when idle timeout expired mid-biometric-reconnect, got {bio_resp:?}"
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("locked event timeout")
+            .expect("stream ok")
+            .expect("event"),
+        AgentEvent::Locked,
+        "biometric unlock mid-reconnect expiry must emit Locked, never Unlocked"
+    );
+    match primary.call(AgentRequest::Status).await.expect("status") {
+        AgentResponse::Ok(v) => assert_eq!(v["unlocked"], json!(false)),
+        other => panic!("expected status Ok, got {other:?}"),
+    }
+
+    server.shutdown();
+    handle.await.expect("server join");
+}
+
+#[tokio::test]
+async fn test_idle_lock_watcher_cancels_stalled_unlock_reconnect_and_locks_vault() {
+    let dir = TempEndpointDir::new("fw-agent-unlock-stall-idle");
+    let mock = MockServer::start().await;
+    let mock_url = mock.uri();
+
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let master_key = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .expect("derive master key");
+    let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let enc_user_key = wrap_user_key_v2(&master_key, &user_key, None)
+        .expect("wrap user key v2")
+        .0;
+
+    // Stall `/api/sync` for 15s during reconnect; idle timeout is 1s so the watcher must actively
+    // cancel the stalled reconnect and lock `guard` well before 15s.
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(15))
+                .set_body_json(json!({
+                    "profile": {
+                        "id": TEST_ACCOUNT_ID,
+                        "email": TEST_EMAIL,
+                        "key": enc_user_key,
+                    },
+                    "folders": [],
+                    "collections": [],
+                    "ciphers": [],
+                    "organizations": []
+                })),
+        )
+        .mount(&mock)
+        .await;
+
+    let mut store = VaultStore::open(Path::new(":memory:")).expect("open store");
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: AccountId(TEST_ACCOUNT_ID.to_string()),
+                server_url: format!("{mock_url}/api"),
+                identity_url: format!("{mock_url}/identity"),
+                email: TEST_EMAIL.to_string(),
+                kdf_json: json!({
+                    "kdf": 0,
+                    "kdfIterations": TEST_KDF_ITERATIONS
+                })
+                .to_string(),
+                encrypted_profile_key: enc_user_key,
+                encrypted_private_key: None,
+                user_decryption_options_json: None,
+                account_revision: Some("2026-12-24T00:00:00.000Z".to_string()),
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: Some(1_700_000_000),
+            },
+            ciphers: vec![],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .expect("seed snapshot");
+
+    let secrets = Arc::new(InMemorySecretStore::new());
+    secrets
+        .set_secret(
+            &AccountId(TEST_ACCOUNT_ID.to_string()),
+            "access_token",
+            b"stalled-access-token",
+        )
+        .expect("seed access token");
+
+    let endpoints = ServerEndpoints::self_hosted(&mock_url, None).expect("endpoints");
+    let api = BitwardenApiClient::new(endpoints, "agent-stall-dev".into(), "FreshWarden".into())
+        .expect("api");
+    let core = Arc::new(Mutex::new(VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        store,
+        secrets,
+        api,
+        Arc::new(fw_core::SystemClock),
+        1,
+    )));
+
+    let server = Arc::new(
+        AgentServer::bind(
+            AgentConfig {
+                primary_endpoint: dir.primary(),
+                nm_endpoint: dir.nm(),
+                lock_check_interval_ms: 25,
+            },
+            core,
+        )
+        .expect("bind"),
+    );
+    let handle = tokio::spawn({
+        let server = server.clone();
+        async move {
+            let _ = server.run().await;
+        }
+    });
+
+    let mut primary = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect primary");
+    let mut events = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect events")
+        .subscribe_events()
+        .await
+        .expect("subscribe events");
+
+    let resp = timeout(
+        Duration::from_secs(4),
+        primary.call(AgentRequest::Unlock {
+            account_id: TEST_ACCOUNT_ID.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
+        }),
+    )
+    .await
+    .expect("idle watcher must cancel stalled unlock reconnect well before 15s HTTP delay")
+    .expect("unlock ipc response");
+    assert!(
+        matches!(resp, AgentResponse::Err { ref code, .. } if code == "LOCKED"),
+        "expected LOCKED after watcher-cancelled unlock reconnect, got {resp:?}"
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("locked event timeout")
+            .expect("stream ok")
+            .expect("event"),
+        AgentEvent::Locked,
+        "watcher cancellation mid-reconnect must emit Locked"
+    );
+    match primary.call(AgentRequest::Status).await.expect("status") {
+        AgentResponse::Ok(v) => {
+            assert_eq!(
+                v["unlocked"],
+                json!(false),
+                "guard must be locked immediately when unlock reconnect is cancelled"
+            );
+        }
+        other => panic!("expected status Ok, got {other:?}"),
+    }
+
+    server.shutdown();
+    handle.await.expect("server join");
+}
+
+#[tokio::test]
+async fn test_lock_request_cancels_in_flight_unlock_reconnect_and_locks_vault() {
+    use tokio::sync::Notify;
+    use wiremock::Request;
+
+    let dir = TempEndpointDir::new("fw-agent-unlock-lock-cancel");
+    let mock = MockServer::start().await;
+    let mock_url = mock.uri();
+
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let master_key = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .expect("derive master key");
+    let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let enc_user_key = wrap_user_key_v2(&master_key, &user_key, None)
+        .expect("wrap user key v2")
+        .0;
+
+    let sync_entered = Arc::new(Notify::new());
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with({
+            let sync_entered = Arc::clone(&sync_entered);
+            let enc_user_key = enc_user_key.clone();
+            move |_req: &Request| {
+                sync_entered.notify_one();
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(15))
+                    .set_body_json(json!({
+                        "profile": {
+                            "id": TEST_ACCOUNT_ID,
+                            "email": TEST_EMAIL,
+                            "key": enc_user_key,
+                        },
+                        "folders": [],
+                        "collections": [],
+                        "ciphers": [],
+                        "organizations": []
+                    }))
+            }
+        })
+        .mount(&mock)
+        .await;
+
+    let mut store = VaultStore::open(Path::new(":memory:")).expect("open store");
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: AccountId(TEST_ACCOUNT_ID.to_string()),
+                server_url: format!("{mock_url}/api"),
+                identity_url: format!("{mock_url}/identity"),
+                email: TEST_EMAIL.to_string(),
+                kdf_json: json!({
+                    "kdf": 0,
+                    "kdfIterations": TEST_KDF_ITERATIONS
+                })
+                .to_string(),
+                encrypted_profile_key: enc_user_key,
+                encrypted_private_key: None,
+                user_decryption_options_json: None,
+                account_revision: Some("2026-12-24T00:00:00.000Z".to_string()),
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: Some(1_700_000_000),
+            },
+            ciphers: vec![],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .expect("seed snapshot");
+
+    let secrets = Arc::new(InMemorySecretStore::new());
+    secrets
+        .set_secret(
+            &AccountId(TEST_ACCOUNT_ID.to_string()),
+            "access_token",
+            b"cancel-access-token",
+        )
+        .expect("seed access token");
+
+    let endpoints = ServerEndpoints::self_hosted(&mock_url, None).expect("endpoints");
+    let api = BitwardenApiClient::new(endpoints, "agent-cancel-dev".into(), "FreshWarden".into())
+        .expect("api");
+    let core = Arc::new(Mutex::new(VaultCore::new(
+        Arc::new(DefaultCryptoEngine),
+        store,
+        secrets,
+        api,
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    )));
+
+    let server = Arc::new(
+        AgentServer::bind(
+            AgentConfig {
+                primary_endpoint: dir.primary(),
+                nm_endpoint: dir.nm(),
+                lock_check_interval_ms: 50,
+            },
+            core,
+        )
+        .expect("bind"),
+    );
+    let handle = tokio::spawn({
+        let server = server.clone();
+        async move {
+            let _ = server.run().await;
+        }
+    });
+
+    let mut events = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect events")
+        .subscribe_events()
+        .await
+        .expect("subscribe events");
+    let mut unlock_client = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect unlock client");
+    let mut lock_client = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect lock client");
+
+    let unlock_task = tokio::spawn(async move {
+        unlock_client
+            .call(AgentRequest::Unlock {
+                account_id: TEST_ACCOUNT_ID.to_string(),
+                password: Zeroizing::new(TEST_PASSWORD.to_string()),
+            })
+            .await
+            .expect("unlock call")
+    });
+
+    // Wait until `unlock_with_password_and_reconnect` has unlocked locally and entered `/api/sync`.
+    timeout(Duration::from_secs(3), sync_entered.notified())
+        .await
+        .expect("unlock reconnect must reach /api/sync");
+
+    let lock_resp = timeout(Duration::from_secs(2), lock_client.call(AgentRequest::Lock))
+        .await
+        .expect("lock must complete promptly")
+        .expect("lock call");
+    assert!(matches!(lock_resp, AgentResponse::Ok(_)));
+
+    let unlock_resp = timeout(Duration::from_secs(2), unlock_task)
+        .await
+        .expect("unlock must cancel promptly")
+        .expect("join unlock");
+    assert!(
+        matches!(unlock_resp, AgentResponse::Err { ref code, .. } if code == "LOCKED"),
+        "expected cancelled unlock to return LOCKED, got {unlock_resp:?}"
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("locked event timeout")
+            .expect("stream ok")
+            .expect("event"),
+        AgentEvent::Locked
+    );
+    match lock_client
+        .call(AgentRequest::Status)
+        .await
+        .expect("status")
+    {
+        AgentResponse::Ok(v) => assert_eq!(v["unlocked"], json!(false)),
+        other => panic!("expected status Ok, got {other:?}"),
+    }
+
+    server.shutdown();
+    handle.await.expect("server join");
+}
