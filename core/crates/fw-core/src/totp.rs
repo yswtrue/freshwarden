@@ -442,7 +442,8 @@ fn read_varint(buf: &mut &[u8]) -> Result<u64, CoreError> {
 }
 
 fn read_length_delimited<'a>(buf: &mut &'a [u8]) -> Result<&'a [u8], CoreError> {
-    let len = read_varint(buf)? as usize;
+    let len = usize::try_from(read_varint(buf)?)
+        .map_err(|_| CoreError::InvalidInput("truncated protobuf length-delimited field".into()))?;
     if len > buf.len() {
         return Err(CoreError::InvalidInput(
             "truncated protobuf length-delimited field".into(),
@@ -489,5 +490,53 @@ fn non_empty_opt(s: &str) -> Option<String> {
         None
     } else {
         Some(s.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD;
+
+    #[test]
+    fn test_read_length_delimited_rejects_oversized_varint() {
+        // 0x1_0000_0000 (2^32) would silently truncate to 0 on 32-bit `as usize`.
+        let encoded_u32_overflow: &[u8] = &[0x80, 0x80, 0x80, 0x80, 0x10];
+        let mut cursor = encoded_u32_overflow;
+        let err = read_length_delimited(&mut cursor).unwrap_err();
+        assert_eq!(
+            err,
+            CoreError::InvalidInput("truncated protobuf length-delimited field".into())
+        );
+
+        // u64::MAX must also fail cleanly as a truncated length-delimited field.
+        let encoded_u64_max: &[u8] = &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+        let mut cursor = encoded_u64_max;
+        let err = read_length_delimited(&mut cursor).unwrap_err();
+        assert_eq!(
+            err,
+            CoreError::InvalidInput("truncated protobuf length-delimited field".into())
+        );
+
+        // Normal length-delimited field still succeeds.
+        let valid: &[u8] = &[0x03, b'a', b'b', b'c', b'z'];
+        let mut cursor = valid;
+        assert_eq!(read_length_delimited(&mut cursor).unwrap(), b"abc");
+        assert_eq!(cursor, b"z");
+    }
+
+    #[test]
+    fn test_migration_uri_rejects_oversized_length_varint() {
+        // Field 1 (wire type 2 = 0x0a) with length varint = 2^32 (0x1_0000_0000).
+        let payload = [0x0a, 0x80, 0x80, 0x80, 0x80, 0x10];
+        let uri = format!(
+            "otpauth-migration://offline?data={}",
+            STANDARD.encode(payload)
+        );
+        let err = parse_otpauth_migration_uri(&uri).unwrap_err();
+        assert_eq!(
+            err,
+            CoreError::InvalidInput("truncated protobuf length-delimited field".into())
+        );
     }
 }

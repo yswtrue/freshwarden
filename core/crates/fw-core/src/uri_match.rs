@@ -108,7 +108,7 @@ impl<'a> TargetUri<'a> {
         let parsed_url = parse_url_lenient(trimmed);
         let base_domain = parsed_url
             .as_ref()
-            .filter(|u| !is_app_scheme(u.scheme()))
+            .filter(|u| is_web_scheme(u.scheme()))
             .and_then(|u| u.host_str().and_then(extract_base_domain_from_host));
         Self {
             trimmed,
@@ -153,8 +153,13 @@ impl<'a> TargetUri<'a> {
         let (Some(t_url), Some(s_url)) = (&self.parsed_url, parse_url_lenient(saved)) else {
             return false;
         };
-        if is_app_scheme(t_url.scheme()) || is_app_scheme(s_url.scheme()) {
-            return match_app_uris(t_url, &s_url);
+        let t_web = is_web_scheme(t_url.scheme());
+        let s_web = is_web_scheme(s_url.scheme());
+        if !t_web || !s_web {
+            if t_web != s_web {
+                return false;
+            }
+            return match_non_web_hierarchical_uris(t_url, &s_url, true);
         }
         let (Some(t_host), Some(s_host)) = (t_url.host_str(), s_url.host_str()) else {
             return false;
@@ -178,8 +183,13 @@ impl<'a> TargetUri<'a> {
         let (Some(t_url), Some(s_url)) = (&self.parsed_url, parse_url_lenient(saved)) else {
             return false;
         };
-        if is_app_scheme(t_url.scheme()) || is_app_scheme(s_url.scheme()) {
-            return match_app_uris(t_url, &s_url);
+        let t_web = is_web_scheme(t_url.scheme());
+        let s_web = is_web_scheme(s_url.scheme());
+        if !t_web || !s_web {
+            if t_web != s_web {
+                return false;
+            }
+            return match_non_web_hierarchical_uris(t_url, &s_url, false);
         }
         let (Some(t_base), Some(s_base)) = (
             self.base_domain.as_deref(),
@@ -221,30 +231,40 @@ pub fn uris_match(
 
 /// Extracts the registrable base domain (eTLD+1) from a URL or bare host string.
 pub fn extract_base_domain(input: &str) -> Option<String> {
-    let parsed = parse_url_lenient(input)?;
-    if is_app_scheme(parsed.scheme()) {
+    let parsed = parse_url_lenient(input.trim())?;
+    if !is_web_scheme(parsed.scheme()) {
         return None;
     }
     let host = parsed.host_str()?;
     extract_base_domain_from_host(host)
 }
 
-fn is_app_scheme(scheme: &str) -> bool {
-    scheme.eq_ignore_ascii_case("androidapp") || scheme.eq_ignore_ascii_case("iosapp")
+fn is_web_scheme(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
 }
 
-fn app_uri_identity(url: &Url) -> Option<(&str, &str)> {
-    if !is_app_scheme(url.scheme()) {
+fn hierarchical_uri_identity(url: &Url) -> Option<(&str, &str)> {
+    if url.cannot_be_a_base() {
         return None;
     }
     let host = url.host_str().filter(|h| !h.is_empty())?;
     Some((url.scheme(), host))
 }
 
-fn match_app_uris(t_url: &Url, s_url: &Url) -> bool {
-    match (app_uri_identity(t_url), app_uri_identity(s_url)) {
+fn match_non_web_hierarchical_uris(t_url: &Url, s_url: &Url, check_port: bool) -> bool {
+    match (
+        hierarchical_uri_identity(t_url),
+        hierarchical_uri_identity(s_url),
+    ) {
         (Some((t_scheme, t_host)), Some((s_scheme, s_host))) => {
-            t_scheme.eq_ignore_ascii_case(s_scheme) && t_host.eq_ignore_ascii_case(s_host)
+            if !t_scheme.eq_ignore_ascii_case(s_scheme) || !t_host.eq_ignore_ascii_case(s_host) {
+                return false;
+            }
+            if check_port {
+                t_url.port_or_known_default() == s_url.port_or_known_default()
+            } else {
+                true
+            }
         }
         _ => false,
     }
@@ -287,7 +307,7 @@ fn parse_with_scheme(input: &str) -> Option<Url> {
 
 fn parse_url_lenient(input: &str) -> Option<Url> {
     if let Ok(u) = Url::parse(input) {
-        if is_app_scheme(u.scheme()) || u.host_str().is_some() {
+        if !is_bare_host_with_port(input) {
             return Some(u);
         }
     }
@@ -297,6 +317,71 @@ fn parse_url_lenient(input: &str) -> Option<Url> {
         "https"
     };
     Url::parse(&format!("{scheme}://{input}")).ok()
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
+fn is_non_web_opaque_scheme(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "mailto"
+            | "data"
+            | "javascript"
+            | "tel"
+            | "sms"
+            | "urn"
+            | "about"
+            | "blob"
+            | "cid"
+            | "androidapp"
+            | "iosapp"
+    )
+}
+
+fn is_valid_hostname(host: &str) -> bool {
+    if host.is_empty() || host.starts_with('.') {
+        return false;
+    }
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn is_bare_host_with_port(input: &str) -> bool {
+    if input.contains("://") {
+        return false;
+    }
+    let authority = input.split(['/', '?', '#']).next().unwrap_or(input);
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        return after_bracket
+            .split_once(']')
+            .and_then(|(host, rest)| {
+                host.parse::<std::net::Ipv6Addr>().ok()?;
+                rest.strip_prefix(':')
+            })
+            .is_some_and(is_valid_port);
+    }
+    let Some((host, port)) = authority.split_once(':') else {
+        return false;
+    };
+    if !is_valid_port(port) || is_non_web_opaque_scheme(host) {
+        return false;
+    }
+    host.parse::<std::net::Ipv4Addr>().is_ok() || is_valid_hostname(host)
 }
 
 fn has_explicit_port(input: &str) -> bool {
@@ -548,5 +633,204 @@ mod tests {
                 &[]
             ));
         }
+    }
+
+    #[test]
+    fn test_opaque_uris_never_reparse_as_web_hosts() {
+        let opaque_uris = [
+            "mailto:alice@bank.com",
+            "data:,<form><input><input type=password>@bank.com",
+            "javascript:x@bank.com",
+            "tel:+15551234567",
+            "tel:5551234",
+            "tel:1234",
+            "tel:1234@bank.com",
+            "urn:isbn:0451450523@bank.com",
+            "about:blank",
+        ];
+
+        for opaque in opaque_uris {
+            assert_eq!(
+                extract_base_domain(opaque),
+                None,
+                "opaque URI `{opaque}` must not extract a web base domain"
+            );
+            for match_type in [
+                None,
+                Some(UriMatchType::BaseDomain),
+                Some(UriMatchType::Host),
+            ] {
+                for web in [
+                    "https://bank.com",
+                    "http://bank.com",
+                    "bank.com",
+                    "https://tel",
+                    "tel",
+                ] {
+                    assert!(
+                        !uris_match(opaque, web, match_type, &[]),
+                        "opaque target `{opaque}` must not match web saved `{web}` ({match_type:?})"
+                    );
+                    assert!(
+                        !uris_match(web, opaque, match_type, &[]),
+                        "web target `{web}` must not match opaque saved `{opaque}` ({match_type:?})"
+                    );
+                }
+                assert!(
+                    !uris_match(opaque, opaque, match_type, &[]),
+                    "opaque URI `{opaque}` must not match under `{match_type:?}`"
+                );
+            }
+            // Exact matching still works for opaque URIs.
+            assert!(uris_match(opaque, opaque, Some(UriMatchType::Exact), &[]));
+        }
+    }
+
+    #[test]
+    fn test_non_web_hierarchical_schemes_require_exact_scheme_and_never_match_web() {
+        let non_web_cases = [
+            "file://localhost/tmp/evil.html",
+            "file://bank.com/phish.html",
+            "file:///tmp/evil.html",
+            "ftp://bank.com/pub",
+            "chrome-extension://bank.com/popup.html",
+            "customapp://bank.com/login",
+        ];
+
+        for uri in non_web_cases {
+            assert_eq!(
+                extract_base_domain(uri),
+                None,
+                "non-web URI `{uri}` must not extract a web base domain"
+            );
+        }
+
+        let eq = vec![vec!["bank.com".to_string(), "localhost".to_string()]];
+        for match_type in [
+            None,
+            Some(UriMatchType::BaseDomain),
+            Some(UriMatchType::Host),
+        ] {
+            for non_web in non_web_cases {
+                for web in [
+                    "https://bank.com/login",
+                    "http://bank.com/login",
+                    "bank.com",
+                    "https://localhost/app",
+                    "http://localhost/app",
+                    "localhost",
+                ] {
+                    assert!(
+                        !uris_match(non_web, web, match_type, &eq),
+                        "non-web `{non_web}` must not match web `{web}` ({match_type:?})"
+                    );
+                    assert!(
+                        !uris_match(web, non_web, match_type, &eq),
+                        "web `{web}` must not match non-web `{non_web}` ({match_type:?})"
+                    );
+                }
+            }
+
+            // Cross-scheme non-web URIs must NEVER match even with identical hosts.
+            assert!(!uris_match(
+                "file://bank.com/a",
+                "ftp://bank.com/a",
+                match_type,
+                &[]
+            ));
+            assert!(!uris_match(
+                "chrome-extension://bank.com/a",
+                "customapp://bank.com/a",
+                match_type,
+                &[]
+            ));
+            assert!(!uris_match(
+                "ftp://youtube.com/a",
+                "ftp://google.com/a",
+                match_type,
+                &[]
+            ));
+
+            // Same non-web hierarchical scheme + exact same host matches.
+            assert!(uris_match(
+                "file://fileserver.local/share/a.html",
+                "file://fileserver.local/share/b.html",
+                match_type,
+                &[]
+            ));
+            assert!(uris_match(
+                "ftp://bank.com/pub/a",
+                "ftp://bank.com/pub/b",
+                match_type,
+                &[]
+            ));
+            assert!(uris_match(
+                "chrome-extension://abcdefghijklmnop/popup.html",
+                "chrome-extension://abcdefghijklmnop/options.html",
+                match_type,
+                &[]
+            ));
+            assert!(uris_match(
+                "customapp://bank.com/login",
+                "customapp://bank.com/settings",
+                match_type,
+                &[]
+            ));
+
+            // Hostless file:/// (and WHATWG-normalized file://localhost/...) URIs do not
+            // match arbitrary paths under BaseDomain/Host.
+            assert!(!uris_match(
+                "file:///tmp/a.html",
+                "file:///tmp/b.html",
+                match_type,
+                &[]
+            ));
+            assert!(!uris_match(
+                "file://localhost/tmp/a.html",
+                "file://localhost/tmp/b.html",
+                match_type,
+                &[]
+            ));
+        }
+
+        // Non-web Host matching enforces port equality.
+        assert!(uris_match(
+            "ftp://bank.com:21/pub",
+            "ftp://bank.com/pub",
+            Some(UriMatchType::Host),
+            &[]
+        ));
+        assert!(!uris_match(
+            "ftp://bank.com:2121/pub",
+            "ftp://bank.com/pub",
+            Some(UriMatchType::Host),
+            &[]
+        ));
+
+        // Schemeless IPv4/IPv6/host:port web targets continue to work cleanly.
+        assert_eq!(
+            extract_base_domain("example.com"),
+            Some("example.com".to_string())
+        );
+        assert_eq!(
+            extract_base_domain("localhost:8080/app"),
+            Some("localhost".to_string())
+        );
+        assert_eq!(
+            extract_base_domain("[::1]:8080/app"),
+            Some("[::1]".to_string())
+        );
+        assert!(uris_match(
+            "http://[::1]:8080/login",
+            "[::1]:8080",
+            Some(UriMatchType::Host),
+            &[]
+        ));
+        assert!(uris_match(
+            "http://127.0.0.1:8080/login",
+            "127.0.0.1:8080",
+            Some(UriMatchType::Host),
+            &[]
+        ));
     }
 }

@@ -92,34 +92,13 @@ impl WebSocketNotificationStream {
 
             match msg {
                 Message::Text(text) => {
-                    for record in text.split(SIGNALR_RECORD_SEPARATOR) {
-                        if record.trim().is_empty() {
-                            continue;
-                        }
-                        let val: Value = serde_json::from_str(record).map_err(|err| {
-                            ApiError::Decode(format!("invalid SignalR frame JSON: {err}"))
-                        })?;
-                        match val.get("type").and_then(Value::as_u64) {
-                            // SignalR Invocation
-                            Some(1) => {
-                                if let Some(args) = val.get("arguments").and_then(Value::as_array) {
-                                    for arg in args {
-                                        self.pending.push_back(decode_notification(arg));
-                                    }
-                                }
-                            }
-                            // SignalR Ping
-                            Some(6) => {
-                                let _ = self.ws.send(Message::Text(SIGNALR_PING_JSON.into())).await;
-                            }
-                            // SignalR Close
-                            Some(7) => {
-                                self.closed = true;
-                                break;
-                            }
-                            _ => {}
-                        }
-                    }
+                    process_signalr_records(
+                        &mut self.ws,
+                        text.split(SIGNALR_RECORD_SEPARATOR),
+                        &mut self.pending,
+                        &mut self.closed,
+                    )
+                    .await?;
                 }
                 Message::Ping(payload) => {
                     let _ = self.ws.send(Message::Pong(payload)).await;
@@ -287,15 +266,16 @@ impl BitwardenApiClient {
             }
         };
 
-        if let Err(err) = perform_signalr_handshake(&mut ws).await {
-            return Ok(polling_fallback(err));
-        }
+        let handshake = match perform_signalr_handshake(&mut ws).await {
+            Ok(state) => state,
+            Err(err) => return Ok(polling_fallback(err)),
+        };
 
         Ok(NotificationStream::WebSocket(Box::new(
             WebSocketNotificationStream {
                 ws,
-                pending: VecDeque::new(),
-                closed: false,
+                pending: handshake.pending,
+                closed: handshake.closed,
             },
         )))
     }
@@ -351,27 +331,90 @@ impl BitwardenApiClient {
     }
 }
 
+struct HandshakeState {
+    pending: VecDeque<NotificationEvent>,
+    closed: bool,
+}
+
+async fn process_signalr_records<'a, I>(
+    ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+    records: I,
+    pending: &mut VecDeque<NotificationEvent>,
+    closed: &mut bool,
+) -> Result<(), ApiError>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    for record in records {
+        if record.trim().is_empty() {
+            continue;
+        }
+        let val: Value = serde_json::from_str(record)
+            .map_err(|err| ApiError::Decode(format!("invalid SignalR frame JSON: {err}")))?;
+        match val.get("type").and_then(Value::as_u64) {
+            // SignalR Invocation
+            Some(1) => {
+                if let Some(args) = val.get("arguments").and_then(Value::as_array) {
+                    for arg in args {
+                        pending.push_back(decode_notification(arg));
+                    }
+                }
+            }
+            // SignalR Ping
+            Some(6) => {
+                let _ = ws.send(Message::Text(SIGNALR_PING_JSON.into())).await;
+            }
+            // SignalR Close
+            Some(7) => {
+                *closed = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 async fn perform_signalr_handshake(
     ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
-) -> Result<(), String> {
-    ws.send(Message::Text(SIGNALR_HANDSHAKE_JSON.into()))
-        .await
-        .map_err(|err| format!("SignalR handshake send failed: {err}"))?;
+) -> Result<HandshakeState, String> {
+    let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+    tokio::time::timeout_at(
+        deadline,
+        ws.send(Message::Text(SIGNALR_HANDSHAKE_JSON.into())),
+    )
+    .await
+    .map_err(|_| "SignalR handshake timed out".to_string())?
+    .map_err(|err| format!("SignalR handshake send failed: {err}"))?;
 
-    let frame = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.next())
-        .await
-        .map_err(|_| "SignalR handshake timed out".to_string())?
-        .ok_or_else(|| "SignalR handshake closed before response".to_string())?
-        .map_err(|err| format!("SignalR handshake read failed: {err}"))?;
+    let text = loop {
+        let frame = tokio::time::timeout_at(deadline, ws.next())
+            .await
+            .map_err(|_| "SignalR handshake timed out".to_string())?
+            .ok_or_else(|| "SignalR handshake closed before response".to_string())?
+            .map_err(|err| format!("SignalR handshake read failed: {err}"))?;
 
-    let text = match frame {
-        Message::Text(text) => text,
-        other => return Err(format!("unexpected SignalR handshake frame: {other:?}")),
+        match frame {
+            Message::Text(text) => break text,
+            Message::Ping(payload) => {
+                tokio::time::timeout_at(deadline, ws.send(Message::Pong(payload)))
+                    .await
+                    .map_err(|_| "SignalR handshake timed out".to_string())?
+                    .map_err(|err| format!("SignalR handshake pong send failed: {err}"))?;
+            }
+            Message::Pong(_) => {}
+            Message::Close(_) => {
+                return Err("SignalR handshake closed before response".to_string());
+            }
+            other => return Err(format!("unexpected SignalR handshake frame: {other:?}")),
+        }
     };
 
-    let first_record = text
+    let mut records = text
         .split(SIGNALR_RECORD_SEPARATOR)
-        .find(|s| !s.trim().is_empty())
+        .filter(|s| !s.trim().is_empty());
+    let first_record = records
+        .next()
         .ok_or_else(|| "empty SignalR handshake response".to_string())?;
     let val: Value = serde_json::from_str(first_record)
         .map_err(|err| format!("invalid SignalR handshake JSON: {err}"))?;
@@ -381,7 +424,17 @@ async fn perform_signalr_handshake(
         }
     }
 
-    Ok(())
+    let mut pending = VecDeque::new();
+    let mut closed = false;
+    tokio::time::timeout_at(
+        deadline,
+        process_signalr_records(ws, records, &mut pending, &mut closed),
+    )
+    .await
+    .map_err(|_| "SignalR handshake timed out".to_string())?
+    .map_err(|err| format!("invalid SignalR frame coalesced with handshake: {err}"))?;
+
+    Ok(HandshakeState { pending, closed })
 }
 
 fn polling_fallback(reason: String) -> NotificationStream {
@@ -520,6 +573,147 @@ mod tests {
         );
         assert_eq!(ws_stream.next_event().await.expect("closed"), None);
         // Subsequent calls remain closed without hanging.
+        assert_eq!(ws_stream.next_event().await.expect("still closed"), None);
+
+        server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn test_signalr_handshake_replies_to_pre_handshake_ping() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+        let ws_addr = listener.local_addr().expect("local_addr");
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept tcp");
+            let mut ws = accept_async(tcp).await.expect("accept ws");
+
+            // Consume SignalR client handshake.
+            let handshake = ws.next().await.expect("handshake frame").expect("ok frame");
+            assert!(matches!(handshake, Message::Text(_)));
+
+            // Send WebSocket Ping before the handshake Text ack and expect matching Pong.
+            ws.send(Message::Ping(b"pre-hs-ping".to_vec().into()))
+                .await
+                .expect("send ping");
+            let pong = ws.next().await.expect("pong frame").expect("ok pong");
+            match pong {
+                Message::Pong(payload) => assert_eq!(payload.as_ref(), b"pre-hs-ping"),
+                other => panic!("expected Pong before handshake ack, got {other:?}"),
+            }
+
+            // Complete handshake and emit a notification event.
+            ws.send(Message::Text("{}\x1e".into()))
+                .await
+                .expect("send handshake ack");
+            ws.send(Message::Text(
+                "{\"type\":1,\"target\":\"ReceiveMessage\",\"arguments\":[{\"type\":4}]}\x1e"
+                    .into(),
+            ))
+            .await
+            .expect("send invocation");
+            ws.send(Message::Text("{\"type\":7}\x1e".into()))
+                .await
+                .expect("send close");
+        });
+
+        let http_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/notifications/hub/negotiate"))
+            .and(query_param("negotiateVersion", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "connectionToken": "conn-ping",
+                "availableTransports": [
+                    { "transport": "WebSockets", "transferFormats": ["Text"] }
+                ],
+                "url": format!("http://{ws_addr}/hub"),
+                "accessToken": "ws-tok"
+            })))
+            .expect(1)
+            .mount(&http_server)
+            .await;
+
+        let endpoints = ServerEndpoints::self_hosted(&http_server.uri(), None).expect("endpoints");
+        let client =
+            BitwardenApiClient::new(endpoints, "dev-ws-ping".into(), "FreshWarden".into()).unwrap();
+        let stream = client
+            .subscribe_notifications("tok-ws")
+            .await
+            .expect("subscribe");
+        let NotificationStream::WebSocket(mut ws_stream) = stream else {
+            panic!("expected WebSocket stream after pre-handshake Ping");
+        };
+
+        assert_eq!(
+            ws_stream.next_event().await.expect("sync ciphers"),
+            Some(NotificationEvent::SyncCiphers)
+        );
+        assert_eq!(ws_stream.next_event().await.expect("closed"), None);
+
+        server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn test_signalr_handshake_preserves_coalesced_invocation_and_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+        let ws_addr = listener.local_addr().expect("local_addr");
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept tcp");
+            let mut ws = accept_async(tcp).await.expect("accept ws");
+
+            let handshake = ws.next().await.expect("handshake frame").expect("ok frame");
+            assert!(matches!(handshake, Message::Text(_)));
+
+            // Coalesce handshake ack + invocation + SignalR Close into one WebSocket text frame.
+            let combined = concat!(
+                "{}\x1e",
+                "{\"type\":1,\"target\":\"ReceiveMessage\",\"arguments\":[{\"type\":5},{\"type\":11}]}\x1e",
+                "{\"type\":7}\x1e"
+            );
+            ws.send(Message::Text(combined.into()))
+                .await
+                .expect("send coalesced handshake frame");
+        });
+
+        let http_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/notifications/hub/negotiate"))
+            .and(query_param("negotiateVersion", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "connectionToken": "conn-coalesced",
+                "availableTransports": [
+                    { "transport": "WebSockets", "transferFormats": ["Text"] }
+                ],
+                "url": format!("http://{ws_addr}/hub"),
+                "accessToken": "ws-tok"
+            })))
+            .expect(1)
+            .mount(&http_server)
+            .await;
+
+        let endpoints = ServerEndpoints::self_hosted(&http_server.uri(), None).expect("endpoints");
+        let client =
+            BitwardenApiClient::new(endpoints, "dev-ws-coal".into(), "FreshWarden".into()).unwrap();
+        let stream = client
+            .subscribe_notifications("tok-ws")
+            .await
+            .expect("subscribe");
+        let NotificationStream::WebSocket(mut ws_stream) = stream else {
+            panic!("expected WebSocket stream for coalesced handshake frame");
+        };
+
+        assert_eq!(
+            ws_stream.next_event().await.expect("first coalesced event"),
+            Some(NotificationEvent::SyncVault)
+        );
+        assert_eq!(
+            ws_stream
+                .next_event()
+                .await
+                .expect("second coalesced event"),
+            Some(NotificationEvent::Logout)
+        );
+        assert_eq!(ws_stream.next_event().await.expect("closed"), None);
         assert_eq!(ws_stream.next_event().await.expect("still closed"), None);
 
         server_task.await.expect("server task");

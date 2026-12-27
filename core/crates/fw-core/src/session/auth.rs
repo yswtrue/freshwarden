@@ -15,7 +15,8 @@ use super::state::{
     base_url_from_api_url, load_verifying_key, SECRET_ACCESS_TOKEN, SECRET_REFRESH_TOKEN,
 };
 use super::sync::{
-    check_profile_downgrade, get_json_str, parse_profile_hint, validate_outer_envelope_profile,
+    check_profile_downgrade, get_json_str, inherit_v2_profile_hint, parse_profile_hint,
+    promote_profile_hint, validate_outer_envelope_profile,
 };
 use super::VaultCore;
 use crate::error::{map_write_api_error, CoreError};
@@ -55,7 +56,7 @@ impl VaultCore {
 
         let sync_resp = self.api.sync(&tokens.access_token).await?;
         let kdf_json = select_valid_kdf_json(tokens.kdf_json.as_deref(), &kdf);
-        let snapshot = self.build_sync_snapshot(
+        let mut snapshot = self.build_sync_snapshot(
             &sync_resp,
             Some(email),
             Some(&kdf_json),
@@ -97,6 +98,12 @@ impl VaultCore {
             };
             Some(classify_symmetric_key(uk.as_bytes()))
         });
+        inherit_v2_profile_hint(
+            &mut snapshot.profile,
+            existing.as_ref(),
+            explicit_incoming_hint.as_deref(),
+            existing_unwrapped_profile.as_ref(),
+        );
         check_profile_downgrade(
             existing.as_ref(),
             &snapshot.profile,
@@ -113,6 +120,7 @@ impl VaultCore {
         if existing_was_v2 && session.user_profile == EncryptionProfile::V1 {
             return Err(CoreError::Crypto(CryptoError::DowngradeBlocked));
         }
+        promote_profile_hint(&mut snapshot.profile, &session.user_profile);
 
         self.store.replace_sync_snapshot(&snapshot)?;
         session.item_usage = self.store.list_cipher_usage(&account_id)?;
@@ -163,7 +171,7 @@ impl VaultCore {
                 kdf_to_json(&kdf)
             }
         };
-        let snapshot = self.build_sync_snapshot(
+        let mut snapshot = self.build_sync_snapshot(
             &sync_resp,
             None,
             Some(&resolved_kdf_json),
@@ -176,6 +184,12 @@ impl VaultCore {
         let explicit_incoming_hint = get_json_str(
             sync_resp.profile.as_object(),
             &["encryptionProfileHint", "EncryptionProfileHint"],
+        );
+        inherit_v2_profile_hint(
+            &mut snapshot.profile,
+            existing.as_ref(),
+            explicit_incoming_hint.as_deref(),
+            None,
         );
         check_profile_downgrade(
             existing.as_ref(),
@@ -276,6 +290,9 @@ impl VaultCore {
         if self.try_reconnect_online().await {
             return Ok(());
         }
+        if !self.is_unlocked() {
+            return Ok(());
+        }
 
         // If stored tokens were missing or rejected (not a network outage), try a silent login
         // using the verified master password and already-derived master key. Keep the offline
@@ -331,7 +348,7 @@ impl VaultCore {
         }
 
         let kdf_json = select_valid_kdf_json(tokens.kdf_json.as_deref(), &kdf);
-        let snapshot = match self.build_sync_snapshot(
+        let mut snapshot = match self.build_sync_snapshot(
             &sync_resp,
             Some(&email),
             Some(&kdf_json),
@@ -351,7 +368,7 @@ impl VaultCore {
         );
         let staged = match self.stage_live_sync_snapshot(
             Some(&profile),
-            &snapshot,
+            &mut snapshot,
             explicit_incoming_hint.as_deref(),
         ) {
             Ok(st) => st,
@@ -526,7 +543,7 @@ impl VaultCore {
             Err(_) => return false,
         };
 
-        let snapshot = match self.build_sync_snapshot(
+        let mut snapshot = match self.build_sync_snapshot(
             &sync_resp,
             Some(profile.email.as_str()),
             Some(profile.kdf_json.as_str()),
@@ -546,7 +563,7 @@ impl VaultCore {
         );
         let staged = match self.stage_live_sync_snapshot(
             Some(&profile),
-            &snapshot,
+            &mut snapshot,
             explicit_incoming_hint.as_deref(),
         ) {
             Ok(st) => st,

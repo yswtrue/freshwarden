@@ -11044,3 +11044,415 @@ fn test_find_matching_passkey_fails_closed_on_any_invalid_signature_and_orders_d
         .unwrap();
     assert_eq!(allow_resp.credential_id, expected_top);
 }
+
+#[tokio::test]
+async fn test_type2_wrapped_v2_cose_key_omitted_hint_persists_v2_and_blocks_downgrade() {
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let old_mk = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .unwrap();
+    let v2_cose_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let type2_wrapped_v2 = engine.wrap_user_key(&old_mk, &v2_cose_key).unwrap().0;
+    assert!(
+        type2_wrapped_v2.starts_with("2."),
+        "official Bitwarden Cloud wraps V2 COSE UserKey inside a 2. outer envelope"
+    );
+
+    let enc_note_name = engine
+        .encrypt_for_container(
+            b"Cloud V2 Note",
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::User(&v2_cose_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap()
+        .0;
+
+    let account_id = AccountId("acct-type2-v2-cose".to_string());
+    let temp_db =
+        std::env::temp_dir().join(format!("fw-type2-v2-cose-{}.sqlite", uuid::Uuid::new_v4()));
+
+    // (a) Initial login_password with 2.-wrapped V2 COSE key and OMITTED encryptionProfileHint
+    // must persist "v2" in SQLite and report "v2" via active_account_metadata().
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-cloud-v2",
+            "refresh_token": "rt-cloud-v2",
+            "expires_in": 3600,
+            "Key": type2_wrapped_v2,
+            "Kdf": 0,
+            "KdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": account_id.0,
+                "email": TEST_EMAIL,
+                "key": type2_wrapped_v2
+            },
+            "ciphers": [{
+                "id": "c-v2-note",
+                "type": 2,
+                "name": enc_note_name,
+                "favorite": false,
+                "collectionIds": []
+            }],
+            "folders": [],
+            "collections": [],
+            "organizations": []
+        })))
+        .mount(&server)
+        .await;
+
+    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+    let mut core = make_core(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        VaultStore::open(&temp_db).unwrap(),
+        Arc::clone(&secrets),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+
+    let logged_in_id = core
+        .login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .expect("initial login_password with 2.-wrapped V2 COSE key must succeed");
+    assert_eq!(logged_in_id, account_id);
+    assert_eq!(core.get_item("c-v2-note").unwrap().name, "Cloud V2 Note");
+    assert_eq!(
+        core.active_account_metadata()
+            .expect("active metadata")
+            .encryption_profile_hint,
+        "v2"
+    );
+    let stored = VaultStore::open(&temp_db)
+        .unwrap()
+        .get_account_profile(&account_id)
+        .unwrap()
+        .expect("stored profile");
+    assert_eq!(stored.encryption_profile_hint, "v2");
+
+    // (b) Subsequent sync() and login_api_key() with omitted encryptionProfileHint must succeed
+    // without false-positive DowngradeBlocked and keep "v2" persisted.
+    core.sync()
+        .await
+        .expect("subsequent sync with omitted hint must not false-positive DowngradeBlocked");
+    assert_eq!(
+        core.active_account_metadata()
+            .expect("metadata after sync")
+            .encryption_profile_hint,
+        "v2"
+    );
+
+    core.login_api_key("user.client", "client-secret")
+        .await
+        .expect("subsequent login_api_key with omitted hint must keep v2");
+    assert_eq!(
+        core.active_account_metadata()
+            .expect("metadata after login_api_key")
+            .encryption_profile_hint,
+        "v2"
+    );
+    core.unlock_with_password(&account_id, TEST_PASSWORD)
+        .expect("unlock after login_api_key must still succeed as V2");
+    assert_eq!(core.get_item("c-v2-note").unwrap().name, "Cloud V2 Note");
+
+    // (c) Explicit server "v1" hint must still fail closed with DowngradeBlocked across
+    // sync(), login_password(), and login_api_key().
+    let explicit_v1_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&explicit_v1_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-explicit-v1",
+            "refresh_token": "rt-explicit-v1",
+            "expires_in": 3600,
+            "Key": type2_wrapped_v2,
+            "Kdf": 0,
+            "KdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&explicit_v1_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": account_id.0,
+                "email": TEST_EMAIL,
+                "key": type2_wrapped_v2,
+                "encryptionProfileHint": "v1"
+            },
+            "ciphers": [],
+            "folders": [],
+            "collections": [],
+            "organizations": []
+        })))
+        .mount(&explicit_v1_server)
+        .await;
+
+    // Make session online against explicit_v1_server by syncing via login_password first? No:
+    // keep session unlocked on server, then point to explicit_v1_server for sync/login checks.
+    core.configure_server(&explicit_v1_server.uri(), None)
+        .unwrap();
+    // Re-login with explicit "v1" hint must fail closed.
+    assert_eq!(
+        core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+            .await
+            .unwrap_err(),
+        CoreError::Crypto(CryptoError::DowngradeBlocked)
+    );
+    assert_eq!(
+        core.login_api_key("user.client", "client-secret")
+            .await
+            .unwrap_err(),
+        CoreError::Crypto(CryptoError::DowngradeBlocked)
+    );
+    // Also verify live sync() against an explicit "v1" hint fails closed.
+    let sync_v1_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&sync_v1_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-sync-v1",
+            "refresh_token": "rt-sync-v1",
+            "expires_in": 3600,
+            "Key": type2_wrapped_v2,
+            "Kdf": 0,
+            "KdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&sync_v1_server)
+        .await;
+    let sync_step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sync_step_clone = Arc::clone(&sync_step);
+    let key_for_sync = type2_wrapped_v2.clone();
+    let acct_for_sync = account_id.0.clone();
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(move |_req: &Request| {
+            let n = sync_step_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let profile = if n == 0 {
+                json!({
+                    "id": acct_for_sync,
+                    "email": TEST_EMAIL,
+                    "key": key_for_sync
+                })
+            } else {
+                json!({
+                    "id": acct_for_sync,
+                    "email": TEST_EMAIL,
+                    "key": key_for_sync,
+                    "encryptionProfileHint": "v1"
+                })
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "profile": profile,
+                "ciphers": [],
+                "folders": [],
+                "collections": [],
+                "organizations": []
+            }))
+        })
+        .mount(&sync_v1_server)
+        .await;
+
+    core.configure_server(&sync_v1_server.uri(), None).unwrap();
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .expect("re-login with omitted hint must succeed");
+    assert_eq!(
+        core.sync().await.unwrap_err(),
+        CoreError::Crypto(CryptoError::DowngradeBlocked)
+    );
+    assert_eq!(
+        core.active_account_metadata()
+            .expect("metadata unchanged after blocked sync")
+            .encryption_profile_hint,
+        "v2"
+    );
+    core.lock();
+
+    // (d) Remote master-password change + 2.-wrapped 64-byte V1 UserKey (omitted hint):
+    // old stored encrypted_profile_key cannot unwrap with new_mk, so persisted "v2" hint MUST
+    // still block the V2 -> V1 downgrade before persisting!
+    let new_password = "brand new rotated password 2026!";
+    let new_mk = engine
+        .derive_master_key(TEST_EMAIL, new_password, &kdf)
+        .unwrap();
+    let v1_user_key = UserKey::new(vec![0x5a; 64]);
+    let type2_wrapped_v1 = engine.wrap_user_key(&new_mk, &v1_user_key).unwrap().0;
+    assert!(type2_wrapped_v1.starts_with("2."));
+
+    let downgrade_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&downgrade_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-rotated-downgrade",
+            "refresh_token": "rt-rotated-downgrade",
+            "expires_in": 3600,
+            "Key": type2_wrapped_v1,
+            "Kdf": 0,
+            "KdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&downgrade_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": account_id.0,
+                "email": TEST_EMAIL,
+                "key": type2_wrapped_v1
+            },
+            "ciphers": [],
+            "folders": [],
+            "collections": [],
+            "organizations": []
+        })))
+        .mount(&downgrade_server)
+        .await;
+
+    core.configure_server(&downgrade_server.uri(), None)
+        .unwrap();
+    assert_eq!(
+        core.login_password(TEST_EMAIL, new_password, None, None)
+            .await
+            .unwrap_err(),
+        CoreError::Crypto(CryptoError::DowngradeBlocked)
+    );
+    let stored_after = VaultStore::open(&temp_db)
+        .unwrap()
+        .get_account_profile(&account_id)
+        .unwrap()
+        .expect("stored profile intact");
+    assert_eq!(stored_after.encryption_profile_hint, "v2");
+    assert_eq!(stored_after.encrypted_profile_key, type2_wrapped_v2);
+    assert_eq!(
+        secrets
+            .get_secret(&account_id, "access_token")
+            .unwrap()
+            .as_deref(),
+        Some(b"tok-sync-v1".as_slice()),
+        "blocked downgrade must not overwrite stored tokens"
+    );
+
+    let _ = std::fs::remove_file(&temp_db);
+}
+
+#[tokio::test]
+async fn test_unlock_with_password_and_reconnect_stops_if_idle_locked_during_reconnect() {
+    let fixtures = V2TestFixtures::new();
+    let server = MockServer::start().await;
+    let clock = Arc::new(MockClock::new(1_700_000_000));
+    let clock_for_sync = Arc::clone(&clock);
+
+    // During try_reconnect_online(), GET /api/sync takes longer than idle_timeout_secs (60s)
+    // and returns 401; try_reconnect_online() calls check_idle_timeout() -> lock().
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(move |_req: &Request| {
+            clock_for_sync.advance_both(Duration::from_secs(120));
+            ResponseTemplate::new(401)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Silent password re-auth MUST NOT be fired once try_reconnect_online() idle-locked the session.
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-should-not-mint",
+            "expires_in": 3600
+        })))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let account_id = AccountId("acct-idle-lock-reconnect".to_string());
+    let mut store = VaultStore::open(Path::new(":memory:")).unwrap();
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: account_id.clone(),
+                server_url: format!("{}/api", server.uri()),
+                identity_url: format!("{}/identity", server.uri()),
+                email: TEST_EMAIL.to_string(),
+                kdf_json: fixtures.kdf_json.clone(),
+                encrypted_profile_key: fixtures.enc_user_key.clone(),
+                encrypted_private_key: Some(fixtures.enc_private_key.clone()),
+                user_decryption_options_json: None,
+                account_revision: None,
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: None,
+            },
+            ciphers: vec![],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .unwrap();
+
+    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+    secrets
+        .set_secret(&account_id, "access_token", b"expired-access-token")
+        .unwrap();
+
+    let mut core = make_core(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        store,
+        Arc::clone(&secrets),
+        Arc::clone(&clock),
+        60,
+    );
+
+    core.unlock_with_password_and_reconnect(&account_id, TEST_PASSWORD)
+        .await
+        .expect("unlock_with_password_and_reconnect returns Ok(()) when idle-locked");
+    assert!(
+        !core.is_unlocked(),
+        "session must remain locked after idle timeout during try_reconnect_online"
+    );
+}

@@ -46,7 +46,7 @@ impl VaultCore {
         let existing = self.store.get_account_profile(&account_id)?;
         let sync_resp = api_call_with_refresh!(self, |token| self.api.sync(token))?;
 
-        let snapshot = self.build_sync_snapshot(
+        let mut snapshot = self.build_sync_snapshot(
             &sync_resp,
             existing.as_ref().map(|p| p.email.as_str()),
             existing.as_ref().map(|p| p.kdf_json.as_str()),
@@ -61,7 +61,7 @@ impl VaultCore {
         );
         let staged = self.stage_live_sync_snapshot(
             existing.as_ref(),
-            &snapshot,
+            &mut snapshot,
             explicit_incoming_hint.as_deref(),
         )?;
         self.store.replace_sync_snapshot(&snapshot)?;
@@ -78,7 +78,7 @@ impl VaultCore {
     pub(super) fn stage_live_sync_snapshot(
         &self,
         existing: Option<&StoredAccountProfile>,
-        snapshot: &SyncSnapshot,
+        snapshot: &mut SyncSnapshot,
         explicit_incoming_hint: Option<&str>,
     ) -> Result<StagedVaultState, CoreError> {
         let session = self.session.as_ref().ok_or(CoreError::Locked)?;
@@ -89,6 +89,13 @@ impl VaultCore {
                 session.account_id.0, snapshot.profile.account_id.0
             )));
         }
+
+        inherit_v2_profile_hint(
+            &mut snapshot.profile,
+            existing,
+            explicit_incoming_hint,
+            Some(&session.user_profile),
+        );
 
         // Reject V2 -> V1 profile-hint downgrades fail-closed before touching SQLite.
         check_profile_downgrade(
@@ -107,6 +114,7 @@ impl VaultCore {
             &outer_profile,
             &session.user_key,
         )?;
+        promote_profile_hint(&mut snapshot.profile, &session.user_profile);
 
         // Decrypt and refresh verifying_key + private_key from the incoming snapshot profile
         // into staging before unwrapping organizations, collections, folders, and ciphers.
@@ -353,6 +361,7 @@ impl VaultCore {
             profile_obj,
             &["encryptionProfileHint", "EncryptionProfileHint"],
         )
+        .filter(|h| !h.trim().is_empty())
         .unwrap_or_else(|| {
             let outer_key_profile = detect_profile(&encrypted_profile_key);
             if outer_key_profile == EncryptionProfile::V2
@@ -363,7 +372,10 @@ impl VaultCore {
             } else {
                 match outer_key_profile {
                     EncryptionProfile::V2 => "v2".to_string(),
-                    EncryptionProfile::V1 => "v1".to_string(),
+                    // A `2.` outer envelope can wrap either a 64-byte V1 key or a V2 COSE
+                    // UserKey on official Bitwarden Cloud, so never synthesize `"v1"` when
+                    // `/api/sync` omits `encryptionProfileHint`.
+                    EncryptionProfile::V1 => String::new(),
                     EncryptionProfile::Unknown(tag) => tag,
                 }
             }
@@ -688,6 +700,47 @@ pub(crate) fn finalize_user_profile(
         return Err(CoreError::Crypto(CryptoError::DowngradeBlocked));
     }
     Ok(actual)
+}
+
+/// Preserves/inherits `"v2"` when `/api/sync` omits `encryptionProfileHint` on a `2.`-wrapped
+/// `UserKey` and either the stored account profile or the active/unwrapped key is already V2.
+///
+/// Never masks an explicit server hint (such as `"v1"`), which must still trip
+/// [`check_profile_downgrade`].
+pub(super) fn inherit_v2_profile_hint(
+    incoming: &mut StoredAccountProfile,
+    existing: Option<&StoredAccountProfile>,
+    explicit_incoming_hint: Option<&str>,
+    current_user_profile: Option<&EncryptionProfile>,
+) {
+    let has_explicit_hint = explicit_incoming_hint.is_some_and(|h| !h.trim().is_empty());
+    if has_explicit_hint || !incoming.encryption_profile_hint.trim().is_empty() {
+        return;
+    }
+    let existing_is_v2 = existing.is_some_and(|p| {
+        parse_profile_hint(&p.encryption_profile_hint) == Some(EncryptionProfile::V2)
+            || detect_profile(&p.encrypted_profile_key) == EncryptionProfile::V2
+    });
+    if existing_is_v2 || current_user_profile == Some(&EncryptionProfile::V2) {
+        incoming.encryption_profile_hint = "v2".to_string();
+    }
+}
+
+/// Promotes `encryption_profile_hint` to `"v2"` whenever the unwrapped/active `UserKey` is V2
+/// (or populates `"v1"` once an omitted hint has been confirmed as V1) before persisting to SQLite.
+pub(super) fn promote_profile_hint(
+    profile: &mut StoredAccountProfile,
+    actual_user_profile: &EncryptionProfile,
+) {
+    match actual_user_profile {
+        EncryptionProfile::V2 => {
+            profile.encryption_profile_hint = "v2".to_string();
+        }
+        EncryptionProfile::V1 if profile.encryption_profile_hint.trim().is_empty() => {
+            profile.encryption_profile_hint = "v1".to_string();
+        }
+        _ => {}
+    }
 }
 
 /// Rejects V2 -> V1 account profile downgrades fail-closed before touching SQLite.
