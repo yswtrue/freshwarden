@@ -21,6 +21,7 @@ class PassportFields extends StatefulWidget {
     required this.issueDateController,
     required this.expirationDateController,
     required this.enabled,
+    this.hidePasswords = false,
   });
 
   final TextEditingController surnameController;
@@ -37,6 +38,7 @@ class PassportFields extends StatefulWidget {
   final TextEditingController issueDateController;
   final TextEditingController expirationDateController;
   final bool enabled;
+  final bool hidePasswords;
 
   @override
   State<PassportFields> createState() => _PassportFieldsState();
@@ -47,8 +49,19 @@ class _PassportFieldsState extends State<PassportFields> {
   bool _revealNationalId = false;
 
   @override
+  void didUpdateWidget(covariant PassportFields oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.hidePasswords && !oldWidget.hidePasswords) {
+      _revealPassportNumber = false;
+      _revealNationalId = false;
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
+    final revealPassportNumber = !widget.hidePasswords && _revealPassportNumber;
+    final revealNationalId = !widget.hidePasswords && _revealNationalId;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -78,17 +91,20 @@ class _PassportFieldsState extends State<PassportFields> {
           key: const Key('editor_passport_number_field'),
           controller: widget.passportNumberController,
           enabled: widget.enabled,
-          obscureText: !_revealPassportNumber,
+          obscureText: widget.hidePasswords || !_revealPassportNumber,
           enableSuggestions: false,
           autocorrect: false,
           style: FreshWardenTheme.monospace(context),
           decoration: InputDecoration(
             labelText: l10n.passportNumber,
             suffixIcon: IconButton(
-              onPressed: () =>
-                  setState(() => _revealPassportNumber = !_revealPassportNumber),
+              onPressed: widget.hidePasswords
+                  ? null
+                  : () => setState(
+                        () => _revealPassportNumber = !_revealPassportNumber,
+                      ),
               icon: Icon(
-                _revealPassportNumber
+                revealPassportNumber
                     ? Icons.visibility_off_outlined
                     : Icons.visibility_outlined,
                 size: 18,
@@ -101,17 +117,20 @@ class _PassportFieldsState extends State<PassportFields> {
           key: const Key('editor_passport_national_id_field'),
           controller: widget.nationalIdController,
           enabled: widget.enabled,
-          obscureText: !_revealNationalId,
+          obscureText: widget.hidePasswords || !_revealNationalId,
           enableSuggestions: false,
           autocorrect: false,
           style: FreshWardenTheme.monospace(context),
           decoration: InputDecoration(
             labelText: l10n.nationalIdNumber,
             suffixIcon: IconButton(
-              onPressed: () =>
-                  setState(() => _revealNationalId = !_revealNationalId),
+              onPressed: widget.hidePasswords
+                  ? null
+                  : () => setState(
+                        () => _revealNationalId = !_revealNationalId,
+                      ),
               icon: Icon(
-                _revealNationalId
+                revealNationalId
                     ? Icons.visibility_off_outlined
                     : Icons.visibility_outlined,
                 size: 18,

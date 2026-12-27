@@ -227,6 +227,21 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
     try {
       final item = await bridge.getItem(summary.id);
       if (!mounted) return;
+      final liveCollections = ref.read(vaultProvider).collections;
+      if (isItemPasswordsHidden(
+            organizationId: item.organizationId,
+            collectionIds: item.collectionIds,
+            collections: liveCollections,
+          ) ||
+          isItemPasswordsHidden(
+            organizationId: summary.organizationId,
+            collectionIds: summary.collectionIds,
+            collections: liveCollections,
+          )) {
+        setState(() => _busy = false);
+        _showToast(l10n.passwordsHiddenCopyDisabled, isError: true);
+        return;
+      }
       final secret = switch (item.data) {
         LoginData(:final password) => password,
         CardData(:final number) => number,
@@ -237,6 +252,10 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
         setState(() => _busy = false);
         _showToast(l10n.quickAccessNoCopyableSecret(summary.name),
             isError: true);
+        return;
+      }
+      if (!ref.read(sessionProvider).isUnlocked) {
+        setState(() => _busy = false);
         return;
       }
       await bridge.copySensitive(
@@ -281,6 +300,21 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
     try {
       final item = await bridge.getItem(summary.id);
       if (!mounted) return;
+      final liveCollections = ref.read(vaultProvider).collections;
+      if (isItemPasswordsHidden(
+            organizationId: item.organizationId,
+            collectionIds: item.collectionIds,
+            collections: liveCollections,
+          ) ||
+          isItemPasswordsHidden(
+            organizationId: summary.organizationId,
+            collectionIds: summary.collectionIds,
+            collections: liveCollections,
+          )) {
+        setState(() => _busy = false);
+        _showToast(l10n.passwordsHiddenCopyDisabled, isError: true);
+        return;
+      }
       final totpSecret = switch (item.data) {
         LoginData(:final totp) => totp,
         _ => null,
@@ -290,8 +324,16 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
         _showToast(l10n.quickAccessNoTotpSecret(summary.name), isError: true);
         return;
       }
+      if (!ref.read(sessionProvider).isUnlocked) {
+        setState(() => _busy = false);
+        return;
+      }
       final totp = await bridge.computeTotp(totpSecret);
       if (!mounted) return;
+      if (!ref.read(sessionProvider).isUnlocked) {
+        setState(() => _busy = false);
+        return;
+      }
       await bridge.copySensitive(totp.code, autoClearAfter: clearAfter);
       unawaited(vaultNotifier.recordItemUse(summary.id));
       if (!mounted) return;
@@ -355,16 +397,23 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
     });
     final bridge = ref.read(bridgeProvider);
     final vaultNotifier = ref.read(vaultProvider.notifier);
+    final container = ProviderScope.containerOf(context, listen: false);
     final beforeAutoType = widget.onBeforeAutoType;
     final onAutoTypeFailure = widget.onAutoTypeFailure;
     try {
       final item = await bridge.getItem(summary.id);
       if (!mounted) return;
+      final liveCollections = ref.read(vaultProvider).collections;
       if (isItemPasswordsHidden(
-        organizationId: item.organizationId,
-        collectionIds: item.collectionIds,
-        collections: ref.read(vaultProvider).collections,
-      )) {
+            organizationId: item.organizationId,
+            collectionIds: item.collectionIds,
+            collections: liveCollections,
+          ) ||
+          isItemPasswordsHidden(
+            organizationId: summary.organizationId,
+            collectionIds: summary.collectionIds,
+            collections: liveCollections,
+          )) {
         setState(() => _busy = false);
         _showToast(l10n.passwordsHiddenCopyDisabled, isError: true);
         return;
@@ -377,8 +426,35 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
       }
       await _waitForShiftRelease();
       if (!mounted) return;
+      if (!container.read(sessionProvider).isUnlocked) {
+        setState(() => _busy = false);
+        return;
+      }
       if (beforeAutoType != null) {
         await beforeAutoType();
+      }
+      if (!container.read(sessionProvider).isUnlocked) {
+        if (mounted) {
+          setState(() => _busy = false);
+        }
+        return;
+      }
+      final postCollections = container.read(vaultProvider).collections;
+      if (isItemPasswordsHidden(
+            organizationId: item.organizationId,
+            collectionIds: item.collectionIds,
+            collections: postCollections,
+          ) ||
+          isItemPasswordsHidden(
+            organizationId: summary.organizationId,
+            collectionIds: summary.collectionIds,
+            collections: postCollections,
+          )) {
+        if (mounted) {
+          setState(() => _busy = false);
+          _showToast(l10n.passwordsHiddenCopyDisabled, isError: true);
+        }
+        return;
       }
       await bridge.autoType(
         username: login.username ?? '',

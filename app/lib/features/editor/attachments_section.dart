@@ -153,35 +153,18 @@ class _AttachmentsSectionState extends ConsumerState<AttachmentsSection> {
     if (!widget.canUpload) return false;
     final session = ref.read(sessionProvider);
     if (!session.isUnlocked || !session.online) return false;
-    if (!widget.item.canEdit || widget.item.isTrashed) return false;
     final vault = ref.read(vaultProvider);
     final summary =
         vault.items.where((i) => i.id == widget.item.id).firstOrNull;
-    final orgId = summary?.organizationId ?? widget.item.organizationId;
-    final colIds = (summary != null && summary.collectionIds.isNotEmpty)
-        ? summary.collectionIds
-        : widget.item.collectionIds;
-    if (isOrgItemReadOnly(
-      organizationId: orgId,
-      collectionIds: colIds,
-      collections: vault.collections,
-    )) {
-      return false;
-    }
-    if (isItemPasswordsHidden(
-      organizationId: orgId,
-      collectionIds: colIds,
-      collections: vault.collections,
-    )) {
-      return false;
-    }
-    if (summary != null &&
-        (summary.isTrashed ||
-            summary.readOnly ||
-            summary.signature == SignatureStatus.invalid)) {
-      return false;
-    }
-    return true;
+    final liveSelected =
+        vault.selectedItem?.id == widget.item.id ? vault.selectedItem : null;
+    final safety = VaultItemSafety.evaluate(
+      widget.item,
+      vault.collections,
+      summary: summary,
+      fallbackItem: liveSelected,
+    );
+    return !safety.isBlocked;
   }
 
   Future<PickedAttachmentFile?> _promptLocalFileToUpload() async {

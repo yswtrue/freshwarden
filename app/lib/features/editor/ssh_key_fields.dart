@@ -11,12 +11,14 @@ class SshKeyFields extends StatefulWidget {
     required this.privateKeyController,
     required this.fingerprintController,
     required this.enabled,
+    this.hidePasswords = false,
   });
 
   final TextEditingController publicKeyController;
   final TextEditingController privateKeyController;
   final TextEditingController fingerprintController;
   final bool enabled;
+  final bool hidePasswords;
 
   @override
   State<SshKeyFields> createState() => _SshKeyFieldsState();
@@ -29,13 +31,23 @@ class _SshKeyFieldsState extends State<SshKeyFields> {
   void initState() {
     super.initState();
     // Start visible when empty (creating a new key) and masked when editing an existing secret.
-    _revealPrivateKey = widget.privateKeyController.text.isEmpty;
+    _revealPrivateKey =
+        !widget.hidePasswords && widget.privateKeyController.text.isEmpty;
+  }
+
+  @override
+  void didUpdateWidget(covariant SshKeyFields oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.hidePasswords && !oldWidget.hidePasswords) {
+      _revealPrivateKey = false;
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final scheme = Theme.of(context).colorScheme;
+    final showPrivateKey = !widget.hidePasswords && _revealPrivateKey;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -76,20 +88,22 @@ class _SshKeyFieldsState extends State<SshKeyFields> {
             ),
             TextButton.icon(
               key: const Key('editor_ssh_toggle_private_key'),
-              onPressed: () {
-                setState(() => _revealPrivateKey = !_revealPrivateKey);
-              },
+              onPressed: widget.hidePasswords
+                  ? null
+                  : () {
+                      setState(() => _revealPrivateKey = !_revealPrivateKey);
+                    },
               icon: Icon(
-                _revealPrivateKey
+                showPrivateKey
                     ? Icons.visibility_off_outlined
                     : Icons.visibility_outlined,
                 size: 16,
               ),
-              label: Text(_revealPrivateKey ? l10n.hide : l10n.revealOrEdit),
+              label: Text(showPrivateKey ? l10n.hide : l10n.revealOrEdit),
             ),
           ],
         ),
-        if (_revealPrivateKey)
+        if (showPrivateKey)
           TextField(
             key: const Key('editor_ssh_private_key_field'),
             controller: widget.privateKeyController,

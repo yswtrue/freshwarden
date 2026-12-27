@@ -641,7 +641,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
       liveItem,
       collections,
       summary: liveSummary,
-      fallbackItem: existing,
+      fallbackItem: identical(liveItem, existing) ? null : existing,
     );
     return (liveItem: liveItem, safety: safety);
   }
@@ -1072,7 +1072,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
         folders.any((f) => f.id == _folderId) ? _folderId : null;
 
     return PopScope(
-      canPop: !_isDirty || _isSaving,
+      canPop: !_isDirty && !_isSaving,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) {
           _confirmDiscardAndCancel();
@@ -1306,6 +1306,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                       totpController: _loginTotpController,
                       uris: _uris,
                       enabled: canEdit,
+                      hidePasswords: safety.isPasswordsHidden,
                       isGeneratingPassword: _isGeneratingPassword,
                       isScanningQr: _isScanningQr,
                       passkeyCount: _preservedPasskeys.length,
@@ -1342,6 +1343,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                       expYearController: _cardExpYearController,
                       codeController: _cardCodeController,
                       enabled: canEdit,
+                      hidePasswords: safety.isPasswordsHidden,
                     ),
                   CipherType.identity => IdentityFields(
                       titleController: _idTitleController,
@@ -1363,6 +1365,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                       passportNumberController: _idPassportController,
                       licenseNumberController: _idLicenseController,
                       enabled: canEdit,
+                      hidePasswords: safety.isPasswordsHidden,
                     ),
                   CipherType.secureNote => Text(
                       l10n.editorSecureNoteInfo,
@@ -1375,6 +1378,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                       privateKeyController: _sshPrivateKeyController,
                       fingerprintController: _sshFingerprintController,
                       enabled: canEdit,
+                      hidePasswords: safety.isPasswordsHidden,
                     ),
                   CipherType.bankAccount => BankAccountFields(
                       bankNameController: _bankNameController,
@@ -1388,6 +1392,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                       ibanController: _bankIbanController,
                       bankContactPhoneController: _bankPhoneController,
                       enabled: canEdit,
+                      hidePasswords: safety.isPasswordsHidden,
                     ),
                   CipherType.driversLicense => DriversLicenseFields(
                       firstNameController: _dlFirstNameController,
@@ -1402,6 +1407,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                       issuingAuthorityController: _dlAuthorityController,
                       licenseClassController: _dlClassController,
                       enabled: canEdit,
+                      hidePasswords: safety.isPasswordsHidden,
                     ),
                   CipherType.passport => PassportFields(
                       surnameController: _passportSurnameController,
@@ -1419,6 +1425,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                       expirationDateController:
                           _passportExpirationDateController,
                       enabled: canEdit,
+                      hidePasswords: safety.isPasswordsHidden,
                     ),
                 },
               ),
@@ -1445,6 +1452,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
             CustomFieldsSection(
               fields: _customFields,
               canEdit: canEdit,
+              hidePasswords: safety.isPasswordsHidden,
               onAddField: () {
                 setState(() {
                   final added = CustomFieldDraft(
@@ -1474,6 +1482,7 @@ class _ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
                 });
               },
               onToggleReveal: (index) {
+                if (safety.isPasswordsHidden) return;
                 setState(() {
                   _customFields[index].revealed =
                       !_customFields[index].revealed;

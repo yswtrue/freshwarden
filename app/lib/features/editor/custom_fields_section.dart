@@ -36,6 +36,7 @@ class CustomFieldsSection extends StatelessWidget {
     super.key,
     required this.fields,
     required this.canEdit,
+    this.hidePasswords = false,
     required this.onAddField,
     required this.onFieldTypeChanged,
     required this.onBooleanChanged,
@@ -46,6 +47,7 @@ class CustomFieldsSection extends StatelessWidget {
 
   final List<CustomFieldDraft> fields;
   final bool canEdit;
+  final bool hidePasswords;
   final VoidCallback onAddField;
   final void Function(int index, int fieldType) onFieldTypeChanged;
   final void Function(int index, bool value) onBooleanChanged;
@@ -204,7 +206,7 @@ class CustomFieldsSection extends StatelessWidget {
                   controller: field.valueController,
                   enabled: canEdit,
                   obscureText: field.fieldType == CustomFieldType.hidden &&
-                      !field.revealed,
+                      (hidePasswords || !field.revealed),
                   enableSuggestions: field.fieldType != CustomFieldType.hidden,
                   autocorrect: field.fieldType != CustomFieldType.hidden,
                   style: field.fieldType == CustomFieldType.hidden
@@ -214,12 +216,14 @@ class CustomFieldsSection extends StatelessWidget {
                     labelText: l10n.editorCustomFieldValue,
                     suffixIcon: field.fieldType == CustomFieldType.hidden
                         ? IconButton(
-                            tooltip: field.revealed
+                            tooltip: (!hidePasswords && field.revealed)
                                 ? l10n.hideValue
                                 : l10n.showValue,
-                            onPressed: () => onToggleReveal(index),
+                            onPressed: hidePasswords
+                                ? null
+                                : () => onToggleReveal(index),
                             icon: Icon(
-                              field.revealed
+                              (!hidePasswords && field.revealed)
                                   ? Icons.visibility_off_outlined
                                   : Icons.visibility_outlined,
                               size: 16,

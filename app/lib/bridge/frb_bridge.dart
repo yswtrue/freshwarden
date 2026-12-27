@@ -46,6 +46,11 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
         setBiometricUnlockFn,
     Future<ffi_dto.SessionStatusDto> Function({required String accountId})?
         unlockWithHostVerifiedBiometricsFn,
+    Future<void> Function({
+      required String currentPassword,
+      required String newPassword,
+      String? newHint,
+    })? changeMasterPasswordFn,
   })  : _mobilePlatformHost =
             mobilePlatformHost ?? const MobilePlatformChannel(),
         _macOsBiometricHost =
@@ -59,7 +64,9 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
             setBiometricUnlockFn ?? ffi_api.setBiometricUnlock,
         _unlockWithHostVerifiedBiometricsFn =
             unlockWithHostVerifiedBiometricsFn ??
-                ffi_api.unlockWithHostVerifiedBiometrics;
+                ffi_api.unlockWithHostVerifiedBiometrics,
+        _changeMasterPasswordFn =
+            changeMasterPasswordFn ?? ffi_api.changeMasterPassword;
 
   /// Optional override for the `fw-agent` IPC socket / named-pipe endpoint.
   final String? endpoint;
@@ -89,6 +96,11 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
       _setBiometricUnlockFn;
   final Future<ffi_dto.SessionStatusDto> Function({required String accountId})
       _unlockWithHostVerifiedBiometricsFn;
+  final Future<void> Function({
+    required String currentPassword,
+    required String newPassword,
+    String? newHint,
+  }) _changeMasterPasswordFn;
 
   bool get _isMobileMode => forceMobileMode ?? isMobilePlatform;
 
@@ -982,12 +994,20 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
     String? newHint,
   }) =>
       _guard(() async {
-        await ffi_api.changeMasterPassword(
+        final prevAccountId = _lastAccountId;
+        await _changeMasterPasswordFn(
           currentPassword: currentPassword,
           newPassword: newPassword,
           newHint: newHint,
         );
         _clearSessionCaches();
+        if (_isMobileMode &&
+            prevAccountId != null &&
+            prevAccountId.isNotEmpty) {
+          await _mobilePlatformHost.clearBiometricUserKey(
+            accountId: prevAccountId,
+          );
+        }
       });
 
   @override

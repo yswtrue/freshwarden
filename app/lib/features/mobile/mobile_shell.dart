@@ -136,7 +136,7 @@ class _MobileShellState extends ConsumerState<MobileShell> {
             editingItem: editingItem,
             draft: draft,
             isMobile: isMobilePlatform,
-            onCancel: () => Navigator.of(editorContext).maybePop(),
+            onCancel: () => Navigator.of(editorContext).pop(),
             onSaved: (_) => Navigator.of(editorContext).pop(),
             pickAttachmentFile: widget.pickAttachmentFile,
             saveAttachmentFile: widget.saveAttachmentFile,

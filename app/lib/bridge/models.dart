@@ -898,30 +898,46 @@ class VaultItemSafety {
     final isInvalidSig = item.signature == SignatureStatus.invalid ||
         summary?.signature == SignatureStatus.invalid ||
         fallbackItem?.signature == SignatureStatus.invalid;
-    final orgId = item.organizationId ??
-        summary?.organizationId ??
-        fallbackItem?.organizationId;
-    final colIds = item.collectionIds.isNotEmpty
-        ? item.collectionIds
-        : (summary?.collectionIds ??
-            fallbackItem?.collectionIds ??
-            const <String>[]);
     final isReadOnly = item.readOnly ||
         (summary?.readOnly ?? false) ||
         (fallbackItem?.readOnly ?? false) ||
         isOrgItemReadOnly(
-          organizationId: orgId,
-          collectionIds: colIds,
+          organizationId: item.organizationId,
+          collectionIds: item.collectionIds,
           collections: collections,
-        );
+        ) ||
+        (summary != null &&
+            isOrgItemReadOnly(
+              organizationId: summary.organizationId,
+              collectionIds: summary.collectionIds,
+              collections: collections,
+            )) ||
+        (fallbackItem != null &&
+            isOrgItemReadOnly(
+              organizationId: fallbackItem.organizationId,
+              collectionIds: fallbackItem.collectionIds,
+              collections: collections,
+            ));
     final isTrashed = item.isTrashed ||
         (summary?.isTrashed ?? false) ||
         (fallbackItem?.isTrashed ?? false);
     final isPasswordsHidden = isItemPasswordsHidden(
-      organizationId: orgId,
-      collectionIds: colIds,
-      collections: collections,
-    );
+          organizationId: item.organizationId,
+          collectionIds: item.collectionIds,
+          collections: collections,
+        ) ||
+        (summary != null &&
+            isItemPasswordsHidden(
+              organizationId: summary.organizationId,
+              collectionIds: summary.collectionIds,
+              collections: collections,
+            )) ||
+        (fallbackItem != null &&
+            isItemPasswordsHidden(
+              organizationId: fallbackItem.organizationId,
+              collectionIds: fallbackItem.collectionIds,
+              collections: collections,
+            ));
     return VaultItemSafety(
       isInvalidSig: isInvalidSig,
       isReadOnly: isReadOnly,

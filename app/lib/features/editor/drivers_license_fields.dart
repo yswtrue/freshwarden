@@ -19,6 +19,7 @@ class DriversLicenseFields extends StatefulWidget {
     required this.issuingAuthorityController,
     required this.licenseClassController,
     required this.enabled,
+    this.hidePasswords = false,
   });
 
   final TextEditingController firstNameController;
@@ -33,6 +34,7 @@ class DriversLicenseFields extends StatefulWidget {
   final TextEditingController issuingAuthorityController;
   final TextEditingController licenseClassController;
   final bool enabled;
+  final bool hidePasswords;
 
   @override
   State<DriversLicenseFields> createState() => _DriversLicenseFieldsState();
@@ -42,8 +44,17 @@ class _DriversLicenseFieldsState extends State<DriversLicenseFields> {
   bool _revealNumber = false;
 
   @override
+  void didUpdateWidget(covariant DriversLicenseFields oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.hidePasswords && !oldWidget.hidePasswords) {
+      _revealNumber = false;
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
+    final revealNumber = !widget.hidePasswords && _revealNumber;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -80,16 +91,18 @@ class _DriversLicenseFieldsState extends State<DriversLicenseFields> {
           key: const Key('editor_dl_number_field'),
           controller: widget.licenseNumberController,
           enabled: widget.enabled,
-          obscureText: !_revealNumber,
+          obscureText: widget.hidePasswords || !_revealNumber,
           enableSuggestions: false,
           autocorrect: false,
           style: FreshWardenTheme.monospace(context),
           decoration: InputDecoration(
             labelText: l10n.licenseNumber,
             suffixIcon: IconButton(
-              onPressed: () => setState(() => _revealNumber = !_revealNumber),
+              onPressed: widget.hidePasswords
+                  ? null
+                  : () => setState(() => _revealNumber = !_revealNumber),
               icon: Icon(
-                _revealNumber
+                revealNumber
                     ? Icons.visibility_off_outlined
                     : Icons.visibility_outlined,
                 size: 18,

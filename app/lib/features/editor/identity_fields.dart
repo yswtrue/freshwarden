@@ -27,6 +27,7 @@ class IdentityFields extends StatefulWidget {
     required this.passportNumberController,
     required this.licenseNumberController,
     required this.enabled,
+    this.hidePasswords = false,
   });
 
   final TextEditingController titleController;
@@ -48,6 +49,7 @@ class IdentityFields extends StatefulWidget {
   final TextEditingController passportNumberController;
   final TextEditingController licenseNumberController;
   final bool enabled;
+  final bool hidePasswords;
 
   @override
   State<IdentityFields> createState() => _IdentityFieldsState();
@@ -59,8 +61,21 @@ class _IdentityFieldsState extends State<IdentityFields> {
   bool _revealLicense = false;
 
   @override
+  void didUpdateWidget(covariant IdentityFields oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.hidePasswords && !oldWidget.hidePasswords) {
+      _revealSsn = false;
+      _revealPassport = false;
+      _revealLicense = false;
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
+    final revealSsn = !widget.hidePasswords && _revealSsn;
+    final revealPassport = !widget.hidePasswords && _revealPassport;
+    final revealLicense = !widget.hidePasswords && _revealLicense;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -216,7 +231,7 @@ class _IdentityFieldsState extends State<IdentityFields> {
           key: const Key('editor_identity_ssn_field'),
           controller: widget.ssnController,
           enabled: widget.enabled,
-          obscureText: !_revealSsn,
+          obscureText: widget.hidePasswords || !_revealSsn,
           enableSuggestions: false,
           autocorrect: false,
           style: FreshWardenTheme.monospace(context),
@@ -224,10 +239,12 @@ class _IdentityFieldsState extends State<IdentityFields> {
             labelText: l10n.ssnNationalIdLabel,
             suffixIcon: IconButton(
               key: const Key('editor_identity_toggle_ssn'),
-              tooltip: _revealSsn ? l10n.hideSsn : l10n.showSsn,
-              onPressed: () => setState(() => _revealSsn = !_revealSsn),
+              tooltip: revealSsn ? l10n.hideSsn : l10n.showSsn,
+              onPressed: widget.hidePasswords
+                  ? null
+                  : () => setState(() => _revealSsn = !_revealSsn),
               icon: Icon(
-                _revealSsn
+                revealSsn
                     ? Icons.visibility_off_outlined
                     : Icons.visibility_outlined,
                 size: 18,
@@ -243,7 +260,7 @@ class _IdentityFieldsState extends State<IdentityFields> {
                 key: const Key('editor_identity_passport_field'),
                 controller: widget.passportNumberController,
                 enabled: widget.enabled,
-                obscureText: !_revealPassport,
+                obscureText: widget.hidePasswords || !_revealPassport,
                 enableSuggestions: false,
                 autocorrect: false,
                 style: FreshWardenTheme.monospace(context),
@@ -251,13 +268,16 @@ class _IdentityFieldsState extends State<IdentityFields> {
                   labelText: l10n.passportNumberLabel,
                   suffixIcon: IconButton(
                     key: const Key('editor_identity_toggle_passport'),
-                    tooltip: _revealPassport
+                    tooltip: revealPassport
                         ? l10n.hidePassport
                         : l10n.showPassport,
-                    onPressed: () =>
-                        setState(() => _revealPassport = !_revealPassport),
+                    onPressed: widget.hidePasswords
+                        ? null
+                        : () => setState(
+                              () => _revealPassport = !_revealPassport,
+                            ),
                     icon: Icon(
-                      _revealPassport
+                      revealPassport
                           ? Icons.visibility_off_outlined
                           : Icons.visibility_outlined,
                       size: 18,
@@ -272,7 +292,7 @@ class _IdentityFieldsState extends State<IdentityFields> {
                 key: const Key('editor_identity_license_field'),
                 controller: widget.licenseNumberController,
                 enabled: widget.enabled,
-                obscureText: !_revealLicense,
+                obscureText: widget.hidePasswords || !_revealLicense,
                 enableSuggestions: false,
                 autocorrect: false,
                 style: FreshWardenTheme.monospace(context),
@@ -280,13 +300,16 @@ class _IdentityFieldsState extends State<IdentityFields> {
                   labelText: l10n.licenseNumberLabel,
                   suffixIcon: IconButton(
                     key: const Key('editor_identity_toggle_license'),
-                    tooltip: _revealLicense
+                    tooltip: revealLicense
                         ? l10n.hideLicense
                         : l10n.showLicense,
-                    onPressed: () =>
-                        setState(() => _revealLicense = !_revealLicense),
+                    onPressed: widget.hidePasswords
+                        ? null
+                        : () => setState(
+                              () => _revealLicense = !_revealLicense,
+                            ),
                     icon: Icon(
-                      _revealLicense
+                      revealLicense
                           ? Icons.visibility_off_outlined
                           : Icons.visibility_outlined,
                       size: 18,

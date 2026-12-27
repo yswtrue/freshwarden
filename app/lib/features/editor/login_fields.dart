@@ -27,6 +27,7 @@ class LoginFields extends StatefulWidget {
     required this.totpController,
     required this.uris,
     required this.enabled,
+    this.hidePasswords = false,
     required this.onAddUri,
     required this.onRemoveUri,
     required this.onUriMatchTypeChanged,
@@ -42,6 +43,7 @@ class LoginFields extends StatefulWidget {
   final TextEditingController totpController;
   final List<LoginUriDraft> uris;
   final bool enabled;
+  final bool hidePasswords;
   final VoidCallback onAddUri;
   final ValueChanged<int> onRemoveUri;
   final void Function(int index, UriMatchType? matchType) onUriMatchTypeChanged;
@@ -60,9 +62,20 @@ class _LoginFieldsState extends State<LoginFields> {
   bool _revealTotp = false;
 
   @override
+  void didUpdateWidget(covariant LoginFields oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.hidePasswords && !oldWidget.hidePasswords) {
+      _revealPassword = false;
+      _revealTotp = false;
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final scheme = Theme.of(context).colorScheme;
+    final revealPassword = !widget.hidePasswords && _revealPassword;
+    final revealTotp = !widget.hidePasswords && _revealTotp;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -85,7 +98,7 @@ class _LoginFieldsState extends State<LoginFields> {
                 key: const Key('editor_login_password_field'),
                 controller: widget.passwordController,
                 enabled: widget.enabled,
-                obscureText: !_revealPassword,
+                obscureText: widget.hidePasswords || !_revealPassword,
                 enableSuggestions: false,
                 autocorrect: false,
                 style: FreshWardenTheme.monospace(context),
@@ -94,14 +107,16 @@ class _LoginFieldsState extends State<LoginFields> {
                   prefixIcon: const Icon(Icons.password_outlined, size: 18),
                   suffixIcon: IconButton(
                     key: const Key('editor_toggle_password_visibility'),
-                    tooltip: _revealPassword
+                    tooltip: revealPassword
                         ? l10n.hidePassword
                         : l10n.showPassword,
-                    onPressed: () {
-                      setState(() => _revealPassword = !_revealPassword);
-                    },
+                    onPressed: widget.hidePasswords
+                        ? null
+                        : () {
+                            setState(() => _revealPassword = !_revealPassword);
+                          },
                     icon: Icon(
-                      _revealPassword
+                      revealPassword
                           ? Icons.visibility_off_outlined
                           : Icons.visibility_outlined,
                       size: 18,
@@ -133,7 +148,7 @@ class _LoginFieldsState extends State<LoginFields> {
                 key: const Key('editor_login_totp_field'),
                 controller: widget.totpController,
                 enabled: widget.enabled,
-                obscureText: !_revealTotp,
+                obscureText: widget.hidePasswords || !_revealTotp,
                 enableSuggestions: false,
                 autocorrect: false,
                 style: FreshWardenTheme.monospace(context),
@@ -142,14 +157,16 @@ class _LoginFieldsState extends State<LoginFields> {
                   prefixIcon: const Icon(Icons.schedule_outlined, size: 18),
                   suffixIcon: IconButton(
                     key: const Key('editor_toggle_totp_visibility'),
-                    tooltip: _revealTotp
+                    tooltip: revealTotp
                         ? l10n.hideTotpSecret
                         : l10n.showTotpSecret,
-                    onPressed: () {
-                      setState(() => _revealTotp = !_revealTotp);
-                    },
+                    onPressed: widget.hidePasswords
+                        ? null
+                        : () {
+                            setState(() => _revealTotp = !_revealTotp);
+                          },
                     icon: Icon(
-                      _revealTotp
+                      revealTotp
                           ? Icons.visibility_off_outlined
                           : Icons.visibility_outlined,
                       size: 18,

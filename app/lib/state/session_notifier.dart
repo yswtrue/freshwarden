@@ -162,6 +162,7 @@ class SessionNotifier extends Notifier<SessionState> {
         );
       case VaultUnlockedEvent():
         if (!state.isLoggedOut) {
+          final shouldHydrate = !state.isUnlocked && !state.isBusy;
           state = state.copyWith(
             authState: SessionAuthState.unlocked,
             clearPendingDesktopUnlockReason: true,
@@ -169,6 +170,10 @@ class SessionNotifier extends Notifier<SessionState> {
             systemAuthPromptForce: false,
             clearError: true,
           );
+          if (shouldHydrate) {
+            unawaited(refreshStatus());
+            unawaited(ref.read(vaultProvider.notifier).loadAll());
+          }
         }
       case VaultSyncCompletedEvent():
         if (state.isUnlocked) {

@@ -14,6 +14,7 @@ class CardFields extends StatefulWidget {
     required this.expYearController,
     required this.codeController,
     required this.enabled,
+    this.hidePasswords = false,
   });
 
   final TextEditingController cardholderNameController;
@@ -23,6 +24,7 @@ class CardFields extends StatefulWidget {
   final TextEditingController expYearController;
   final TextEditingController codeController;
   final bool enabled;
+  final bool hidePasswords;
 
   @override
   State<CardFields> createState() => _CardFieldsState();
@@ -33,8 +35,19 @@ class _CardFieldsState extends State<CardFields> {
   bool _revealCode = false;
 
   @override
+  void didUpdateWidget(covariant CardFields oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.hidePasswords && !oldWidget.hidePasswords) {
+      _revealNumber = false;
+      _revealCode = false;
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
+    final revealNumber = !widget.hidePasswords && _revealNumber;
+    final revealCode = !widget.hidePasswords && _revealCode;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -62,7 +75,7 @@ class _CardFieldsState extends State<CardFields> {
           key: const Key('editor_card_number_field'),
           controller: widget.numberController,
           enabled: widget.enabled,
-          obscureText: !_revealNumber,
+          obscureText: widget.hidePasswords || !_revealNumber,
           enableSuggestions: false,
           autocorrect: false,
           style: FreshWardenTheme.monospace(context),
@@ -70,12 +83,14 @@ class _CardFieldsState extends State<CardFields> {
             labelText: l10n.cardNumber,
             suffixIcon: IconButton(
               key: const Key('editor_card_toggle_number'),
-              tooltip: _revealNumber
+              tooltip: revealNumber
                   ? l10n.hideCardNumber
                   : l10n.showCardNumber,
-              onPressed: () => setState(() => _revealNumber = !_revealNumber),
+              onPressed: widget.hidePasswords
+                  ? null
+                  : () => setState(() => _revealNumber = !_revealNumber),
               icon: Icon(
-                _revealNumber
+                revealNumber
                     ? Icons.visibility_off_outlined
                     : Icons.visibility_outlined,
                 size: 18,
@@ -113,7 +128,7 @@ class _CardFieldsState extends State<CardFields> {
                 key: const Key('editor_card_code_field'),
                 controller: widget.codeController,
                 enabled: widget.enabled,
-                obscureText: !_revealCode,
+                obscureText: widget.hidePasswords || !_revealCode,
                 enableSuggestions: false,
                 autocorrect: false,
                 style: FreshWardenTheme.monospace(context),
@@ -121,10 +136,12 @@ class _CardFieldsState extends State<CardFields> {
                   labelText: l10n.securityCode,
                   suffixIcon: IconButton(
                     key: const Key('editor_card_toggle_code'),
-                    tooltip: _revealCode ? l10n.hideCode : l10n.showCode,
-                    onPressed: () => setState(() => _revealCode = !_revealCode),
+                    tooltip: revealCode ? l10n.hideCode : l10n.showCode,
+                    onPressed: widget.hidePasswords
+                        ? null
+                        : () => setState(() => _revealCode = !_revealCode),
                     icon: Icon(
-                      _revealCode
+                      revealCode
                           ? Icons.visibility_off_outlined
                           : Icons.visibility_outlined,
                       size: 18,

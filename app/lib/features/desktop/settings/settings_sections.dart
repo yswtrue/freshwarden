@@ -726,12 +726,15 @@ class AccountActionsSection extends ConsumerWidget {
     BuildContext context,
     WidgetRef ref,
   ) async {
+    final settingsNotifier = ref.read(settingsProvider.notifier);
+    final sessionNotifier = ref.read(sessionProvider.notifier);
     final changed = await showDialog<bool>(
       context: context,
       builder: (_) => ChangePasswordDialog(bridge: ref.read(bridgeProvider)),
     );
-    if (!context.mounted || changed != true) return;
-    await ref.read(sessionProvider.notifier).refreshStatus();
+    if (changed != true) return;
+    settingsNotifier.resetBiometricUnlockEnabled();
+    await sessionNotifier.refreshStatus();
     if (!context.mounted) return;
     final l10n = AppLocalizations.of(context);
     onFeedback(status: l10n.changePasswordSuccess);
