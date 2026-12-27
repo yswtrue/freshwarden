@@ -28,6 +28,39 @@ class VaultFilter {
   final bool favoritesOnly;
   final bool inTrash;
 
+  /// True when no category, folder, organization, collection, favorite, or trash
+  /// filter is active (ignoring search query).
+  bool get isAll =>
+      !inTrash &&
+      !favoritesOnly &&
+      cipherType == null &&
+      folderId == null &&
+      organizationId == null &&
+      collectionId == null;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is VaultFilter &&
+          searchQuery == other.searchQuery &&
+          cipherType == other.cipherType &&
+          folderId == other.folderId &&
+          organizationId == other.organizationId &&
+          collectionId == other.collectionId &&
+          favoritesOnly == other.favoritesOnly &&
+          inTrash == other.inTrash;
+
+  @override
+  int get hashCode => Object.hash(
+        searchQuery,
+        cipherType,
+        folderId,
+        organizationId,
+        collectionId,
+        favoritesOnly,
+        inTrash,
+      );
+
   VaultFilter copyWith({
     String? searchQuery,
     CipherType? cipherType,
@@ -78,46 +111,6 @@ class VaultState {
   final VaultFilter filter;
   final bool isLoading;
   final String? error;
-
-  List<VaultItemSummary> get filteredItems {
-    final query = filter.searchQuery.trim().toLowerCase();
-    return items.where((item) {
-      if (filter.inTrash) {
-        if (!item.isTrashed) return false;
-      } else {
-        if (item.isTrashed) return false;
-      }
-
-      if (filter.favoritesOnly && !item.favorite) {
-        return false;
-      }
-      if (filter.cipherType != null && item.cipherType != filter.cipherType) {
-        return false;
-      }
-      if (filter.folderId != null && item.folderId != filter.folderId) {
-        return false;
-      }
-      if (filter.organizationId != null &&
-          item.organizationId != filter.organizationId) {
-        return false;
-      }
-      if (filter.collectionId != null &&
-          !item.collectionIds.contains(filter.collectionId)) {
-        return false;
-      }
-      if (query.isNotEmpty) {
-        final nameMatch = item.name.toLowerCase().contains(query);
-        final subtitleMatch =
-            item.subtitle?.toLowerCase().contains(query) ?? false;
-        final uriMatch =
-            item.uris.any((uri) => uri.toLowerCase().contains(query));
-        if (!nameMatch && !subtitleMatch && !uriMatch) {
-          return false;
-        }
-      }
-      return true;
-    }).toList(growable: false);
-  }
 
   VaultState copyWith({
     List<VaultItemSummary>? items,

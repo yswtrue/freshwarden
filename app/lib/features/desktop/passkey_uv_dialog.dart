@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../bridge/models.dart';
 import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
+import 'approval_dialog_scaffold.dart';
 
 /// Displays a non-dismissible WebAuthn Passkey user-verification prompt.
 Future<void> showPasskeyUvDialog(
@@ -184,23 +185,7 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
   void _dismissSelf() {
     _timeoutTimer?.cancel();
     if (!mounted) return;
-    final route = ModalRoute.of(context);
-    if (route == null || !route.isActive) return;
-    final navigator = Navigator.of(context);
-    if (route.isCurrent) {
-      navigator.pop();
-    } else {
-      navigator.removeRoute(route);
-    }
-  }
-
-  static bool _isExpiredOrNotFound(FreshWardenException e) {
-    if (e.code == FreshWardenErrorCode.notFound ||
-        e.code == FreshWardenErrorCode.locked) {
-      return true;
-    }
-    final upper = e.message.toUpperCase();
-    return upper.contains('NOT_FOUND') || upper.contains('EXPIRED');
+    safeDismissRoute(context);
   }
 
   Future<void> _sendResponse({
@@ -229,7 +214,7 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
       if (isInvalidPw) {
         _passwordController.clear();
       }
-      if (_isExpiredOrNotFound(e)) {
+      if (isApprovalExpiredOrNotFound(e)) {
         _requestExpiredOrGone = true;
       }
       setState(() {
@@ -264,128 +249,96 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
         !_loadingCapability &&
         (!_useBiometrics || _showMasterPasswordFallback);
 
-    return PopScope(
-      canPop: false,
-      child: AlertDialog(
-        title: Row(
-        children: [
-          const Icon(Icons.fingerprint),
-          const SizedBox(width: 8),
-          Expanded(child: Text(l10n.passkeyUvTitleFull)),
-        ],
-      ),
-      content: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 460),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              l10n.passkeyUvBody,
-              style: textTheme.bodyMedium,
+    final details = <({String label, String value})>[
+      (label: l10n.relyingPartyLabel, value: widget.event.rpId),
+      (label: l10n.originLabel, value: widget.event.origin),
+      (label: l10n.actionLabel, value: widget.event.action),
+      if (widget.event.userName != null &&
+          widget.event.userName!.trim().isNotEmpty)
+        (label: l10n.passkeyAccountLabel, value: widget.event.userName!.trim()),
+      if (saveTargetText != null)
+        (label: l10n.passkeySaveTargetLabel, value: saveTargetText),
+    ];
+
+    return ApprovalDialogScaffold(
+      icon: Icons.fingerprint,
+      title: l10n.passkeyUvTitleFull,
+      body: l10n.passkeyUvBody,
+      details: details,
+      errorMessage: _errorMessage,
+      errorTextKey: const Key('passkey_uv_error_text'),
+      extraContent: [
+        const SizedBox(height: 12),
+        if (_loadingCapability)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 12),
+            child: Center(child: CircularProgressIndicator()),
+          )
+        else ...[
+          if (!uvRequired && isPersistentCreate) ...[
+            Container(
+              key: const Key('passkey_uv_save_confirm_notice'),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: scheme.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(
+                l10n.passkeySaveConfirmNotice,
+                style: textTheme.bodySmall,
+              ),
             ),
-            const SizedBox(height: 12),
-            _UvDetailRow(label: l10n.relyingPartyLabel, value: widget.event.rpId),
-            const SizedBox(height: 6),
-            _UvDetailRow(label: l10n.originLabel, value: widget.event.origin),
-            const SizedBox(height: 6),
-            _UvDetailRow(label: l10n.actionLabel, value: widget.event.action),
-            if (widget.event.userName != null &&
-                widget.event.userName!.trim().isNotEmpty) ...[
-              const SizedBox(height: 6),
-              _UvDetailRow(
-                label: l10n.passkeyAccountLabel,
-                value: widget.event.userName!.trim(),
-              ),
-            ],
-            if (saveTargetText != null) ...[
-              const SizedBox(height: 6),
-              _UvDetailRow(
-                label: l10n.passkeySaveTargetLabel,
-                value: saveTargetText,
-              ),
-            ],
-            const SizedBox(height: 12),
-            if (_loadingCapability)
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 12),
-                child: Center(child: CircularProgressIndicator()),
-              )
-            else ...[
-              if (!uvRequired && isPersistentCreate) ...[
-                Container(
-                  key: const Key('passkey_uv_save_confirm_notice'),
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: scheme.surfaceContainerHighest,
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Text(
-                    l10n.passkeySaveConfirmNotice,
-                    style: textTheme.bodySmall,
-                  ),
-                ),
-                const SizedBox(height: 8),
-              ],
-              if (_useBiometrics && isSoftwareGated) ...[
-                Container(
-                  key: const Key('passkey_uv_software_gated_notice'),
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: scheme.tertiaryContainer,
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: scheme.tertiary),
-                  ),
-                  child: Text(
-                    _bioCapability?.notice ?? l10n.passkeySoftwareGatedFallback,
-                    style: textTheme.bodySmall?.copyWith(
-                      color: scheme.onTertiaryContainer,
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 8),
-              ],
-              if (needsPasswordField) ...[
-                if (!_useBiometrics)
-                  Container(
-                    key: const Key('passkey_uv_unavailable_notice'),
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: scheme.surfaceContainerHighest,
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Text(
-                      l10n.passkeyMasterPasswordRequiredNotice,
-                      style: textTheme.bodySmall,
-                    ),
-                  ),
-                const SizedBox(height: 10),
-                TextField(
-                  key: const Key('passkey_uv_master_password_field'),
-                  controller: _passwordController,
-                  obscureText: true,
-                  enabled: !_busy,
-                  autofocus: true,
-                  decoration: InputDecoration(
-                    labelText: l10n.passkeyMasterPasswordLabel,
-                    border: const OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                  onSubmitted: (_) => _verifyWithMasterPassword(),
-                ),
-              ],
-            ],
-            if (_errorMessage != null) ...[
-              const SizedBox(height: 12),
-              Text(
-                _errorMessage!,
-                key: const Key('passkey_uv_error_text'),
-                style: textTheme.bodySmall?.copyWith(color: scheme.error),
-              ),
-            ],
+            const SizedBox(height: 8),
           ],
-        ),
-      ),
+          if (_useBiometrics && isSoftwareGated) ...[
+            Container(
+              key: const Key('passkey_uv_software_gated_notice'),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: scheme.tertiaryContainer,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: scheme.tertiary),
+              ),
+              child: Text(
+                _bioCapability?.notice ?? l10n.passkeySoftwareGatedFallback,
+                style: textTheme.bodySmall?.copyWith(
+                  color: scheme.onTertiaryContainer,
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+          ],
+          if (needsPasswordField) ...[
+            if (!_useBiometrics)
+              Container(
+                key: const Key('passkey_uv_unavailable_notice'),
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: scheme.surfaceContainerHighest,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  l10n.passkeyMasterPasswordRequiredNotice,
+                  style: textTheme.bodySmall,
+                ),
+              ),
+            const SizedBox(height: 10),
+            TextField(
+              key: const Key('passkey_uv_master_password_field'),
+              controller: _passwordController,
+              obscureText: true,
+              enabled: !_busy,
+              autofocus: true,
+              decoration: InputDecoration(
+                labelText: l10n.passkeyMasterPasswordLabel,
+                border: const OutlineInputBorder(),
+                isDense: true,
+              ),
+              onSubmitted: (_) => _verifyWithMasterPassword(),
+            ),
+          ],
+        ],
+      ],
       actions: [
         if (_errorMessage != null)
           TextButton(
@@ -442,42 +395,6 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
               child: Text(l10n.passkeyConfirmAndSave),
             ),
         ],
-      ],
-      ),
-    );
-  }
-}
-
-class _UvDetailRow extends StatelessWidget {
-  const _UvDetailRow({
-    required this.label,
-    required this.value,
-  });
-
-  final String label;
-  final String value;
-
-  @override
-  Widget build(BuildContext context) {
-    final textTheme = Theme.of(context).textTheme;
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        SizedBox(
-          width: 108,
-          child: Text(
-            label,
-            style: textTheme.labelMedium?.copyWith(
-              color: Theme.of(context).colorScheme.onSurfaceVariant,
-            ),
-          ),
-        ),
-        Expanded(
-          child: SelectableText(
-            value,
-            style: textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
-          ),
-        ),
       ],
     );
   }

@@ -1,4 +1,11 @@
+import 'dart:async';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
+
+import '../../bridge/models.dart';
+import '../../l10n/app_localizations.dart';
+import '../../state/providers.dart';
 
 /// Shows a floating bottom toast confirming a clipboard copy or surfacing a copy error.
 void showCopyToast(
@@ -38,4 +45,41 @@ void showCopyToast(
         ),
       ),
     );
+}
+
+/// Copies [value] via [FreshWardenBridge.copySensitive] using the configured
+/// auto-clear duration, optionally records item usage, and surfaces a toast.
+///
+/// Returns `({bool copied, String? message})` so callers that also display an
+/// inline status message can reflect the outcome without duplicating logic.
+Future<({bool copied, String message})> copySensitiveWithFeedback({
+  required BuildContext context,
+  required WidgetRef ref,
+  required String value,
+  required String Function(AppLocalizations l10n, Duration clearAfter)
+      successMessage,
+  String? itemId,
+}) async {
+  final clearAfter = ref.read(settingsProvider).clipboardClearDuration;
+  try {
+    await ref.read(bridgeProvider).copySensitive(
+          value,
+          autoClearAfter: clearAfter,
+        );
+    if (itemId != null) {
+      unawaited(ref.read(vaultProvider.notifier).recordItemUse(itemId));
+    }
+    if (!context.mounted) {
+      return (copied: true, message: '');
+    }
+    final l10n = AppLocalizations.of(context);
+    final msg = successMessage(l10n, clearAfter);
+    showCopyToast(context, msg);
+    return (copied: true, message: msg);
+  } on FreshWardenException catch (e) {
+    if (context.mounted) {
+      showCopyToast(context, e.message, isError: true);
+    }
+    return (copied: false, message: e.message);
+  }
 }

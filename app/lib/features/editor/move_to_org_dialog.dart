@@ -207,14 +207,15 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
-    final online = ref.watch(sessionProvider).online;
-    final vault = ref.watch(vaultProvider);
+    final online = ref.watch(sessionProvider.select((s) => s.online));
+    final orgs = ref.watch(vaultProvider.select((v) => v.organizations));
+    final allCollections =
+        ref.watch(vaultProvider.select((v) => v.collections));
     final scheme = Theme.of(context).colorScheme;
 
-    final orgs = vault.organizations;
     final collections = _selectedOrgId == null
         ? const <CollectionDto>[]
-        : vault.collections
+        : allCollections
             .where((c) => c.organizationId == _selectedOrgId)
             .toList(growable: false);
     final selectedOrg = _selectedOrgId == null

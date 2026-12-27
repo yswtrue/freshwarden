@@ -6,6 +6,7 @@ import 'package:freshwarden_app/app.dart';
 import 'package:freshwarden_app/bridge/frb_bridge.dart';
 import 'package:freshwarden_app/bridge/fake_bridge.dart';
 import 'package:freshwarden_app/bridge/models.dart';
+import 'package:freshwarden_app/features/vault/item_list_pane.dart';
 import 'package:freshwarden_app/state/providers.dart';
 import 'package:freshwarden_app/state/settings_notifier.dart';
 
@@ -159,13 +160,14 @@ void main() {
       final notifier = container.read(vaultProvider.notifier);
 
       // Default view excludes trashed items
-      final activeItems = container.read(vaultProvider).filteredItems;
+      final activeItems = filterAndRankVaultItems(container.read(vaultProvider));
       expect(activeItems, isNotEmpty);
       expect(activeItems.every((i) => i.deletedDate == null), isTrue);
 
       // Search query filters by name/subtitle/URI
       notifier.setSearchQuery('github');
-      final searchMatches = container.read(vaultProvider).filteredItems;
+      final searchMatches =
+          filterAndRankVaultItems(container.read(vaultProvider));
       expect(searchMatches, isNotEmpty);
       expect(
         searchMatches.every(
@@ -180,7 +182,7 @@ void main() {
 
       // Filter by cipher type
       notifier.setCipherTypeFilter(CipherType.sshKey);
-      final sshItems = container.read(vaultProvider).filteredItems;
+      final sshItems = filterAndRankVaultItems(container.read(vaultProvider));
       expect(sshItems, isNotEmpty);
       expect(sshItems.every((i) => i.cipherType == CipherType.sshKey), isTrue);
       notifier.clearFilters();
@@ -188,7 +190,8 @@ void main() {
       // Filter by folder
       final workFolder = container.read(vaultProvider).folders.first;
       notifier.setFolderFilter(workFolder.id);
-      final folderItems = container.read(vaultProvider).filteredItems;
+      final folderItems =
+          filterAndRankVaultItems(container.read(vaultProvider));
       expect(folderItems, isNotEmpty);
       expect(folderItems.every((i) => i.folderId == workFolder.id), isTrue);
       notifier.clearFilters();
@@ -197,12 +200,14 @@ void main() {
       final itemToTrash = activeItems.first;
       await notifier.trashItem(itemToTrash.id);
       expect(
-        container.read(vaultProvider).filteredItems.any((i) => i.id == itemToTrash.id),
+        filterAndRankVaultItems(container.read(vaultProvider))
+            .any((i) => i.id == itemToTrash.id),
         isFalse,
       );
 
       notifier.setInTrash(true);
-      final trashedItems = container.read(vaultProvider).filteredItems;
+      final trashedItems =
+          filterAndRankVaultItems(container.read(vaultProvider));
       expect(trashedItems.any((i) => i.id == itemToTrash.id), isTrue);
       expect(trashedItems.every((i) => i.deletedDate != null), isTrue);
     });

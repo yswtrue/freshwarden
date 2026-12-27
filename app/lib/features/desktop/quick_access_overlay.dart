@@ -9,8 +9,8 @@ import '../../l10n/app_localizations.dart';
 import '../../l10n/platform_copy.dart';
 import '../../state/providers.dart';
 import '../../state/vault_notifier.dart';
-import '../vault/item_list_pane.dart';
 import '../vault/sidebar_nav.dart';
+import 'approval_dialog_scaffold.dart';
 import 'window_lifecycle.dart';
 
 /// Builds a [DialogRoute] presenting [QuickAccessOverlay] as a compact floating modal dialog.
@@ -28,16 +28,7 @@ DialogRoute<void> buildQuickAccessDialogRoute(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 560, maxHeight: 460),
         child: QuickAccessOverlay(
-          onDismiss: () {
-            final route = ModalRoute.of(dialogContext);
-            if (route == null || !route.isActive) return;
-            final nav = Navigator.of(dialogContext);
-            if (route.isCurrent) {
-              nav.pop();
-            } else {
-              nav.removeRoute(route);
-            }
-          },
+          onDismiss: () => safeDismissRoute(dialogContext),
           onHotkeyDismiss: onHotkeyDismiss,
           onBeforeAutoType: onBeforeAutoType,
           onAutoTypeFailure: onAutoTypeFailure,
@@ -135,9 +126,10 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
   }
 
   List<VaultItemSummary> _rankedItems() {
-    final vault = ref.read(vaultProvider);
-    return filterAndRankVaultItems(
-      vault.copyWith(filter: VaultFilter(searchQuery: _query)),
+    final items = ref.read(vaultProvider).items;
+    return filterAndRankItems(
+      items: items,
+      filter: VaultFilter(searchQuery: _query),
       sortOrder: ref.read(settingsProvider).vaultSortOrder,
     );
   }
@@ -327,6 +319,15 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
   Future<void> _triggerAutoType(VaultItemSummary summary) async {
     if (_busy) return;
     final l10n = AppLocalizations.of(context);
+    final collections = ref.read(vaultProvider).collections;
+    if (isItemPasswordsHidden(
+      organizationId: summary.organizationId,
+      collectionIds: summary.collectionIds,
+      collections: collections,
+    )) {
+      _showToast(l10n.passwordsHiddenCopyDisabled, isError: true);
+      return;
+    }
     final platform = Theme.of(context).platform;
     final autoTypeStatus = ref.read(autoTypeStatusProvider);
     if (!autoTypeStatus.available) {
@@ -359,6 +360,15 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
     try {
       final item = await bridge.getItem(summary.id);
       if (!mounted) return;
+      if (isItemPasswordsHidden(
+        organizationId: item.organizationId,
+        collectionIds: item.collectionIds,
+        collections: ref.read(vaultProvider).collections,
+      )) {
+        setState(() => _busy = false);
+        _showToast(l10n.passwordsHiddenCopyDisabled, isError: true);
+        return;
+      }
       final login = item.data;
       if (login is! LoginData) {
         setState(() => _busy = false);
@@ -429,11 +439,10 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
-    final session = ref.watch(sessionProvider);
-    final vault = ref.watch(vaultProvider);
+    final isUnlocked = ref.watch(sessionProvider.select((s) => s.isUnlocked));
     final scheme = Theme.of(context).colorScheme;
 
-    if (!session.isUnlocked) {
+    if (!isUnlocked) {
       return CallbackShortcuts(
         bindings: {
           const SingleActivator(LogicalKeyboardKey.escape): widget.onDismiss,
@@ -464,10 +473,12 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
       );
     }
 
+    final vaultItems = ref.watch(vaultProvider.select((v) => v.items));
     final sortOrder =
         ref.watch(settingsProvider.select((s) => s.vaultSortOrder));
-    final items = filterAndRankVaultItems(
-      vault.copyWith(filter: VaultFilter(searchQuery: _query)),
+    final items = filterAndRankItems(
+      items: vaultItems,
+      filter: VaultFilter(searchQuery: _query),
       sortOrder: sortOrder,
     );
     final selected = _currentSelected(items);
@@ -600,6 +611,11 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
                           ),
                         )
                       : ListView.builder(
+                          prototypeItem: const ListTile(
+                            dense: true,
+                            title: Text(''),
+                            subtitle: Text(''),
+                          ),
                           itemCount: items.length,
                           itemBuilder: (context, index) {
                             final item = items[index];

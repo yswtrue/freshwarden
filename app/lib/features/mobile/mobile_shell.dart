@@ -6,15 +6,14 @@ import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
 import '../../state/session_notifier.dart';
 import '../../state/vault_notifier.dart';
-import '../../theme/desktop_theme.dart';
 import '../../widgets/offline_banner.dart';
-import '../common/copy_toast.dart';
+import '../desktop/approval_dialog_scaffold.dart';
 import '../desktop/settings_screen.dart';
 import '../editor/attachments_section.dart';
 import '../editor/item_editor_pane.dart';
+import '../vault/generator_dialog.dart';
 import '../vault/item_detail_pane.dart';
 import '../vault/item_list_pane.dart';
-import '../vault/sidebar_nav.dart';
 import 'mobile_platform_channel.dart';
 
 /// Single-pane adaptive mobile vault shell with a bottom [NavigationBar]
@@ -115,26 +114,13 @@ class _MobileShellState extends ConsumerState<MobileShell> {
       return;
     }
     if (editingItem != null) {
-      final collections = ref.read(vaultProvider).collections;
-      final effectiveReadOnly = editingItem.readOnly ||
-          isOrgItemReadOnly(
-            organizationId: editingItem.organizationId,
-            collectionIds: editingItem.collectionIds,
-            collections: collections,
-          );
-      final hidePasswords = isItemPasswordsHidden(
-        organizationId: editingItem.organizationId,
-        collectionIds: editingItem.collectionIds,
-        collections: collections,
+      final safety = VaultItemSafety.evaluate(
+        editingItem,
+        ref.read(vaultProvider).collections,
       );
-      if (!editingItem.canEdit || effectiveReadOnly || hidePasswords) {
-        _showSnackBar(
-          editingItem.signature == SignatureStatus.invalid
-              ? l10n.cannotEditSignatureInvalid
-              : hidePasswords
-                  ? l10n.editorHidePasswordsMsg
-                  : l10n.cannotEditReadOnlyCollection,
-        );
+      final reason = safety.blockReason(l10n);
+      if (reason != null) {
+        _showSnackBar(reason);
         return;
       }
     }
@@ -162,40 +148,23 @@ class _MobileShellState extends ConsumerState<MobileShell> {
 
   Future<void> _handleDesktopEditDraft(String draftJson) async {
     final l10n = AppLocalizations.of(context);
-    ref.read(sessionProvider.notifier).consumePendingDesktopEdit();
-    final draft = parseDesktopEditDraft(draftJson);
-    if (draft == null) {
-      _showSnackBar(l10n.invalidDesktopEditDraft);
-      return;
+    final resolution = await resolveDesktopEditDraft(ref, draftJson, l10n);
+    if (!mounted) return;
+    switch (resolution) {
+      case DesktopEditDraftError(:final message):
+        _showSnackBar(message);
+      case DesktopEditDraftAborted():
+        return;
+      case DesktopEditDraftReady(:final draft, :final editingItem):
+        _openEditor(editingItem: editingItem, draft: draft);
     }
-    VaultItem? targetItem;
-    final draftId = draft.id;
-    if (draftId != null && draftId.isNotEmpty) {
-      try {
-        final fetched = await ref.read(bridgeProvider).getItem(draftId);
-        if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
-        if (fetched.isTrashed) {
-          _showSnackBar(l10n.cannotEditTrashedItem);
-          return;
-        }
-        targetItem = fetched;
-      } on FreshWardenException catch (e) {
-        if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
-        if (e.code != FreshWardenErrorCode.notFound) {
-          _showSnackBar(e.message);
-          return;
-        }
-        targetItem = null;
-      }
-    }
-    if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
-    _openEditor(editingItem: targetItem, draft: draft);
   }
 
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
-    final session = ref.watch(sessionProvider);
+    final isBusy = ref.watch(sessionProvider.select((s) => s.isBusy));
+    final online = ref.watch(sessionProvider.select((s) => s.online));
 
     ref.listen<SessionState>(sessionProvider, (prev, next) {
       if (!next.isUnlocked) {
@@ -228,7 +197,7 @@ class _MobileShellState extends ConsumerState<MobileShell> {
                 IconButton(
                   key: const Key('mobile_sync_button'),
                   tooltip: l10n.syncVault,
-                  onPressed: session.isBusy ? null : _syncVault,
+                  onPressed: isBusy ? null : _syncVault,
                   icon: const Icon(Icons.sync),
                 ),
                 IconButton(
@@ -254,10 +223,8 @@ class _MobileShellState extends ConsumerState<MobileShell> {
       floatingActionButton: _tabIndex == 0
           ? FloatingActionButton(
               key: const Key('mobile_new_item_fab'),
-              tooltip: session.online
-                  ? l10n.newItem
-                  : l10n.offlineWritesDisabled,
-              onPressed: session.online ? () => _openEditor() : null,
+              tooltip: online ? l10n.newItem : l10n.offlineWritesDisabled,
+              onPressed: online ? () => _openEditor() : null,
               child: const Icon(Icons.add),
             )
           : null,
@@ -302,10 +269,10 @@ class _MobileVaultTab extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final l10n = AppLocalizations.of(context);
-    final vault = ref.watch(vaultProvider);
-    final filter = vault.filter;
-    final sortOrder = ref.watch(settingsProvider.select((s) => s.vaultSortOrder));
-    final items = filterAndRankVaultItems(vault, sortOrder: sortOrder);
+    final filter = ref.watch(vaultProvider.select((v) => v.filter));
+    final sortOrder =
+        ref.watch(settingsProvider.select((s) => s.vaultSortOrder));
+    final items = ref.watch(filteredVaultItemsProvider);
     final scheme = Theme.of(context).colorScheme;
     final notifier = ref.read(vaultProvider.notifier);
 
@@ -353,11 +320,7 @@ class _MobileVaultTab extends ConsumerWidget {
             children: [
               _FilterChip(
                 label: l10n.filterAll,
-                selected: !filter.inTrash &&
-                    !filter.favoritesOnly &&
-                    filter.cipherType == null &&
-                    filter.folderId == null &&
-                    filter.organizationId == null,
+                selected: filter.isAll,
                 onSelected: notifier.clearFilters,
               ),
               _FilterChip(
@@ -365,58 +328,12 @@ class _MobileVaultTab extends ConsumerWidget {
                 selected: filter.favoritesOnly && !filter.inTrash,
                 onSelected: () => notifier.setFavoritesOnly(true),
               ),
-              _FilterChip(
-                label: l10n.filterLogins,
-                selected: filter.cipherType == CipherType.login && !filter.inTrash,
-                onSelected: () =>
-                    notifier.setCipherTypeFilter(CipherType.login),
-              ),
-              _FilterChip(
-                label: l10n.filterCards,
-                selected: filter.cipherType == CipherType.card && !filter.inTrash,
-                onSelected: () => notifier.setCipherTypeFilter(CipherType.card),
-              ),
-              _FilterChip(
-                label: l10n.filterIdentities,
-                selected:
-                    filter.cipherType == CipherType.identity && !filter.inTrash,
-                onSelected: () =>
-                    notifier.setCipherTypeFilter(CipherType.identity),
-              ),
-              _FilterChip(
-                label: l10n.filterNotes,
-                selected:
-                    filter.cipherType == CipherType.secureNote && !filter.inTrash,
-                onSelected: () =>
-                    notifier.setCipherTypeFilter(CipherType.secureNote),
-              ),
-              _FilterChip(
-                label: l10n.filterSsh,
-                selected: filter.cipherType == CipherType.sshKey && !filter.inTrash,
-                onSelected: () =>
-                    notifier.setCipherTypeFilter(CipherType.sshKey),
-              ),
-              _FilterChip(
-                label: l10n.filterBankAccounts,
-                selected:
-                    filter.cipherType == CipherType.bankAccount && !filter.inTrash,
-                onSelected: () =>
-                    notifier.setCipherTypeFilter(CipherType.bankAccount),
-              ),
-              _FilterChip(
-                label: l10n.filterDriversLicenses,
-                selected: filter.cipherType == CipherType.driversLicense &&
-                    !filter.inTrash,
-                onSelected: () =>
-                    notifier.setCipherTypeFilter(CipherType.driversLicense),
-              ),
-              _FilterChip(
-                label: l10n.filterPassports,
-                selected:
-                    filter.cipherType == CipherType.passport && !filter.inTrash,
-                onSelected: () =>
-                    notifier.setCipherTypeFilter(CipherType.passport),
-              ),
+              for (final type in CipherType.values)
+                _FilterChip(
+                  label: l10n.cipherTypeFilterName(type.name),
+                  selected: filter.cipherType == type && !filter.inTrash,
+                  onSelected: () => notifier.setCipherTypeFilter(type),
+                ),
               _FilterChip(
                 label: l10n.filterTrash,
                 selected: filter.inTrash,
@@ -446,54 +363,10 @@ class _MobileVaultTab extends ConsumerWidget {
                   itemCount: items.length,
                   itemBuilder: (context, index) {
                     final item = items[index];
-                    return ListTile(
+                    return VaultItemListTile(
                       key: Key('mobile_vault_item_${item.id}'),
-                      leading: Icon(cipherTypeIcon(item.cipherType)),
-                      title: Text(
-                        item.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      subtitle: item.subtitle != null
-                          ? Text(
-                              item.subtitle!,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            )
-                          : null,
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (item.signature == SignatureStatus.invalid)
-                            Padding(
-                              padding: const EdgeInsets.only(right: 4),
-                              child: Icon(
-                                Icons.gpp_bad_outlined,
-                                color: scheme.error,
-                                size: 16,
-                              ),
-                            ),
-                          if (item.readOnly)
-                            Padding(
-                              padding: const EdgeInsets.only(right: 4),
-                              child: Icon(
-                                Icons.lock_outline,
-                                color: scheme.onSurfaceVariant,
-                                size: 14,
-                              ),
-                            ),
-                          if (item.favorite)
-                            Padding(
-                              padding: const EdgeInsets.only(right: 4),
-                              child: Icon(
-                                Icons.star,
-                                size: 14,
-                                color: scheme.tertiary,
-                              ),
-                            ),
-                          EncryptionProfileBadge(profile: item.profile),
-                        ],
-                      ),
+                      item: item,
+                      dense: false,
                       onTap: () => onSelectItem(item),
                     );
                   },
@@ -528,284 +401,19 @@ class _FilterChip extends StatelessWidget {
   }
 }
 
-enum _MobileGeneratorMode { password, passphrase, username }
-
-class _MobileGeneratorTab extends ConsumerStatefulWidget {
+class _MobileGeneratorTab extends StatelessWidget {
   const _MobileGeneratorTab();
-
-  @override
-  ConsumerState<_MobileGeneratorTab> createState() =>
-      _MobileGeneratorTabState();
-}
-
-class _MobileGeneratorTabState extends ConsumerState<_MobileGeneratorTab> {
-  _MobileGeneratorMode _mode = _MobileGeneratorMode.password;
-  int _pwLength = 20;
-  bool _pwUpper = true;
-  bool _pwLower = true;
-  bool _pwNumbers = true;
-  bool _pwSpecial = true;
-  int _ppWords = 4;
-  bool _ppCapitalize = false;
-  bool _ppIncludeNumber = false;
-  bool _usernameIncludeNumber = true;
-  String _output = '';
-  bool _isGenerating = false;
-  int _genRequestId = 0;
-  String? _statusMessage;
-  bool _statusIsError = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _regenerate();
-  }
-
-  Future<void> _regenerate() async {
-    final requestId = ++_genRequestId;
-    setState(() {
-      _isGenerating = true;
-      _statusMessage = null;
-      _statusIsError = false;
-    });
-    final bridge = ref.read(bridgeProvider);
-    try {
-      final result = switch (_mode) {
-        _MobileGeneratorMode.password => await bridge.generatePassword(
-            PasswordGenOptions(
-              length: _pwLength,
-              uppercase: _pwUpper,
-              lowercase: _pwLower,
-              numbers: _pwNumbers,
-              special: _pwSpecial,
-              minNumbers: _pwNumbers ? 1 : 0,
-              minSpecial: _pwSpecial ? 1 : 0,
-            ),
-          ),
-        _MobileGeneratorMode.passphrase => await bridge.generatePassphrase(
-            PassphraseGenOptions(
-              numWords: _ppWords,
-              separator: '-',
-              capitalize: _ppCapitalize,
-              includeNumber: _ppIncludeNumber,
-            ),
-          ),
-        _MobileGeneratorMode.username => await bridge.generateUsername(
-            UsernameGenOptions.randomWord(
-              includeNumber: _usernameIncludeNumber,
-            ),
-          ),
-      };
-      if (!mounted || requestId != _genRequestId) return;
-      setState(() {
-        _output = result;
-        _isGenerating = false;
-      });
-    } on FreshWardenException catch (e) {
-      if (!mounted || requestId != _genRequestId) return;
-      setState(() {
-        _statusMessage = e.message;
-        _statusIsError = true;
-        _isGenerating = false;
-      });
-    }
-  }
-
-  Future<void> _copyOutput() async {
-    if (_output.isEmpty) return;
-    final clearAfter = ref.read(settingsProvider).clipboardClearDuration;
-    try {
-      await ref.read(bridgeProvider).copySensitive(
-            _output,
-            autoClearAfter: clearAfter,
-          );
-      if (!mounted) return;
-      final l10n = AppLocalizations.of(context);
-      final msg = l10n.copiedAutoClear(clearAfter.inSeconds);
-      setState(() {
-        _statusMessage = msg;
-        _statusIsError = false;
-      });
-      showCopyToast(context, msg);
-    } on FreshWardenException catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _statusMessage = e.message;
-        _statusIsError = true;
-      });
-      showCopyToast(context, e.message, isError: true);
-    }
-  }
 
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
-    final scheme = Theme.of(context).colorScheme;
-
     return Scaffold(
       appBar: AppBar(title: Text(l10n.generatorTitle)),
-      body: SingleChildScrollView(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            SegmentedButton<_MobileGeneratorMode>(
-              segments: [
-                ButtonSegment(
-                  value: _MobileGeneratorMode.password,
-                  label: Text(l10n.generatorPasswordTab),
-                ),
-                ButtonSegment(
-                  value: _MobileGeneratorMode.passphrase,
-                  label: Text(l10n.generatorPassphraseTab),
-                ),
-                ButtonSegment(
-                  value: _MobileGeneratorMode.username,
-                  label: Text(l10n.generatorUsernameTab),
-                ),
-              ],
-              selected: {_mode},
-              onSelectionChanged: (selection) {
-                setState(() => _mode = selection.first);
-                _regenerate();
-              },
-            ),
-            const SizedBox(height: 16),
-            Container(
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: scheme.surfaceContainerHighest,
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: SelectableText(
-                _output,
-                key: const Key('mobile_generator_output'),
-                style: FreshWardenTheme.monospace(context).copyWith(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-            const SizedBox(height: 12),
-            Row(
-              children: [
-                Expanded(
-                  child: FilledButton.icon(
-                    onPressed: _isGenerating ? null : _regenerate,
-                    icon: const Icon(Icons.refresh, size: 18),
-                    label: Text(l10n.regenerate),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: FilledButton.tonalIcon(
-                    onPressed: _output.isEmpty ? null : _copyOutput,
-                    icon: const Icon(Icons.copy, size: 18),
-                    label: Text(l10n.copy),
-                  ),
-                ),
-              ],
-            ),
-            if (_statusMessage != null) ...[
-              const SizedBox(height: 8),
-              Text(
-                _statusMessage!,
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: _statusIsError ? scheme.error : scheme.primary,
-                    ),
-              ),
-            ],
-            const SizedBox(height: 16),
-            if (_mode == _MobileGeneratorMode.password) ...[
-              Text(l10n.lengthLabel(_pwLength)),
-              Slider(
-                min: 8,
-                max: 64,
-                divisions: 56,
-                value: _pwLength.toDouble(),
-                onChanged: (v) {
-                  setState(() => _pwLength = v.round());
-                  _regenerate();
-                },
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(l10n.uppercaseOption),
-                value: _pwUpper,
-                onChanged: (v) {
-                  setState(() => _pwUpper = v);
-                  _regenerate();
-                },
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(l10n.lowercaseOption),
-                value: _pwLower,
-                onChanged: (v) {
-                  setState(() => _pwLower = v);
-                  _regenerate();
-                },
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(l10n.numbersOption),
-                value: _pwNumbers,
-                onChanged: (v) {
-                  setState(() => _pwNumbers = v);
-                  _regenerate();
-                },
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(l10n.symbolsOption),
-                value: _pwSpecial,
-                onChanged: (v) {
-                  setState(() => _pwSpecial = v);
-                  _regenerate();
-                },
-              ),
-            ] else if (_mode == _MobileGeneratorMode.passphrase) ...[
-              Text(l10n.wordsCountLabel(_ppWords)),
-              Slider(
-                min: 3,
-                max: 12,
-                divisions: 9,
-                value: _ppWords.toDouble(),
-                onChanged: (v) {
-                  setState(() => _ppWords = v.round());
-                  _regenerate();
-                },
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(l10n.capitalizeWords),
-                value: _ppCapitalize,
-                onChanged: (v) {
-                  setState(() => _ppCapitalize = v);
-                  _regenerate();
-                },
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(l10n.includeNumberOption),
-                value: _ppIncludeNumber,
-                onChanged: (v) {
-                  setState(() => _ppIncludeNumber = v);
-                  _regenerate();
-                },
-              ),
-            ] else ...[
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(l10n.includeNumberOption),
-                value: _usernameIncludeNumber,
-                onChanged: (v) {
-                  setState(() => _usernameIncludeNumber = v);
-                  _regenerate();
-                },
-              ),
-            ],
-          ],
+      body: const SingleChildScrollView(
+        padding: EdgeInsets.all(16),
+        child: GeneratorBody(
+          isMobile: true,
+          outputTextKey: Key('mobile_generator_output'),
         ),
       ),
     );
@@ -841,23 +449,24 @@ class _MobileItemDetailRouteState
     final route = ModalRoute.of(context);
     if (route == null || !route.isActive) return;
     _popping = true;
-    final nav = Navigator.of(context);
-    if (route.isCurrent) {
-      nav.pop();
-    } else {
-      nav.removeRoute(route);
-    }
+    safeDismissRoute(context);
   }
 
   @override
   Widget build(BuildContext context) {
-    final vault = ref.watch(vaultProvider);
-    final summary =
-        vault.items.where((i) => i.id == widget.itemId).firstOrNull;
-    final liveTitle =
-        (vault.selectedItem?.id == widget.itemId ? vault.selectedItem?.name : null) ??
-            summary?.name ??
+    final liveTitle = ref.watch(
+      vaultProvider.select((v) {
+        if (v.selectedItem?.id == widget.itemId &&
+            v.selectedItem?.name != null) {
+          return v.selectedItem!.name;
+        }
+        return v.items
+                .where((i) => i.id == widget.itemId)
+                .firstOrNull
+                ?.name ??
             widget.initialTitle;
+      }),
+    );
 
     ref.listen<VaultState>(vaultProvider, (prev, next) {
       final stillExists = next.items.any((i) => i.id == widget.itemId);

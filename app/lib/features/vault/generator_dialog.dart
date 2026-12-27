@@ -20,14 +20,48 @@ enum _UsernameStrategy {
 }
 
 /// Modal dialog for generating passwords, passphrases, and usernames via `fw-agent`.
-class GeneratorDialog extends ConsumerStatefulWidget {
+class GeneratorDialog extends StatelessWidget {
   const GeneratorDialog({super.key});
 
   @override
-  ConsumerState<GeneratorDialog> createState() => _GeneratorDialogState();
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    return AlertDialog(
+      title: Text(l10n.generatorTitle),
+      content: const SizedBox(
+        width: 480,
+        child: SingleChildScrollView(
+          child: GeneratorBody(),
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const Key('generator_close_button'),
+          onPressed: () => Navigator.of(context).pop(),
+          child: Text(l10n.close),
+        ),
+      ],
+    );
+  }
 }
 
-class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
+/// Shared generator body used by both [GeneratorDialog] (desktop) and the
+/// mobile generator tab (`MobileShell`).
+class GeneratorBody extends ConsumerStatefulWidget {
+  const GeneratorBody({
+    super.key,
+    this.isMobile = false,
+    this.outputTextKey = const Key('generator_output_text'),
+  });
+
+  final bool isMobile;
+  final Key outputTextKey;
+
+  @override
+  ConsumerState<GeneratorBody> createState() => _GeneratorBodyState();
+}
+
+class _GeneratorBodyState extends ConsumerState<GeneratorBody> {
   _GeneratorMode _mode = _GeneratorMode.password;
 
   // Password options
@@ -139,28 +173,19 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
 
   Future<void> _copyOutput() async {
     if (_output.isEmpty) return;
-    final clearAfter = ref.read(settingsProvider).clipboardClearDuration;
-    try {
-      await ref.read(bridgeProvider).copySensitive(
-            _output,
-            autoClearAfter: clearAfter,
-          );
-      if (!mounted) return;
-      final l10n = AppLocalizations.of(context);
-      final msg = l10n.copiedToClipboardAutoClear(clearAfter.inSeconds);
-      setState(() {
-        _statusMessage = msg;
-        _statusIsError = false;
-      });
-      showCopyToast(context, msg);
-    } on FreshWardenException catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _statusMessage = e.message;
-        _statusIsError = true;
-      });
-      showCopyToast(context, e.message, isError: true);
-    }
+    final res = await copySensitiveWithFeedback(
+      context: context,
+      ref: ref,
+      value: _output,
+      successMessage: (l10n, clearAfter) => widget.isMobile
+          ? l10n.copiedAutoClear(clearAfter.inSeconds)
+          : l10n.copiedToClipboardAutoClear(clearAfter.inSeconds),
+    );
+    if (!mounted) return;
+    setState(() {
+      _statusMessage = res.message;
+      _statusIsError = !res.copied;
+    });
   }
 
   @override
@@ -168,119 +193,158 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
     final l10n = AppLocalizations.of(context);
     final scheme = Theme.of(context).colorScheme;
 
-    return AlertDialog(
-      title: Text(l10n.generatorTitle),
-      content: SizedBox(
-        width: 480,
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SegmentedButton<_GeneratorMode>(
+          segments: [
+            ButtonSegment<_GeneratorMode>(
+              value: _GeneratorMode.password,
+              label: Text(
+                l10n.generatorPasswordTab,
+                key: const Key('gen_tab_password'),
+              ),
+              icon: widget.isMobile
+                  ? null
+                  : const Icon(Icons.password_outlined, size: 16),
+            ),
+            ButtonSegment<_GeneratorMode>(
+              value: _GeneratorMode.passphrase,
+              label: Text(
+                l10n.generatorPassphraseTab,
+                key: const Key('gen_tab_passphrase'),
+              ),
+              icon: widget.isMobile
+                  ? null
+                  : const Icon(Icons.short_text_outlined, size: 16),
+            ),
+            ButtonSegment<_GeneratorMode>(
+              value: _GeneratorMode.username,
+              label: Text(
+                l10n.generatorUsernameTab,
+                key: const Key('gen_tab_username'),
+              ),
+              icon: widget.isMobile
+                  ? null
+                  : const Icon(Icons.alternate_email, size: 16),
+            ),
+          ],
+          selected: {_mode},
+          onSelectionChanged: (selection) {
+            setState(() {
+              _mode = selection.first;
+            });
+            _regenerate();
+          },
+        ),
+        const SizedBox(height: 16),
+        if (widget.isMobile) ...[
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: scheme.surfaceContainerHighest,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: SelectableText(
+              _output,
+              key: widget.outputTextKey,
+              style: FreshWardenTheme.monospace(
+                context,
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Row(
             children: [
-              SegmentedButton<_GeneratorMode>(
-                segments: [
-                  ButtonSegment<_GeneratorMode>(
-                    value: _GeneratorMode.password,
-                    label: Text(
-                      l10n.generatorPasswordTab,
-                      key: const Key('gen_tab_password'),
-                    ),
-                    icon: const Icon(Icons.password_outlined, size: 16),
-                  ),
-                  ButtonSegment<_GeneratorMode>(
-                    value: _GeneratorMode.passphrase,
-                    label: Text(
-                      l10n.generatorPassphraseTab,
-                      key: const Key('gen_tab_passphrase'),
-                    ),
-                    icon: const Icon(Icons.short_text_outlined, size: 16),
-                  ),
-                  ButtonSegment<_GeneratorMode>(
-                    value: _GeneratorMode.username,
-                    label: Text(
-                      l10n.generatorUsernameTab,
-                      key: const Key('gen_tab_username'),
-                    ),
-                    icon: const Icon(Icons.alternate_email, size: 16),
-                  ),
-                ],
-                selected: {_mode},
-                onSelectionChanged: (selection) {
-                  setState(() {
-                    _mode = selection.first;
-                  });
-                  _regenerate();
-                },
-              ),
-              const SizedBox(height: 16),
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: scheme.surfaceContainerHighest.withValues(alpha: 0.55),
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(
-                    color: scheme.outlineVariant.withValues(alpha: 0.7),
-                  ),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: SelectableText(
-                            _output.isEmpty ? '...' : _output,
-                            key: const Key('generator_output_text'),
-                            style: FreshWardenTheme.monospace(
-                              context,
-                              fontSize: 15,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                        IconButton(
-                          key: const Key('generator_regenerate_button'),
-                          tooltip: l10n.regenerate,
-                          onPressed: _isGenerating ? null : _regenerate,
-                          icon: const Icon(Icons.refresh),
-                        ),
-                        IconButton(
-                          key: const Key('generator_copy_button'),
-                          tooltip: l10n.copyGeneratedValue,
-                          onPressed: _output.isEmpty ? null : _copyOutput,
-                          icon: const Icon(Icons.copy_outlined),
-                        ),
-                      ],
-                    ),
-                    if (_statusMessage != null) ...[
-                      const SizedBox(height: 6),
-                      Text(
-                        _statusMessage!,
-                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                              color:
-                                  _statusIsError ? scheme.error : scheme.primary,
-                            ),
-                      ),
-                    ],
-                  ],
+              Expanded(
+                child: FilledButton.icon(
+                  key: const Key('generator_regenerate_button'),
+                  onPressed: _isGenerating ? null : _regenerate,
+                  icon: const Icon(Icons.refresh, size: 18),
+                  label: Text(l10n.regenerate),
                 ),
               ),
-              const SizedBox(height: 16),
-              switch (_mode) {
-                _GeneratorMode.password => _buildPasswordOptions(l10n),
-                _GeneratorMode.passphrase => _buildPassphraseOptions(l10n),
-                _GeneratorMode.username => _buildUsernameOptions(l10n),
-              },
+              const SizedBox(width: 8),
+              Expanded(
+                child: FilledButton.tonalIcon(
+                  key: const Key('generator_copy_button'),
+                  onPressed: _output.isEmpty ? null : _copyOutput,
+                  icon: const Icon(Icons.copy, size: 18),
+                  label: Text(l10n.copy),
+                ),
+              ),
             ],
           ),
-        ),
-      ),
-      actions: [
-        TextButton(
-          key: const Key('generator_close_button'),
-          onPressed: () => Navigator.of(context).pop(),
-          child: Text(l10n.close),
-        ),
+          if (_statusMessage != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              _statusMessage!,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: _statusIsError ? scheme.error : scheme.primary,
+                  ),
+            ),
+          ],
+        ] else
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: scheme.surfaceContainerHighest.withValues(alpha: 0.55),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(
+                color: scheme.outlineVariant.withValues(alpha: 0.7),
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: SelectableText(
+                        _output.isEmpty ? '...' : _output,
+                        key: widget.outputTextKey,
+                        style: FreshWardenTheme.monospace(
+                          context,
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      key: const Key('generator_regenerate_button'),
+                      tooltip: l10n.regenerate,
+                      onPressed: _isGenerating ? null : _regenerate,
+                      icon: const Icon(Icons.refresh),
+                    ),
+                    IconButton(
+                      key: const Key('generator_copy_button'),
+                      tooltip: l10n.copyGeneratedValue,
+                      onPressed: _output.isEmpty ? null : _copyOutput,
+                      icon: const Icon(Icons.copy_outlined),
+                    ),
+                  ],
+                ),
+                if (_statusMessage != null) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    _statusMessage!,
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: _statusIsError ? scheme.error : scheme.primary,
+                        ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        const SizedBox(height: 16),
+        switch (_mode) {
+          _GeneratorMode.password => _buildPasswordOptions(l10n),
+          _GeneratorMode.passphrase => _buildPassphraseOptions(l10n),
+          _GeneratorMode.username => _buildUsernameOptions(l10n),
+        },
       ],
     );
   }
@@ -401,7 +465,9 @@ class _GeneratorDialogState extends ConsumerState<GeneratorDialog> {
                 DropdownMenuItem(value: '-', child: Text(l10n.separatorHyphen)),
                 DropdownMenuItem(value: '.', child: Text(l10n.separatorDot)),
                 DropdownMenuItem(
-                    value: '_', child: Text(l10n.separatorUnderscore)),
+                  value: '_',
+                  child: Text(l10n.separatorUnderscore),
+                ),
                 DropdownMenuItem(value: ' ', child: Text(l10n.separatorSpace)),
               ],
               onChanged: (value) {

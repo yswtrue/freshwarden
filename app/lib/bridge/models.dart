@@ -1,5 +1,7 @@
 import 'package:flutter/foundation.dart';
 
+import '../l10n/app_localizations.dart';
+
 /// Encryption format profile detected for a payload, organization, or account.
 enum EncryptionProfile {
   v1,
@@ -861,6 +863,107 @@ bool isItemPasswordsHidden({
     }
   }
   return false;
+}
+
+/// Evaluated editability and secret-visibility guards for a vault item.
+@immutable
+class VaultItemSafety {
+  const VaultItemSafety({
+    this.isInvalidSig = false,
+    this.isReadOnly = false,
+    this.isTrashed = false,
+    this.isPasswordsHidden = false,
+  });
+
+  final bool isInvalidSig;
+  final bool isReadOnly;
+  final bool isTrashed;
+  final bool isPasswordsHidden;
+
+  /// Whether any guard blocks editing this item.
+  bool get isBlocked =>
+      isInvalidSig || isReadOnly || isTrashed || isPasswordsHidden;
+
+  /// Whether non-trash mutations (restore/delete/edit when active) are permitted.
+  bool get canMutate => !isInvalidSig && !isReadOnly && !isPasswordsHidden;
+
+  /// Evaluates live safety guards for [item] against [collections], optionally
+  /// combining with a live [summary] and/or [fallbackItem] snapshot.
+  static VaultItemSafety evaluate(
+    VaultItem item,
+    List<CollectionDto> collections, {
+    VaultItemSummary? summary,
+    VaultItem? fallbackItem,
+  }) {
+    final isInvalidSig = item.signature == SignatureStatus.invalid ||
+        summary?.signature == SignatureStatus.invalid ||
+        fallbackItem?.signature == SignatureStatus.invalid;
+    final orgId = item.organizationId ??
+        summary?.organizationId ??
+        fallbackItem?.organizationId;
+    final colIds = item.collectionIds.isNotEmpty
+        ? item.collectionIds
+        : (summary?.collectionIds ??
+            fallbackItem?.collectionIds ??
+            const <String>[]);
+    final isReadOnly = item.readOnly ||
+        (summary?.readOnly ?? false) ||
+        (fallbackItem?.readOnly ?? false) ||
+        isOrgItemReadOnly(
+          organizationId: orgId,
+          collectionIds: colIds,
+          collections: collections,
+        );
+    final isTrashed = item.isTrashed ||
+        (summary?.isTrashed ?? false) ||
+        (fallbackItem?.isTrashed ?? false);
+    final isPasswordsHidden = isItemPasswordsHidden(
+      organizationId: orgId,
+      collectionIds: colIds,
+      collections: collections,
+    );
+    return VaultItemSafety(
+      isInvalidSig: isInvalidSig,
+      isReadOnly: isReadOnly,
+      isTrashed: isTrashed,
+      isPasswordsHidden: isPasswordsHidden,
+    );
+  }
+
+  /// Evaluates safety guards for a lightweight [VaultItemSummary].
+  static VaultItemSafety evaluateSummary(
+    VaultItemSummary summary,
+    List<CollectionDto> collections,
+  ) {
+    final isInvalidSig = summary.signature == SignatureStatus.invalid;
+    final isReadOnly = summary.readOnly ||
+        isOrgItemReadOnly(
+          organizationId: summary.organizationId,
+          collectionIds: summary.collectionIds,
+          collections: collections,
+        );
+    final isPasswordsHidden = isItemPasswordsHidden(
+      organizationId: summary.organizationId,
+      collectionIds: summary.collectionIds,
+      collections: collections,
+    );
+    return VaultItemSafety(
+      isInvalidSig: isInvalidSig,
+      isReadOnly: isReadOnly,
+      isTrashed: summary.isTrashed,
+      isPasswordsHidden: isPasswordsHidden,
+    );
+  }
+
+  /// Localized reason explaining why editing this item is blocked, or `null`
+  /// when no guard blocks editing.
+  String? blockReason(AppLocalizations l10n) {
+    if (isTrashed) return l10n.cannotEditTrashedItem;
+    if (isInvalidSig) return l10n.cannotEditSignatureInvalid;
+    if (isPasswordsHidden) return l10n.editorHidePasswordsMsg;
+    if (isReadOnly) return l10n.cannotEditReadOnlyCollection;
+    return null;
+  }
 }
 
 /// Organization metadata.

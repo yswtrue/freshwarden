@@ -12,6 +12,7 @@ import 'package:freshwarden_app/features/desktop/window_lifecycle.dart';
 import 'package:freshwarden_app/features/editor/item_editor_pane.dart';
 import 'package:freshwarden_app/features/editor/move_to_org_dialog.dart';
 import 'package:freshwarden_app/features/vault/item_detail_pane.dart';
+import 'package:freshwarden_app/features/vault/item_list_pane.dart';
 import 'package:freshwarden_app/features/vault/sidebar_nav.dart';
 import 'package:freshwarden_app/l10n/app_localizations.dart';
 import 'package:freshwarden_app/state/providers.dart';
@@ -663,7 +664,10 @@ void main() {
 
       final vault = container.read(vaultProvider);
       expect(vault.filter.collectionId, 'col-readonly');
-      expect(vault.filteredItems.map((i) => i.id).toList(), ['item-readonly']);
+      expect(
+        filterAndRankVaultItems(vault).map((i) => i.id).toList(),
+        ['item-readonly'],
+      );
     });
   });
 }

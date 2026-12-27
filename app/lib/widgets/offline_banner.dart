@@ -19,10 +19,12 @@ class OfflineBanner extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final session = ref.watch(sessionProvider);
-    if (!session.isUnlocked || session.online) {
+    final isUnlocked = ref.watch(sessionProvider.select((s) => s.isUnlocked));
+    final online = ref.watch(sessionProvider.select((s) => s.online));
+    if (!isUnlocked || online) {
       return const SizedBox.shrink();
     }
+    final isBusy = ref.watch(sessionProvider.select((s) => s.isBusy));
     final l10n = AppLocalizations.of(context);
 
     final scheme = Theme.of(context).colorScheme;
@@ -67,16 +69,13 @@ class OfflineBanner extends ConsumerWidget {
                 ],
               ),
             ),
-            if (session.isUnlocked) ...[
-              const SizedBox(width: 12),
-              OutlinedButton.icon(
-                key: const Key('offline_retry_sync_button'),
-                onPressed:
-                    session.isBusy ? null : () => _handleRetrySync(ref),
-                icon: const Icon(Icons.sync, size: 16),
-                label: Text(l10n.retrySync),
-              ),
-            ],
+            const SizedBox(width: 12),
+            OutlinedButton.icon(
+              key: const Key('offline_retry_sync_button'),
+              onPressed: isBusy ? null : () => _handleRetrySync(ref),
+              icon: const Icon(Icons.sync, size: 16),
+              label: Text(l10n.retrySync),
+            ),
           ],
         ),
       ),

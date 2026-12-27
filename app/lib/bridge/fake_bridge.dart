@@ -27,7 +27,7 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
                   'Linux biometric unlock uses local fprintd/Polkit gating and is not hardware-bound.',
             );
 
-  /// Creates a bridge pre-populated with representative items across all 5 cipher types,
+  /// Creates a bridge pre-populated with representative items across all 8 cipher types,
   /// folders, organizations (V1 + V2), collections (including read-only), and safety edge cases.
   factory FakeFreshWardenBridge.seeded({
     SessionAuthState initialAuthState = SessionAuthState.loggedOut,
@@ -364,6 +364,16 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
   /// Seeds or replaces an item directly in the in-memory store for tests.
   void seedItem(VaultItem item) {
     _items[item.id] = item;
+  }
+
+  /// Seeds or replaces an organization directly in the in-memory store for tests.
+  void seedOrganization(OrganizationDto org) {
+    _organizations[org.id] = org;
+  }
+
+  /// Seeds or replaces a collection directly in the in-memory store for tests.
+  void seedCollection(CollectionDto collection) {
+    _collections[collection.id] = collection;
   }
 
   void _requireUnlocked() {

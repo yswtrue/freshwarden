@@ -186,26 +186,13 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
       _showSnackBar(l10n.offlineEditDisabled);
       return;
     }
-    final vault = ref.read(vaultProvider);
-    final effectiveReadOnly = item.readOnly ||
-        isOrgItemReadOnly(
-          organizationId: item.organizationId,
-          collectionIds: item.collectionIds,
-          collections: vault.collections,
-        );
-    final hidePasswords = isItemPasswordsHidden(
-      organizationId: item.organizationId,
-      collectionIds: item.collectionIds,
-      collections: vault.collections,
+    final safety = VaultItemSafety.evaluate(
+      item,
+      ref.read(vaultProvider).collections,
     );
-    if (!item.canEdit || effectiveReadOnly || hidePasswords) {
-      _showSnackBar(
-        item.signature == SignatureStatus.invalid
-            ? l10n.cannotEditSignatureInvalid
-            : hidePasswords
-                ? l10n.editorHidePasswordsMsg
-                : l10n.cannotEditReadOnlyCollection,
-      );
+    final reason = safety.blockReason(l10n);
+    if (reason != null) {
+      _showSnackBar(reason);
       return;
     }
     if (widget.onEditItem != null) {
@@ -230,100 +217,28 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
 
   Future<void> _handleDesktopEditDraft(String draftJson) async {
     final l10n = AppLocalizations.of(context);
-    ref.read(sessionProvider.notifier).consumePendingDesktopEdit();
-    final draft = parseDesktopEditDraft(draftJson);
-    if (draft == null) {
-      _showSnackBar(l10n.invalidDesktopEditDraft);
-      return;
-    }
-
-    VaultItem? targetItem;
-    final draftId = draft.id;
-    if (draftId != null && draftId.isNotEmpty) {
-      final vault = ref.read(vaultProvider);
-      final summary = vault.items.where((i) => i.id == draftId).firstOrNull;
-      if (summary != null &&
-          (summary.isTrashed ||
-              summary.readOnly ||
-              isOrgItemReadOnly(
-                organizationId: summary.organizationId,
-                collectionIds: summary.collectionIds,
-                collections: vault.collections,
-              ) ||
-              isItemPasswordsHidden(
-                organizationId: summary.organizationId,
-                collectionIds: summary.collectionIds,
-                collections: vault.collections,
-              ) ||
-              summary.signature == SignatureStatus.invalid)) {
-        _showSnackBar(
-          summary.isTrashed
-              ? l10n.cannotEditTrashedItem
-              : summary.signature == SignatureStatus.invalid
-                  ? l10n.cannotEditSignatureInvalid
-                  : l10n.cannotEditReadOnlyCollection,
-        );
+    final resolution = await resolveDesktopEditDraft(ref, draftJson, l10n);
+    if (!mounted) return;
+    switch (resolution) {
+      case DesktopEditDraftError(:final message):
+        _showSnackBar(message);
+      case DesktopEditDraftAborted():
         return;
-      }
-      try {
-        final fetched = await ref.read(bridgeProvider).getItem(draftId);
-        if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
-        final liveCollections = ref.read(vaultProvider).collections;
-        final fetchedReadOnly = fetched.readOnly ||
-            isOrgItemReadOnly(
-              organizationId: fetched.organizationId,
-              collectionIds: fetched.collectionIds,
-              collections: liveCollections,
-            );
-        final fetchedHidden = isItemPasswordsHidden(
-          organizationId: fetched.organizationId,
-          collectionIds: fetched.collectionIds,
-          collections: liveCollections,
-        );
-        if (fetched.isTrashed) {
-          _showSnackBar(l10n.cannotEditTrashedItem);
-          return;
-        }
-        if (!fetched.canEdit || fetchedReadOnly || fetchedHidden) {
-          _showSnackBar(
-            fetched.signature == SignatureStatus.invalid
-                ? l10n.cannotEditSignatureInvalid
-                : fetchedHidden
-                    ? l10n.editorHidePasswordsMsg
-                    : l10n.cannotEditReadOnlyCollection,
-          );
-          return;
-        }
-        targetItem = fetched;
-      } on FreshWardenException catch (e) {
-        if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
-        if (e.code != FreshWardenErrorCode.notFound) {
-          _showSnackBar(e.message);
-          return;
-        }
-        // Only treat missing/deleted draft ID as a new item pre-fill.
-        targetItem = null;
-      }
+      case DesktopEditDraftReady(:final draft, :final editingItem):
+        setState(() {
+          _editorOpen = true;
+          _editingItem = editingItem;
+          _draftSeed = draft;
+          _editorSessionId++;
+        });
     }
-
-    if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
-    setState(() {
-      _editorOpen = true;
-      _editingItem = targetItem;
-      _draftSeed = draft;
-      _editorSessionId++;
-    });
   }
 
   void _moveSelection(int delta) {
-    final vault = ref.read(vaultProvider);
-    final items = filterAndRankVaultItems(
-      vault,
-      sortOrder: ref.read(settingsProvider).vaultSortOrder,
-    );
+    final items = ref.read(filteredVaultItemsProvider);
     if (items.isEmpty) return;
 
-    final currentId = vault.selectedItemId;
+    final currentId = ref.read(vaultProvider).selectedItemId;
     final currentIndex =
         currentId == null ? -1 : items.indexWhere((i) => i.id == currentId);
 
@@ -349,7 +264,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final platform = Theme.of(context).platform;
-    final session = ref.watch(sessionProvider);
+    final isBusy = ref.watch(sessionProvider.select((s) => s.isBusy));
 
     ref.listen<SessionState>(sessionProvider, (prev, next) {
       if (!next.isUnlocked) {
@@ -421,7 +336,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
               IconButton(
                 key: const Key('sync_vault_button'),
                 tooltip: l10n.syncVault,
-                onPressed: session.isBusy ? null : _syncVault,
+                onPressed: isBusy ? null : _syncVault,
                 icon: const Icon(Icons.sync),
               ),
               IconButton(

@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../bridge/models.dart';
 import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
+import 'approval_dialog_scaffold.dart';
 
 /// Displays a non-dismissible approval prompt for a pending SSH signature request.
 Future<void> showSshApprovalDialog(
@@ -91,23 +92,7 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
   void _dismissSelf() {
     _timeoutTimer?.cancel();
     if (!mounted) return;
-    final route = ModalRoute.of(context);
-    if (route == null || !route.isActive) return;
-    final navigator = Navigator.of(context);
-    if (route.isCurrent) {
-      navigator.pop();
-    } else {
-      navigator.removeRoute(route);
-    }
-  }
-
-  static bool _isExpiredOrNotFound(FreshWardenException e) {
-    if (e.code == FreshWardenErrorCode.notFound ||
-        e.code == FreshWardenErrorCode.locked) {
-      return true;
-    }
-    final upper = e.message.toUpperCase();
-    return upper.contains('NOT_FOUND') || upper.contains('EXPIRED');
+    safeDismissRoute(context);
   }
 
   Future<void> _handleClose() async {
@@ -140,7 +125,7 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
       _dismissSelf();
     } on FreshWardenException catch (e) {
       if (!mounted) return;
-      if (_isExpiredOrNotFound(e)) {
+      if (isApprovalExpiredOrNotFound(e)) {
         _requestExpiredOrGone = true;
       }
       setState(() {
@@ -156,72 +141,49 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
     final scheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
 
-    return PopScope(
-      canPop: false,
-      child: AlertDialog(
-        actionsOverflowButtonSpacing: 8,
-      title: Row(
-        children: [
-          const Icon(Icons.terminal_outlined),
-          const SizedBox(width: 8),
-          Expanded(child: Text(l10n.sshApprovalTitle)),
-        ],
-      ),
-      content: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 460),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              l10n.sshApprovalBody,
-              style: textTheme.bodyMedium,
+    return ApprovalDialogScaffold(
+      icon: Icons.terminal_outlined,
+      title: l10n.sshApprovalTitle,
+      body: l10n.sshApprovalBody,
+      actionsOverflowButtonSpacing: 8,
+      details: [
+        (label: l10n.sshKeyLabel, value: widget.event.keyName),
+        (label: l10n.sshHostContextLabel, value: widget.event.host),
+      ],
+      errorMessage: _errorMessage,
+      extraContent: [
+        if (_hasUnverifiedHost) ...[
+          const SizedBox(height: 12),
+          Container(
+            key: const Key('ssh_approval_host_warning'),
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: scheme.tertiaryContainer,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: scheme.tertiary),
             ),
-            const SizedBox(height: 12),
-            _DetailRow(label: l10n.sshKeyLabel, value: widget.event.keyName),
-            const SizedBox(height: 6),
-            _DetailRow(label: l10n.sshHostContextLabel, value: widget.event.host),
-            if (_hasUnverifiedHost) ...[
-              const SizedBox(height: 12),
-              Container(
-                key: const Key('ssh_approval_host_warning'),
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: scheme.tertiaryContainer,
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: scheme.tertiary),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(
+                  Icons.warning_amber_rounded,
+                  size: 18,
+                  color: scheme.onTertiaryContainer,
                 ),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Icon(
-                      Icons.warning_amber_rounded,
-                      size: 18,
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _hostWarningMessage(l10n),
+                    style: textTheme.bodySmall?.copyWith(
                       color: scheme.onTertiaryContainer,
                     ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        _hostWarningMessage(l10n),
-                        style: textTheme.bodySmall?.copyWith(
-                          color: scheme.onTertiaryContainer,
-                        ),
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
-              ),
-            ],
-            if (_errorMessage != null) ...[
-              const SizedBox(height: 12),
-              Text(
-                _errorMessage!,
-                style: textTheme.bodySmall?.copyWith(color: scheme.error),
-              ),
-            ],
-          ],
-        ),
-      ),
+              ],
+            ),
+          ),
+        ],
+      ],
       actions: [
         if (_errorMessage != null)
           TextButton(
@@ -261,42 +223,6 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
           onPressed:
               _busy ? null : () => _respond(approved: true, graceSeconds: 0),
           child: Text(l10n.allowOnce),
-        ),
-      ],
-      ),
-    );
-  }
-}
-
-class _DetailRow extends StatelessWidget {
-  const _DetailRow({
-    required this.label,
-    required this.value,
-  });
-
-  final String label;
-  final String value;
-
-  @override
-  Widget build(BuildContext context) {
-    final textTheme = Theme.of(context).textTheme;
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        SizedBox(
-          width: 108,
-          child: Text(
-            label,
-            style: textTheme.labelMedium?.copyWith(
-              color: Theme.of(context).colorScheme.onSurfaceVariant,
-            ),
-          ),
-        ),
-        Expanded(
-          child: SelectableText(
-            value,
-            style: textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
-          ),
         ),
       ],
     );

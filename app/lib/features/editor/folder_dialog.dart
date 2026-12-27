@@ -81,7 +81,7 @@ class _FolderDialogState extends ConsumerState<FolderDialog> {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
-    final online = ref.watch(sessionProvider).online;
+    final online = ref.watch(sessionProvider.select((s) => s.online));
 
     return AlertDialog(
       title: Text(

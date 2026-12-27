@@ -103,6 +103,17 @@ class AppLocalizations {
   String get filterDriversLicenses => _t('License', '驾驶证');
   String get filterPassports => _t('Passport', '护照');
   String get filterTrash => _t('Trash', '回收站');
+  String cipherTypeFilterName(String typeKey) => switch (typeKey) {
+        'login' => filterLogins,
+        'card' => filterCards,
+        'identity' => filterIdentities,
+        'secureNote' => filterNotes,
+        'sshKey' => filterSsh,
+        'bankAccount' => filterBankAccounts,
+        'driversLicense' => filterDriversLicenses,
+        'passport' => filterPassports,
+        _ => cipherTypeName(typeKey),
+      };
   String get desktopVaultUnlockedTitle =>
       _t('FreshWarden — Vault Unlocked', 'FreshWarden — 已解锁');
   String get quickAccess => _t('Quick Access', '快速访问');
@@ -640,6 +651,7 @@ class AppLocalizations {
         '只读集合 — 已禁用编辑与删除。',
       );
   String get copyNotes => _t('Copy notes', '复制备注');
+  String copyField(String label) => _t('Copy $label', '复制$label');
   String get offlineModeLabel => _t('Offline mode', '离线模式');
   String get emptySecureNote => _t('Empty secure note.', '空安全笔记。');
   String get encryptedNoteBelow =>

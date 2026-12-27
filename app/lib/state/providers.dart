@@ -6,7 +6,10 @@ import '../bridge/models.dart';
 import '../features/mobile/mobile_platform_channel.dart';
 import 'session_notifier.dart';
 import 'settings_notifier.dart';
+import 'vault_filtering.dart';
 import 'vault_notifier.dart';
+
+export 'vault_filtering.dart' show VaultSidebarCounts, filterAndRankItems;
 
 /// Provides the active [FreshWardenBridge] implementation.
 ///
@@ -30,6 +33,26 @@ final sessionProvider = NotifierProvider<SessionNotifier, SessionState>(
 final vaultProvider = NotifierProvider<VaultNotifier, VaultState>(
   VaultNotifier.new,
 );
+
+/// Derived filtered, sorted, and fuzzy-ranked vault items with pre-parsed
+/// `revisionDate` timestamps. Recomputes only when `items`, `filter`, or
+/// `vaultSortOrder` changes.
+final filteredVaultItemsProvider = Provider<List<VaultItemSummary>>((ref) {
+  final items = ref.watch(vaultProvider.select((v) => v.items));
+  final filter = ref.watch(vaultProvider.select((v) => v.filter));
+  final sortOrder = ref.watch(settingsProvider.select((s) => s.vaultSortOrder));
+  return filterAndRankItems(
+    items: items,
+    filter: filter,
+    sortOrder: sortOrder,
+  );
+});
+
+/// Single-pass sidebar item counts watching only `vault.items`.
+final vaultSidebarCountsProvider = Provider<VaultSidebarCounts>((ref) {
+  final items = ref.watch(vaultProvider.select((v) => v.items));
+  return VaultSidebarCounts.fromItems(items);
+});
 
 /// Manages desktop user preferences (theme, timeouts, biometrics opt-in, hotkey, tray).
 final settingsProvider = NotifierProvider<SettingsNotifier, AppSettings>(

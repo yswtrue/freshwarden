@@ -20,18 +20,6 @@ IconData cipherTypeIcon(CipherType type) => switch (type) {
       CipherType.passport => Icons.menu_book_outlined,
     };
 
-/// Human-readable label for each [CipherType].
-String cipherTypeLabel(CipherType type) => switch (type) {
-      CipherType.login => 'Login',
-      CipherType.card => 'Card',
-      CipherType.identity => 'Identity',
-      CipherType.secureNote => 'Secure Note',
-      CipherType.sshKey => 'SSH Key',
-      CipherType.bankAccount => 'Bank Account',
-      CipherType.driversLicense => "Driver's License",
-      CipherType.passport => 'Passport',
-    };
-
 /// Compact badge indicating `v1` or `v2` encryption profile.
 class EncryptionProfileBadge extends StatelessWidget {
   const EncryptionProfileBadge({
@@ -45,12 +33,10 @@ class EncryptionProfileBadge extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final isV2 = profile == EncryptionProfile.v2;
-    final bgColor = isV2
-        ? scheme.primaryContainer
-        : scheme.surfaceContainerHighest;
-    final fgColor = isV2
-        ? scheme.onPrimaryContainer
-        : scheme.onSurfaceVariant;
+    final bgColor =
+        isV2 ? scheme.primaryContainer : scheme.surfaceContainerHighest;
+    final fgColor =
+        isV2 ? scheme.onPrimaryContainer : scheme.onSurfaceVariant;
 
     final l10n = AppLocalizations.of(context);
     final tooltipMessage = switch (profile) {
@@ -95,24 +81,15 @@ class SidebarNav extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final l10n = AppLocalizations.of(context);
-    final session = ref.watch(sessionProvider);
-    final vault = ref.watch(vaultProvider);
+    final online = ref.watch(sessionProvider.select((s) => s.online));
+    final filter = ref.watch(vaultProvider.select((v) => v.filter));
+    final folders = ref.watch(vaultProvider.select((v) => v.folders));
+    final organizations =
+        ref.watch(vaultProvider.select((v) => v.organizations));
+    final collections = ref.watch(vaultProvider.select((v) => v.collections));
+    final counts = ref.watch(vaultSidebarCountsProvider);
     final notifier = ref.read(vaultProvider.notifier);
-    final filter = vault.filter;
     final scheme = Theme.of(context).colorScheme;
-    final online = session.online;
-
-    final activeItems =
-        vault.items.where((item) => !item.isTrashed).toList(growable: false);
-    final trashedCount = vault.items.where((item) => item.isTrashed).length;
-    final favoriteCount = activeItems.where((item) => item.favorite).length;
-
-    final isAllSelected = !filter.inTrash &&
-        !filter.favoritesOnly &&
-        filter.cipherType == null &&
-        filter.folderId == null &&
-        filter.organizationId == null &&
-        filter.collectionId == null;
 
     return Material(
       color: scheme.surfaceContainerLow,
@@ -124,182 +101,188 @@ class SidebarNav extends ConsumerWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                _NavTile(
-                  key: const Key('nav_all_items'),
-                  icon: Icons.all_inbox_outlined,
-                  label: l10n.allItems,
-                  count: activeItems.length,
-                  selected: isAllSelected,
-                  onTap: notifier.clearFilters,
-                ),
-                _NavTile(
-                  key: const Key('nav_favorites'),
-                  icon: Icons.star_outline,
-                  label: l10n.filterFavorites,
-                  count: favoriteCount,
-                  selected: filter.favoritesOnly && !filter.inTrash,
-                  onTap: () => notifier.setFavoritesOnly(true),
-                ),
-                _SectionHeader(l10n.sectionTypes),
-                for (final type in CipherType.values)
                   _NavTile(
-                    key: Key('nav_type_${type.name}'),
-                    icon: cipherTypeIcon(type),
-                    label: l10n.cipherTypeName(type.name),
-                    count: activeItems
-                        .where((item) => item.cipherType == type)
-                        .length,
-                    selected: filter.cipherType == type && !filter.inTrash,
-                    onTap: () => notifier.setCipherTypeFilter(type),
+                    key: const Key('nav_all_items'),
+                    icon: Icons.all_inbox_outlined,
+                    label: l10n.allItems,
+                    count: counts.activeTotal,
+                    selected: filter.isAll,
+                    onTap: notifier.clearFilters,
                   ),
-                Row(
-                  children: [
-                    Expanded(child: _SectionHeader(l10n.sectionFolders)),
-                    Padding(
-                      padding: const EdgeInsets.only(top: 10, right: 4),
-                      child: IconButton(
-                        key: const Key('sidebar_add_folder_button'),
-                        tooltip: online
-                            ? l10n.createFolder
-                            : l10n.offlineWritesDisabled,
-                        constraints: const BoxConstraints(
-                          minWidth: 26,
-                          minHeight: 26,
-                        ),
-                        padding: EdgeInsets.zero,
-                        onPressed: online
-                            ? () {
-                                showDialog<FolderDto>(
-                                  context: context,
-                                  builder: (_) => const FolderDialog(),
-                                );
-                              }
-                            : null,
-                        icon: const Icon(Icons.create_new_folder_outlined,
-                            size: 16),
-                      ),
-                    ),
-                  ],
-                ),
-                if (vault.folders.isEmpty)
-                  Padding(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                    child: Text(
-                      l10n.noFolders,
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                          ),
-                    ),
-                  )
-                else
-                  for (final folder in vault.folders)
+                  _NavTile(
+                    key: const Key('nav_favorites'),
+                    icon: Icons.star_outline,
+                    label: l10n.filterFavorites,
+                    count: counts.favorites,
+                    selected: filter.favoritesOnly && !filter.inTrash,
+                    onTap: () => notifier.setFavoritesOnly(true),
+                  ),
+                  _SectionHeader(l10n.sectionTypes),
+                  for (final type in CipherType.values)
                     _NavTile(
-                      key: Key('nav_folder_${folder.id}'),
-                      icon: Icons.folder_outlined,
-                      label: folder.name,
-                      selected: filter.folderId == folder.id && !filter.inTrash,
-                      onTap: () => notifier.setFolderFilter(folder.id),
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            '${activeItems.where((item) => item.folderId == folder.id).length}',
-                            style: Theme.of(context)
-                                .textTheme
-                                .labelSmall
-                                ?.copyWith(
-                                  color: scheme.onSurfaceVariant,
-                                ),
+                      key: Key('nav_type_${type.name}'),
+                      icon: cipherTypeIcon(type),
+                      label: l10n.cipherTypeName(type.name),
+                      count: counts.countForType(type),
+                      selected: filter.cipherType == type && !filter.inTrash,
+                      onTap: () => notifier.setCipherTypeFilter(type),
+                    ),
+                  Row(
+                    children: [
+                      Expanded(child: _SectionHeader(l10n.sectionFolders)),
+                      Padding(
+                        padding: const EdgeInsets.only(top: 10, right: 4),
+                        child: IconButton(
+                          key: const Key('sidebar_add_folder_button'),
+                          tooltip: online
+                              ? l10n.createFolder
+                              : l10n.offlineWritesDisabled,
+                          constraints: const BoxConstraints(
+                            minWidth: 26,
+                            minHeight: 26,
                           ),
-                          PopupMenuButton<String>(
-                            key: Key('folder_menu_${folder.id}'),
-                            tooltip: l10n.manageFolder(folder.name),
-                            enabled: online,
-                            padding: EdgeInsets.zero,
-                            iconSize: 16,
-                            icon: const Icon(Icons.more_vert, size: 16),
-                            onSelected: (action) async {
-                              if (action == 'rename') {
-                                await showDialog<FolderDto>(
-                                  context: context,
-                                  builder: (_) => FolderDialog(folder: folder),
-                                );
-                              } else if (action == 'delete') {
-                                final confirmed =
-                                    await confirmDeleteFolderDialog(
-                                  context,
-                                  folder,
-                                );
-                                if (!confirmed) return;
-                                try {
-                                  await notifier.deleteFolder(folder.id);
-                                } on FreshWardenException catch (e) {
-                                  if (!context.mounted) return;
-                                  ScaffoldMessenger.maybeOf(context)
-                                      ?.showSnackBar(
-                                    SnackBar(content: Text(e.message)),
+                          padding: EdgeInsets.zero,
+                          onPressed: online
+                              ? () {
+                                  showDialog<FolderDto>(
+                                    context: context,
+                                    builder: (_) => const FolderDialog(),
                                   );
                                 }
-                              }
-                            },
-                            itemBuilder: (_) => [
-                              PopupMenuItem<String>(
-                                key: Key('folder_rename_${folder.id}'),
-                                value: 'rename',
-                                child: Text(l10n.rename),
-                              ),
-                              PopupMenuItem<String>(
-                                key: Key('folder_delete_${folder.id}'),
-                                value: 'delete',
-                                child: Text(l10n.delete),
-                              ),
-                            ],
+                              : null,
+                          icon: const Icon(
+                            Icons.create_new_folder_outlined,
+                            size: 16,
                           ),
-                        ],
-                      ),
-                    ),
-                _SectionHeader(l10n.sectionOrganizations),
-                if (vault.organizations.isEmpty)
-                  Padding(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                    child: Text(
-                      l10n.noOrganizations,
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                          ),
-                    ),
-                  )
-                else
-                  for (final org in vault.organizations) ...[
-                    _NavTile(
-                      key: Key('nav_org_${org.id}'),
-                      icon: Icons.business_outlined,
-                      label: org.name,
-                      trailing: EncryptionProfileBadge(profile: org.profile),
-                      selected: filter.organizationId == org.id &&
-                          filter.collectionId == null &&
-                          !filter.inTrash,
-                      onTap: () => notifier.setOrganizationFilter(org.id),
-                    ),
-                    for (final col in vault.collections
-                        .where((c) => c.organizationId == org.id))
-                      Padding(
-                        padding: const EdgeInsets.only(left: 20),
-                        child: _NavTile(
-                          key: Key('nav_collection_${col.id}'),
-                          icon: col.readOnly
-                              ? Icons.lock_outline
-                              : Icons.collections_bookmark_outlined,
-                          label: col.name,
-                          selected: filter.collectionId == col.id &&
-                              !filter.inTrash,
-                          onTap: () =>
-                              notifier.setCollectionFilter(org.id, col.id),
                         ),
                       ),
-                  ],
+                    ],
+                  ),
+                  if (folders.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 4,
+                      ),
+                      child: Text(
+                        l10n.noFolders,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              color: scheme.onSurfaceVariant,
+                            ),
+                      ),
+                    )
+                  else
+                    for (final folder in folders)
+                      _NavTile(
+                        key: Key('nav_folder_${folder.id}'),
+                        icon: Icons.folder_outlined,
+                        label: folder.name,
+                        selected:
+                            filter.folderId == folder.id && !filter.inTrash,
+                        onTap: () => notifier.setFolderFilter(folder.id),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              '${counts.countForFolder(folder.id)}',
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .labelSmall
+                                  ?.copyWith(
+                                    color: scheme.onSurfaceVariant,
+                                  ),
+                            ),
+                            PopupMenuButton<String>(
+                              key: Key('folder_menu_${folder.id}'),
+                              tooltip: l10n.manageFolder(folder.name),
+                              enabled: online,
+                              padding: EdgeInsets.zero,
+                              iconSize: 16,
+                              icon: const Icon(Icons.more_vert, size: 16),
+                              onSelected: (action) async {
+                                if (action == 'rename') {
+                                  await showDialog<FolderDto>(
+                                    context: context,
+                                    builder: (_) =>
+                                        FolderDialog(folder: folder),
+                                  );
+                                } else if (action == 'delete') {
+                                  final confirmed =
+                                      await confirmDeleteFolderDialog(
+                                    context,
+                                    folder,
+                                  );
+                                  if (!confirmed) return;
+                                  try {
+                                    await notifier.deleteFolder(folder.id);
+                                  } on FreshWardenException catch (e) {
+                                    if (!context.mounted) return;
+                                    ScaffoldMessenger.maybeOf(context)
+                                        ?.showSnackBar(
+                                      SnackBar(content: Text(e.message)),
+                                    );
+                                  }
+                                }
+                              },
+                              itemBuilder: (_) => [
+                                PopupMenuItem<String>(
+                                  key: Key('folder_rename_${folder.id}'),
+                                  value: 'rename',
+                                  child: Text(l10n.rename),
+                                ),
+                                PopupMenuItem<String>(
+                                  key: Key('folder_delete_${folder.id}'),
+                                  value: 'delete',
+                                  child: Text(l10n.delete),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                  _SectionHeader(l10n.sectionOrganizations),
+                  if (organizations.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 4,
+                      ),
+                      child: Text(
+                        l10n.noOrganizations,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              color: scheme.onSurfaceVariant,
+                            ),
+                      ),
+                    )
+                  else
+                    for (final org in organizations) ...[
+                      _NavTile(
+                        key: Key('nav_org_${org.id}'),
+                        icon: Icons.business_outlined,
+                        label: org.name,
+                        trailing: EncryptionProfileBadge(profile: org.profile),
+                        selected: filter.organizationId == org.id &&
+                            filter.collectionId == null &&
+                            !filter.inTrash,
+                        onTap: () => notifier.setOrganizationFilter(org.id),
+                      ),
+                      for (final col in collections
+                          .where((c) => c.organizationId == org.id))
+                        Padding(
+                          padding: const EdgeInsets.only(left: 20),
+                          child: _NavTile(
+                            key: Key('nav_collection_${col.id}'),
+                            icon: col.readOnly
+                                ? Icons.lock_outline
+                                : Icons.collections_bookmark_outlined,
+                            label: col.name,
+                            selected: filter.collectionId == col.id &&
+                                !filter.inTrash,
+                            onTap: () =>
+                                notifier.setCollectionFilter(org.id, col.id),
+                          ),
+                        ),
+                    ],
                 ],
               ),
             ),
@@ -311,7 +294,7 @@ class SidebarNav extends ConsumerWidget {
               key: const Key('nav_trash'),
               icon: Icons.delete_outline,
               label: l10n.filterTrash,
-              count: trashedCount,
+              count: counts.trashed,
               selected: filter.inTrash,
               onTap: () => notifier.setInTrash(true),
             ),

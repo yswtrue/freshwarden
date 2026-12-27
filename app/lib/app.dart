@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'bridge/models.dart';
 import 'features/auth/lock_screen.dart';
 import 'features/auth/login_screen.dart';
+import 'features/desktop/approval_dialog_scaffold.dart';
 import 'features/desktop/desktop_notification.dart';
 import 'features/desktop/passkey_uv_dialog.dart';
 import 'features/desktop/quick_access_overlay.dart';
@@ -467,16 +468,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
               content: Text(dialogL10n.unlockRequestedDialogBody(reason)),
               actions: [
                 FilledButton(
-                  onPressed: () {
-                    final selfRoute = ModalRoute.of(dialogContext);
-                    if (selfRoute == null || !selfRoute.isActive) return;
-                    final nav = Navigator.of(dialogContext);
-                    if (selfRoute.isCurrent) {
-                      nav.pop();
-                    } else {
-                      nav.removeRoute(selfRoute);
-                    }
-                  },
+                  onPressed: () => safeDismissRoute(dialogContext),
                   child: Text(dialogL10n.ok),
                 ),
               ],
@@ -585,8 +577,9 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
 
   @override
   Widget build(BuildContext context) {
-    final settings = ref.watch(settingsProvider);
-    final session = ref.watch(sessionProvider);
+    final appThemeMode = ref.watch(settingsProvider.select((s) => s.themeMode));
+    final language = ref.watch(settingsProvider.select((s) => s.language));
+    final authState = ref.watch(sessionProvider.select((s) => s.authState));
 
     ref.listen<AppSettings>(settingsProvider, (prev, next) {
       if (prev?.autoLockOnExitOnly != next.autoLockOnExitOnly ||
@@ -672,11 +665,12 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
       }
     });
 
-    final themeMode = switch (settings.themeMode) {
+    final themeMode = switch (appThemeMode) {
       AppThemeMode.system => ThemeMode.system,
       AppThemeMode.light => ThemeMode.light,
       AppThemeMode.dark => ThemeMode.dark,
     };
+    final locale = language.toLocale();
 
     return ViewAnchor(
       view: _quickAccessHandle != null
@@ -684,7 +678,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
               handle: _quickAccessHandle!,
               container: ProviderScope.containerOf(context, listen: false),
               themeMode: themeMode,
-              locale: settings.language.toLocale(),
+              locale: locale,
               onDismiss: _closeStandaloneQuickAccess,
               onHotkeyDismiss: _dismissQuickAccessByInAppHotkey,
               onBeforeAutoType: _prepareStandaloneQuickAccessForAutoType,
@@ -700,7 +694,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
           navigatorKey: _navigatorKey,
           title: 'FreshWarden',
           debugShowCheckedModeBanner: false,
-          locale: settings.language.toLocale(),
+          locale: locale,
           supportedLocales: AppLocalizations.supportedLocales,
           localizationsDelegates: const [
             AppLocalizations.delegate,
@@ -709,7 +703,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
           theme: FreshWardenTheme.light(),
           darkTheme: FreshWardenTheme.dark(),
           themeMode: themeMode,
-          home: switch (session.authState) {
+          home: switch (authState) {
             SessionAuthState.loggedOut => const LoginScreen(),
             SessionAuthState.locked => const LockScreen(),
             SessionAuthState.unlocked => LayoutBuilder(
