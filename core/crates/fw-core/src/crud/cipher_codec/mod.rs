@@ -190,13 +190,18 @@ pub(crate) fn decrypt_cipher(
     };
     let sig_meta = existing_signatures_map(raw);
     let blob_str_opt = raw_cipher_blob_str(raw);
-    let initial_profile = raw
-        .key
-        .as_deref()
-        .map(detect_profile)
-        .or_else(|| blob_str_opt.and_then(extract_blob_wrapped_cek_profile))
-        .or_else(|| raw.name.as_deref().map(detect_profile))
-        .unwrap_or(container_profile);
+    let initial_profile = if let Some(ref ck) = cipher_key {
+        let classified = classify_symmetric_key(ck.as_bytes());
+        if matches!(classified, EncryptionProfile::Unknown(_)) {
+            return Err(CoreError::Crypto(CryptoError::InvalidKey));
+        }
+        classified
+    } else {
+        blob_str_opt
+            .and_then(extract_blob_wrapped_cek_profile)
+            .or_else(|| raw.name.as_deref().map(detect_profile))
+            .unwrap_or(container_profile)
+    };
 
     let mut dec = FieldDecryptor::new(crypto, sig_meta, &dec_ctx, key_sig, initial_profile);
 

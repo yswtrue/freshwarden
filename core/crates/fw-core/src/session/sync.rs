@@ -83,25 +83,20 @@ impl VaultCore {
     ) -> Result<StagedVaultState, CoreError> {
         let session = self.session.as_ref().ok_or(CoreError::Locked)?;
 
-        // Reject V2 -> V1 profile-hint downgrades fail-closed before touching SQLite.
-        // Note: a V2 COSE UserKey legitimately lives inside a `2.` V1 outer envelope on official
-        // Bitwarden Cloud when `/api/sync` omits `encryptionProfileHint`, so only treat it as a
-        // downgrade when the stored hint/outer key was already V2 or the server explicitly sends
-        // a V1 hint for a V2 session.
-        let existing_hint = existing.and_then(|p| parse_profile_hint(&p.encryption_profile_hint));
-        let existing_outer = existing.map(|p| detect_profile(&p.encrypted_profile_key));
-        let incoming_hint = parse_profile_hint(&snapshot.profile.encryption_profile_hint);
-        let explicit_hint = explicit_incoming_hint.and_then(parse_profile_hint);
-        let incoming_outer = detect_profile(&snapshot.profile.encrypted_profile_key);
-        if (existing_hint == Some(EncryptionProfile::V2)
-            && incoming_hint == Some(EncryptionProfile::V1))
-            || (existing_outer == Some(EncryptionProfile::V2)
-                && incoming_outer == EncryptionProfile::V1)
-            || (session.user_profile == EncryptionProfile::V2
-                && explicit_hint == Some(EncryptionProfile::V1))
-        {
-            return Err(CoreError::Crypto(CryptoError::DowngradeBlocked));
+        if snapshot.profile.account_id != session.account_id {
+            return Err(CoreError::InvalidInput(format!(
+                "sync snapshot account_id mismatch: expected {}, got {}",
+                session.account_id.0, snapshot.profile.account_id.0
+            )));
         }
+
+        // Reject V2 -> V1 profile-hint downgrades fail-closed before touching SQLite.
+        check_profile_downgrade(
+            existing,
+            &snapshot.profile,
+            explicit_incoming_hint,
+            Some(&session.user_profile),
+        )?;
 
         let outer_profile = validate_outer_envelope_profile(
             &snapshot.profile.encryption_profile_hint,
@@ -138,6 +133,15 @@ impl VaultCore {
             snapshot.folders.iter().map(|(_, v)| v.as_str()),
             snapshot.ciphers.iter().map(|(_, v)| v.as_str()),
         )?;
+
+        for (org_id, prev_profile) in &session.org_profiles {
+            if *prev_profile == EncryptionProfile::V2
+                && staged.org_profiles.get(org_id) == Some(&EncryptionProfile::V1)
+            {
+                return Err(CoreError::Crypto(CryptoError::DowngradeBlocked));
+            }
+        }
+
         staged.refreshed_keys = Some(RefreshedSessionKeys {
             private_key,
             verifying_key,
@@ -145,11 +149,11 @@ impl VaultCore {
         Ok(staged)
     }
 
-    pub(super) fn open_session_with_master_key(
+    fn unwrap_user_key_for_profile(
         &self,
         profile: &StoredAccountProfile,
         master_key: &MasterKey,
-    ) -> Result<UnlockedSession, CoreError> {
+    ) -> Result<(UserKey, EncryptionProfile, Option<VerifyingKeyHandle>), CoreError> {
         let verifying_key = load_verifying_key(
             self.secrets.as_ref(),
             &profile.account_id,
@@ -184,6 +188,69 @@ impl VaultCore {
         };
         let user_profile =
             finalize_user_profile(&profile.encryption_profile_hint, &outer_profile, &user_key)?;
+        Ok((user_key, user_profile, verifying_key))
+    }
+
+    pub(super) fn stage_session_from_snapshot_with_master_key(
+        &self,
+        snapshot: &SyncSnapshot,
+        master_key: &MasterKey,
+    ) -> Result<UnlockedSession, CoreError> {
+        let profile = &snapshot.profile;
+        let (user_key, user_profile, verifying_key) =
+            self.unwrap_user_key_for_profile(profile, master_key)?;
+        let signing_key = load_signing_key(self.secrets.as_ref(), &profile.account_id)?;
+        let private_key = decrypt_private_key(
+            self.crypto.as_ref(),
+            &user_key,
+            verifying_key.as_ref(),
+            profile.encrypted_private_key.as_deref(),
+        )?;
+
+        let staged = build_session_from_snapshot(
+            self.crypto.as_ref(),
+            &user_key,
+            &user_profile,
+            private_key.as_deref().map(Vec::as_slice),
+            verifying_key.as_ref(),
+            snapshot.organizations.iter().map(|(_, v)| v.as_str()),
+            snapshot.collections.iter().map(|(_, v)| v.as_str()),
+            snapshot.folders.iter().map(|(_, v)| v.as_str()),
+            snapshot.ciphers.iter().map(|(_, v)| v.as_str()),
+        )?;
+
+        let mut session = UnlockedSession {
+            account_id: profile.account_id.clone(),
+            user_key,
+            user_profile,
+            private_key,
+            signing_key,
+            verifying_key,
+            org_keys: HashMap::new(),
+            org_profiles: HashMap::new(),
+            org_verifying_keys: HashMap::new(),
+            organizations: HashMap::new(),
+            collections: HashMap::new(),
+            folders: HashMap::new(),
+            access_token: None,
+            refresh_token: None,
+            online: false,
+            raw_ciphers: HashMap::new(),
+            items: HashMap::new(),
+            item_usage: HashMap::new(),
+            ephemeral_passkeys: Vec::new(),
+        };
+        staged.apply_to(&mut session);
+        Ok(session)
+    }
+
+    pub(super) fn open_session_with_master_key(
+        &self,
+        profile: &StoredAccountProfile,
+        master_key: &MasterKey,
+    ) -> Result<UnlockedSession, CoreError> {
+        let (user_key, user_profile, _verifying_key) =
+            self.unwrap_user_key_for_profile(profile, master_key)?;
 
         self.open_session_with_user_key(profile, user_key, user_profile)
     }
@@ -621,6 +688,37 @@ pub(crate) fn finalize_user_profile(
         return Err(CoreError::Crypto(CryptoError::DowngradeBlocked));
     }
     Ok(actual)
+}
+
+/// Rejects V2 -> V1 account profile downgrades fail-closed before touching SQLite.
+///
+/// Note: a V2 COSE `UserKey` legitimately lives inside a `2.` V1 outer envelope on official
+/// Bitwarden Cloud when `/api/sync` omits `encryptionProfileHint`, so only treat it as a
+/// downgrade when the stored hint/outer key was already V2 or the server explicitly sends a V1
+/// hint for a V2 session/account.
+pub(super) fn check_profile_downgrade(
+    existing: Option<&StoredAccountProfile>,
+    incoming: &StoredAccountProfile,
+    explicit_incoming_hint: Option<&str>,
+    current_user_profile: Option<&EncryptionProfile>,
+) -> Result<(), CoreError> {
+    let existing_hint = existing.and_then(|p| parse_profile_hint(&p.encryption_profile_hint));
+    let existing_outer = existing.map(|p| detect_profile(&p.encrypted_profile_key));
+    let incoming_hint = parse_profile_hint(&incoming.encryption_profile_hint);
+    let explicit_hint = explicit_incoming_hint.and_then(parse_profile_hint);
+    let incoming_outer = detect_profile(&incoming.encrypted_profile_key);
+    if (existing_hint == Some(EncryptionProfile::V2)
+        && incoming_hint == Some(EncryptionProfile::V1))
+        || (existing_outer == Some(EncryptionProfile::V2)
+            && incoming_outer == EncryptionProfile::V1)
+        || (existing_hint == Some(EncryptionProfile::V2)
+            && explicit_hint == Some(EncryptionProfile::V1))
+        || (current_user_profile == Some(&EncryptionProfile::V2)
+            && explicit_hint == Some(EncryptionProfile::V1))
+    {
+        return Err(CoreError::Crypto(CryptoError::DowngradeBlocked));
+    }
+    Ok(())
 }
 
 pub(super) fn parse_profile_hint(hint: &str) -> Option<EncryptionProfile> {

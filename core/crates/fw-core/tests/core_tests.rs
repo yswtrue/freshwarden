@@ -9910,3 +9910,1137 @@ async fn test_sealed_blob_update_preserves_uri_extra_fields_when_null_uri_entry_
         "null-uri entry metadata must not bleed onto subsequent valid URI"
     );
 }
+
+#[tokio::test]
+async fn test_change_master_password_and_delete_account_commit_locally_when_idle_timeout_elapses_during_http(
+) {
+    let fixtures = V2TestFixtures::new();
+    let account_id = AccountId("acct-idle-post-commit".to_string());
+    let server = MockServer::start().await;
+    let clock = Arc::new(MockClock::new(1_700_000_000));
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let temp_db =
+        std::env::temp_dir().join(format!("fw-idle-post-commit-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&temp_db);
+
+    let sync_body = json!({
+        "profile": {
+            "id": account_id.0,
+            "email": TEST_EMAIL,
+            "key": fixtures.enc_user_key,
+            "privateKey": fixtures.enc_private_key,
+            "encryptionProfileHint": "v2"
+        },
+        "ciphers": [{
+            "id": "c-idle-1",
+            "type": 2,
+            "name": fixtures.enc_v2("My Note"),
+            "favorite": false,
+            "collectionIds": [],
+            "secureNote": { "type": 0 }
+        }],
+        "folders": [],
+        "collections": [],
+        "organizations": []
+    });
+    mount_auth_and_sync(&server, &fixtures, sync_body).await;
+
+    let clock_for_pw = Arc::clone(&clock);
+    Mock::given(method("POST"))
+        .and(path("/api/accounts/password"))
+        .respond_with(move |_req: &Request| {
+            // Simulate idle timeout expiring while the HTTP call is in flight.
+            clock_for_pw.advance_both(Duration::from_secs(60));
+            ResponseTemplate::new(200)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut core = make_core(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        VaultStore::open(&temp_db).unwrap(),
+        secrets.clone(),
+        clock.clone(),
+        10,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+    secrets
+        .set_secret(&account_id, "biometric_enabled", b"1")
+        .unwrap();
+
+    // Advance near the idle limit; local password verification must touch lock_policy and
+    // post-HTTP local rekey/wipe/lock must still run after the server returns HTTP 200.
+    clock.advance_both(Duration::from_secs(9));
+    let new_password = "rotated-password-after-idle";
+    core.change_master_password(TEST_PASSWORD, new_password, Some("hint"))
+        .await
+        .expect("change_master_password must commit local rekey even if idle expired during HTTP");
+
+    assert!(!core.is_unlocked());
+    assert!(secrets
+        .get_secret(&account_id, "access_token")
+        .unwrap()
+        .is_none());
+    assert!(secrets
+        .get_secret(&account_id, "biometric_enabled")
+        .unwrap()
+        .is_none());
+    assert!(
+        core.unlock_with_password(&account_id, TEST_PASSWORD)
+            .is_err(),
+        "old password must no longer unlock local SQLite mirror"
+    );
+    core.unlock_with_password(&account_id, new_password)
+        .expect("new password must unlock rekeyed local SQLite mirror");
+    assert_eq!(core.get_item("c-idle-1").unwrap().name, "My Note");
+    core.lock();
+
+    // Now test delete_account when idle timeout expires during POST /api/accounts/delete.
+    let del_server = MockServer::start().await;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let new_mk = fixtures
+        .engine
+        .derive_master_key(TEST_EMAIL, new_password, &kdf)
+        .unwrap();
+    let new_wrapped_uk = wrap_user_key_v2(&new_mk, &fixtures.user_key, None)
+        .unwrap()
+        .0;
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&del_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-del-idle",
+            "refresh_token": "rt-del-idle",
+            "expires_in": 3600,
+            "Key": new_wrapped_uk,
+            "PrivateKey": fixtures.enc_private_key,
+            "Kdf": 0,
+            "KdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&del_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": account_id.0,
+                "email": TEST_EMAIL,
+                "key": new_wrapped_uk,
+                "privateKey": fixtures.enc_private_key,
+                "encryptionProfileHint": "v2"
+            },
+            "ciphers": [],
+            "folders": [],
+            "collections": [],
+            "organizations": []
+        })))
+        .mount(&del_server)
+        .await;
+    let clock_for_del = Arc::clone(&clock);
+    Mock::given(method("POST"))
+        .and(path("/api/accounts/delete"))
+        .respond_with(move |_req: &Request| {
+            clock_for_del.advance_both(Duration::from_secs(60));
+            ResponseTemplate::new(204)
+        })
+        .expect(1)
+        .mount(&del_server)
+        .await;
+
+    core.configure_server(&del_server.uri(), None).unwrap();
+    core.login_password(TEST_EMAIL, new_password, None, None)
+        .await
+        .unwrap();
+    clock.advance_both(Duration::from_secs(9));
+    core.delete_account(new_password)
+        .await
+        .expect("delete_account must purge local SQLite/secrets even if idle expired during HTTP");
+
+    assert!(!core.is_unlocked());
+    assert!(secrets
+        .get_secret(&account_id, "access_token")
+        .unwrap()
+        .is_none());
+    assert!(secrets
+        .get_secret(&account_id, "refresh_token")
+        .unwrap()
+        .is_none());
+    let reopened = VaultStore::open(&temp_db).unwrap();
+    assert!(reopened.get_account_profile(&account_id).unwrap().is_none());
+    assert!(reopened.list_account_ids().unwrap().is_empty());
+    let _ = std::fs::remove_file(&temp_db);
+}
+
+#[tokio::test]
+async fn test_login_password_stages_before_persisting_and_blocks_existing_v2_to_v1_downgrade_on_login(
+) {
+    let fixtures = V2TestFixtures::new();
+    let (sk, vk) = generate_signing_keypair();
+    let account_id = AccountId("acct-login-stage-downgrade".to_string());
+    let temp_db = std::env::temp_dir().join(format!(
+        "fw-login-stage-downgrade-{}.sqlite",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&temp_db);
+    let secrets = Arc::new(InMemorySecretStore::new());
+
+    // 1. Establish a healthy V2 local mirror and stored tokens.
+    let healthy_server = MockServer::start().await;
+    let healthy_sync = json!({
+        "profile": {
+            "id": account_id.0,
+            "email": TEST_EMAIL,
+            "key": fixtures.enc_user_key,
+            "privateKey": fixtures.enc_private_key,
+            "encryptionProfileHint": "v2",
+            "userDecryptionOptions": { "verifyingKey": STANDARD.encode(vk.as_bytes()) }
+        },
+        "ciphers": [{
+            "id": "c-healthy",
+            "type": 2,
+            "name": fixtures.enc_v2("Healthy Offline Note"),
+            "favorite": false,
+            "collectionIds": [],
+            "secureNote": { "type": 0 }
+        }],
+        "folders": [],
+        "collections": [],
+        "organizations": []
+    });
+    mount_auth_and_sync(&healthy_server, &fixtures, healthy_sync).await;
+
+    let mut core = make_core(
+        ServerEndpoints::self_hosted(&healthy_server.uri(), None).unwrap(),
+        VaultStore::open(&temp_db).unwrap(),
+        secrets.clone(),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .expect("initial healthy V2 login");
+    core.lock();
+
+    // 2. Re-login against a server returning an invalid user-key signature: must fail BEFORE
+    // overwriting SQLite or SecretStore tokens.
+    let bad_sig_server = MockServer::start().await;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let mk = fixtures
+        .engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .unwrap();
+    let signed_uk = wrap_user_key_v2(&mk, &fixtures.user_key, Some(&sk))
+        .unwrap()
+        .0;
+    let (uk_ct, uk_sig_b64) = signed_uk.split_once('|').unwrap();
+    let mut uk_sig = STANDARD.decode(uk_sig_b64).unwrap();
+    let last = uk_sig.len() - 1;
+    uk_sig[last] ^= 0x01;
+    let tampered_uk = format!("{uk_ct}|{}", STANDARD.encode(uk_sig));
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&bad_sig_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-poisoned",
+            "refresh_token": "rt-poisoned",
+            "expires_in": 3600,
+            "Key": tampered_uk,
+            "PrivateKey": fixtures.enc_private_key,
+            "Kdf": 0,
+            "KdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&bad_sig_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": account_id.0,
+                "email": TEST_EMAIL,
+                "key": tampered_uk,
+                "privateKey": fixtures.enc_private_key,
+                "encryptionProfileHint": "v2",
+                "userDecryptionOptions": { "verifyingKey": STANDARD.encode(vk.as_bytes()) }
+            },
+            "ciphers": [],
+            "folders": [],
+            "collections": [],
+            "organizations": []
+        })))
+        .mount(&bad_sig_server)
+        .await;
+
+    core.configure_server(&bad_sig_server.uri(), None).unwrap();
+    assert_eq!(
+        core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+            .await
+            .unwrap_err(),
+        CoreError::SignatureInvalid
+    );
+    assert_eq!(
+        secrets
+            .get_secret(&account_id, "access_token")
+            .unwrap()
+            .as_deref(),
+        Some(b"tok-test-access".as_slice()),
+        "failed login_password must not overwrite SecretStore tokens"
+    );
+    core.unlock_with_password(&account_id, TEST_PASSWORD)
+        .expect("prior healthy offline mirror must remain intact after failed login");
+    assert_eq!(
+        core.get_item("c-healthy").unwrap().name,
+        "Healthy Offline Note"
+    );
+    core.lock();
+
+    // 3. Re-login (both login_password and login_api_key) against a server attempting V2 -> V1
+    // downgrade for the same account_id must fail closed with DowngradeBlocked before writing.
+    let downgrade_server = MockServer::start().await;
+    let v1_user_key = UserKey::new(vec![0x42; 64]);
+    let v1_wrapped_uk = fixtures.engine.wrap_user_key(&mk, &v1_user_key).unwrap().0;
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&downgrade_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-downgraded",
+            "refresh_token": "rt-downgraded",
+            "expires_in": 3600,
+            "Key": v1_wrapped_uk,
+            "Kdf": 0,
+            "KdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&downgrade_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "profile": {
+                "id": account_id.0,
+                "email": TEST_EMAIL,
+                "key": v1_wrapped_uk
+            },
+            "ciphers": [],
+            "folders": [],
+            "collections": [],
+            "organizations": []
+        })))
+        .mount(&downgrade_server)
+        .await;
+
+    core.configure_server(&downgrade_server.uri(), None)
+        .unwrap();
+    assert_eq!(
+        core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+            .await
+            .unwrap_err(),
+        CoreError::Crypto(CryptoError::DowngradeBlocked)
+    );
+    assert_eq!(
+        core.login_api_key("user.client", "client-secret")
+            .await
+            .unwrap_err(),
+        CoreError::Crypto(CryptoError::DowngradeBlocked)
+    );
+    assert_eq!(
+        secrets
+            .get_secret(&account_id, "access_token")
+            .unwrap()
+            .as_deref(),
+        Some(b"tok-test-access".as_slice()),
+        "blocked downgrade login must not overwrite SecretStore tokens"
+    );
+    let stored_profile = VaultStore::open(&temp_db)
+        .unwrap()
+        .get_account_profile(&account_id)
+        .unwrap()
+        .expect("stored profile still present");
+    assert_eq!(stored_profile.encryption_profile_hint, "v2");
+    assert_eq!(stored_profile.encrypted_profile_key, fixtures.enc_user_key);
+    let _ = std::fs::remove_file(&temp_db);
+}
+
+#[tokio::test]
+async fn test_live_sync_rejects_account_id_mismatch_and_org_v2_to_v1_downgrade() {
+    const TEST_RSA_OAEP_SHA1_V2_COSE_ORG_KEY: &str =
+        "4.BWetAGMNzSMVSceXk5yZUcVLbN92Lp1thwvYIpqOykN4ANv+Q09HorLI/VAgDARVKL0F6lAqkV05Wpy9DcDKv2MnWkBsVtvMACG1zaEH/PIuIu4fmmFTvgE+ftznuFjz44ar/VB53zEBHskv/+CzqcD/qDvZpFoh0HXWOs8x826WyFSLaTsLLSm1nKBtzjDV7onXRMgS341QdHdZkof7h8ymRbhDgCf8tlpsrmFB7ZD2qKqDi7IhHmeeUU7e6MTo/FFVEa21KpEaOmfN7naSSW0wlzx5L4XxFUBJICEcQr5fZvhm+EBoUPvwp3jDkXfsTn8ykJ9jkIFlR+yJ86QiMA==";
+
+    let fixtures = V2TestFixtures::new();
+    let acct_a = AccountId("acct-sync-a".to_string());
+    let acct_b = AccountId("acct-sync-b".to_string());
+    let temp_db =
+        std::env::temp_dir().join(format!("fw-live-sync-guards-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&temp_db);
+
+    // Seed a second account B in SQLite to confirm mismatched live sync never overwrites it.
+    let mut store = VaultStore::open(&temp_db).unwrap();
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: acct_b.clone(),
+                server_url: "http://127.0.0.1:9".to_string(),
+                identity_url: "http://127.0.0.1:9/identity".to_string(),
+                email: "bob@example.com".to_string(),
+                kdf_json: fixtures.kdf_json.clone(),
+                encrypted_profile_key: fixtures.enc_user_key.clone(),
+                encrypted_private_key: None,
+                user_decryption_options_json: None,
+                account_revision: None,
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: None,
+            },
+            ciphers: vec![("c-bob".to_string(), "{\"id\":\"c-bob\"}".to_string())],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .unwrap();
+
+    let server = MockServer::start().await;
+    let sync_responses = Arc::new(Mutex::new(std::collections::VecDeque::from([
+        // 1. Initial login sync: account A with RSA-wrapped V2 COSE OrgKey.
+        json!({
+            "profile": {
+                "id": acct_a.0,
+                "email": TEST_EMAIL,
+                "key": fixtures.enc_user_key,
+                "privateKey": fixtures.enc_private_key,
+                "encryptionProfileHint": "v2"
+            },
+            "ciphers": [],
+            "folders": [],
+            "collections": [],
+            "organizations": [{
+                "id": "org-v2",
+                "name": "V2 Org",
+                "enabled": true,
+                "key": TEST_RSA_OAEP_SHA1_V2_COSE_ORG_KEY
+            }]
+        }),
+        // 2. Live sync with mismatched account_id (pointing to account B).
+        json!({
+            "profile": {
+                "id": acct_b.0,
+                "email": TEST_EMAIL,
+                "key": fixtures.enc_user_key,
+                "privateKey": fixtures.enc_private_key,
+                "encryptionProfileHint": "v2"
+            },
+            "ciphers": [],
+            "folders": [],
+            "collections": [],
+            "organizations": []
+        }),
+        // 3. Live sync omitting profile.id (would derive fallback account_id != acct_a).
+        json!({
+            "profile": {
+                "email": TEST_EMAIL,
+                "key": fixtures.enc_user_key,
+                "privateKey": fixtures.enc_private_key,
+                "encryptionProfileHint": "v2"
+            },
+            "ciphers": [],
+            "folders": [],
+            "collections": [],
+            "organizations": []
+        }),
+        // 4. Live sync attempting V2 -> V1 org downgrade (4.-wrapped 64-byte V1 OrgKey, no hint).
+        json!({
+            "profile": {
+                "id": acct_a.0,
+                "email": TEST_EMAIL,
+                "key": fixtures.enc_user_key,
+                "privateKey": fixtures.enc_private_key,
+                "encryptionProfileHint": "v2"
+            },
+            "ciphers": [],
+            "folders": [],
+            "collections": [],
+            "organizations": [{
+                "id": "org-v2",
+                "name": "V2 Org",
+                "enabled": true,
+                "key": TEST_RSA_OAEP_SHA1_TYPE4
+            }]
+        }),
+    ])));
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-sync-guard",
+            "refresh_token": "rt-sync-guard",
+            "expires_in": 3600,
+            "Key": fixtures.enc_user_key,
+            "PrivateKey": fixtures.enc_private_key,
+            "Kdf": 0,
+            "KdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&server)
+        .await;
+    let queue_clone = Arc::clone(&sync_responses);
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with(move |_req: &Request| {
+            let body = queue_clone
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected extra /api/sync");
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .mount(&server)
+        .await;
+
+    let mut core = make_core(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        store,
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .expect("initial login");
+    let orgs = core.list_organizations().unwrap();
+    assert_eq!(orgs.len(), 1);
+    assert_eq!(orgs[0].profile, EncryptionProfile::V2);
+
+    // Sync #2: mismatched account_id must fail closed and leave account B untouched.
+    assert!(matches!(core.sync().await, Err(CoreError::InvalidInput(_))));
+    let reopened = VaultStore::open(&temp_db).unwrap();
+    assert_eq!(
+        reopened
+            .get_account_profile(&acct_b)
+            .unwrap()
+            .unwrap()
+            .email,
+        "bob@example.com"
+    );
+    assert_eq!(reopened.list_raw_ciphers(&acct_b).unwrap().len(), 1);
+
+    // Sync #3: omitted profile.id must also fail closed.
+    assert!(matches!(core.sync().await, Err(CoreError::InvalidInput(_))));
+
+    // Sync #4: V2 -> V1 org downgrade must fail closed with DowngradeBlocked.
+    assert_eq!(
+        core.sync().await.unwrap_err(),
+        CoreError::Crypto(CryptoError::DowngradeBlocked)
+    );
+    let orgs_after = core.list_organizations().unwrap();
+    assert_eq!(orgs_after.len(), 1);
+    assert_eq!(orgs_after[0].profile, EncryptionProfile::V2);
+    let _ = std::fs::remove_file(&temp_db);
+}
+
+#[tokio::test]
+async fn test_create_item_rejects_personal_item_with_collection_ids() {
+    let fixtures = V2TestFixtures::new();
+    let server = MockServer::start().await;
+    let sync_body = json!({
+        "profile": {
+            "id": "acct-personal-col-guard",
+            "email": TEST_EMAIL,
+            "key": fixtures.enc_user_key,
+            "privateKey": fixtures.enc_private_key,
+            "encryptionProfileHint": "v2"
+        },
+        "ciphers": [],
+        "folders": [],
+        "collections": [],
+        "organizations": []
+    });
+    mount_auth_and_sync(&server, &fixtures, sync_body).await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/ciphers"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let mut core = make_core(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        VaultStore::open(Path::new(":memory:")).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+
+    let err = core
+        .create_item(NewVaultItem {
+            name: "Bad Personal Item".to_string(),
+            notes: None,
+            folder_id: None,
+            organization_id: None,
+            collection_ids: vec!["col-1".to_string()],
+            favorite: false,
+            reprompt: 0,
+            fields: vec![],
+            data: VaultItemData::SecureNote(SecureNoteData { note_type: 0 }),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::InvalidInput(_)));
+}
+
+#[tokio::test]
+async fn test_decrypt_cipher_derives_profile_from_unwrapped_cipher_key_for_cross_wrapped_ciphers() {
+    let fixtures = V2TestFixtures::new();
+    let server = MockServer::start().await;
+
+    // Case A: 7.-wrapped 64-byte V1 cipher_key with legacy 2. V1 fields.
+    let v1_ck = fixtures
+        .engine
+        .generate_cipher_key(&EncryptionProfile::V1)
+        .unwrap();
+    let wrapped_v1_ck_in_v2 = fixtures
+        .engine
+        .encrypt_for_container(
+            v1_ck.as_bytes(),
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::User(&fixtures.user_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap()
+        .0;
+    assert!(wrapped_v1_ck_in_v2.starts_with("7."));
+    let v1_name = fixtures
+        .engine
+        .encrypt_for_container(
+            b"Cross-Wrapped V1 Key Note",
+            &EncryptContext {
+                container_profile: EncryptionProfile::V1,
+                container_key: ContainerKey::User(&fixtures.user_key),
+                existing_item_profile: None,
+                cipher_key: Some(&v1_ck),
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap()
+        .0;
+
+    // Case B: SealedCipherBlob (data: "7....") with 2.-wrapped V2 COSE cipher_key under V1 org.
+    let v2_ck = fixtures
+        .engine
+        .generate_cipher_key(&EncryptionProfile::V2)
+        .unwrap();
+    let wrapped_v2_ck_in_v1 = fixtures
+        .engine
+        .encrypt_for_container(
+            v2_ck.as_bytes(),
+            &EncryptContext {
+                container_profile: EncryptionProfile::V1,
+                container_key: ContainerKey::Org(&fixtures.v1_org_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap()
+        .0;
+    assert!(wrapped_v2_ck_in_v1.starts_with("2."));
+    let sealed_blob_v2_ck = fixtures
+        .engine
+        .seal_cipher_blob(
+            serde_json::to_vec(&json!({
+                "name": "Cross-Wrapped V2 Blob",
+                "notes": null,
+                "typeData": { "type": "secureNote", "noteType": 0 }
+            }))
+            .unwrap()
+            .as_slice(),
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::Org(&fixtures.v1_org_key),
+                existing_item_profile: Some(EncryptionProfile::V2),
+                cipher_key: Some(&v2_ck),
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap();
+
+    let cipher_b_raw = json!({
+        "id": "c-v2-in-v1",
+        "organizationId": "org-v1",
+        "type": 2,
+        "key": wrapped_v2_ck_in_v1,
+        "data": sealed_blob_v2_ck,
+        "favorite": false,
+        "collectionIds": ["col-w"]
+    });
+    let sync_body = json!({
+        "profile": {
+            "id": "acct-cross-wrap-ck",
+            "email": TEST_EMAIL,
+            "key": fixtures.enc_user_key,
+            "privateKey": fixtures.enc_private_key,
+            "encryptionProfileHint": "v2"
+        },
+        "ciphers": [
+            {
+                "id": "c-v1-in-v2",
+                "type": 2,
+                "key": wrapped_v1_ck_in_v2,
+                "name": v1_name,
+                "favorite": false,
+                "collectionIds": [],
+                "secureNote": { "type": 0 }
+            },
+            cipher_b_raw.clone()
+        ],
+        "folders": [],
+        "collections": [{
+            "id": "col-w",
+            "organizationId": "org-v1",
+            "name": fixtures.enc_v1_org("Writable"),
+            "readOnly": false
+        }],
+        "organizations": [{
+            "id": "org-v1",
+            "name": "Org V1",
+            "enabled": true,
+            "key": TEST_RSA_OAEP_SHA1_TYPE4
+        }]
+    });
+    mount_auth_and_sync(&server, &fixtures, sync_body).await;
+
+    let updated_a_raw = Arc::new(Mutex::new(None::<Value>));
+    let updated_a_raw_clone = Arc::clone(&updated_a_raw);
+    Mock::given(method("PUT"))
+        .and(path("/api/ciphers/c-v1-in-v2"))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            *updated_a_raw_clone.lock().unwrap() = Some(body.clone());
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .mount(&server)
+        .await;
+    let updated_b_raw = Arc::new(Mutex::new(Some(cipher_b_raw)));
+    // Also mount attachment/v2 + upload mocks for both cross-wrapped ciphers.
+    for (cid, raw_holder) in [
+        ("c-v1-in-v2", Arc::clone(&updated_a_raw)),
+        ("c-v2-in-v1", Arc::clone(&updated_b_raw)),
+    ] {
+        let upload_url = format!("{}/api/ciphers/{cid}/attachment/att-1", server.uri());
+        let att_key_holder = Arc::new(Mutex::new((String::new(), String::new())));
+        let att_key_write = Arc::clone(&att_key_holder);
+        Mock::given(method("POST"))
+            .and(path(format!("/api/ciphers/{cid}/attachment/v2")))
+            .respond_with(move |req: &Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                let mut lock = att_key_write.lock().unwrap();
+                lock.0 = body["fileName"].as_str().unwrap().to_string();
+                lock.1 = body["key"].as_str().unwrap().to_string();
+                let mut cipher = raw_holder.lock().unwrap().clone().unwrap();
+                cipher["attachments"] = json!([{
+                    "id": "att-1",
+                    "fileName": lock.0,
+                    "key": lock.1,
+                    "size": 5
+                }]);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "attachmentId": "att-1",
+                    "url": upload_url,
+                    "fileUploadType": 0,
+                    "cipherResponse": cipher
+                }))
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/api/ciphers/{cid}/attachment/att-1")))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+    }
+
+    let mut core = make_core(
+        ServerEndpoints::self_hosted(&server.uri(), None).unwrap(),
+        VaultStore::open(Path::new(":memory:")).unwrap(),
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
+        .await
+        .unwrap();
+
+    // Case A must classify as V1 and allow both update_item and upload_attachment without InvalidKey.
+    let mut item_a = core.get_item("c-v1-in-v2").unwrap();
+    assert_eq!(item_a.profile, EncryptionProfile::V1);
+    item_a.name = "Updated V1 Key Note".to_string();
+    let updated_a = core
+        .update_item("c-v1-in-v2", item_a)
+        .await
+        .expect("update_item succeeds with V1 profile for 7.-wrapped V1 cipher_key");
+    assert_eq!(updated_a.profile, EncryptionProfile::V1);
+    assert_eq!(updated_a.name, "Updated V1 Key Note");
+    let with_att_a = core
+        .upload_attachment("c-v1-in-v2", "v1.txt", b"hello")
+        .await
+        .expect("upload_attachment succeeds with V1 profile for 7.-wrapped V1 cipher_key");
+    assert_eq!(with_att_a.attachments.len(), 1);
+    assert_eq!(with_att_a.attachments[0].file_name, "v1.txt");
+
+    // Case B must classify as V2 (restoring the V2->V1 downgrade guard on update_item against the
+    // V1 org container AND allowing upload_attachment to encrypt with V2 COSE cipher_key).
+    let mut item_b = core.get_item("c-v2-in-v1").unwrap();
+    assert_eq!(item_b.profile, EncryptionProfile::V2);
+    item_b.name = "Updated V2 Blob".to_string();
+    assert_eq!(
+        core.update_item("c-v2-in-v1", item_b).await.unwrap_err(),
+        CoreError::DowngradeConfirmationRequired {
+            from: EncryptionProfile::V2,
+            to: EncryptionProfile::V1,
+        }
+    );
+    let with_att_b = core
+        .upload_attachment("c-v2-in-v1", "v2.txt", b"hello")
+        .await
+        .expect("upload_attachment succeeds with V2 profile for 2.-wrapped V2 COSE cipher_key");
+    assert_eq!(with_att_b.profile, EncryptionProfile::V2);
+    assert_eq!(with_att_b.attachments.len(), 1);
+    assert_eq!(with_att_b.attachments[0].file_name, "v2.txt");
+
+    // Case C: raw.key wrapping a malformed 32-byte key must fail closed with InvalidKey.
+    let bogus_wrapped = fixtures
+        .engine
+        .encrypt_for_container(
+            &[0xAAu8; 32],
+            &EncryptContext {
+                container_profile: EncryptionProfile::V2,
+                container_key: ContainerKey::User(&fixtures.user_key),
+                existing_item_profile: None,
+                cipher_key: None,
+                signing_key: None,
+                allow_explicit_org_v1_downgrade: false,
+            },
+        )
+        .unwrap()
+        .0;
+    let bad_account = AccountId("acct-bogus-ck".to_string());
+    let mut bad_store = VaultStore::open(Path::new(":memory:")).unwrap();
+    bad_store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: bad_account.clone(),
+                server_url: "http://127.0.0.1:9".to_string(),
+                identity_url: "http://127.0.0.1:9/identity".to_string(),
+                email: TEST_EMAIL.to_string(),
+                kdf_json: fixtures.kdf_json.clone(),
+                encrypted_profile_key: fixtures.enc_user_key.clone(),
+                encrypted_private_key: None,
+                user_decryption_options_json: None,
+                account_revision: None,
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: None,
+            },
+            ciphers: vec![(
+                "c-bogus-ck".to_string(),
+                json!({
+                    "id": "c-bogus-ck",
+                    "type": 2,
+                    "key": bogus_wrapped,
+                    "name": fixtures.enc_v2("Bogus"),
+                    "favorite": false,
+                    "collectionIds": [],
+                    "secureNote": { "type": 0 }
+                })
+                .to_string(),
+            )],
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .unwrap();
+    let mut bad_core = make_core(
+        ServerEndpoints::self_hosted("http://127.0.0.1:9", None).unwrap(),
+        bad_store,
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    assert_eq!(
+        bad_core
+            .unlock_with_password(&bad_account, TEST_PASSWORD)
+            .unwrap_err(),
+        CoreError::Crypto(CryptoError::InvalidKey)
+    );
+}
+
+#[test]
+fn test_find_matching_passkey_fails_closed_on_any_invalid_signature_and_orders_deterministically() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ring::rand::SystemRandom;
+    use ring::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+
+    let fixtures = V2TestFixtures::new();
+    let (sk, vk) = generate_signing_keypair();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new())
+        .unwrap();
+    let key_value_b64 = URL_SAFE_NO_PAD.encode(pkcs8.as_ref());
+
+    // Part A: 20 valid Login items + 1 tampered item all matching `example.com`.
+    // Regardless of HashMap iteration order, discoverable AND allow_credential_ids lookups
+    // must ALWAYS fail closed with SignatureInvalid.
+    let mut ciphers = Vec::new();
+    let mut all_cred_ids = Vec::new();
+    for i in 0..20u8 {
+        let cid = URL_SAFE_NO_PAD.encode(format!("valid-cred-id-{i:02}-padding-bytes"));
+        all_cred_ids.push(cid.clone());
+        ciphers.push((
+            format!("valid-item-{i:02}"),
+            json!({
+                "id": format!("valid-item-{i:02}"),
+                "type": 1,
+                "name": fixtures.enc_v2(&format!("Valid Login {i:02}")),
+                "favorite": false,
+                "collectionIds": [],
+                "login": {
+                    "username": fixtures.enc_v2("alice"),
+                    "uris": [],
+                    "fido2Credentials": [{
+                        "credentialId": cid,
+                        "keyType": "public-key",
+                        "keyAlgorithm": "ECDSA",
+                        "keyCurve": "P-256",
+                        "keyValue": fixtures.enc_v2(&key_value_b64),
+                        "rpId": "example.com",
+                        "userHandle": URL_SAFE_NO_PAD.encode(b"u"),
+                        "counter": 0,
+                        "discoverable": true,
+                        "creationDate": format!("2026-12-{:02}T00:00:00.000Z", 1 + i)
+                    }]
+                }
+            })
+            .to_string(),
+        ));
+    }
+
+    let signed_name = fixtures.enc_v2_signed("Tampered Login", Some(&sk));
+    let (base, sig_b64) = signed_name.split_once('|').unwrap();
+    let mut sig_bytes = STANDARD.decode(sig_b64).unwrap();
+    let last = sig_bytes.len() - 1;
+    sig_bytes[last] ^= 0x01;
+    let bad_sig = STANDARD.encode(sig_bytes);
+    let bad_cid = URL_SAFE_NO_PAD.encode(b"tampered-cred-id-padding-bytes-99");
+    all_cred_ids.push(bad_cid.clone());
+
+    ciphers.push((
+        "tampered-item".to_string(),
+        json!({
+            "id": "tampered-item",
+            "type": 1,
+            "name": base,
+            "favorite": false,
+            "collectionIds": [],
+            "fwSignatures": { "name": bad_sig },
+            "login": {
+                "username": fixtures.enc_v2("mallory"),
+                "uris": [],
+                "fido2Credentials": [{
+                    "credentialId": bad_cid,
+                    "keyType": "public-key",
+                    "keyAlgorithm": "ECDSA",
+                    "keyCurve": "P-256",
+                    "keyValue": fixtures.enc_v2(&key_value_b64),
+                    "rpId": "example.com",
+                    "userHandle": URL_SAFE_NO_PAD.encode(b"m"),
+                    "counter": 0,
+                    "discoverable": true,
+                    "creationDate": "2020-01-01T00:00:00.000Z"
+                }]
+            }
+        })
+        .to_string(),
+    ));
+
+    let account_id = AccountId("acct-pk-det-sig".to_string());
+    let mut store = VaultStore::open(Path::new(":memory:")).unwrap();
+    store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: account_id.clone(),
+                server_url: "http://127.0.0.1:9".to_string(),
+                identity_url: "http://127.0.0.1:9/identity".to_string(),
+                email: TEST_EMAIL.to_string(),
+                kdf_json: fixtures.kdf_json.clone(),
+                encrypted_profile_key: fixtures.enc_user_key.clone(),
+                encrypted_private_key: Some(fixtures.enc_private_key.clone()),
+                user_decryption_options_json: Some(
+                    json!({ "verifyingKey": STANDARD.encode(vk.as_bytes()) }).to_string(),
+                ),
+                account_revision: None,
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: None,
+            },
+            ciphers: ciphers.clone(),
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .unwrap();
+
+    let mut core = make_core(
+        ServerEndpoints::self_hosted("http://127.0.0.1:9", None).unwrap(),
+        store,
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    core.unlock_with_password(&account_id, TEST_PASSWORD)
+        .unwrap();
+
+    let discoverable_req = PasskeyAssertionRequest {
+        rp_id: "example.com".to_string(),
+        challenge: b"challenge".to_vec(),
+        origin: "https://example.com".to_string(),
+        credential_id: None,
+        uv_verified: true,
+        allow_credential_ids: vec![],
+    };
+    assert_eq!(
+        core.check_passkey_assert_preconditions(&discoverable_req)
+            .unwrap_err(),
+        CoreError::SignatureInvalid
+    );
+    assert_eq!(
+        core.passkey_get_assertion(discoverable_req).unwrap_err(),
+        CoreError::SignatureInvalid
+    );
+
+    let allow_list_req = PasskeyAssertionRequest {
+        rp_id: "example.com".to_string(),
+        challenge: b"challenge".to_vec(),
+        origin: "https://example.com".to_string(),
+        credential_id: None,
+        uv_verified: true,
+        allow_credential_ids: all_cred_ids.clone(),
+    };
+    assert_eq!(
+        core.check_passkey_assert_preconditions(&allow_list_req)
+            .unwrap_err(),
+        CoreError::SignatureInvalid
+    );
+    assert_eq!(
+        core.passkey_get_assertion(allow_list_req).unwrap_err(),
+        CoreError::SignatureInvalid
+    );
+
+    // Part B: With only valid items, assertion selection must deterministically match
+    // list_matching_passkeys()[0] (newest creationDate, then item_name, then credential_id).
+    ciphers.pop(); // remove tampered item
+    all_cred_ids.pop();
+    let valid_acct = AccountId("acct-pk-det-order".to_string());
+    let mut valid_store = VaultStore::open(Path::new(":memory:")).unwrap();
+    valid_store
+        .replace_sync_snapshot(&SyncSnapshot {
+            profile: StoredAccountProfile {
+                account_id: valid_acct.clone(),
+                server_url: "http://127.0.0.1:9".to_string(),
+                identity_url: "http://127.0.0.1:9/identity".to_string(),
+                email: TEST_EMAIL.to_string(),
+                kdf_json: fixtures.kdf_json.clone(),
+                encrypted_profile_key: fixtures.enc_user_key.clone(),
+                encrypted_private_key: Some(fixtures.enc_private_key.clone()),
+                user_decryption_options_json: None,
+                account_revision: None,
+                encryption_profile_hint: "v2".to_string(),
+                last_sync_utc: None,
+            },
+            ciphers,
+            folders: vec![],
+            collections: vec![],
+            organizations: vec![],
+        })
+        .unwrap();
+    let mut valid_core = make_core(
+        ServerEndpoints::self_hosted("http://127.0.0.1:9", None).unwrap(),
+        valid_store,
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+        300,
+    );
+    valid_core
+        .unlock_with_password(&valid_acct, TEST_PASSWORD)
+        .unwrap();
+
+    let listed = valid_core
+        .list_matching_passkeys("example.com", "https://example.com", &[])
+        .unwrap();
+    assert_eq!(listed.len(), 20);
+    let expected_top = listed[0].credential_id.clone();
+
+    let disc_resp = valid_core
+        .passkey_get_assertion(PasskeyAssertionRequest {
+            rp_id: "example.com".to_string(),
+            challenge: b"challenge".to_vec(),
+            origin: "https://example.com".to_string(),
+            credential_id: None,
+            uv_verified: true,
+            allow_credential_ids: vec![],
+        })
+        .unwrap();
+    assert_eq!(disc_resp.credential_id, expected_top);
+
+    let allow_resp = valid_core
+        .passkey_get_assertion(PasskeyAssertionRequest {
+            rp_id: "example.com".to_string(),
+            challenge: b"challenge".to_vec(),
+            origin: "https://example.com".to_string(),
+            credential_id: None,
+            uv_verified: true,
+            allow_credential_ids: all_cred_ids,
+        })
+        .unwrap();
+    assert_eq!(allow_resp.credential_id, expected_top);
+}

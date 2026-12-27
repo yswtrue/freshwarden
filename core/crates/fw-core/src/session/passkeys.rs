@@ -102,6 +102,7 @@ impl VaultCore {
                 .cmp(&a.creation_date)
                 .then_with(|| a.item_name.cmp(&b.item_name))
                 .then_with(|| a.credential_id.cmp(&b.credential_id))
+                .then_with(|| a.item_id.cmp(&b.item_id))
         });
 
         let mut ephemeral = Vec::new();
@@ -389,6 +390,70 @@ fn has_excluded_passkey(
     })
 }
 
+fn find_matching_passkey_filtered<'a, F>(
+    items: &'a HashMap<String, VaultItem>,
+    ephemeral_passkeys: &'a [Fido2Credential],
+    rp_id: &str,
+    mut matches_cred: F,
+) -> Result<(&'a Fido2Credential, Option<&'a VaultItem>), CoreError>
+where
+    F: FnMut(&Fido2Credential) -> bool,
+{
+    let mut persisted: Vec<(&'a Fido2Credential, &'a VaultItem, String)> = Vec::new();
+    for item in items.values() {
+        if item.deleted_date.is_some() {
+            continue;
+        }
+        if let VaultItemData::Login(login) = &item.data {
+            for cred in &login.fido2_credentials {
+                if cred.rp_id.eq_ignore_ascii_case(rp_id) && matches_cred(cred) {
+                    if matches!(item.signature, fw_crypto::SignatureStatus::Invalid(_)) {
+                        return Err(CoreError::SignatureInvalid);
+                    }
+                    persisted.push((
+                        cred,
+                        item,
+                        passkey::credential_id_to_base64url(&cred.credential_id),
+                    ));
+                }
+            }
+        }
+    }
+    if !persisted.is_empty() {
+        persisted.sort_by(|(cred_a, item_a, cid_a), (cred_b, item_b, cid_b)| {
+            cred_b
+                .creation_date
+                .cmp(&cred_a.creation_date)
+                .then_with(|| item_a.name.cmp(&item_b.name))
+                .then_with(|| cid_a.cmp(cid_b))
+                .then_with(|| item_a.id.cmp(&item_b.id))
+        });
+        let (cred, item, _) = persisted[0];
+        return Ok((cred, Some(item)));
+    }
+
+    let mut ephemeral: Vec<(&'a Fido2Credential, String)> = Vec::new();
+    for cred in ephemeral_passkeys {
+        if cred.rp_id.eq_ignore_ascii_case(rp_id) && matches_cred(cred) {
+            ephemeral.push((
+                cred,
+                passkey::credential_id_to_base64url(&cred.credential_id),
+            ));
+        }
+    }
+    if !ephemeral.is_empty() {
+        ephemeral.sort_by(|(cred_a, cid_a), (cred_b, cid_b)| {
+            cred_b
+                .creation_date
+                .cmp(&cred_a.creation_date)
+                .then_with(|| cid_a.cmp(cid_b))
+        });
+        return Ok((ephemeral[0].0, None));
+    }
+
+    Err(CoreError::NotFound)
+}
+
 pub(crate) fn find_matching_passkey<'a>(
     items: &'a HashMap<String, VaultItem>,
     ephemeral_passkeys: &'a [Fido2Credential],
@@ -412,36 +477,11 @@ pub(crate) fn find_matching_passkey<'a>(
         );
     }
     if !req.allow_credential_ids.is_empty() {
-        for item in items.values() {
-            if item.deleted_date.is_some() {
-                continue;
-            }
-            if let VaultItemData::Login(login) = &item.data {
-                for cred in &login.fido2_credentials {
-                    if cred.rp_id.eq_ignore_ascii_case(&normalized_rp)
-                        && req.allow_credential_ids.iter().any(|allowed| {
-                            passkey::credential_ids_match(allowed, &cred.credential_id)
-                        })
-                    {
-                        if matches!(item.signature, fw_crypto::SignatureStatus::Invalid(_)) {
-                            return Err(CoreError::SignatureInvalid);
-                        }
-                        return Ok((cred, Some(item)));
-                    }
-                }
-            }
-        }
-        for cred in ephemeral_passkeys {
-            if cred.rp_id.eq_ignore_ascii_case(&normalized_rp)
-                && req
-                    .allow_credential_ids
-                    .iter()
-                    .any(|allowed| passkey::credential_ids_match(allowed, &cred.credential_id))
-            {
-                return Ok((cred, None));
-            }
-        }
-        return Err(CoreError::NotFound);
+        return find_matching_passkey_filtered(items, ephemeral_passkeys, &normalized_rp, |cred| {
+            req.allow_credential_ids
+                .iter()
+                .any(|allowed| passkey::credential_ids_match(allowed, &cred.credential_id))
+        });
     }
     find_matching_passkey_by_rp(items, ephemeral_passkeys, &normalized_rp, None)
 }
@@ -452,30 +492,8 @@ pub(crate) fn find_matching_passkey_by_rp<'a>(
     rp_id: &str,
     credential_id: Option<&str>,
 ) -> Result<(&'a Fido2Credential, Option<&'a VaultItem>), CoreError> {
-    for item in items.values() {
-        if item.deleted_date.is_some() {
-            continue;
-        }
-        if let VaultItemData::Login(login) = &item.data {
-            for cred in &login.fido2_credentials {
-                let id_matches = credential_id.is_none_or(|wanted| {
-                    passkey::credential_ids_match(wanted, &cred.credential_id)
-                });
-                if id_matches && cred.rp_id.eq_ignore_ascii_case(rp_id) {
-                    if matches!(item.signature, fw_crypto::SignatureStatus::Invalid(_)) {
-                        return Err(CoreError::SignatureInvalid);
-                    }
-                    return Ok((cred, Some(item)));
-                }
-            }
-        }
-    }
-    for cred in ephemeral_passkeys {
-        let id_matches = credential_id
-            .is_none_or(|wanted| passkey::credential_ids_match(wanted, &cred.credential_id));
-        if id_matches && cred.rp_id.eq_ignore_ascii_case(rp_id) {
-            return Ok((cred, None));
-        }
-    }
-    Err(CoreError::NotFound)
+    find_matching_passkey_filtered(items, ephemeral_passkeys, rp_id, |cred| {
+        credential_id
+            .is_none_or(|wanted| passkey::credential_ids_match(wanted, &cred.credential_id))
+    })
 }

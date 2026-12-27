@@ -108,6 +108,7 @@ impl<'a> TargetUri<'a> {
         let parsed_url = parse_url_lenient(trimmed);
         let base_domain = parsed_url
             .as_ref()
+            .filter(|u| !is_app_scheme(u.scheme()))
             .and_then(|u| u.host_str().and_then(extract_base_domain_from_host));
         Self {
             trimmed,
@@ -152,6 +153,9 @@ impl<'a> TargetUri<'a> {
         let (Some(t_url), Some(s_url)) = (&self.parsed_url, parse_url_lenient(saved)) else {
             return false;
         };
+        if is_app_scheme(t_url.scheme()) || is_app_scheme(s_url.scheme()) {
+            return match_app_uris(t_url, &s_url);
+        }
         let (Some(t_host), Some(s_host)) = (t_url.host_str(), s_url.host_str()) else {
             return false;
         };
@@ -171,9 +175,16 @@ impl<'a> TargetUri<'a> {
     }
 
     fn match_base_domain(&self, saved: &str, extra_equivalent_domains: &[Vec<String>]) -> bool {
-        let (Some(t_base), Some(s_base)) =
-            (self.base_domain.as_deref(), extract_base_domain(saved))
-        else {
+        let (Some(t_url), Some(s_url)) = (&self.parsed_url, parse_url_lenient(saved)) else {
+            return false;
+        };
+        if is_app_scheme(t_url.scheme()) || is_app_scheme(s_url.scheme()) {
+            return match_app_uris(t_url, &s_url);
+        }
+        let (Some(t_base), Some(s_base)) = (
+            self.base_domain.as_deref(),
+            s_url.host_str().and_then(extract_base_domain_from_host),
+        ) else {
             return false;
         };
         if t_base == s_base {
@@ -211,8 +222,32 @@ pub fn uris_match(
 /// Extracts the registrable base domain (eTLD+1) from a URL or bare host string.
 pub fn extract_base_domain(input: &str) -> Option<String> {
     let parsed = parse_url_lenient(input)?;
+    if is_app_scheme(parsed.scheme()) {
+        return None;
+    }
     let host = parsed.host_str()?;
     extract_base_domain_from_host(host)
+}
+
+fn is_app_scheme(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("androidapp") || scheme.eq_ignore_ascii_case("iosapp")
+}
+
+fn app_uri_identity(url: &Url) -> Option<(&str, &str)> {
+    if !is_app_scheme(url.scheme()) {
+        return None;
+    }
+    let host = url.host_str().filter(|h| !h.is_empty())?;
+    Some((url.scheme(), host))
+}
+
+fn match_app_uris(t_url: &Url, s_url: &Url) -> bool {
+    match (app_uri_identity(t_url), app_uri_identity(s_url)) {
+        (Some((t_scheme, t_host)), Some((s_scheme, s_host))) => {
+            t_scheme.eq_ignore_ascii_case(s_scheme) && t_host.eq_ignore_ascii_case(s_host)
+        }
+        _ => false,
+    }
 }
 
 fn extract_base_domain_from_host(host: &str) -> Option<String> {
@@ -251,8 +286,10 @@ fn parse_with_scheme(input: &str) -> Option<Url> {
 }
 
 fn parse_url_lenient(input: &str) -> Option<Url> {
-    if let Some(u) = parse_with_scheme(input) {
-        return Some(u);
+    if let Ok(u) = Url::parse(input) {
+        if is_app_scheme(u.scheme()) || u.host_str().is_some() {
+            return Some(u);
+        }
     }
     let scheme = if is_loopback_or_has_explicit_port(input) {
         "http"
@@ -390,5 +427,126 @@ mod tests {
             Some(UriMatchType::Host),
             &[]
         ));
+    }
+
+    #[test]
+    fn test_app_scheme_uri_matching_blocks_cross_app_and_web_leaks() {
+        assert_eq!(
+            extract_base_domain("androidapp://com.company.mobile.app"),
+            None
+        );
+        assert_eq!(extract_base_domain("iosapp://com.company.mobile.app"), None);
+
+        for match_type in [
+            None,
+            Some(UriMatchType::BaseDomain),
+            Some(UriMatchType::Host),
+        ] {
+            // Exact same app scheme + case-insensitive full package/bundle ID matches.
+            assert!(uris_match(
+                "androidapp://com.company.mobile.app",
+                "androidapp://com.company.mobile.app",
+                match_type,
+                &[]
+            ));
+            assert!(uris_match(
+                "ANDROIDAPP://com.Company.Mobile.App",
+                "androidapp://com.company.mobile.app",
+                match_type,
+                &[]
+            ));
+            assert!(uris_match(
+                "iosapp://com.company.mobile.app",
+                "iosapp://com.Company.Mobile.App",
+                match_type,
+                &[]
+            ));
+
+            // Different app sharing trailing reverse-DNS segments must NEVER match.
+            assert!(!uris_match(
+                "androidapp://com.attacker.mobile.app",
+                "androidapp://com.company.mobile.app",
+                match_type,
+                &[]
+            ));
+            assert!(!uris_match(
+                "androidapp://org.other.android.app",
+                "androidapp://com.bank.android.app",
+                match_type,
+                &[]
+            ));
+            assert!(!uris_match(
+                "iosapp://com.attacker.mobile.app",
+                "iosapp://com.company.mobile.app",
+                match_type,
+                &[]
+            ));
+
+            // Cross-scheme app URIs must NEVER match.
+            assert!(!uris_match(
+                "androidapp://com.company.mobile.app",
+                "iosapp://com.company.mobile.app",
+                match_type,
+                &[]
+            ));
+
+            // App URIs must NEVER cross-match web URLs or bare hosts (in either direction).
+            let eq = vec![vec![
+                "mobile.app".to_string(),
+                "com.company.mobile.app".to_string(),
+            ]];
+            for web in [
+                "https://mobile.app",
+                "https://com.company.mobile.app",
+                "com.company.mobile.app",
+                "mobile.app",
+            ] {
+                assert!(!uris_match(
+                    "androidapp://com.company.mobile.app",
+                    web,
+                    match_type,
+                    &eq
+                ));
+                assert!(!uris_match(
+                    web,
+                    "androidapp://com.company.mobile.app",
+                    match_type,
+                    &eq
+                ));
+                assert!(!uris_match(
+                    "iosapp://com.company.mobile.app",
+                    web,
+                    match_type,
+                    &eq
+                ));
+                assert!(!uris_match(
+                    web,
+                    "iosapp://com.company.mobile.app",
+                    match_type,
+                    &eq
+                ));
+            }
+
+            // Empty or malformed package/bundle IDs must NEVER match (or leak as web hosts).
+            assert!(!uris_match(
+                "androidapp://",
+                "androidapp://",
+                match_type,
+                &[]
+            ));
+            assert!(!uris_match("iosapp://", "iosapp://", match_type, &[]));
+            assert!(!uris_match(
+                "androidapp://",
+                "https://androidapp",
+                match_type,
+                &[]
+            ));
+            assert!(!uris_match(
+                "androidapp:com.company.app",
+                "androidapp:com.company.app",
+                match_type,
+                &[]
+            ));
+        }
     }
 }

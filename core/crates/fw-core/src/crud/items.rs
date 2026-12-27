@@ -49,6 +49,11 @@ impl VaultCore {
             }
             let crypto = self.crypto.as_ref();
             let session = require_online_ref(self.session.as_ref())?;
+            if item.organization_id.is_none() && !item.collection_ids.is_empty() {
+                return Err(CoreError::InvalidInput(
+                    "personal items cannot belong to organization collections".into(),
+                ));
+            }
             check_collections_writable(
                 session,
                 item.organization_id.as_deref(),

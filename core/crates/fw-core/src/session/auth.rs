@@ -3,7 +3,8 @@ use fw_api::{
     TwoFactorSubmission,
 };
 use fw_crypto::{
-    wrap_user_key_v2, CryptoError, EncryptedBlob, KdfConfig, MasterKey, SigningKeyHandle, UserKey,
+    classify_symmetric_key, detect_profile, wrap_user_key_v2, CryptoError, EncryptedBlob,
+    EncryptionProfile, KdfConfig, MasterKey, SigningKeyHandle, UserKey,
 };
 use fw_storage::{AccountId, StoredAccountProfile};
 use serde_json::{Map, Value};
@@ -13,7 +14,9 @@ use super::api_call_with_refresh;
 use super::state::{
     base_url_from_api_url, load_verifying_key, SECRET_ACCESS_TOKEN, SECRET_REFRESH_TOKEN,
 };
-use super::sync::get_json_str;
+use super::sync::{
+    check_profile_downgrade, get_json_str, parse_profile_hint, validate_outer_envelope_profile,
+};
 use super::VaultCore;
 use crate::error::{map_write_api_error, CoreError};
 
@@ -61,14 +64,64 @@ impl VaultCore {
         )?;
         let account_id = snapshot.profile.account_id.clone();
 
+        let existing = self.store.get_account_profile(&account_id)?;
+        let explicit_incoming_hint = get_json_str(
+            sync_resp.profile.as_object(),
+            &["encryptionProfileHint", "EncryptionProfileHint"],
+        );
+        let existing_unwrapped_profile = existing.as_ref().and_then(|p| {
+            let outer = detect_profile(&p.encrypted_profile_key);
+            let uk = match outer {
+                EncryptionProfile::V1 => self
+                    .crypto
+                    .unwrap_user_key(&master_key, &EncryptedBlob(p.encrypted_profile_key.clone()))
+                    .ok()?,
+                EncryptionProfile::V2 => {
+                    let vk = load_verifying_key(
+                        self.secrets.as_ref(),
+                        &p.account_id,
+                        p.user_decryption_options_json.as_deref(),
+                    )
+                    .ok()
+                    .flatten();
+                    self.crypto
+                        .unwrap_user_key_v2(
+                            &master_key,
+                            &EncryptedBlob(p.encrypted_profile_key.clone()),
+                            vk.as_ref(),
+                        )
+                        .ok()?
+                        .0
+                }
+                EncryptionProfile::Unknown(_) => return None,
+            };
+            Some(classify_symmetric_key(uk.as_bytes()))
+        });
+        check_profile_downgrade(
+            existing.as_ref(),
+            &snapshot.profile,
+            explicit_incoming_hint.as_deref(),
+            existing_unwrapped_profile.as_ref(),
+        )?;
+
+        let mut session =
+            self.stage_session_from_snapshot_with_master_key(&snapshot, &master_key)?;
+        let existing_was_v2 = existing.as_ref().is_some_and(|p| {
+            parse_profile_hint(&p.encryption_profile_hint) == Some(EncryptionProfile::V2)
+                || detect_profile(&p.encrypted_profile_key) == EncryptionProfile::V2
+        }) || existing_unwrapped_profile == Some(EncryptionProfile::V2);
+        if existing_was_v2 && session.user_profile == EncryptionProfile::V1 {
+            return Err(CoreError::Crypto(CryptoError::DowngradeBlocked));
+        }
+
         self.store.replace_sync_snapshot(&snapshot)?;
+        session.item_usage = self.store.list_cipher_usage(&account_id)?;
         self.persist_tokens(
             &account_id,
             &tokens.access_token,
             tokens.refresh_token.as_deref(),
         )?;
 
-        let mut session = self.open_session_with_master_key(&snapshot.profile, &master_key)?;
         session.access_token = Some(Zeroizing::new(tokens.access_token.clone()));
         session.refresh_token = tokens.refresh_token.clone().map(Zeroizing::new);
         session.online = true;
@@ -118,6 +171,22 @@ impl VaultCore {
             tokens.private_key.as_deref(),
         )?;
         let account_id = snapshot.profile.account_id.clone();
+
+        let existing = self.store.get_account_profile(&account_id)?;
+        let explicit_incoming_hint = get_json_str(
+            sync_resp.profile.as_object(),
+            &["encryptionProfileHint", "EncryptionProfileHint"],
+        );
+        check_profile_downgrade(
+            existing.as_ref(),
+            &snapshot.profile,
+            explicit_incoming_hint.as_deref(),
+            None,
+        )?;
+        validate_outer_envelope_profile(
+            &snapshot.profile.encryption_profile_hint,
+            &snapshot.profile.encrypted_profile_key,
+        )?;
 
         self.store.replace_sync_snapshot(&snapshot)?;
         self.persist_tokens(
@@ -595,6 +664,7 @@ impl VaultCore {
 
         let (mut profile, kdf, old_mk) =
             self.verify_master_password_for_active_session(current_password)?;
+        self.lock_policy.touch(self.clock.as_ref());
         let old_hash = Zeroizing::new(
             self.crypto
                 .hash_master_password(current_password, &old_mk)?,
@@ -613,6 +683,7 @@ impl VaultCore {
         } else {
             self.crypto.wrap_user_key(&new_mk, &user_key)?
         };
+        self.lock_policy.touch(self.clock.as_ref());
 
         let req = ChangeMasterPasswordRequest {
             master_password_hash: old_hash.as_str().to_string(),
@@ -621,13 +692,16 @@ impl VaultCore {
             key: new_wrapped_key.0.clone(),
         };
 
-        api_call_with_refresh!(self, |token| self.api.change_master_password(token, &req))?;
+        api_call_with_refresh!(commit_on_ok, self, |token| {
+            self.api.change_master_password(token, &req)
+        })?;
 
         profile.encrypted_profile_key = new_wrapped_key.0;
-        self.store.upsert_account_profile(&profile)?;
+        let rekey_res = self.store.upsert_account_profile(&profile);
         self.clear_account_secrets(&account_id, false);
         self.last_account_id = Some(account_id);
         self.lock();
+        rekey_res?;
         Ok(())
     }
 
@@ -641,16 +715,18 @@ impl VaultCore {
 
         let (_profile, _kdf, mk) =
             self.verify_master_password_for_active_session(master_password)?;
+        self.lock_policy.touch(self.clock.as_ref());
         let hash = Zeroizing::new(self.crypto.hash_master_password(master_password, &mk)?);
 
-        api_call_with_refresh!(self, |token| {
+        api_call_with_refresh!(commit_on_ok, self, |token| {
             self.api.delete_account(token, hash.as_str(), None)
         })?;
 
         self.clear_account_secrets(&account_id, true);
-        self.store.delete_account(&account_id)?;
+        let delete_res = self.store.delete_account(&account_id);
         self.last_account_id = None;
         self.lock();
+        delete_res?;
         Ok(())
     }
 

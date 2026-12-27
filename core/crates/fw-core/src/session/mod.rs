@@ -30,7 +30,45 @@ pub(crate) use sync::{
 
 /// Executes an authenticated API call on `VaultCore`, retrying once on HTTP 401 after
 /// refreshing and persisting rotated tokens, and re-checking idle timeout after each await.
+///
+/// The `commit_on_ok` variant omits the post-`Ok` idle-timeout abort for terminal account
+/// mutations (`change_master_password`, `delete_account`) that must always finish local
+/// SQLite rekey/purge, `SecretStore` wipe, and `self.lock()` after the server returns `Ok(())`.
 macro_rules! api_call_with_refresh {
+    (commit_on_ok, $core:expr, |$token:ident| $call:expr) => {{
+        let snapshot = $core.snapshot_online_tokens()?;
+        let first_res = {
+            let $token = snapshot.access_token.as_str();
+            $call.await
+        };
+        match first_res {
+            Ok(val) => Ok(val),
+            Err(fw_api::ApiError::Unauthorized) => {
+                let new_token = $core
+                    .refresh_session_token_after_401(&snapshot.account_id, snapshot.refresh_token)
+                    .await?;
+                let retry_res = {
+                    let $token = new_token.as_str();
+                    $call.await
+                };
+                match retry_res {
+                    Ok(val) => Ok(val),
+                    Err(err) => {
+                        if $core.check_idle_timeout() {
+                            return Err(CoreError::Locked);
+                        }
+                        Err(crate::error::map_write_api_error(err))
+                    }
+                }
+            }
+            Err(err) => {
+                if $core.check_idle_timeout() {
+                    return Err(CoreError::Locked);
+                }
+                Err(crate::error::map_write_api_error(err))
+            }
+        }
+    }};
     ($core:expr, |$token:ident| $call:expr) => {{
         let snapshot = $core.snapshot_online_tokens()?;
         let first_res = {

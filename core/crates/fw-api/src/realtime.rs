@@ -70,6 +70,7 @@ pub enum NotificationEvent {
 pub struct WebSocketNotificationStream {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     pending: VecDeque<NotificationEvent>,
+    closed: bool,
 }
 
 impl WebSocketNotificationStream {
@@ -79,8 +80,12 @@ impl WebSocketNotificationStream {
             if let Some(ev) = self.pending.pop_front() {
                 return Ok(Some(ev));
             }
+            if self.closed {
+                return Ok(None);
+            }
 
             let Some(frame) = self.ws.next().await else {
+                self.closed = true;
                 return Ok(None);
             };
             let msg = frame.map_err(|err| ApiError::NetworkUnavailable(err.to_string()))?;
@@ -108,7 +113,10 @@ impl WebSocketNotificationStream {
                                 let _ = self.ws.send(Message::Text(SIGNALR_PING_JSON.into())).await;
                             }
                             // SignalR Close
-                            Some(7) => return Ok(None),
+                            Some(7) => {
+                                self.closed = true;
+                                break;
+                            }
                             _ => {}
                         }
                     }
@@ -116,7 +124,10 @@ impl WebSocketNotificationStream {
                 Message::Ping(payload) => {
                     let _ = self.ws.send(Message::Pong(payload)).await;
                 }
-                Message::Close(_) => return Ok(None),
+                Message::Close(_) => {
+                    self.closed = true;
+                    return Ok(None);
+                }
                 _ => {}
             }
         }
@@ -284,6 +295,7 @@ impl BitwardenApiClient {
             WebSocketNotificationStream {
                 ws,
                 pending: VecDeque::new(),
+                closed: false,
             },
         )))
     }
@@ -433,5 +445,83 @@ fn decode_notification(raw: &Value) -> NotificationEvent {
             message_type: other,
             raw: raw.clone(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ServerEndpoints;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn test_signalr_drains_pending_events_before_close_in_same_frame() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+        let ws_addr = listener.local_addr().expect("local_addr");
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept tcp");
+            let mut ws = accept_async(tcp).await.expect("accept ws");
+
+            // Consume SignalR client handshake and respond with `{}\x1e`.
+            let handshake = ws.next().await.expect("handshake frame").expect("ok frame");
+            assert!(matches!(handshake, Message::Text(_)));
+            ws.send(Message::Text("{}\x1e".into()))
+                .await
+                .expect("send handshake ack");
+
+            // Send two invocations + SignalR Close (`type: 7`) in the same text frame.
+            let combined = concat!(
+                "{\"type\":1,\"target\":\"ReceiveMessage\",\"arguments\":[{\"type\":5},{\"type\":11}]}\x1e",
+                "{\"type\":7}\x1e"
+            );
+            ws.send(Message::Text(combined.into()))
+                .await
+                .expect("send combined frame");
+        });
+
+        let http_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/notifications/hub/negotiate"))
+            .and(query_param("negotiateVersion", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "connectionToken": "conn-drain",
+                "availableTransports": [
+                    { "transport": "WebSockets", "transferFormats": ["Text"] }
+                ],
+                "url": format!("http://{ws_addr}/hub"),
+                "accessToken": "ws-tok"
+            })))
+            .expect(1)
+            .mount(&http_server)
+            .await;
+
+        let endpoints = ServerEndpoints::self_hosted(&http_server.uri(), None).expect("endpoints");
+        let client =
+            BitwardenApiClient::new(endpoints, "dev-ws".into(), "FreshWarden".into()).unwrap();
+        let stream = client
+            .subscribe_notifications("tok-ws")
+            .await
+            .expect("subscribe");
+        let NotificationStream::WebSocket(mut ws_stream) = stream else {
+            panic!("expected WebSocket notification stream");
+        };
+
+        assert_eq!(
+            ws_stream.next_event().await.expect("first event"),
+            Some(NotificationEvent::SyncVault)
+        );
+        assert_eq!(
+            ws_stream.next_event().await.expect("second event"),
+            Some(NotificationEvent::Logout)
+        );
+        assert_eq!(ws_stream.next_event().await.expect("closed"), None);
+        // Subsequent calls remain closed without hanging.
+        assert_eq!(ws_stream.next_event().await.expect("still closed"), None);
+
+        server_task.await.expect("server task");
     }
 }
