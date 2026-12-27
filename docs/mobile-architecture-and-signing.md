@@ -35,7 +35,7 @@ Desktop-only Flutter plugins (tray, global hotkey, window management) are strict
 
 ## 2. `fw-ffi` Read-Only WAL Architecture
 
-Both mobile extensions (Android JNI and iOS `.appex`) and the macOS `.appex` share the single 9-function C ABI in `core/crates/fw-ffi/include/freshwarden_ffi.h`:
+Both mobile extensions (Android JNI and iOS `.appex`) and the macOS `.appex` share the single 10-function C ABI in `core/crates/fw-ffi/include/freshwarden_ffi.h`:
 
 - **Strictly read-only SQLite WAL mirror**: `fw_ffi_open_readonly` opens `vault.db` with `PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;` (`core/crates/fw-storage/src/db.rs`). It never creates files, runs migrations, or writes to SQLite.
 - **Zero Argon2id / PBKDF2 in extensions**: `fw_ffi_unlock_with_wrapped_key` accepts only a pre-unwrapped `UserKey` (zeroizing it in memory and dropping any previously unlocked session on error). Extensions stay well inside OS memory and latency budgets.
@@ -93,17 +93,18 @@ Both iOS and macOS `AutoFillExtension/Info.plist` declare `ProvidesPasswords = t
 - Ad-hoc signing (`--ad-hoc`) cannot satisfy restricted entitlements (`autofill-credential-provider`, App Groups, Keychain Access Groups) on physical iOS devices. End-to-end AutoFill and Passkey verification requires an Apple Developer Program provisioning profile on physical hardware.
 
 ### 4.3 Host App `MethodChannel` Contract
-`app/lib/features/mobile/mobile_platform_channel.dart`, `app/android/app/src/main/kotlin/com/freshwarden/MobilePlatformChannel.kt`, and `app/ios/Runner/AppDelegate.swift` implement the exact 7 methods on `com.freshwarden/mobile_platform`:
+`app/lib/features/mobile/mobile_platform_channel.dart`, `app/android/app/src/main/kotlin/com/freshwarden/MobilePlatformChannel.kt`, and `app/ios/Runner/AppDelegate.swift` implement the exact 8 methods on `com.freshwarden/mobile_platform`:
 
 - `biometricCapability`
 - `authenticateBiometrics`
 - `copySensitiveClipboard`
 - `scanQrCode`
-- `keystoreSet`
-- `keystoreGet`
-- `keystoreDelete`
+- `drainPendingAutofillUsage`
+- `getNoBackupDir`
+- `enrollBiometricUserKey`
+- `clearBiometricUserKey`
 
-`packaging/scripts/validate-mobile.sh` enforces exact 7-method parity and exact 9-function `fw_ffi_*` parity across all bridges.
+`packaging/scripts/validate-mobile.sh` enforces exact 8-method parity and exact 10-function `fw_ffi_*` parity across all bridges.
 
 ## 5. Wrapped-`UserKey` Enrollment Roadmap
 

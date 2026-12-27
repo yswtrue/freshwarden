@@ -549,6 +549,53 @@ impl<'a> From<&'a PasskeyAssertionResponse> for PasskeyAssertionPayload<'a> {
     }
 }
 
+#[inline]
+fn ffi_guard(f: impl FnOnce() -> FwFfiResult) -> FwFfiResult {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(FwFfiResult::InternalError)
+}
+
+struct JsonOut(*mut *mut c_char);
+
+impl JsonOut {
+    #[inline]
+    fn write<T: Serialize>(self, value: &T, initial_capacity: usize) -> FwFfiResult {
+        write_serialized_out(self.0, value, initial_capacity)
+    }
+}
+
+unsafe fn with_unlocked_json_out<Arg, F>(
+    handle: *mut FwFfiHandle,
+    out_json: *mut *mut c_char,
+    parse_arg: impl FnOnce() -> Result<Arg, FwFfiResult>,
+    f: F,
+) -> FwFfiResult
+where
+    F: FnOnce(&ReadOnlyVaultSession, Arg, JsonOut) -> FwFfiResult,
+{
+    ffi_guard(|| {
+        if out_json.is_null() {
+            return FwFfiResult::InvalidArg;
+        }
+        *out_json = ptr::null_mut();
+
+        let Some(handle_ref) = handle.as_ref() else {
+            return FwFfiResult::InvalidArg;
+        };
+        let arg = match parse_arg() {
+            Ok(parsed) => parsed,
+            Err(code) => return code,
+        };
+        let state = match handle_ref.inner.lock() {
+            Ok(guard) => guard,
+            Err(_) => return FwFfiResult::InternalError,
+        };
+        let Some(session) = state.session.as_ref() else {
+            return FwFfiResult::Locked;
+        };
+        f(session, arg, JsonOut(out_json))
+    })
+}
+
 /// Opens an existing WAL-mode SQLite mirror strictly in read-only mode.
 ///
 /// # Safety
@@ -560,7 +607,7 @@ pub unsafe extern "C" fn fw_ffi_open_readonly(
     db_path: *const c_char,
     out_handle: *mut *mut FwFfiHandle,
 ) -> FwFfiResult {
-    catch_unwind(AssertUnwindSafe(|| {
+    ffi_guard(|| {
         if out_handle.is_null() {
             return FwFfiResult::InvalidArg;
         }
@@ -584,8 +631,7 @@ pub unsafe extern "C" fn fw_ffi_open_readonly(
         });
         *out_handle = Box::into_raw(handle);
         FwFfiResult::Ok
-    }))
-    .unwrap_or(FwFfiResult::InternalError)
+    })
 }
 
 /// Unlocks `handle` using a pre-unwrapped `UserKey` copied from the platform Keychain.
@@ -605,7 +651,7 @@ pub unsafe extern "C" fn fw_ffi_unlock_with_wrapped_key(
     user_key: *const u8,
     user_key_len: usize,
 ) -> FwFfiResult {
-    catch_unwind(AssertUnwindSafe(|| {
+    ffi_guard(|| {
         let Some(handle_ref) = handle.as_ref() else {
             return FwFfiResult::InvalidArg;
         };
@@ -641,8 +687,7 @@ pub unsafe extern "C" fn fw_ffi_unlock_with_wrapped_key(
             }
             Err(err) => map_core_error(err),
         }
-    }))
-    .unwrap_or(FwFfiResult::InternalError)
+    })
 }
 
 /// Writes the current read-only session status as a JSON object into `*out_json`.
@@ -656,7 +701,7 @@ pub unsafe extern "C" fn fw_ffi_session_status(
     handle: *mut FwFfiHandle,
     out_json: *mut *mut c_char,
 ) -> FwFfiResult {
-    catch_unwind(AssertUnwindSafe(|| {
+    ffi_guard(|| {
         if out_json.is_null() {
             return FwFfiResult::InvalidArg;
         }
@@ -688,8 +733,7 @@ pub unsafe extern "C" fn fw_ffi_session_status(
         };
 
         write_serialized_out(out_json, &status, 256)
-    }))
-    .unwrap_or(FwFfiResult::InternalError)
+    })
 }
 
 /// Matches active login items for `url` and writes a JSON array of summaries into `*out_json`.
@@ -707,32 +751,17 @@ pub unsafe extern "C" fn fw_ffi_match_domain(
     url: *const c_char,
     out_json: *mut *mut c_char,
 ) -> FwFfiResult {
-    catch_unwind(AssertUnwindSafe(|| {
-        if out_json.is_null() {
-            return FwFfiResult::InvalidArg;
-        }
-        *out_json = ptr::null_mut();
-
-        let Some(handle_ref) = handle.as_ref() else {
-            return FwFfiResult::InvalidArg;
-        };
-        let url_str = match parse_c_str(url) {
-            Ok(s) => s,
-            Err(code) => return code,
-        };
-        let state = match handle_ref.inner.lock() {
-            Ok(guard) => guard,
-            Err(_) => return FwFfiResult::InternalError,
-        };
-        let Some(session) = state.session.as_ref() else {
-            return FwFfiResult::Locked;
-        };
-
-        let summaries = session.match_uris(url_str);
-        let payload: Vec<SummaryPayload<'_>> = summaries.iter().map(SummaryPayload::from).collect();
-        write_serialized_out(out_json, &payload, MIN_JSON_BUF_CAPACITY)
-    }))
-    .unwrap_or(FwFfiResult::InternalError)
+    with_unlocked_json_out(
+        handle,
+        out_json,
+        || parse_c_str(url),
+        |session, url_str, out| {
+            let summaries = session.match_uris(url_str);
+            let payload: Vec<SummaryPayload<'_>> =
+                summaries.iter().map(SummaryPayload::from).collect();
+            out.write(&payload, MIN_JSON_BUF_CAPACITY)
+        },
+    )
 }
 
 /// Decrypts a single active vault item by ID and writes it as JSON into `*out_json`.
@@ -752,36 +781,20 @@ pub unsafe extern "C" fn fw_ffi_get_credential(
     cipher_id: *const c_char,
     out_json: *mut *mut c_char,
 ) -> FwFfiResult {
-    catch_unwind(AssertUnwindSafe(|| {
-        if out_json.is_null() {
-            return FwFfiResult::InvalidArg;
-        }
-        *out_json = ptr::null_mut();
-
-        let Some(handle_ref) = handle.as_ref() else {
-            return FwFfiResult::InvalidArg;
-        };
-        let id_str = match parse_non_empty_c_str(cipher_id) {
-            Ok(s) => s,
-            Err(code) => return code,
-        };
-        let state = match handle_ref.inner.lock() {
-            Ok(guard) => guard,
-            Err(_) => return FwFfiResult::InternalError,
-        };
-        let Some(session) = state.session.as_ref() else {
-            return FwFfiResult::Locked;
-        };
-
-        let item = match session.get_credential(id_str) {
-            Ok(item) => item,
-            Err(err) => return map_core_error(err),
-        };
-        let capacity = estimate_item_json_capacity(&item);
-        let payload = CredentialPayload::from(&item);
-        write_serialized_out(out_json, &payload, capacity)
-    }))
-    .unwrap_or(FwFfiResult::InternalError)
+    with_unlocked_json_out(
+        handle,
+        out_json,
+        || parse_non_empty_c_str(cipher_id),
+        |session, id_str, out| {
+            let item = match session.get_credential(id_str) {
+                Ok(item) => item,
+                Err(err) => return map_core_error(err),
+            };
+            let capacity = estimate_item_json_capacity(&item);
+            let payload = CredentialPayload::from(&item);
+            out.write(&payload, capacity)
+        },
+    )
 }
 
 /// Lists non-secret metadata for active passkeys matching `rp_id` directly via
@@ -801,33 +814,17 @@ pub unsafe extern "C" fn fw_ffi_list_passkeys(
     rp_id: *const c_char,
     out_json: *mut *mut c_char,
 ) -> FwFfiResult {
-    catch_unwind(AssertUnwindSafe(|| {
-        if out_json.is_null() {
-            return FwFfiResult::InvalidArg;
-        }
-        *out_json = ptr::null_mut();
-
-        let Some(handle_ref) = handle.as_ref() else {
-            return FwFfiResult::InvalidArg;
-        };
-        let rp_id_str = match parse_non_empty_c_str(rp_id) {
-            Ok(s) => s,
-            Err(code) => return code,
-        };
-        let state = match handle_ref.inner.lock() {
-            Ok(guard) => guard,
-            Err(_) => return FwFfiResult::InternalError,
-        };
-        let Some(session) = state.session.as_ref() else {
-            return FwFfiResult::Locked;
-        };
-
-        let passkeys = session.list_passkeys(rp_id_str);
-        let payload: Vec<PasskeySummaryPayload<'_>> =
-            passkeys.iter().map(PasskeySummaryPayload::from).collect();
-        write_serialized_out(out_json, &payload, MIN_JSON_BUF_CAPACITY)
-    }))
-    .unwrap_or(FwFfiResult::InternalError)
+    with_unlocked_json_out(
+        handle,
+        out_json,
+        || parse_non_empty_c_str(rp_id),
+        |session, rp_id_str, out| {
+            let passkeys = session.list_passkeys(rp_id_str);
+            let payload: Vec<PasskeySummaryPayload<'_>> =
+                passkeys.iter().map(PasskeySummaryPayload::from).collect();
+            out.write(&payload, MIN_JSON_BUF_CAPACITY)
+        },
+    )
 }
 
 /// Signs a WebAuthn ES256 assertion from `req_json` and writes the JSON response into `*out_json`.
@@ -846,40 +843,23 @@ pub unsafe extern "C" fn fw_ffi_passkey_assert(
     req_json: *const c_char,
     out_json: *mut *mut c_char,
 ) -> FwFfiResult {
-    catch_unwind(AssertUnwindSafe(|| {
-        if out_json.is_null() {
-            return FwFfiResult::InvalidArg;
-        }
-        *out_json = ptr::null_mut();
-
-        let Some(handle_ref) = handle.as_ref() else {
-            return FwFfiResult::InvalidArg;
-        };
-        let raw_req = match parse_non_empty_c_str(req_json) {
-            Ok(s) => s,
-            Err(code) => return code,
-        };
-        let state = match handle_ref.inner.lock() {
-            Ok(guard) => guard,
-            Err(_) => return FwFfiResult::InternalError,
-        };
-        let Some(session) = state.session.as_ref() else {
-            return FwFfiResult::Locked;
-        };
-
-        let req = match parse_passkey_assertion_request(raw_req) {
-            Ok(r) => r,
-            Err(code) => return code,
-        };
-
-        let resp = match session.passkey_assert(&req) {
-            Ok(r) => r,
-            Err(err) => return map_core_error(err),
-        };
-        let payload = PasskeyAssertionPayload::from(&resp);
-        write_serialized_out(out_json, &payload, 1024)
-    }))
-    .unwrap_or(FwFfiResult::InternalError)
+    with_unlocked_json_out(
+        handle,
+        out_json,
+        || parse_non_empty_c_str(req_json),
+        |session, raw_req, out| {
+            let req = match parse_passkey_assertion_request(raw_req) {
+                Ok(r) => r,
+                Err(code) => return code,
+            };
+            let resp = match session.passkey_assert(&req) {
+                Ok(r) => r,
+                Err(err) => return map_core_error(err),
+            };
+            let payload = PasskeyAssertionPayload::from(&resp);
+            out.write(&payload, 1024)
+        },
+    )
 }
 
 /// Signs a WebAuthn ES256 assertion over a host-provided 32-byte `clientDataHash`.
@@ -900,45 +880,28 @@ pub unsafe extern "C" fn fw_ffi_passkey_assert_client_data_hash(
     req_json: *const c_char,
     out_json: *mut *mut c_char,
 ) -> FwFfiResult {
-    catch_unwind(AssertUnwindSafe(|| {
-        if out_json.is_null() {
-            return FwFfiResult::InvalidArg;
-        }
-        *out_json = ptr::null_mut();
-
-        let Some(handle_ref) = handle.as_ref() else {
-            return FwFfiResult::InvalidArg;
-        };
-        let raw_req = match parse_non_empty_c_str(req_json) {
-            Ok(s) => s,
-            Err(code) => return code,
-        };
-        let state = match handle_ref.inner.lock() {
-            Ok(guard) => guard,
-            Err(_) => return FwFfiResult::InternalError,
-        };
-        let Some(session) = state.session.as_ref() else {
-            return FwFfiResult::Locked;
-        };
-
-        let req = match parse_passkey_assertion_hash_request(raw_req) {
-            Ok(r) => r,
-            Err(code) => return code,
-        };
-
-        let resp = match session.passkey_assert_client_data_hash(
-            &req.rp_id,
-            &req.client_data_hash,
-            req.credential_id.as_deref(),
-            req.uv_verified,
-        ) {
-            Ok(r) => r,
-            Err(err) => return map_core_error(err),
-        };
-        let payload = PasskeyAssertionPayload::from(&resp);
-        write_serialized_out(out_json, &payload, 1024)
-    }))
-    .unwrap_or(FwFfiResult::InternalError)
+    with_unlocked_json_out(
+        handle,
+        out_json,
+        || parse_non_empty_c_str(req_json),
+        |session, raw_req, out| {
+            let req = match parse_passkey_assertion_hash_request(raw_req) {
+                Ok(r) => r,
+                Err(code) => return code,
+            };
+            let resp = match session.passkey_assert_client_data_hash(
+                &req.rp_id,
+                &req.client_data_hash,
+                req.credential_id.as_deref(),
+                req.uv_verified,
+            ) {
+                Ok(r) => r,
+                Err(err) => return map_core_error(err),
+            };
+            let payload = PasskeyAssertionPayload::from(&resp);
+            out.write(&payload, 1024)
+        },
+    )
 }
 
 /// Locks (zeroizing all in-memory keys and decrypted secrets) and frees `handle`.

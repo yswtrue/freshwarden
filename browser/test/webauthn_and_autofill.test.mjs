@@ -13,6 +13,7 @@ import {
 import {
   WEBAUTHN_CHANNEL,
   buildDesktopEditDraft,
+  copyTotpCode,
   createContentController,
   createInlineAutofillController,
   fillLoginForm,
@@ -2682,4 +2683,342 @@ test("background initBackground catches rejected handler promises in runtime.onM
   assert.equal(response.ok, false);
   assert.equal(response.error.code, "UNKNOWN_ERROR");
   assert.match(response.error.message, /unexpected crash/);
+});
+
+test("webauthn document_start handshake survives microtask drain between scripts, cleans up fallback nonce, and falls back when unacked", async () => {
+  function createHarness(origin) {
+    const captureListeners = [];
+    const bubbleListeners = [];
+    const docListeners = new Map();
+    const doc = createMockDocument();
+    doc.documentElement = new MockElement("html");
+    doc.addEventListener = (type, fn) => {
+      const list = docListeners.get(type) ?? [];
+      list.push(fn);
+      docListeners.set(type, list);
+    };
+    doc.removeEventListener = (type, fn) => {
+      const list = docListeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx !== -1) list.splice(idx, 1);
+    };
+    doc.dispatchDocEvent = (type) => {
+      for (const fn of [...(docListeners.get(type) ?? [])]) {
+        fn({ type });
+      }
+    };
+    const win = {
+      location: { origin, href: `${origin}/login` },
+      MessageChannel: globalThis.MessageChannel,
+      addEventListener(type, fn, capture) {
+        if (type !== "message") return;
+        (capture ? captureListeners : bubbleListeners).push(fn);
+      },
+      removeEventListener(type, fn, capture) {
+        if (type !== "message") return;
+        const list = capture ? captureListeners : bubbleListeners;
+        const idx = list.indexOf(fn);
+        if (idx !== -1) list.splice(idx, 1);
+      },
+      postMessage(data, targetOrigin, transfer = []) {
+        queueMicrotask(() => {
+          let stopped = false;
+          const evt = {
+            source: win,
+            origin: targetOrigin,
+            data,
+            ports: Array.isArray(transfer) ? transfer : [],
+            stopPropagation() {},
+            stopImmediatePropagation() {
+              stopped = true;
+            },
+          };
+          for (const fn of [...captureListeners, ...bubbleListeners]) {
+            fn(evt);
+            if (stopped) break;
+          }
+        });
+      },
+    };
+    return { win, doc };
+  }
+
+  // 1. Script 1 (bridge) -> explicitly drain microtasks -> Script 2 (page)
+  const h1 = createHarness("https://microtask-bridge-first.example");
+  const bridge1 = createWebAuthnBridge({ win: h1.win, doc: h1.doc });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.ok(
+    h1.doc.documentElement.getAttribute("data-fw-webauthn-nonce"),
+    "nonce must survive microtask drain until peer script consumes it",
+  );
+  const transport1 = createPostMessageTransport(h1.win, h1.doc);
+  assert.equal(
+    h1.doc.documentElement.getAttribute("data-fw-webauthn-nonce"),
+    null,
+    "nonce must be stripped once consumed by peer script",
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(bridge1.isConnected(), true, "bridge must connect after microtask drain");
+  bridge1.registerHandler({
+    onRequest(entry) {
+      bridge1.sendResponse(entry.requestId, { ok: false, fallback: true });
+    },
+  });
+  const res1 = await transport1("assert", { rp_id: "microtask-bridge-first.example", challenge: "AQID" });
+  assert.equal(res1.fallback, true);
+  transport1.destroy();
+  bridge1.destroy();
+
+  // 2. Script 1 (page) -> explicitly drain microtasks -> Script 2 (bridge)
+  const h2 = createHarness("https://microtask-page-first.example");
+  const transport2 = createPostMessageTransport(h2.win, h2.doc);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.ok(
+    h2.doc.documentElement.getAttribute("data-fw-webauthn-nonce"),
+    "page-created nonce must survive microtask drain until bridge consumes it",
+  );
+  const bridge2 = createWebAuthnBridge({ win: h2.win, doc: h2.doc });
+  assert.equal(h2.doc.documentElement.getAttribute("data-fw-webauthn-nonce"), null);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(bridge2.isConnected(), true, "reverse order must connect after microtask drain");
+  bridge2.registerHandler({
+    onRequest(entry) {
+      bridge2.sendResponse(entry.requestId, { ok: false, fallback: true });
+    },
+  });
+  const res2 = await transport2("assert", { rp_id: "microtask-page-first.example", challenge: "AQID" });
+  assert.equal(res2.fallback, true);
+  transport2.destroy();
+  bridge2.destroy();
+
+  // 3. Fallback cleanup via DOMContentLoaded and macrotask timer when peer never runs
+  const h3 = createHarness("https://dcl-cleanup.example");
+  const bridge3 = createWebAuthnBridge({
+    win: h3.win,
+    doc: h3.doc,
+    nonceCleanupTimeoutMs: 5000,
+  });
+  assert.ok(h3.doc.documentElement.getAttribute("data-fw-webauthn-nonce"));
+  h3.doc.dispatchDocEvent("DOMContentLoaded");
+  assert.equal(
+    h3.doc.documentElement.getAttribute("data-fw-webauthn-nonce"),
+    null,
+    "DOMContentLoaded must clean up unclaimed nonce",
+  );
+  bridge3.destroy();
+
+  const h4 = createHarness("https://timer-cleanup.example");
+  const bridge4 = createWebAuthnBridge({
+    win: h4.win,
+    doc: h4.doc,
+    nonceCleanupTimeoutMs: 20,
+  });
+  assert.ok(h4.doc.documentElement.getAttribute("data-fw-webauthn-nonce"));
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(
+    h4.doc.documentElement.getAttribute("data-fw-webauthn-nonce"),
+    null,
+    "macrotask fallback timer must clean up unclaimed nonce",
+  );
+  bridge4.destroy();
+
+  // 4. Unacked MessagePort falls back to native WebAuthn after handshake grace timeout
+  const h5 = createHarness("https://unacked-fallback.example");
+  const transport5 = createPostMessageTransport(h5.win, h5.doc, {
+    handshakeTimeoutMs: 25,
+    requestTimeoutMs: 5000,
+    nonceCleanupTimeoutMs: 5000,
+  });
+  let nativeGetCalls = 0;
+  const nativeCred = { id: "native-passkey" };
+  const interceptor5 = createWebAuthnInterceptor({
+    win: h5.win,
+    nav: {
+      credentials: {
+        async create() {
+          return nativeCred;
+        },
+        async get() {
+          nativeGetCalls += 1;
+          return nativeCred;
+        },
+      },
+    },
+    transport: transport5,
+  });
+  const got = await interceptor5.handleGet({
+    publicKey: { rpId: "unacked-fallback.example", challenge: new Uint8Array([1, 2, 3]) },
+  });
+  assert.equal(nativeGetCalls, 1, "unacked port must fall back to native WebAuthn");
+  assert.equal(got, nativeCred);
+  transport5.destroy();
+});
+
+test("copyTotpCode catches clipboard writeText rejection and content onMessage responds ok: false", async () => {
+  const failingClipboard = {
+    writeText() {
+      return Promise.reject(new Error("NotAllowedError: clipboard denied"));
+    },
+  };
+  assert.equal(await copyTotpCode("123456", failingClipboard), false);
+
+  const doc = createMockDocument();
+  const win = {
+    location: { origin: "https://example.com", href: "https://example.com/login" },
+    addEventListener() {},
+    removeEventListener() {},
+    postMessage() {},
+  };
+  let onMessageListener = null;
+  const runtime = {
+    sendMessage(_msg, cb) {
+      cb?.({ ok: true, data: null });
+    },
+    onMessage: {
+      addListener(fn) {
+        onMessageListener = fn;
+      },
+    },
+  };
+  const controller = createContentController({
+    doc,
+    win,
+    runtime,
+    clipboard: failingClipboard,
+  });
+  controller.start();
+  const resp = await new Promise((resolve) => {
+    const keepOpen = onMessageListener({ type: "freshwarden:copy-totp", code: "123456" }, {}, resolve);
+    assert.equal(keepOpen, true);
+  });
+  assert.deepEqual(resp, { ok: false });
+});
+
+test("content DOM optimizations: dynamic passive scroll/resize with rAF, disconnected input hide, merged capture listeners, and early SPA submit filter", async () => {
+  const winListeners = [];
+  const winRemoved = [];
+  const docListeners = [];
+  const rafQueue = [];
+
+  const doc = createMockDocument();
+  doc.addEventListener = (type, fn, opts) => {
+    docListeners.push({ type, fn, opts });
+  };
+  let docQueryCount = 0;
+  doc.querySelectorAll = () => {
+    docQueryCount += 1;
+    return [];
+  };
+
+  const win = {
+    location: { origin: "https://example.com", href: "https://example.com/login" },
+    innerWidth: 1280,
+    innerHeight: 720,
+    addEventListener(type, fn, opts) {
+      winListeners.push({ type, fn, opts });
+    },
+    removeEventListener(type, fn, opts) {
+      winRemoved.push({ type, fn, opts });
+    },
+    requestAnimationFrame(cb) {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    },
+    cancelAnimationFrame() {},
+    postMessage() {},
+  };
+
+  const captured = [];
+  const runtime = {
+    sendMessage(msg, cb) {
+      if (msg.type === "freshwarden:inline-matches") {
+        cb({ ok: true, data: { unlocked: true, origin: "https://example.com", items: [] } });
+        return;
+      }
+      if (msg.type === "freshwarden:capture-login") {
+        captured.push(msg);
+        cb({ ok: true, data: { action: "ignore" } });
+        return;
+      }
+      cb({ ok: true, data: null });
+    },
+  };
+
+  const controller = createContentController({ doc, win, runtime });
+  controller.start();
+
+  // 1. Merged capture listeners: exactly 1 capture input and 1 capture keydown listener
+  assert.equal(
+    docListeners.filter((l) => l.type === "input").length,
+    1,
+    "expected a single merged capture input listener",
+  );
+  assert.equal(
+    docListeners.filter((l) => l.type === "keydown").length,
+    1,
+    "expected a single merged capture keydown listener",
+  );
+  // 2. scroll/resize must NOT be attached at startup before any input is active
+  assert.equal(winListeners.filter((l) => l.type === "scroll").length, 0);
+  assert.equal(winListeners.filter((l) => l.type === "resize").length, 0);
+
+  // 3. Opening inline autofill attaches passive scroll (capture) & passive resize, coalesces via rAF
+  const userInput = new MockElement("input");
+  userInput.type = "email";
+  userInput.isConnected = true;
+  let rectCalls = 0;
+  userInput.getBoundingClientRect = () => {
+    rectCalls += 1;
+    return { top: 80, left: 100, right: 380, bottom: 116, width: 280, height: 36 };
+  };
+  await controller.inlineAutofill.openForInput(userInput, { forceRefresh: true });
+  const scrollEntry = winListeners.find((l) => l.type === "scroll");
+  const resizeEntry = winListeners.find((l) => l.type === "resize");
+  assert.ok(scrollEntry, "scroll listener must attach when activeInput is visible");
+  assert.deepEqual(scrollEntry.opts, { capture: true, passive: true });
+  assert.ok(resizeEntry, "resize listener must attach when activeInput is visible");
+  assert.deepEqual(resizeEntry.opts, { passive: true });
+
+  const beforeBurst = rectCalls;
+  scrollEntry.fn();
+  scrollEntry.fn();
+  resizeEntry.fn();
+  assert.equal(rafQueue.length, 1, "multiple scroll/resize events must coalesce into 1 rAF");
+  rafQueue.shift()();
+  assert.equal(rectCalls, beforeBurst + 1, "coalesced rAF must invoke updatePositions once");
+
+  // 4. Disconnected activeInput hides overlay & detaches viewport listeners on next update
+  userInput.isConnected = false;
+  scrollEntry.fn();
+  rafQueue.shift()();
+  assert.equal(controller.inlineAutofill.getState().popoverOpen, false);
+  assert.equal(winRemoved.filter((l) => l.type === "scroll").length, 1);
+  assert.equal(winRemoved.filter((l) => l.type === "resize").length, 1);
+
+  // 5. handleSpaSubmitClick checks looksLikeSubmit BEFORE querying doc for password inputs
+  docQueryCount = 0;
+  const nonSubmitBtn = new MockElement("button");
+  nonSubmitBtn.type = "button";
+  nonSubmitBtn.textContent = "Share Post";
+  controller.handleSpaSubmitClick({ target: nonSubmitBtn });
+  assert.equal(docQueryCount, 0, "non-submit button outside form must skip doc.querySelectorAll");
+
+  // 6. handlePageHide clears lastCapturedPassword deduplication cache
+  const form = new MockElement("form");
+  const pwInput = new MockElement("input");
+  pwInput.type = "password";
+  pwInput.value = "same-secret";
+  form.querySelectorAll = (sel) => (sel === 'input[type="password"]' ? [pwInput] : []);
+  controller.handleFormSubmit({ target: form });
+  assert.equal(captured.length, 1);
+  // Immediately submitting again within 1500ms is deduplicated
+  controller.handleFormSubmit({ target: form });
+  assert.equal(captured.length, 1);
+  // handlePageHide clears lastCapturedPassword so a subsequent capture is not stale-deduplicated
+  controller.handlePageHide();
+  controller.handleFormSubmit({ target: form });
+  assert.equal(captured.length, 2);
 });

@@ -8,6 +8,7 @@
 export const WEBAUTHN_CHANNEL = "freshwarden-webauthn";
 export const WEBAUTHN_NONCE_ATTR = "data-fw-webauthn-nonce";
 export const WEBAUTHN_BRIDGE_GLOBAL = "__freshwardenWebAuthnBridge";
+export const WEBAUTHN_NONCE_CLEANUP_TIMEOUT_MS = 3000;
 
 function isUsableHttpOrigin(origin) {
   if (typeof origin !== "string" || origin.length === 0 || origin === "null") {
@@ -37,8 +38,10 @@ function generateNonceHex(byteLen = 32) {
 export function createWebAuthnBridge({
   win = globalThis.window,
   doc = globalThis.document,
+  nonceCleanupTimeoutMs = WEBAUTHN_NONCE_CLEANUP_TIMEOUT_MS,
 } = {}) {
   const pageOrigin = win?.location?.origin ?? "";
+  const rootEl = doc?.documentElement ?? null;
   const nativeAddEventListener =
     typeof win?.addEventListener === "function"
       ? win.addEventListener.bind(win)
@@ -54,8 +57,32 @@ export function createWebAuthnBridge({
   let handler = null;
   let destroyed = false;
   let bridgeReadyTimer = null;
+  let nonceCleanupTimer = null;
+  let onDomContentLoaded = null;
   const pendingQueue = [];
   let nonce = "";
+
+  function clearNonceAttrIfOwned() {
+    if (
+      nonce &&
+      typeof rootEl?.getAttribute === "function" &&
+      rootEl.getAttribute(WEBAUTHN_NONCE_ATTR) === nonce
+    ) {
+      rootEl.removeAttribute?.(WEBAUTHN_NONCE_ATTR);
+    }
+  }
+
+  function cleanupNonceFallback() {
+    if (nonceCleanupTimer !== null) {
+      clearTimeout(nonceCleanupTimer);
+      nonceCleanupTimer = null;
+    }
+    if (onDomContentLoaded && typeof doc?.removeEventListener === "function") {
+      doc.removeEventListener("DOMContentLoaded", onDomContentLoaded);
+      onDomContentLoaded = null;
+    }
+    clearNonceAttrIfOwned();
+  }
 
   function sendOverPort(payload) {
     if (!port || typeof port.postMessage !== "function") {
@@ -165,6 +192,7 @@ export function createWebAuthnBridge({
       clearTimeout(bridgeReadyTimer);
       bridgeReadyTimer = null;
     }
+    cleanupNonceFallback();
     event.stopImmediatePropagation?.();
     event.stopPropagation?.();
     nativeRemoveEventListener?.("message", onHandshakeMessage, true);
@@ -183,7 +211,6 @@ export function createWebAuthnBridge({
   }
 
   if (isUsableHttpOrigin(pageOrigin) && nativeAddEventListener) {
-    const rootEl = doc?.documentElement ?? null;
     const existingNonce =
       typeof rootEl?.getAttribute === "function"
         ? rootEl.getAttribute(WEBAUTHN_NONCE_ATTR)
@@ -211,14 +238,21 @@ export function createWebAuthnBridge({
       nonce = generateNonceHex(32);
       rootEl?.setAttribute?.(WEBAUTHN_NONCE_ATTR, nonce);
       nativeAddEventListener("message", onHandshakeMessage, true);
-      queueMicrotask(() => {
-        if (
-          typeof rootEl?.getAttribute === "function" &&
-          rootEl.getAttribute(WEBAUTHN_NONCE_ATTR) === nonce
-        ) {
-          rootEl.removeAttribute?.(WEBAUTHN_NONCE_ATTR);
-        }
-      });
+      // Do not clear in queueMicrotask: browsers drain microtasks between document_start scripts.
+      // Rely on peer consumption or onHandshakeMessage, with DOMContentLoaded/macrotask fallback.
+      if (typeof doc?.addEventListener === "function") {
+        onDomContentLoaded = () => {
+          cleanupNonceFallback();
+        };
+        doc.addEventListener("DOMContentLoaded", onDomContentLoaded, { once: true });
+      }
+      if (nonceCleanupTimeoutMs > 0) {
+        nonceCleanupTimer = setTimeout(() => {
+          nonceCleanupTimer = null;
+          cleanupNonceFallback();
+        }, nonceCleanupTimeoutMs);
+        nonceCleanupTimer?.unref?.();
+      }
     }
   }
 
@@ -238,6 +272,7 @@ export function createWebAuthnBridge({
       clearTimeout(bridgeReadyTimer);
       bridgeReadyTimer = null;
     }
+    cleanupNonceFallback();
     nativeRemoveEventListener?.("message", onHandshakeMessage, true);
     if (port) {
       port.onmessage = null;

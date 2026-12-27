@@ -56,6 +56,26 @@ const USERNAME_SELECTORS = [
 
 let isAutofilling = false;
 const syntheticFillEvents = new WeakSet();
+const autofillTargetCache = new WeakMap();
+
+function invalidateAutofillTargetCache(el) {
+  if (el && (typeof el === "object" || typeof el === "function")) {
+    autofillTargetCache.delete(el);
+  }
+}
+
+function isAutofillTargetInputCached(el) {
+  if (!el || (typeof el !== "object" && typeof el !== "function")) {
+    return false;
+  }
+  const cached = autofillTargetCache.get(el);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const result = isAutofillTargetInput(el);
+  autofillTargetCache.set(el, result);
+  return result;
+}
 
 function isNodeConnected(node) {
   if (!node) return false;
@@ -407,8 +427,12 @@ export async function copyTotpCode(code, clipboard = globalThis.navigator?.clipb
   if (!clipboard || typeof clipboard.writeText !== "function") {
     return false;
   }
-  await clipboard.writeText(code);
-  return true;
+  try {
+    await clipboard.writeText(code);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -911,7 +935,7 @@ function appendChildSafe(parent, child) {
   }
 }
 
-function clearChildrenSafe(el) {
+function clearChildren(el) {
   if (!el) return;
   if (typeof el.replaceChildren === "function") {
     el.replaceChildren();
@@ -948,6 +972,9 @@ export function createInlineAutofillController({
   let popover = null;
 
   let activeInput = null;
+  let activeInputTrackConnected = false;
+  let viewportListenersAttached = false;
+  let positionRafId = null;
   let popoverOpen = false;
   let loading = false;
   let lastState = { unlocked: true, origin: "", items: [], error: null };
@@ -955,6 +982,41 @@ export function createInlineAutofillController({
   let activeIndex = -1;
   let fetchToken = 0;
   let renderedOptionButtons = [];
+
+  function cancelScheduledPositionUpdate() {
+    if (positionRafId !== null) {
+      win.cancelAnimationFrame?.(positionRafId);
+      positionRafId = null;
+    }
+  }
+
+  function scheduleUpdatePositions() {
+    if (!activeInput) return;
+    if (typeof win.requestAnimationFrame === "function") {
+      if (positionRafId !== null) return;
+      positionRafId = win.requestAnimationFrame(() => {
+        positionRafId = null;
+        updatePositions();
+      });
+      return;
+    }
+    updatePositions();
+  }
+
+  function attachViewportListeners() {
+    if (viewportListenersAttached) return;
+    viewportListenersAttached = true;
+    win.addEventListener?.("scroll", scheduleUpdatePositions, { capture: true, passive: true });
+    win.addEventListener?.("resize", scheduleUpdatePositions, { passive: true });
+  }
+
+  function detachViewportListeners() {
+    cancelScheduledPositionUpdate();
+    if (!viewportListenersAttached) return;
+    viewportListenersAttached = false;
+    win.removeEventListener?.("scroll", scheduleUpdatePositions, { capture: true });
+    win.removeEventListener?.("resize", scheduleUpdatePositions);
+  }
 
   function ensureMounted() {
     if (host && overlayRoot && isNodeConnected(host)) return;
@@ -1026,6 +1088,14 @@ export function createInlineAutofillController({
 
   function updatePositions() {
     if (!activeInput || !badgeBtn || !popover) return;
+    if (
+      (activeInputTrackConnected && !isNodeConnected(activeInput)) ||
+      activeInput.isConnected === false ||
+      activeInput.removed === true
+    ) {
+      hideAll();
+      return;
+    }
     const rect =
       typeof activeInput.getBoundingClientRect === "function"
         ? activeInput.getBoundingClientRect()
@@ -1085,8 +1155,10 @@ export function createInlineAutofillController({
   }
 
   function hideAll() {
+    detachViewportListeners();
     closePopover();
     activeInput = null;
+    activeInputTrackConnected = false;
     if (badgeBtn) {
       badgeBtn.style.display = "none";
     }
@@ -1121,7 +1193,7 @@ export function createInlineAutofillController({
 
   function renderPopover() {
     if (!popover) return;
-    clearChildrenSafe(popover);
+    clearChildren(popover);
 
     const header = doc.createElement("div");
     setClassName(header, "fw-header");
@@ -1269,7 +1341,7 @@ export function createInlineAutofillController({
   }
 
   function renderListOnly(list) {
-    clearChildrenSafe(list);
+    clearChildren(list);
     renderedOptionButtons = [];
     const items = filteredItems();
     if (items.length === 0) {
@@ -1341,9 +1413,15 @@ export function createInlineAutofillController({
 
   async function openForInput(el, { forceRefresh = false } = {}) {
     if (!isUsableHttpOrigin(win.location.origin)) return;
+    if (!el || el.isConnected === false || el.removed === true) {
+      hideAll();
+      return;
+    }
     ensureMounted();
     const isSameInput = activeInput === el;
     activeInput = el;
+    activeInputTrackConnected = isNodeConnected(el);
+    attachViewportListeners();
     popoverOpen = true;
     activeIndex = -1;
 
@@ -1392,7 +1470,8 @@ export function createInlineAutofillController({
     if (host && (target === host || (typeof host.contains === "function" && host.contains(target)))) {
       return;
     }
-    if (!isAutofillTargetInput(target)) {
+    invalidateAutofillTargetCache(target);
+    if (!isAutofillTargetInputCached(target)) {
       return;
     }
     void openForInput(target, { forceRefresh: true });
@@ -1450,13 +1529,13 @@ export function createInlineAutofillController({
     closePopover();
   }
 
-  function start() {
+  function start({ attachInputAndKeydown = true } = {}) {
     doc.addEventListener?.("focusin", handleFocusIn, true);
-    doc.addEventListener?.("input", handleActiveInputTyping, true);
-    doc.addEventListener?.("keydown", handleKeyDown, true);
+    if (attachInputAndKeydown) {
+      doc.addEventListener?.("input", handleActiveInputTyping, true);
+      doc.addEventListener?.("keydown", handleKeyDown, true);
+    }
     doc.addEventListener?.("mousedown", handleOutsideMouseDown, true);
-    win.addEventListener?.("scroll", updatePositions, true);
-    win.addEventListener?.("resize", updatePositions);
   }
 
   return {
@@ -1486,40 +1565,44 @@ export function createContentController({
   clipboard,
   webauthnBridge = null,
 }) {
+  function sendToBackgroundWithCallback(msg, onDone) {
+    let settled = false;
+    const done = (value) => {
+      if (!settled) {
+        settled = true;
+        onDone(value);
+      }
+    };
+    const unavailable = (err) => ({
+      ok: false,
+      error: {
+        code: "NATIVE_HOST_UNAVAILABLE",
+        message: err?.message || "background unreachable",
+      },
+    });
+    try {
+      const result = runtime.sendMessage(msg, (cbResp) => {
+        const lastErr = runtime?.lastError;
+        if (lastErr) {
+          done(unavailable(lastErr));
+          return;
+        }
+        done(cbResp ?? unavailable(null));
+      });
+      if (result && typeof result.then === "function") {
+        result.then(
+          (resp) => done(resp ?? unavailable(null)),
+          (err) => done(unavailable(err)),
+        );
+      }
+    } catch (err) {
+      done(unavailable(err));
+    }
+  }
+
   function sendToBackground(msg) {
     return new Promise((resolve) => {
-      let settled = false;
-      const done = (value) => {
-        if (!settled) {
-          settled = true;
-          resolve(value);
-        }
-      };
-      const unavailable = (err) => ({
-        ok: false,
-        error: {
-          code: "NATIVE_HOST_UNAVAILABLE",
-          message: err?.message || "background unreachable",
-        },
-      });
-      try {
-        const result = runtime.sendMessage(msg, (cbResp) => {
-          const lastErr = runtime?.lastError;
-          if (lastErr) {
-            done(unavailable(lastErr));
-            return;
-          }
-          done(cbResp ?? unavailable(null));
-        });
-        if (result && typeof result.then === "function") {
-          result.then(
-            (resp) => done(resp ?? unavailable(null)),
-            (err) => done(unavailable(err)),
-          );
-        }
-      } catch (err) {
-        done(unavailable(err));
-      }
+      sendToBackgroundWithCallback(msg, resolve);
     });
   }
 
@@ -1580,14 +1663,6 @@ export function createContentController({
     if (code === "SIGNATURE_INVALID") return "目标条目签名验证失败，已阻止操作。";
     if (code === "USER_CANCELLED") return "已取消本次通行密钥操作。";
     return error?.message || "通行密钥操作失败。";
-  }
-
-  function clearChildren(node) {
-    if (typeof node.replaceChildren === "function") {
-      node.replaceChildren();
-    } else if (Array.isArray(node.children)) {
-      node.children.length = 0;
-    }
   }
 
   function showPasskeyTerminalError(panel, message, onFallback, onClose) {
@@ -2135,43 +2210,17 @@ export function createContentController({
 
   // Ephemeral in-memory tracker for SPA logins & JS redirects (zero persistent storage).
   let trackedUsername = "";
-  let trackedPassword = "";
   let lastCaptureAt = 0;
   let lastCapturedPassword = "";
+  let lastCaptureExpireTimer = null;
 
-  function sendToBackgroundFast(msg, onDone) {
-    let settled = false;
-    const done = (value) => {
-      if (!settled) {
-        settled = true;
-        onDone(value);
-      }
-    };
-    const unavailable = (err) => ({
-      ok: false,
-      error: {
-        code: "NATIVE_HOST_UNAVAILABLE",
-        message: err?.message || "background unreachable",
-      },
-    });
-    try {
-      const result = runtime.sendMessage(msg, (cbResp) => {
-        const lastErr = runtime?.lastError;
-        if (lastErr) {
-          done(unavailable(lastErr));
-          return;
-        }
-        done(cbResp ?? unavailable(null));
-      });
-      if (result && typeof result.then === "function") {
-        result.then(
-          (resp) => done(resp ?? unavailable(null)),
-          (err) => done(unavailable(err)),
-        );
-      }
-    } catch (err) {
-      done(unavailable(err));
+  function clearLastCapturedPassword() {
+    if (lastCaptureExpireTimer !== null) {
+      clearTimeout(lastCaptureExpireTimer);
+      lastCaptureExpireTimer = null;
     }
+    lastCapturedPassword = "";
+    lastCaptureAt = 0;
   }
 
   function renderPendingSaveBar(pending) {
@@ -2202,9 +2251,15 @@ export function createContentController({
     if (password === lastCapturedPassword && now - lastCaptureAt < 1500) {
       return;
     }
+    clearLastCapturedPassword();
     lastCaptureAt = now;
     lastCapturedPassword = password;
-    trackedPassword = "";
+    lastCaptureExpireTimer = setTimeout(() => {
+      lastCaptureExpireTimer = null;
+      lastCapturedPassword = "";
+      lastCaptureAt = 0;
+    }, 1500);
+    lastCaptureExpireTimer?.unref?.();
 
     const fallbackDraft = buildDesktopEditDraft({
       mode: fallbackMode,
@@ -2215,7 +2270,7 @@ export function createContentController({
       hasPassword: true,
     });
 
-    sendToBackgroundFast(
+    sendToBackgroundWithCallback(
       {
         type: "freshwarden:capture-login",
         username: username || "",
@@ -2279,11 +2334,9 @@ export function createContentController({
     if (target.tagName.toUpperCase() !== "INPUT") return;
     const type = getInputType(target);
     if (type === "password") {
-      trackedPassword =
-        typeof target.value === "string" && target.value.length > 0 ? target.value : "";
       return;
     }
-    if (isAutofillTargetInput(target)) {
+    if (isAutofillTargetInputCached(target)) {
       trackedUsername =
         typeof target.value === "string" ? target.value.trim() : "";
     }
@@ -2320,11 +2373,6 @@ export function createContentController({
     }
 
     const form = typeof btn.closest === "function" ? btn.closest("form") : null;
-    const scope = form ?? doc;
-    const { passwordInputs, password } = collectPasswordValueFromForm(scope);
-    // Require an active usable password input with a value in the current view/form.
-    if (passwordInputs.length === 0 || !password) return;
-
     const btnType = (readInputAttr(btn, "type") || "").toLowerCase();
     const btnText = (btn.textContent || readInputAttr(btn, "value") || "").toLowerCase();
     const looksLikeSubmit =
@@ -2333,6 +2381,11 @@ export function createContentController({
         btnText,
       );
     if (!looksLikeSubmit && !form) return;
+
+    const scope = form ?? doc;
+    const { passwordInputs, password } = collectPasswordValueFromForm(scope);
+    // Require an active usable password input with a value in the current view/form.
+    if (passwordInputs.length === 0 || !password) return;
 
     const usernameInput = findUsernameInput(scope);
     const username = usernameInput?.value || trackedUsername || "";
@@ -2360,8 +2413,21 @@ export function createContentController({
 
   function handlePageHide() {
     // Never capture unsubmitted inputs on pagehide; simply clear transient in-memory fields.
-    trackedPassword = "";
+    clearLastCapturedPassword();
     trackedUsername = "";
+  }
+
+  function handleCaptureInput(event) {
+    inlineAutofill.handleActiveInputTyping(event);
+    handleTrackedInput(event);
+  }
+
+  function handleCaptureKeyDown(event) {
+    const wasPopoverOpen = inlineAutofill.getState().popoverOpen;
+    inlineAutofill.handleKeyDown(event);
+    if (!wasPopoverOpen) {
+      handlePasswordEnterKey(event);
+    }
   }
 
   function restorePendingSaveBanner() {
@@ -2386,12 +2452,12 @@ export function createContentController({
       win.addEventListener("message", handleWindowMessage);
     }
     win.addEventListener?.("pagehide", handlePageHide);
-    doc.addEventListener?.("input", handleTrackedInput, true);
+    doc.addEventListener?.("input", handleCaptureInput, true);
     doc.addEventListener?.("change", handleTrackedInput, true);
     doc.addEventListener?.("submit", handleFormSubmit, true);
     doc.addEventListener?.("click", handleSpaSubmitClick, true);
-    doc.addEventListener?.("keydown", handlePasswordEnterKey, true);
-    inlineAutofill.start();
+    doc.addEventListener?.("keydown", handleCaptureKeyDown, true);
+    inlineAutofill.start({ attachInputAndKeydown: false });
     restorePendingSaveBanner();
 
     runtime.onMessage?.addListener((message, _sender, sendResponse) => {
@@ -2402,9 +2468,13 @@ export function createContentController({
         return false;
       }
       if (message?.type === "freshwarden:copy-totp") {
-        void copyTotpCode(message.code, clipboard).then((copied) => {
-          sendResponse?.({ ok: copied });
-        });
+        void copyTotpCode(message.code, clipboard)
+          .then((copied) => {
+            sendResponse?.({ ok: copied });
+          })
+          .catch(() => {
+            sendResponse?.({ ok: false });
+          });
         return true;
       }
       if (message?.type === "freshwarden:get-page-meta") {

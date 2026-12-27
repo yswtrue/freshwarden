@@ -112,6 +112,31 @@ function verifyReferencedAssets(targetDir, manifest) {
       throw new Error(`Missing manifest-referenced asset: ${path.relative(browserRoot, full)}`);
     }
   }
+
+  // Verify relative ES module imports from background.mjs and background/*.mjs resolve in dist/.
+  const esmQueue = ["background.mjs"];
+  const visitedEsm = new Set();
+  const importRe = /^\s*(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?["'](\.[^"']+)["']/gm;
+  while (esmQueue.length > 0) {
+    const rel = esmQueue.pop();
+    if (visitedEsm.has(rel)) continue;
+    visitedEsm.add(rel);
+    const full = path.join(targetDir, rel);
+    if (!fs.existsSync(full)) {
+      throw new Error(`Missing ES module asset: ${path.relative(browserRoot, full)}`);
+    }
+    const source = fs.readFileSync(full, "utf8");
+    let match;
+    while ((match = importRe.exec(source)) !== null) {
+      const resolved = path.resolve(path.dirname(full), match[1]);
+      if (!fs.existsSync(resolved)) {
+        throw new Error(
+          `Broken ES module import "${match[1]}" in ${path.relative(browserRoot, full)}`,
+        );
+      }
+      esmQueue.push(path.relative(targetDir, resolved));
+    }
+  }
 }
 
 function buildTarget(target, manifestFilename) {
@@ -124,6 +149,20 @@ function buildTarget(target, manifestFilename) {
 
   for (const file of COPY_FILES) {
     fs.copyFileSync(path.join(srcDir, file), path.join(outDir, file));
+  }
+
+  const backgroundSrcDir = path.join(srcDir, "background");
+  if (fs.existsSync(backgroundSrcDir)) {
+    const backgroundOutDir = path.join(outDir, "background");
+    fs.mkdirSync(backgroundOutDir, { recursive: true });
+    for (const entry of fs.readdirSync(backgroundSrcDir)) {
+      if (entry.endsWith(".mjs")) {
+        fs.copyFileSync(
+          path.join(backgroundSrcDir, entry),
+          path.join(backgroundOutDir, entry),
+        );
+      }
+    }
   }
 
   const iconsSrcDir = path.join(srcDir, "icons");

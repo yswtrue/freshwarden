@@ -400,10 +400,34 @@ import UniformTypeIdentifiers
       return
     }
 
-    var readQuery = Self.keystoreBaseQuery(
+    guard let baseSharedQuery = Self.wrappedUserKeyBaseQuery(accountId: accountId) else {
+      DispatchQueue.main.async {
+        result(
+          FlutterError(
+            code: "invalid_configuration",
+            message: "Shared Keychain Access Group (FWKeychainAccessGroup) is missing or has an invalid Team ID prefix.",
+            details: nil
+          )
+        )
+      }
+      return
+    }
+
+    guard var readQuery = Self.keystoreBaseQuery(
       accountId: accountId,
       key: Self.biometricUserKeyName
-    )
+    ) else {
+      DispatchQueue.main.async {
+        result(
+          FlutterError(
+            code: "invalid_configuration",
+            message: "Private Keychain Access Group (FWPrivateKeychainAccessGroup) is missing or has an invalid Team ID prefix.",
+            details: nil
+          )
+        )
+      }
+      return
+    }
     readQuery[kSecReturnData as String] = true
     readQuery[kSecMatchLimit as String] = kSecMatchLimitOne
 
@@ -448,7 +472,6 @@ import UniformTypeIdentifiers
       return
     }
 
-    let baseSharedQuery = Self.wrappedUserKeyBaseQuery(accountId: accountId)
     _ = SecItemDelete(baseSharedQuery as CFDictionary)
 
     var addQuery = baseSharedQuery
@@ -479,7 +502,18 @@ import UniformTypeIdentifiers
     let accountId = (args?["accountId"] as? String)?.isEmpty == false
       ? args?["accountId"] as? String
       : nil
-    let query = Self.wrappedUserKeyBaseQuery(accountId: accountId)
+    guard let query = Self.wrappedUserKeyBaseQuery(accountId: accountId) else {
+      DispatchQueue.main.async {
+        result(
+          FlutterError(
+            code: "invalid_configuration",
+            message: "Shared Keychain Access Group (FWKeychainAccessGroup) is missing or has an invalid Team ID prefix.",
+            details: nil
+          )
+        )
+      }
+      return
+    }
     let status = SecItemDelete(query as CFDictionary)
     DispatchQueue.main.async {
       if status == errSecSuccess || status == errSecItemNotFound {
@@ -497,9 +531,11 @@ import UniformTypeIdentifiers
   }
 
   private static func hasWrappedUserKey() -> Bool {
+    guard var query = wrappedUserKeyBaseQuery(accountId: nil) else {
+      return false
+    }
     let silentContext = LAContext()
     silentContext.interactionNotAllowed = true
-    var query = wrappedUserKeyBaseQuery(accountId: nil)
     query[kSecReturnAttributes as String] = true
     query[kSecReturnData as String] = false
     query[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -510,34 +546,36 @@ import UniformTypeIdentifiers
     return status == errSecSuccess || status == errSecInteractionNotAllowed
   }
 
-  private static func wrappedUserKeyBaseQuery(accountId: String?) -> [String: Any] {
+  private static func wrappedUserKeyBaseQuery(accountId: String?) -> [String: Any]? {
+    // Fail closed when the shared AutoFill Keychain Access Group is unconfigured.
+    guard let sharedGroup = sharedKeychainAccessGroup() else {
+      return nil
+    }
     var query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: wrappedUserKeyService,
+      kSecAttrAccessGroup as String: sharedGroup,
     ]
-    if let sharedGroup = sharedKeychainAccessGroup() {
-      query[kSecAttrAccessGroup as String] = sharedGroup
-    }
     if let accountId, !accountId.isEmpty {
       query[kSecAttrAccount as String] = accountId
     }
     return query
   }
 
-  private static func keystoreBaseQuery(accountId: String, key: String) -> [String: Any] {
+  private static func keystoreBaseQuery(accountId: String, key: String) -> [String: Any]? {
+    // Fail closed when the private Keychain Access Group is unconfigured so private items
+    // never inherit or leak into the shared AutoFill Keychain Access Group.
+    guard let privateGroup = privateKeychainAccessGroup() else {
+      return nil
+    }
     // Length-prefixed composite key prevents delimiter collisions across arbitrary account IDs.
     let scopedAccount = "\(accountId.utf8.count):\(accountId):\(key)"
-    var query: [String: Any] = [
+    return [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: keystoreService,
       kSecAttrAccount as String: scopedAccount,
+      kSecAttrAccessGroup as String: privateGroup,
     ]
-    // Explicitly pin private Keychain items to the app's private access group so they never
-    // inherit or leak into the shared AutoFill Keychain Access Group.
-    if let privateGroup = privateKeychainAccessGroup() {
-      query[kSecAttrAccessGroup as String] = privateGroup
-    }
-    return query
   }
 
   private static func resolvedAppGroupIdentifier() -> String? {

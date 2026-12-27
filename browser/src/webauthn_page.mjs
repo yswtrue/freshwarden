@@ -6,6 +6,8 @@
 export const WEBAUTHN_CHANNEL = "freshwarden-webauthn";
 export const WEBAUTHN_NONCE_ATTR = "data-fw-webauthn-nonce";
 export const WEBAUTHN_REQUEST_TIMEOUT_MS = 125000;
+export const WEBAUTHN_HANDSHAKE_TIMEOUT_MS = 1000;
+export const WEBAUTHN_NONCE_CLEANUP_TIMEOUT_MS = 3000;
 
 // ASN.1 DER SubjectPublicKeyInfo header for ECDSA P-256 uncompressed 65-byte SEC1 public keys.
 const P256_SPKI_HEADER = new Uint8Array([
@@ -484,9 +486,14 @@ export function createWebAuthnInterceptor({
 export function createPostMessageTransport(
   win,
   doc = null,
-  { requestTimeoutMs = WEBAUTHN_REQUEST_TIMEOUT_MS } = {},
+  {
+    requestTimeoutMs = WEBAUTHN_REQUEST_TIMEOUT_MS,
+    handshakeTimeoutMs = WEBAUTHN_HANDSHAKE_TIMEOUT_MS,
+    nonceCleanupTimeoutMs = WEBAUTHN_NONCE_CLEANUP_TIMEOUT_MS,
+  } = {},
 ) {
   const pending = new Map();
+  const rootEl = doc?.documentElement ?? null;
   const nativePostMessage =
     typeof win?.postMessage === "function" ? win.postMessage.bind(win) : null;
   const nativeAddEventListener =
@@ -499,9 +506,33 @@ export function createPostMessageTransport(
   let port = null;
   let portAcked = false;
   let handshakeNonce = "";
+  let nonceCleanupTimer = null;
+  let onDomContentLoaded = null;
   const useMessageChannel = Boolean(
     NativeMessageChannel && nativePostMessage && isUsableHttpOrigin(win?.location?.origin),
   );
+
+  function clearNonceAttrIfOwned() {
+    if (
+      handshakeNonce &&
+      typeof rootEl?.getAttribute === "function" &&
+      rootEl.getAttribute(WEBAUTHN_NONCE_ATTR) === handshakeNonce
+    ) {
+      rootEl.removeAttribute?.(WEBAUTHN_NONCE_ATTR);
+    }
+  }
+
+  function cleanupNonceFallback() {
+    if (nonceCleanupTimer !== null) {
+      clearTimeout(nonceCleanupTimer);
+      nonceCleanupTimer = null;
+    }
+    if (onDomContentLoaded && typeof doc?.removeEventListener === "function") {
+      doc.removeEventListener("DOMContentLoaded", onDomContentLoaded);
+      onDomContentLoaded = null;
+    }
+    clearNonceAttrIfOwned();
+  }
 
   function settlePending(requestId, response) {
     const entry = pending.get(requestId);
@@ -522,7 +553,11 @@ export function createPostMessageTransport(
     }
     if (data.kind === "handshake-ack" && data.nonce === handshakeNonce) {
       portAcked = true;
+      cleanupNonceFallback();
       nativeRemoveEventListener?.("message", onBridgeReadyMessage, true);
+      for (const entry of pending.values()) {
+        entry.clearHandshakeTimer?.();
+      }
       return;
     }
     settlePending(data.requestId, data.response);
@@ -580,6 +615,7 @@ export function createPostMessageTransport(
     }
     event.stopImmediatePropagation?.();
     event.stopPropagation?.();
+    cleanupNonceFallback();
     if (!portAcked) {
       openPrivatePort(pageOrigin, true);
     }
@@ -587,7 +623,6 @@ export function createPostMessageTransport(
 
   if (useMessageChannel) {
     const pageOrigin = win.location.origin;
-    const rootEl = doc?.documentElement ?? null;
     const existingNonce =
       typeof rootEl?.getAttribute === "function"
         ? rootEl.getAttribute(WEBAUTHN_NONCE_ATTR)
@@ -599,14 +634,21 @@ export function createPostMessageTransport(
     } else {
       handshakeNonce = generateRandomHex(32);
       rootEl?.setAttribute?.(WEBAUTHN_NONCE_ATTR, handshakeNonce);
-      queueMicrotask(() => {
-        if (
-          typeof rootEl?.getAttribute === "function" &&
-          rootEl.getAttribute(WEBAUTHN_NONCE_ATTR) === handshakeNonce
-        ) {
-          rootEl.removeAttribute?.(WEBAUTHN_NONCE_ATTR);
-        }
-      });
+      // Do not clear in queueMicrotask: browsers drain microtasks between document_start scripts.
+      // Rely on peer consumption or handshake-ack, with DOMContentLoaded/macrotask fallback.
+      if (typeof doc?.addEventListener === "function") {
+        onDomContentLoaded = () => {
+          cleanupNonceFallback();
+        };
+        doc.addEventListener("DOMContentLoaded", onDomContentLoaded, { once: true });
+      }
+      if (nonceCleanupTimeoutMs > 0) {
+        nonceCleanupTimer = setTimeout(() => {
+          nonceCleanupTimer = null;
+          cleanupNonceFallback();
+        }, nonceCleanupTimeoutMs);
+        nonceCleanupTimer?.unref?.();
+      }
     }
 
     nativeAddEventListener?.("message", onBridgeReadyMessage, true);
@@ -665,6 +707,13 @@ export function createPostMessageTransport(
     return new Promise((resolve) => {
       const requestId = generateRequestId();
       let timer = null;
+      let handshakeTimer = null;
+      const clearHandshakeTimer = () => {
+        if (handshakeTimer !== null) {
+          clearTimeout(handshakeTimer);
+          handshakeTimer = null;
+        }
+      };
       const sendCancel = (reason) => {
         sendPayload(
           {
@@ -692,6 +741,7 @@ export function createPostMessageTransport(
         });
       };
       const cleanup = () => {
+        clearHandshakeTimer();
         if (timer !== null) {
           clearTimeout(timer);
           timer = null;
@@ -703,6 +753,14 @@ export function createPostMessageTransport(
 
       if (signal && typeof signal.addEventListener === "function") {
         signal.addEventListener("abort", onAbort, { once: true });
+      }
+      if (useMessageChannel && !portAcked && handshakeTimeoutMs > 0) {
+        handshakeTimer = setTimeout(() => {
+          handshakeTimer = null;
+          if (!portAcked) {
+            settlePending(requestId, { ok: false, fallback: true });
+          }
+        }, handshakeTimeoutMs);
       }
       if (requestTimeoutMs > 0) {
         timer = setTimeout(() => {
@@ -717,7 +775,7 @@ export function createPostMessageTransport(
         }, requestTimeoutMs);
       }
 
-      pending.set(requestId, { resolve, cleanup, action, req });
+      pending.set(requestId, { resolve, cleanup, clearHandshakeTimer, action, req });
       sendPayload(
         {
           channel: WEBAUTHN_CHANNEL,
@@ -733,6 +791,7 @@ export function createPostMessageTransport(
   };
 
   transportFn.destroy = () => {
+    cleanupNonceFallback();
     nativeRemoveEventListener?.("message", onBridgeReadyMessage, true);
     if (port) {
       port.onmessage = null;
