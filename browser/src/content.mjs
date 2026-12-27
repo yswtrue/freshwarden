@@ -2399,13 +2399,16 @@ export function createContentController({
 
     const form = typeof btn.closest === "function" ? btn.closest("form") : null;
     const btnType = (readInputAttr(btn, "type") || "").toLowerCase();
+    if (btnType === "reset") return;
     const btnText = (btn.textContent || readInputAttr(btn, "value") || "").toLowerCase();
     const looksLikeSubmit =
       btnType === "submit" ||
       /sign\s*in|log\s*in|login|submit|continue|next|save|update|登录|登陆|提交|保存|更新|继续/.test(
         btnText,
       );
-    if (!looksLikeSubmit && !form) return;
+    const isImplicitFormSubmit =
+      Boolean(form) && btn.tagName?.toUpperCase() === "BUTTON" && btnType === "";
+    if (!looksLikeSubmit && !isImplicitFormSubmit) return;
 
     const scope = form ?? doc;
     const { passwordInputs, password } = collectPasswordValueFromForm(scope);

@@ -4,10 +4,12 @@ import android.content.Context
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
 import android.util.Base64
 import java.io.File
+import java.security.InvalidKeyException
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.ProviderException
@@ -45,12 +47,33 @@ class AndroidKeystoreStore(context: Context) {
         return prefs.contains(wrappedUserKeyPrefKey(accountId))
     }
 
-    /** Prepares an encryption `Cipher` for wrapping a `UserKey` inside `BiometricPrompt.CryptoObject`. */
+    /**
+     * Prepares an encryption `Cipher` for wrapping a `UserKey` inside `BiometricPrompt.CryptoObject`.
+     *
+     * If the existing biometric-bound Keystore key was permanently invalidated (for example after
+     * adding or removing fingerprints/face biometrics in Android Settings), deletes the stale
+     * alias, regenerates a fresh biometric-bound key, and retries initialization once.
+     */
     fun prepareUserKeyEncryptCipher(): Cipher {
         val key = getOrCreateBiometricKey()
-        return Cipher.getInstance(AES_GCM_TRANSFORMATION).apply {
+        return try {
+            initEncryptCipher(key)
+        } catch (_: KeyPermanentlyInvalidatedException) {
+            recreateBiometricEncryptCipher()
+        } catch (_: InvalidKeyException) {
+            recreateBiometricEncryptCipher()
+        }
+    }
+
+    private fun initEncryptCipher(key: SecretKey): Cipher =
+        Cipher.getInstance(AES_GCM_TRANSFORMATION).apply {
             init(Cipher.ENCRYPT_MODE, key)
         }
+
+    private fun recreateBiometricEncryptCipher(): Cipher {
+        loadKeyStore().deleteEntry(USER_KEY_ALIAS)
+        val newKey = generateAesGcmKey(alias = USER_KEY_ALIAS, requireBiometric = true)
+        return initEncryptCipher(newKey)
     }
 
     /** Prepares a decryption `Cipher` for unwrapping the stored `UserKey` via `BiometricPrompt.CryptoObject`. */

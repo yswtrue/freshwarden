@@ -3503,3 +3503,127 @@ test("WebAuthn handshake survives bridge-ready-before-handshake-ack task-source 
   transport3.destroy();
   bridge3.destroy();
 });
+
+test("handleSpaSubmitClick ignores non-submit buttons inside form (Show password, Cancel, Forgot password, reset, role=button) while preserving submit capture", async () => {
+  const doc = createMockDocument();
+  const win = {
+    location: { origin: "https://example.com", href: "https://example.com/login" },
+    innerWidth: 1280,
+    innerHeight: 720,
+    addEventListener() {},
+    removeEventListener() {},
+    requestAnimationFrame(cb) {
+      cb();
+      return 1;
+    },
+    cancelAnimationFrame() {},
+    postMessage() {},
+  };
+
+  const captured = [];
+  const runtime = {
+    sendMessage(msg, cb) {
+      if (msg.type === "freshwarden:capture-login") {
+        captured.push(msg);
+        cb({
+          ok: true,
+          data: {
+            action: "save",
+            token: `tok-spa-${captured.length}`,
+            origin: "https://example.com",
+            username: msg.username ?? "",
+          },
+        });
+        return;
+      }
+      cb({ ok: true, data: null });
+    },
+  };
+
+  const controller = createContentController({ doc, win, runtime });
+  controller.start();
+
+  const form = new MockElement("form");
+  const userInput = new MockElement("input");
+  userInput.type = "email";
+  userInput.setAttribute("type", "email");
+  userInput.value = "alice@example.com";
+  const pwInput = new MockElement("input");
+  pwInput.type = "password";
+  pwInput.setAttribute("type", "password");
+  pwInput.value = "hunter2-secret";
+  form.appendChild(userInput);
+  form.appendChild(pwInput);
+  form.querySelectorAll = (sel) => {
+    if (sel === 'input[type="password"]') return [pwInput];
+    if (sel === 'input[type="email"]' || sel.includes('input[type="email"]')) return [userInput];
+    return [];
+  };
+
+  const makeFormButton = (tag, { type = null, role = null, text = "" } = {}) => {
+    const el = new MockElement(tag);
+    if (type !== null) {
+      el.type = type;
+      el.setAttribute("type", type);
+    }
+    if (role !== null) {
+      el.setAttribute("role", role);
+    }
+    el.textContent = text;
+    el.closest = (sel) => {
+      if (sel === "form") return form;
+      if (sel.includes("button")) return el;
+      return null;
+    };
+    form.appendChild(el);
+    return el;
+  };
+
+  // Non-submit buttons inside <form> must NOT trigger premature capture or save banner.
+  const showPwBtn = makeFormButton("button", { type: "button", text: "Show password" });
+  const cancelBtn = makeFormButton("button", { type: "button", text: "Cancel" });
+  const forgotBtn = makeFormButton("button", { type: "button", text: "Forgot password" });
+  const resetBtn = makeFormButton("button", { type: "reset", text: "Reset Login" });
+  const roleToggleBtn = makeFormButton("div", { role: "button", text: "Toggle visibility" });
+
+  for (const btn of [showPwBtn, cancelBtn, forgotBtn, resetBtn, roleToggleBtn]) {
+    controller.handleSpaSubmitClick({ target: btn });
+  }
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(captured.length, 0, "non-submit form controls must never trigger capture");
+  assert.equal(
+    doc.getElementById("freshwarden-save-update-bar"),
+    null,
+    "non-submit form controls must never show save/update banner",
+  );
+
+  // Implicit submit <button> (no type attribute) inside <form> still captures.
+  const implicitSubmitBtn = makeFormButton("button", { text: "Go" });
+  controller.handleSpaSubmitClick({ target: implicitSubmitBtn });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(captured.length, 1, "implicit <button> submit inside <form> must capture");
+  assert.equal(captured[0].username, "alice@example.com");
+  assert.equal(captured[0].password, "hunter2-secret");
+  assert.ok(doc.getElementById("freshwarden-save-update-bar"));
+
+  // Explicit type="submit" inside <form> captures.
+  controller.handlePageHide();
+  const explicitSubmitBtn = makeFormButton("button", { type: "submit", text: "Go" });
+  controller.handleSpaSubmitClick({ target: explicitSubmitBtn });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(captured.length, 2, 'explicit <button type="submit"> inside <form> must capture');
+
+  // Explicit type="button" whose label matches submit keywords (SPA submit) inside <form> captures.
+  controller.handlePageHide();
+  const spaSubmitBtn = makeFormButton("button", { type: "button", text: "Sign in" });
+  controller.handleSpaSubmitClick({ target: spaSubmitBtn });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(captured.length, 3, 'SPA <button type="button">Sign in</button> inside <form> must capture');
+
+  // [role="button"] whose label matches submit keywords inside <form> captures.
+  controller.handlePageHide();
+  const roleSubmitBtn = makeFormButton("div", { role: "button", text: "Continue" });
+  controller.handleSpaSubmitClick({ target: roleSubmitBtn });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(captured.length, 4, 'SPA [role="button"] Continue inside <form> must capture');
+});
