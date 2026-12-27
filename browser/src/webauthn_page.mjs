@@ -505,6 +505,7 @@ export function createPostMessageTransport(
 
   let port = null;
   let portAcked = false;
+  let destroyed = false;
   let handshakeNonce = "";
   let nonceCleanupTimer = null;
   let onDomContentLoaded = null;
@@ -542,7 +543,8 @@ export function createPostMessageTransport(
     entry.resolve(response);
   }
 
-  function handlePortMessage(event) {
+  function handlePortMessage(event, sourcePort) {
+    if (destroyed || (sourcePort && sourcePort !== port)) return;
     const data = event?.data;
     if (
       !data ||
@@ -552,26 +554,54 @@ export function createPostMessageTransport(
       return;
     }
     if (data.kind === "handshake-ack" && data.nonce === handshakeNonce) {
+      if (portAcked) return;
       portAcked = true;
       cleanupNonceFallback();
       nativeRemoveEventListener?.("message", onBridgeReadyMessage, true);
-      for (const entry of pending.values()) {
+      try {
+        port?.postMessage({
+          channel: WEBAUTHN_CHANNEL,
+          direction: "page-to-content",
+          kind: "handshake-confirm",
+          nonce: handshakeNonce,
+        });
+      } catch {
+        // Ignore if port closed concurrently.
+      }
+      for (const [requestId, entry] of pending.entries()) {
         entry.clearHandshakeTimer?.();
+        if (!entry.dispatched) {
+          entry.dispatched = true;
+          try {
+            port?.postMessage({
+              channel: WEBAUTHN_CHANNEL,
+              direction: "page-to-content",
+              kind: "request",
+              requestId,
+              action: entry.action,
+              req: entry.req,
+            });
+          } catch {
+            // Ignore if port closed concurrently.
+          }
+        }
       }
       return;
     }
     settlePending(data.requestId, data.response);
   }
 
-  function openPrivatePort(pageOrigin, replayPending = false) {
+  function openPrivatePort(pageOrigin) {
+    if (destroyed || portAcked) return;
     if (port) {
       port.onmessage = null;
       port.close?.();
       port = null;
     }
     const channel = new NativeMessageChannel();
-    port = channel.port1;
-    port.onmessage = handlePortMessage;
+    const boundPort = channel.port1;
+    port = boundPort;
+    port.onmessage = (evt) => handlePortMessage(evt, boundPort);
     if (typeof port.start === "function") {
       port.start();
     }
@@ -585,21 +615,10 @@ export function createPostMessageTransport(
       pageOrigin,
       [channel.port2],
     );
-    if (replayPending) {
-      for (const [requestId, entry] of pending.entries()) {
-        port.postMessage({
-          channel: WEBAUTHN_CHANNEL,
-          direction: "page-to-content",
-          kind: "request",
-          requestId,
-          action: entry.action,
-          req: entry.req,
-        });
-      }
-    }
   }
 
   function onBridgeReadyMessage(event) {
+    if (destroyed) return;
     const pageOrigin = win?.location?.origin ?? "";
     if (!isUsableHttpOrigin(pageOrigin)) return;
     if (event.source !== win || event.origin !== pageOrigin) return;
@@ -617,7 +636,7 @@ export function createPostMessageTransport(
     event.stopPropagation?.();
     cleanupNonceFallback();
     if (!portAcked) {
-      openPrivatePort(pageOrigin, true);
+      openPrivatePort(pageOrigin);
     }
   }
 
@@ -652,7 +671,7 @@ export function createPostMessageTransport(
     }
 
     nativeAddEventListener?.("message", onBridgeReadyMessage, true);
-    openPrivatePort(pageOrigin, false);
+    openPrivatePort(pageOrigin);
   } else if (nativeAddEventListener) {
     nativeAddEventListener("message", (event) => {
       const pageOrigin = win.location.origin;
@@ -727,7 +746,9 @@ export function createPostMessageTransport(
         );
       };
       const onAbort = () => {
-        sendCancel("signal_aborted");
+        if (pending.get(requestId)?.dispatched) {
+          sendCancel("signal_aborted");
+        }
         settlePending(requestId, {
           ok: false,
           error: {
@@ -758,13 +779,18 @@ export function createPostMessageTransport(
         handshakeTimer = setTimeout(() => {
           handshakeTimer = null;
           if (!portAcked) {
+            if (pending.get(requestId)?.dispatched) {
+              sendCancel("handshake_timeout");
+            }
             settlePending(requestId, { ok: false, fallback: true });
           }
         }, handshakeTimeoutMs);
       }
       if (requestTimeoutMs > 0) {
         timer = setTimeout(() => {
-          sendCancel("timeout");
+          if (pending.get(requestId)?.dispatched) {
+            sendCancel("timeout");
+          }
           settlePending(requestId, {
             ok: false,
             error: {
@@ -775,22 +801,33 @@ export function createPostMessageTransport(
         }, requestTimeoutMs);
       }
 
-      pending.set(requestId, { resolve, cleanup, clearHandshakeTimer, action, req });
-      sendPayload(
-        {
-          channel: WEBAUTHN_CHANNEL,
-          direction: "page-to-content",
-          kind: "request",
-          requestId,
-          action,
-          req,
-        },
-        pageOrigin,
-      );
+      const shouldQueueUntilAck = useMessageChannel && !portAcked;
+      pending.set(requestId, {
+        resolve,
+        cleanup,
+        clearHandshakeTimer,
+        action,
+        req,
+        dispatched: !shouldQueueUntilAck,
+      });
+      if (!shouldQueueUntilAck) {
+        sendPayload(
+          {
+            channel: WEBAUTHN_CHANNEL,
+            direction: "page-to-content",
+            kind: "request",
+            requestId,
+            action,
+            req,
+          },
+          pageOrigin,
+        );
+      }
     });
   };
 
   transportFn.destroy = () => {
+    destroyed = true;
     cleanupNonceFallback();
     nativeRemoveEventListener?.("message", onBridgeReadyMessage, true);
     if (port) {

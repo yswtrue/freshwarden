@@ -3022,3 +3022,484 @@ test("content DOM optimizations: dynamic passive scroll/resize with rAF, disconn
   controller.handleFormSubmit({ target: form });
   assert.equal(captured.length, 2);
 });
+
+test("F-1: toggling password input to type=text without focusin never leaks plaintext password into trackedUsername or save banner", async () => {
+  const docListeners = new Map();
+  const doc = createMockDocument();
+  doc.addEventListener = (type, fn) => {
+    const list = docListeners.get(type) ?? [];
+    list.push(fn);
+    docListeners.set(type, list);
+  };
+  doc.removeEventListener = (type, fn) => {
+    const list = docListeners.get(type);
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx !== -1) list.splice(idx, 1);
+  };
+  const dispatchDoc = (type, event) => {
+    for (const fn of [...(docListeners.get(type) ?? [])]) {
+      fn(event);
+    }
+  };
+
+  const win = {
+    location: { origin: "https://example.com", href: "https://example.com/login" },
+    innerWidth: 1280,
+    innerHeight: 720,
+    addEventListener() {},
+    removeEventListener() {},
+    requestAnimationFrame(cb) {
+      cb();
+      return 1;
+    },
+    cancelAnimationFrame() {},
+    postMessage() {},
+  };
+
+  const captured = [];
+  const runtime = {
+    sendMessage(msg, cb) {
+      if (msg.type === "freshwarden:inline-matches") {
+        cb({ ok: true, data: { unlocked: true, origin: "https://example.com", items: [] } });
+        return;
+      }
+      if (msg.type === "freshwarden:capture-login") {
+        captured.push(msg);
+        cb({
+          ok: true,
+          data: {
+            action: "save",
+            token: "tok-f1",
+            origin: "https://example.com",
+            username: msg.username ?? "",
+          },
+        });
+        return;
+      }
+      cb({ ok: true, data: null });
+    },
+  };
+
+  const controller = createContentController({ doc, win, runtime });
+  controller.start();
+
+  // Case 1: Plain password field focused (primes autofillTargetCache with type="password"),
+  // then toggled to type="text" WITHOUT focusin (like a "Show password" eye button).
+  const form = new MockElement("form");
+  const pwInput = new MockElement("input");
+  pwInput.type = "password";
+  pwInput.setAttribute("type", "password");
+  pwInput.setAttribute("name", "password");
+  pwInput.isConnected = true;
+  pwInput.getBoundingClientRect = () => ({
+    top: 80,
+    left: 100,
+    right: 380,
+    bottom: 116,
+    width: 280,
+    height: 36,
+  });
+  pwInput.closest = (sel) => (sel === "form" ? form : null);
+  form.appendChild(pwInput);
+  form.querySelector = (sel) =>
+    sel === 'input[type="password"]' && pwInput.type === "password" ? pwInput : null;
+  form.querySelectorAll = (sel) => {
+    if (sel === 'input[type="password"]') {
+      return pwInput.type === "password" ? [pwInput] : [];
+    }
+    if (sel === 'input[type="text"]') {
+      return pwInput.type === "text" ? [pwInput] : [];
+    }
+    return [];
+  };
+
+  // Focus primes autofillTargetCache while type === "password".
+  dispatchDoc("focusin", { target: pwInput });
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Toggle type="password" -> type="text" WITHOUT another focusin, then type secret.
+  const secretPassword = "MyPlaintextSecret!9876";
+  pwInput.type = "text";
+  pwInput.setAttribute("type", "text");
+  pwInput.value = secretPassword;
+  dispatchDoc("input", { target: pwInput });
+  dispatchDoc("change", { target: pwInput });
+
+  // Also test a password field whose name matches USERNAME_HINT_REGEX ("user_password").
+  const namedPwInput = new MockElement("input");
+  namedPwInput.type = "password";
+  namedPwInput.setAttribute("type", "password");
+  namedPwInput.setAttribute("name", "user_password");
+  namedPwInput.setAttribute("autocomplete", "current-password");
+  namedPwInput.isConnected = true;
+  namedPwInput.getBoundingClientRect = pwInput.getBoundingClientRect;
+  dispatchDoc("focusin", { target: namedPwInput });
+  await new Promise((r) => setTimeout(r, 10));
+  namedPwInput.type = "text";
+  namedPwInput.setAttribute("type", "text");
+  namedPwInput.value = secretPassword;
+  dispatchDoc("input", { target: namedPwInput });
+  dispatchDoc("change", { target: namedPwInput });
+
+  // Toggle password back to type="password" and submit form (no username field on step 2).
+  pwInput.type = "password";
+  pwInput.setAttribute("type", "password");
+  controller.handleFormSubmit({ target: form });
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(captured.length, 1);
+  assert.equal(
+    captured[0].username,
+    "",
+    "plaintext password must never be written into trackedUsername",
+  );
+  const saveBar = doc.getElementById("freshwarden-save-update-bar");
+  assert.ok(saveBar, "save/update banner should render");
+  const collectText = (node) =>
+    [node.textContent || "", ...(node.children || []).map(collectText)].join(" ");
+  assert.equal(
+    collectText(saveBar).includes(secretPassword),
+    false,
+    "save/update banner must never display plaintext password as username",
+  );
+
+  // Confirm a legitimate username input still populates trackedUsername normally.
+  const realUser = new MockElement("input");
+  realUser.type = "email";
+  realUser.setAttribute("name", "email");
+  realUser.value = "alice@example.com";
+  dispatchDoc("input", { target: realUser });
+  controller.handlePageHide();
+  dispatchDoc("input", { target: realUser });
+  controller.handleFormSubmit({ target: form });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(captured.length, 2);
+  assert.equal(captured[1].username, "alice@example.com");
+});
+
+test("WebAuthn handshake survives bridge-ready-before-handshake-ack task-source race and cancels timed-out requests before late handshake-ack", async () => {
+  function createControlledHarness(origin) {
+    const captureListeners = [];
+    const bubbleListeners = [];
+    const windowQueue = [];
+    const portQueue = [];
+    const doc = createMockDocument();
+    doc.documentElement = new MockElement("html");
+    doc.addEventListener = () => {};
+    doc.removeEventListener = () => {};
+
+    class ControlledPort {
+      constructor() {
+        this.peer = null;
+        this.onmessage = null;
+        this.closed = false;
+        this.started = false;
+      }
+      start() {
+        this.started = true;
+      }
+      close() {
+        this.closed = true;
+        this.onmessage = null;
+      }
+      postMessage(data) {
+        if (this.closed) return;
+        const target = this.peer;
+        portQueue.push({
+          target,
+          data,
+          deliver() {
+            if (!target || target.closed || typeof target.onmessage !== "function") return;
+            target.onmessage({ data });
+          },
+        });
+      }
+    }
+
+    class ControlledMessageChannel {
+      constructor() {
+        this.port1 = new ControlledPort();
+        this.port2 = new ControlledPort();
+        this.port1.peer = this.port2;
+        this.port2.peer = this.port1;
+      }
+    }
+
+    const win = {
+      location: { origin, href: `${origin}/login` },
+      MessageChannel: ControlledMessageChannel,
+      addEventListener(type, fn, capture) {
+        if (type !== "message") return;
+        (capture ? captureListeners : bubbleListeners).push(fn);
+      },
+      removeEventListener(type, fn, capture) {
+        if (type !== "message") return;
+        const list = capture ? captureListeners : bubbleListeners;
+        const idx = list.indexOf(fn);
+        if (idx !== -1) list.splice(idx, 1);
+      },
+      postMessage(data, targetOrigin, transfer = []) {
+        windowQueue.push({
+          data,
+          targetOrigin,
+          ports: Array.isArray(transfer) ? transfer : [],
+          deliver() {
+            let stopped = false;
+            const evt = {
+              source: win,
+              origin: targetOrigin,
+              data,
+              ports: Array.isArray(transfer) ? transfer : [],
+              stopPropagation() {},
+              stopImmediatePropagation() {
+                stopped = true;
+              },
+            };
+            for (const fn of [...captureListeners, ...bubbleListeners]) {
+              fn(evt);
+              if (stopped) break;
+            }
+          },
+        });
+      },
+    };
+
+    const deliverWindowWhere = (predicate) => {
+      const idx = windowQueue.findIndex(predicate);
+      if (idx === -1) return false;
+      const [item] = windowQueue.splice(idx, 1);
+      item.deliver();
+      return true;
+    };
+
+    const flushPorts = () => {
+      let guard = 0;
+      while (portQueue.length > 0 && guard < 100) {
+        guard += 1;
+        const item = portQueue.shift();
+        item.deliver();
+      }
+    };
+
+    const flushAll = () => {
+      let guard = 0;
+      while ((windowQueue.length > 0 || portQueue.length > 0) && guard < 100) {
+        guard += 1;
+        while (windowQueue.length > 0) {
+          windowQueue.shift().deliver();
+        }
+        while (portQueue.length > 0) {
+          portQueue.shift().deliver();
+        }
+      }
+    };
+
+    return { win, doc, windowQueue, portQueue, deliverWindowWhere, flushPorts, flushAll };
+  }
+
+  // 1. Exact task-source race: bridge-ready (window queue) arrives at page BEFORE handshake-ack (port queue)
+  const h1 = createControlledHarness("https://race-order.example");
+  const transport1 = createPostMessageTransport(h1.win, h1.doc, {
+    handshakeTimeoutMs: 500,
+    requestTimeoutMs: 5000,
+  });
+  const bridge1 = createWebAuthnBridge({ win: h1.win, doc: h1.doc });
+
+  // Wait for bridgeReadyTimer (setTimeout 0) to enqueue bridge-ready while handshake1 is still queued.
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(
+    h1.windowQueue.some((m) => m.data?.kind === "handshake"),
+    "initial handshake must be queued",
+  );
+  assert.ok(
+    h1.windowQueue.some((m) => m.data?.kind === "bridge-ready"),
+    "bridge-ready must be queued",
+  );
+
+  // Deliver handshake1 to bridge -> bridge binds port1 and enqueues handshake-ack on MessagePort queue.
+  assert.equal(
+    h1.deliverWindowWhere((m) => m.data?.kind === "handshake"),
+    true,
+  );
+  assert.ok(
+    h1.portQueue.some((m) => m.data?.kind === "handshake-ack"),
+    "bridge must enqueue handshake-ack on MessagePort",
+  );
+
+  // Now deliver bridge-ready BEFORE handshake-ack (simulating Window vs MessagePort task-source ordering).
+  assert.equal(
+    h1.deliverWindowWhere((m) => m.data?.kind === "bridge-ready"),
+    true,
+  );
+
+  // Page re-handshakes with a fresh channel; flush remaining messages in both queues.
+  h1.flushAll();
+
+  let receivedEntries = [];
+  bridge1.registerHandler({
+    onRequest(entry) {
+      receivedEntries.push(entry);
+      bridge1.sendResponse(entry.requestId, {
+        ok: true,
+        data: { credential_id: "cred-after-race" },
+      });
+    },
+  });
+
+  const racePromise = transport1("assert", {
+    rp_id: "race-order.example",
+    challenge: "AQID",
+  });
+  h1.flushAll();
+  const raceResp = await racePromise;
+  assert.equal(raceResp.ok, true, "re-handshake after bridge-ready-before-ack race must stay connected");
+  assert.equal(raceResp.data.credential_id, "cred-after-race");
+  assert.equal(receivedEntries.length, 1);
+  transport1.destroy();
+  bridge1.destroy();
+
+  // 2. Reverse race: handshake-ack arrives BEFORE late bridge-ready -> page must NOT close already-acked port
+  const h2 = createControlledHarness("https://ack-before-ready.example");
+  const transport2 = createPostMessageTransport(h2.win, h2.doc, {
+    handshakeTimeoutMs: 500,
+    requestTimeoutMs: 5000,
+  });
+  const bridge2 = createWebAuthnBridge({ win: h2.win, doc: h2.doc });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(
+    h2.deliverWindowWhere((m) => m.data?.kind === "handshake"),
+    true,
+  );
+  // Deliver handshake-ack FIRST (and handshake-confirm back to bridge).
+  h2.flushPorts();
+  // Now deliver the late bridge-ready; must be ignored without closing the acked port.
+  h2.deliverWindowWhere((m) => m.data?.kind === "bridge-ready");
+  assert.equal(
+    h2.windowQueue.filter((m) => m.data?.kind === "handshake").length,
+    0,
+    "already-acked page must not open a replacement port on late bridge-ready",
+  );
+  bridge2.registerHandler({
+    onRequest(entry) {
+      bridge2.sendResponse(entry.requestId, { ok: true, data: { credential_id: "kept-port" } });
+    },
+  });
+  const keptPromise = transport2("assert", {
+    rp_id: "ack-before-ready.example",
+    challenge: "AQID",
+  });
+  h2.flushAll();
+  const keptResp = await keptPromise;
+  assert.equal(keptResp.ok, true);
+  assert.equal(keptResp.data.credential_id, "kept-port");
+  transport2.destroy();
+  bridge2.destroy();
+
+  // 3. handshakeTimer timeout cancels pending request cleanly so a late handshake-ack
+  //    cannot open an orphan FreshWarden passkey overlay after native fallback.
+  const h3 = createControlledHarness("https://late-ack-cancel.example");
+  const transport3 = createPostMessageTransport(h3.win, h3.doc, {
+    handshakeTimeoutMs: 25,
+    requestTimeoutMs: 5000,
+    nonceCleanupTimeoutMs: 5000,
+  });
+  const bridge3 = createWebAuthnBridge({ win: h3.win, doc: h3.doc });
+
+  let passkeyListCalls = 0;
+  const ctrl3 = createContentController({
+    doc: h3.doc,
+    win: h3.win,
+    webauthnBridge: bridge3,
+    runtime: {
+      sendMessage(msg, cb) {
+        if (msg.type === "freshwarden:passkey-list") {
+          passkeyListCalls += 1;
+          cb({
+            ok: true,
+            data: {
+              credentials: [
+                {
+                  credential_id: "c-orphan",
+                  rp_id: "late-ack-cancel.example",
+                  user_name: "alice",
+                  item_name: "Example",
+                },
+              ],
+            },
+          });
+          return;
+        }
+        cb({ ok: true, data: null });
+      },
+    },
+  });
+  ctrl3.start();
+
+  // Bridge receives handshake and queues handshake-ack, but we hold delivery past handshakeTimeoutMs.
+  assert.equal(
+    h3.deliverWindowWhere((m) => m.data?.kind === "handshake"),
+    true,
+  );
+
+  let nativeGetCalls = 0;
+  const nativeCred = { id: "native-fallback-cred" };
+  const interceptor3 = createWebAuthnInterceptor({
+    win: h3.win,
+    nav: {
+      credentials: {
+        async create() {
+          return nativeCred;
+        },
+        async get() {
+          nativeGetCalls += 1;
+          return nativeCred;
+        },
+      },
+    },
+    transport: transport3,
+  });
+
+  // Request starts while handshake-ack is still delayed; handshakeTimer fires and falls back to native.
+  const gotNative = await interceptor3.handleGet({
+    publicKey: { rpId: "late-ack-cancel.example", challenge: new Uint8Array([1, 2, 3]) },
+  });
+  assert.equal(nativeGetCalls, 1, "delayed handshake-ack must trigger native WebAuthn fallback");
+  assert.equal(gotNative, nativeCred);
+
+  // NOW deliver the late handshake-ack and flush everything!
+  h3.flushAll();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(bridge3.pendingCount(), 0, "timed-out request must never remain buffered on bridge");
+  assert.equal(
+    passkeyListCalls,
+    0,
+    "late handshake-ack must not dispatch the timed-out request to content script",
+  );
+  assert.equal(
+    h3.doc.getElementById("freshwarden-passkey-overlay"),
+    null,
+    "late handshake-ack must never open an orphan FreshWarden passkey overlay after native fallback",
+  );
+
+  // Subsequent requests after late handshake-ack still work over the now-established channel.
+  let subsequentCalls = 0;
+  bridge3.registerHandler({
+    onRequest(entry) {
+      subsequentCalls += 1;
+      bridge3.sendResponse(entry.requestId, { ok: true, data: { credential_id: "subsequent-ok" } });
+    },
+  });
+  const subsequentPromise = transport3("assert", {
+    rp_id: "late-ack-cancel.example",
+    challenge: "AQID",
+  });
+  h3.flushAll();
+  const subsequentResp = await subsequentPromise;
+  assert.equal(subsequentCalls, 1);
+  assert.equal(subsequentResp.ok, true);
+  assert.equal(subsequentResp.data.credential_id, "subsequent-ok");
+
+  transport3.destroy();
+  bridge3.destroy();
+});

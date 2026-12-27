@@ -54,6 +54,7 @@ export function createWebAuthnBridge({
     typeof win?.postMessage === "function" ? win.postMessage.bind(win) : null;
 
   let port = null;
+  let portConfirmed = false;
   let handler = null;
   let destroyed = false;
   let bridgeReadyTimer = null;
@@ -117,6 +118,14 @@ export function createWebAuthnBridge({
       return;
     }
 
+    if (data.kind === "handshake-confirm") {
+      if (data.nonce === nonce) {
+        portConfirmed = true;
+        nativeRemoveEventListener?.("message", onHandshakeMessage, true);
+      }
+      return;
+    }
+
     if (data.kind === "cancel") {
       const requestId = typeof data.requestId === "string" ? data.requestId : "";
       const reason = typeof data.reason === "string" ? data.reason : "passkey request cancelled";
@@ -152,6 +161,10 @@ export function createWebAuthnBridge({
       return;
     }
 
+    if (pendingQueue.some((item) => item.requestId === data.requestId)) {
+      return;
+    }
+
     const entry = {
       requestId: data.requestId,
       action: data.action,
@@ -167,7 +180,7 @@ export function createWebAuthnBridge({
   }
 
   function onHandshakeMessage(event) {
-    if (destroyed || port !== null) return;
+    if (destroyed || portConfirmed) return;
     if (!isUsableHttpOrigin(pageOrigin)) return;
     if (event.source !== win || event.origin !== pageOrigin) {
       return;
@@ -195,10 +208,21 @@ export function createWebAuthnBridge({
     cleanupNonceFallback();
     event.stopImmediatePropagation?.();
     event.stopPropagation?.();
-    nativeRemoveEventListener?.("message", onHandshakeMessage, true);
 
-    port = transferred;
-    port.onmessage = dispatchPortMessage;
+    // Keep onHandshakeMessage active until the page confirms receipt of handshake-ack
+    // over the bound port, so a racing bridge-ready -> re-handshake cleanly rebinds port.
+    if (port) {
+      port.onmessage = null;
+      port.close?.();
+      port = null;
+    }
+
+    const boundPort = transferred;
+    port = boundPort;
+    port.onmessage = (portEvent) => {
+      if (destroyed || port !== boundPort) return;
+      dispatchPortMessage(portEvent);
+    };
     if (typeof port.start === "function") {
       port.start();
     }
@@ -268,6 +292,7 @@ export function createWebAuthnBridge({
 
   function destroy() {
     destroyed = true;
+    portConfirmed = false;
     if (bridgeReadyTimer !== null) {
       clearTimeout(bridgeReadyTimer);
       bridgeReadyTimer = null;

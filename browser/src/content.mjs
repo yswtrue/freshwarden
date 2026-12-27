@@ -31,6 +31,7 @@ const NON_TOTP_CODE_HINT_REGEX =
 const TOTP_HINT_REGEX =
   /one-time-code|totp|\botp\b|2fa|mfa|auth_?code|verif(?:y|ication)_?code|security_?code/i;
 const USERNAME_HINT_REGEX = /user|login|email|account|identifier|phone/i;
+const PASSWORD_HINT_REGEX = /passw(?:or)?d|pwd/i;
 const SEARCH_HINT_REGEX = /search|query|filter/i;
 const NON_FILLABLE_INPUT_TYPES = new Set([
   "hidden",
@@ -56,6 +57,7 @@ const USERNAME_SELECTORS = [
 
 let isAutofilling = false;
 const syntheticFillEvents = new WeakSet();
+const seenPasswordInputs = new WeakSet();
 const autofillTargetCache = new WeakMap();
 
 function invalidateAutofillTargetCache(el) {
@@ -68,12 +70,16 @@ function isAutofillTargetInputCached(el) {
   if (!el || (typeof el !== "object" && typeof el !== "function")) {
     return false;
   }
+  const type = getInputType(el);
+  if (type === "password") {
+    seenPasswordInputs.add(el);
+  }
   const cached = autofillTargetCache.get(el);
-  if (cached !== undefined) {
-    return cached;
+  if (cached !== undefined && cached.type === type) {
+    return cached.result;
   }
   const result = isAutofillTargetInput(el);
-  autofillTargetCache.set(el, result);
+  autofillTargetCache.set(el, { type, result });
   return result;
 }
 
@@ -145,12 +151,17 @@ function isUsableTotpInput(el) {
 
 function isUsableUsernameInput(el) {
   if (!isUsableInput(el)) return false;
+  if (seenPasswordInputs.has(el)) return false;
   const type = getInputType(el);
   if (!USERNAME_INPUT_TYPES.has(type)) return false;
   const ac = readInputAttr(el, "autocomplete").toLowerCase();
   if (ac.includes("one-time-code")) return false;
+  if (ac.includes("current-password") || ac.includes("new-password")) return false;
   const nameId = `${readInputAttr(el, "name")} ${readInputAttr(el, "id")}`;
   if (TOTP_HINT_REGEX.test(nameId) && !ac.includes("username")) {
+    return false;
+  }
+  if (PASSWORD_HINT_REGEX.test(nameId) && !ac.includes("username")) {
     return false;
   }
   return true;
@@ -258,7 +269,7 @@ export function isAutofillTargetInput(el) {
   if (!isUsableInput(el)) return false;
   const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
   if (tag !== "INPUT") return false;
-  const type = (readInputAttr(el, "type") || "text").toLowerCase();
+  const type = getInputType(el);
   if (
     type === "hidden" ||
     type === "search" ||
@@ -273,10 +284,20 @@ export function isAutofillTargetInput(el) {
   ) {
     return false;
   }
-  if (type === "password") return true;
+  if (type === "password") {
+    seenPasswordInputs.add(el);
+    return true;
+  }
 
   const ac = readInputAttr(el, "autocomplete").toLowerCase();
   const nameId = `${readInputAttr(el, "name")} ${readInputAttr(el, "id")}`;
+  if (
+    ac.includes("current-password") ||
+    ac.includes("new-password") ||
+    (PASSWORD_HINT_REGEX.test(nameId) && !ac.includes("username"))
+  ) {
+    return false;
+  }
   if (SEARCH_HINT_REGEX.test(nameId) && !ac.includes("username")) {
     return false;
   }
@@ -2334,6 +2355,10 @@ export function createContentController({
     if (target.tagName.toUpperCase() !== "INPUT") return;
     const type = getInputType(target);
     if (type === "password") {
+      seenPasswordInputs.add(target);
+      return;
+    }
+    if (seenPasswordInputs.has(target)) {
       return;
     }
     if (isAutofillTargetInputCached(target)) {
