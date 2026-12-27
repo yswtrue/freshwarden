@@ -2,10 +2,46 @@ use crate::error::StorageError;
 use crate::migrations::run_migrations;
 use crate::models::{AccountId, StoredAccountProfile, SyncSnapshot};
 use rusqlite::{
-    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+    params, Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
 };
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+static BUSY_RETRY_SEED: AtomicU64 = AtomicU64::new(0);
+
+fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(e, _)
+            if matches!(e.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
+/// Retries SQLite bootstrap operations that can bypass the busy handler during
+/// concurrent SHARED -> EXCLUSIVE upgrades (such as `PRAGMA journal_mode = WAL;`
+/// on a freshly created database).
+fn retry_on_busy<T, F>(mut op: F) -> Result<T, rusqlite::Error>
+where
+    F: FnMut() -> Result<T, rusqlite::Error>,
+{
+    let deadline = Instant::now() + SQLITE_BUSY_TIMEOUT;
+    let mut backoff_ms: u64 = 5;
+    loop {
+        match op() {
+            Err(ref err) if is_sqlite_busy(err) && Instant::now() < deadline => {
+                let jitter_ms = BUSY_RETRY_SEED.fetch_add(1, Ordering::Relaxed) % 7;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let sleep_dur = Duration::from_millis(backoff_ms.saturating_add(jitter_ms));
+                std::thread::sleep(sleep_dur.min(remaining));
+                backoff_ms = (backoff_ms * 2).min(50);
+            }
+            result => return result,
+        }
+    }
+}
 
 const UPSERT_ACCOUNT_SQL: &str = "
 INSERT INTO accounts (
@@ -55,10 +91,12 @@ impl VaultStore {
 
         let mut conn = Connection::open(path)?;
         // busy_timeout must be active before WAL mode and migrations so concurrent openers wait.
-        conn.execute_batch(
-            "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;",
-        )?;
-        run_migrations(&mut conn)?;
+        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        // Concurrent connections setting WAL on a fresh DB can trigger SQLITE_BUSY immediately
+        // during SHARED -> EXCLUSIVE upgrade without invoking SQLite's busy handler.
+        retry_on_busy(|| conn.execute_batch("PRAGMA journal_mode = WAL;"))?;
+        retry_on_busy(|| run_migrations(&mut conn))?;
 
         if !is_memory {
             enforce_restrictive_permissions(path)?;
