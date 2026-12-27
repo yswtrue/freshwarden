@@ -12,7 +12,7 @@ set -euo pipefail
 # Usage:
 #   packaging/ios/build-ios.sh [--profile release|debug] [--out-dir DIR]
 #                              [--targets "aarch64-apple-ios aarch64-apple-ios-sim"]
-#                              [--team-id TEAM_ID]
+#                              [--team-id TEAM_ID] [--bundle-id BUNDLE_ID]
 #                              [--expand-entitlements OUT_PATH [--entitlements SRC_PLIST]]
 #                              [--xcode-workspace PATH --scheme NAME]
 #                              [--app-bundle PATH --appex-bundle PATH]
@@ -40,6 +40,7 @@ PROFILE="${CARGO_PROFILE:-release}"
 OUT_DIR="${CARGO_TARGET_ROOT}/ios"
 TARGETS_RAW="${FW_IOS_TARGETS:-aarch64-apple-ios aarch64-apple-ios-sim}"
 TEAM_ID="${TEAM_ID:-}"
+BUNDLE_ID="${BUNDLE_ID:-}"
 EXPAND_OUT_PATH=""
 EXPAND_SRC_PLIST="${APPEX_ENTITLEMENTS}"
 XCODE_WORKSPACE=""
@@ -73,19 +74,88 @@ validate_team_id() {
   fi
 }
 
+validate_bundle_id() {
+  local bid="$1"
+  if [[ ! "${bid}" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*$ ]]; then
+    echo "Invalid --bundle-id '${bid}': expected a concrete reverse-DNS bundle identifier without Xcode macros." >&2
+    exit 1
+  fi
+}
+
+read_bundle_id_from_bundle() {
+  local bundle_dir="$1"
+  local info_plist="${bundle_dir}/Info.plist"
+  if [[ ! -f "${info_plist}" ]]; then
+    echo "Info.plist not found in bundle: ${info_plist}" >&2
+    exit 1
+  fi
+  local resolved=""
+  if command -v python3 >/dev/null 2>&1; then
+    resolved="$(python3 - "${info_plist}" <<'PY'
+import plistlib
+import sys
+
+with open(sys.argv[1], "rb") as f:
+    data = plistlib.load(f)
+bid = data.get("CFBundleIdentifier")
+if not isinstance(bid, str) or not bid.strip():
+    sys.exit(1)
+print(bid.strip())
+PY
+    )" || {
+      echo "Failed to read CFBundleIdentifier from ${info_plist}." >&2
+      exit 1
+    }
+  elif [[ -x "/usr/libexec/PlistBuddy" ]]; then
+    resolved="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "${info_plist}")" || {
+      echo "Failed to read CFBundleIdentifier from ${info_plist}." >&2
+      exit 1
+    }
+  else
+    echo "Cannot read CFBundleIdentifier from ${info_plist}: neither python3 nor PlistBuddy is available." >&2
+    exit 1
+  fi
+  validate_bundle_id "${resolved}"
+  printf '%s\n' "${resolved}"
+}
+
+assert_no_unresolved_entitlement_tokens() {
+  local plist_path="$1"
+  if grep -qE '\$\([^)]*\)' "${plist_path}"; then
+    local unresolved
+    unresolved="$(grep -oE '\$\([^)]*\)' "${plist_path}" | sort -u | tr '\n' ' ' || true)"
+    echo "Unresolved entitlement token(s) in ${plist_path}: ${unresolved}(pass --team-id <TEAM_ID> and --bundle-id <BUNDLE_ID>, or --app-bundle with a concrete CFBundleIdentifier in Info.plist)." >&2
+    return 1
+  fi
+}
+
 expand_entitlements() {
   local src="$1"
   local dst="$2"
   local tid="$3"
+  local bid="${4:-}"
+  local bundle_dir="${5:-${APP_BUNDLE}}"
   validate_team_id "${tid}"
   if [[ ! -f "${src}" ]]; then
     echo "Entitlements file not found: ${src}" >&2
     exit 1
   fi
-  sed \
-    -e "s|\$(TeamIdentifierPrefix)|${tid}.|g" \
-    -e "s|\$(AppIdentifierPrefix)|${tid}.|g" \
-    "${src}" > "${dst}"
+  if [[ -z "${bid}" && -n "${bundle_dir}" ]] && grep -qF '$(CFBundleIdentifier)' "${src}"; then
+    bid="$(read_bundle_id_from_bundle "${bundle_dir}")"
+  fi
+  local sed_args=(
+    -e "s|\$(TeamIdentifierPrefix)|${tid}.|g"
+    -e "s|\$(AppIdentifierPrefix)|${tid}.|g"
+  )
+  if [[ -n "${bid}" ]]; then
+    validate_bundle_id "${bid}"
+    sed_args+=(-e "s|\$(CFBundleIdentifier)|${bid}|g")
+  fi
+  sed "${sed_args[@]}" "${src}" > "${dst}"
+  if ! assert_no_unresolved_entitlement_tokens "${dst}"; then
+    rm -f "${dst}"
+    exit 1
+  fi
 }
 
 while [[ $# -gt 0 ]]; do
@@ -104,6 +174,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --team-id)
       TEAM_ID="${2:?--team-id requires an Apple Team ID}"
+      shift 2
+      ;;
+    --bundle-id)
+      BUNDLE_ID="${2:?--bundle-id requires a bundle identifier}"
       shift 2
       ;;
     --expand-entitlements)
@@ -163,6 +237,10 @@ if [[ -n "${TEAM_ID}" ]]; then
   validate_team_id "${TEAM_ID}"
 fi
 
+if [[ -n "${BUNDLE_ID}" ]]; then
+  validate_bundle_id "${BUNDLE_ID}"
+fi
+
 read -r -a TARGETS <<< "${TARGETS_RAW}"
 if [[ "${#TARGETS[@]}" -eq 0 ]]; then
   echo "--targets / FW_IOS_TARGETS must list at least one Rust target triple." >&2
@@ -179,12 +257,12 @@ if [[ -n "${EXPAND_OUT_PATH}" ]]; then
     exit 0
   fi
   if [[ -d "${EXPAND_OUT_PATH}" ]]; then
-    expand_entitlements "${RUNNER_ENTITLEMENTS}" "${EXPAND_OUT_PATH}/Runner.entitlements" "${TEAM_ID}"
-    expand_entitlements "${APPEX_ENTITLEMENTS}" "${EXPAND_OUT_PATH}/AutoFillExtension.entitlements" "${TEAM_ID}"
+    expand_entitlements "${RUNNER_ENTITLEMENTS}" "${EXPAND_OUT_PATH}/Runner.entitlements" "${TEAM_ID}" "${BUNDLE_ID}" "${APP_BUNDLE}"
+    expand_entitlements "${APPEX_ENTITLEMENTS}" "${EXPAND_OUT_PATH}/AutoFillExtension.entitlements" "${TEAM_ID}" "${BUNDLE_ID}" "${APPEX_BUNDLE}"
     echo "==> Expanded Runner.entitlements and AutoFillExtension.entitlements into ${EXPAND_OUT_PATH}"
   else
     mkdir -p "$(dirname "${EXPAND_OUT_PATH}")"
-    expand_entitlements "${EXPAND_SRC_PLIST}" "${EXPAND_OUT_PATH}" "${TEAM_ID}"
+    expand_entitlements "${EXPAND_SRC_PLIST}" "${EXPAND_OUT_PATH}" "${TEAM_ID}" "${BUNDLE_ID}" "${APP_BUNDLE}"
     echo "==> Expanded entitlements written to ${EXPAND_OUT_PATH}"
   fi
   exit 0
@@ -211,6 +289,9 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   fi
   if [[ -n "${TEAM_ID}" ]]; then
     echo "    expand \$(TeamIdentifierPrefix) / \$(AppIdentifierPrefix) -> ${TEAM_ID}."
+  fi
+  if [[ -n "${BUNDLE_ID}" ]]; then
+    echo "    expand \$(CFBundleIdentifier) -> ${BUNDLE_ID}"
   fi
   if [[ -n "${XCODE_WORKSPACE}" || -n "${XCODE_SCHEME}" ]]; then
     echo "    xcodebuild -workspace ${XCODE_WORKSPACE} -scheme ${XCODE_SCHEME} CODE_SIGNING_ALLOWED=NO build"
@@ -327,12 +408,13 @@ if [[ -n "${APP_BUNDLE}" || -n "${APPEX_BUNDLE}" ]]; then
       if [[ -n "${TEAM_ID}" ]]; then
         TMP_APPEX_ENTITLEMENTS="$(mktemp "${TMPDIR:-/tmp}/fw-ios-appex-entitlements.XXXXXX")"
         TMP_RUNNER_ENTITLEMENTS="$(mktemp "${TMPDIR:-/tmp}/fw-ios-runner-entitlements.XXXXXX")"
-        expand_entitlements "${APPEX_ENTITLEMENTS}" "${TMP_APPEX_ENTITLEMENTS}" "${TEAM_ID}"
-        expand_entitlements "${RUNNER_ENTITLEMENTS}" "${TMP_RUNNER_ENTITLEMENTS}" "${TEAM_ID}"
+        expand_entitlements "${APPEX_ENTITLEMENTS}" "${TMP_APPEX_ENTITLEMENTS}" "${TEAM_ID}" "" "${DEST_APPEX}"
+        expand_entitlements "${RUNNER_ENTITLEMENTS}" "${TMP_RUNNER_ENTITLEMENTS}" "${TEAM_ID}" "${BUNDLE_ID}" "${APP_BUNDLE}"
         APPEX_ENTITLEMENTS_TO_SIGN="${TMP_APPEX_ENTITLEMENTS}"
         RUNNER_ENTITLEMENTS_TO_SIGN="${TMP_RUNNER_ENTITLEMENTS}"
       else
-        echo "WARNING: --team-id not set; \$(AppIdentifierPrefix) remains unexpanded in entitlements." >&2
+        echo "Cannot sign entitlements without --team-id <ID> (or TEAM_ID env var): unresolved \$(AppIdentifierPrefix)/\$(CFBundleIdentifier) tokens remain." >&2
+        exit 1
       fi
     else
       if [[ -z "${TEAM_ID}" ]]; then
@@ -341,11 +423,14 @@ if [[ -n "${APP_BUNDLE}" || -n "${APPEX_BUNDLE}" ]]; then
       fi
       TMP_APPEX_ENTITLEMENTS="$(mktemp "${TMPDIR:-/tmp}/fw-ios-appex-entitlements.XXXXXX")"
       TMP_RUNNER_ENTITLEMENTS="$(mktemp "${TMPDIR:-/tmp}/fw-ios-runner-entitlements.XXXXXX")"
-      expand_entitlements "${APPEX_ENTITLEMENTS}" "${TMP_APPEX_ENTITLEMENTS}" "${TEAM_ID}"
-      expand_entitlements "${RUNNER_ENTITLEMENTS}" "${TMP_RUNNER_ENTITLEMENTS}" "${TEAM_ID}"
+      expand_entitlements "${APPEX_ENTITLEMENTS}" "${TMP_APPEX_ENTITLEMENTS}" "${TEAM_ID}" "" "${DEST_APPEX}"
+      expand_entitlements "${RUNNER_ENTITLEMENTS}" "${TMP_RUNNER_ENTITLEMENTS}" "${TEAM_ID}" "${BUNDLE_ID}" "${APP_BUNDLE}"
       APPEX_ENTITLEMENTS_TO_SIGN="${TMP_APPEX_ENTITLEMENTS}"
       RUNNER_ENTITLEMENTS_TO_SIGN="${TMP_RUNNER_ENTITLEMENTS}"
     fi
+
+    assert_no_unresolved_entitlement_tokens "${APPEX_ENTITLEMENTS_TO_SIGN}" || exit 1
+    assert_no_unresolved_entitlement_tokens "${RUNNER_ENTITLEMENTS_TO_SIGN}" || exit 1
 
     echo "==> Signing iOS extension bundle with identity '${CODESIGN_IDENTITY}'"
     codesign "${SIGN_ARGS[@]}" \

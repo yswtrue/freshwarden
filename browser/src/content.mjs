@@ -2398,16 +2398,23 @@ export function createContentController({
     }
 
     const form = typeof btn.closest === "function" ? btn.closest("form") : null;
-    const btnType = (readInputAttr(btn, "type") || "").toLowerCase();
-    if (btnType === "reset") return;
+    const tagName = btn.tagName?.toUpperCase?.() || "";
+    const rawExplicitType = typeof btn.getAttribute === "function" ? btn.getAttribute("type") : null;
+    const explicitType =
+      typeof rawExplicitType === "string" ? rawExplicitType.trim().toLowerCase() : "";
+    const btnType = (readInputAttr(btn, "type") || "").trim().toLowerCase();
+    if (explicitType === "reset" || btnType === "reset") return;
     const btnText = (btn.textContent || readInputAttr(btn, "value") || "").toLowerCase();
+    const isExplicitSubmit =
+      explicitType === "submit" || (tagName === "INPUT" && btnType === "submit");
     const looksLikeSubmit =
-      btnType === "submit" ||
+      isExplicitSubmit ||
       /sign\s*in|log\s*in|login|submit|continue|next|save|update|登录|登陆|提交|保存|更新|继续/.test(
         btnText,
       );
+    const hasFormOwner = Boolean(form || readInputAttr(btn, "form").trim());
     const isImplicitFormSubmit =
-      Boolean(form) && btn.tagName?.toUpperCase() === "BUTTON" && btnType === "";
+      tagName === "BUTTON" && explicitType === "" && hasFormOwner;
     if (!looksLikeSubmit && !isImplicitFormSubmit) return;
 
     const scope = form ?? doc;

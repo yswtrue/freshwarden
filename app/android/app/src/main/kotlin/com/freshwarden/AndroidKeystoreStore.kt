@@ -52,7 +52,8 @@ class AndroidKeystoreStore(context: Context) {
      *
      * If the existing biometric-bound Keystore key was permanently invalidated (for example after
      * adding or removing fingerprints/face biometrics in Android Settings), deletes the stale
-     * alias, regenerates a fresh biometric-bound key, and retries initialization once.
+     * alias, purges all stale wrapped `UserKey` entries and the active account pointer from
+     * preferences, regenerates a fresh biometric-bound key, and retries initialization once.
      */
     fun prepareUserKeyEncryptCipher(): Cipher {
         val key = getOrCreateBiometricKey()
@@ -72,8 +73,20 @@ class AndroidKeystoreStore(context: Context) {
 
     private fun recreateBiometricEncryptCipher(): Cipher {
         loadKeyStore().deleteEntry(USER_KEY_ALIAS)
+        purgeWrappedUserKeys()
         val newKey = generateAesGcmKey(alias = USER_KEY_ALIAS, requireBiometric = true)
         return initEncryptCipher(newKey)
+    }
+
+    private fun purgeWrappedUserKeys() {
+        val editor = prefs.edit()
+        for (key in prefs.all.keys) {
+            if (key.startsWith(WRAPPED_USER_KEY_PREFIX)) {
+                editor.remove(key)
+            }
+        }
+        editor.remove(ACTIVE_ACCOUNT_KEY)
+        editor.apply()
     }
 
     /** Prepares a decryption `Cipher` for unwrapping the stored `UserKey` via `BiometricPrompt.CryptoObject`. */
@@ -334,7 +347,7 @@ class AndroidKeystoreStore(context: Context) {
     }
 
     private fun wrappedUserKeyPrefKey(accountId: String): String =
-        "wrapped_uk_${sha256Hex("${accountId.length}:$accountId")}"
+        "$WRAPPED_USER_KEY_PREFIX${sha256Hex("${accountId.length}:$accountId")}"
 
     private fun secretPrefKey(accountId: String, key: String): String =
         "sec_${sha256Hex("${accountId.length}:$accountId:${key.length}:$key")}"
@@ -356,6 +369,7 @@ class AndroidKeystoreStore(context: Context) {
         private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
         private const val PREFS_NAME = "freshwarden_keystore_prefs"
         private const val ACTIVE_ACCOUNT_KEY = "active_account_id"
+        private const val WRAPPED_USER_KEY_PREFIX = "wrapped_uk_"
         private const val VAULT_DB_FILE_NAME = "vault.db"
         private const val WRAPPED_USER_KEY_AAD_KEY = "__wrapped_user_key__"
         private const val ENVELOPE_VERSION_V1: Byte = 0x01

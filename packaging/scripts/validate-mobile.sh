@@ -118,7 +118,8 @@ fi
 mkdir -p "${TMP_DIR}/ios-entitlements"
 if bash "${REPO_ROOT}/packaging/ios/build-ios.sh" \
   --expand-entitlements "${TMP_DIR}/ios-entitlements" \
-  --team-id "ABCDE12345" >/dev/null 2>&1; then
+  --team-id "ABCDE12345" \
+  --bundle-id "com.freshwarden.app" >/dev/null 2>&1; then
   if python3 - "${TMP_DIR}/ios-entitlements" <<'PY'
 import pathlib
 import plistlib
@@ -127,12 +128,15 @@ import sys
 out_dir = pathlib.Path(sys.argv[1])
 expected_kc = {
     "Runner.entitlements": [
-        "ABCDE12345.$(CFBundleIdentifier)",
+        "ABCDE12345.com.freshwarden.app",
         "ABCDE12345.com.freshwarden.shared",
     ],
     "AutoFillExtension.entitlements": ["ABCDE12345.com.freshwarden.shared"],
 }
 for name, want_kc in expected_kc.items():
+    raw_text = (out_dir / name).read_text(encoding="utf-8")
+    if "$(" in raw_text:
+        raise SystemExit(f"{name}: unresolved Xcode macro token remained in expanded plist")
     with (out_dir / name).open("rb") as f:
         data = plistlib.load(f)
     if data.get("com.apple.developer.authentication-services.autofill-credential-provider") is not True:
@@ -143,12 +147,107 @@ for name, want_kc in expected_kc.items():
         raise SystemExit(f"{name}: unexpected keychain groups {data.get('keychain-access-groups')!r}")
 PY
   then
-    ok "build-ios.sh --expand-entitlements expands Runner and AutoFillExtension entitlements cleanly"
+    ok "build-ios.sh --expand-entitlements --bundle-id expands Runner and AutoFillExtension entitlements cleanly"
   else
     fail "build-ios.sh expanded entitlements content invalid"
   fi
 else
-  fail "build-ios.sh --expand-entitlements failed"
+  fail "build-ios.sh --expand-entitlements --bundle-id failed"
+fi
+
+# Verify CFBundleIdentifier resolution from --app-bundle/Info.plist
+mkdir -p "${TMP_DIR}/FakeRunner.app" "${TMP_DIR}/ios-entitlements-from-app"
+cat > "${TMP_DIR}/FakeRunner.app/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.freshwarden.fromplist</string>
+</dict>
+</plist>
+EOF
+if bash "${REPO_ROOT}/packaging/ios/build-ios.sh" \
+  --expand-entitlements "${TMP_DIR}/ios-entitlements-from-app" \
+  --team-id "ABCDE12345" \
+  --app-bundle "${TMP_DIR}/FakeRunner.app" >/dev/null 2>&1; then
+  if python3 - "${TMP_DIR}/ios-entitlements-from-app/Runner.entitlements" <<'PY'
+import pathlib
+import plistlib
+import sys
+
+p = pathlib.Path(sys.argv[1])
+if "$(" in p.read_text(encoding="utf-8"):
+    raise SystemExit("unresolved token remained")
+with p.open("rb") as f:
+    data = plistlib.load(f)
+want = ["ABCDE12345.com.freshwarden.fromplist", "ABCDE12345.com.freshwarden.shared"]
+if data.get("keychain-access-groups") != want:
+    raise SystemExit(f"unexpected keychain groups: {data.get('keychain-access-groups')!r}")
+PY
+  then
+    ok "build-ios.sh --expand-entitlements reads CFBundleIdentifier from --app-bundle/Info.plist"
+  else
+    fail "build-ios.sh --app-bundle Info.plist expansion produced unexpected output"
+  fi
+else
+  fail "build-ios.sh --expand-entitlements --app-bundle failed"
+fi
+
+# Verify fail-closed behavior when $(CFBundleIdentifier) or any $(...) token remains unexpanded
+mkdir -p "${TMP_DIR}/ios-entitlements-unexpanded"
+if bash "${REPO_ROOT}/packaging/ios/build-ios.sh" \
+  --expand-entitlements "${TMP_DIR}/ios-entitlements-unexpanded" \
+  --team-id "ABCDE12345" >/dev/null 2>&1; then
+  fail "build-ios.sh --expand-entitlements must fail closed when CFBundleIdentifier is unexpanded"
+elif [[ -f "${TMP_DIR}/ios-entitlements-unexpanded/Runner.entitlements" ]]; then
+  fail "build-ios.sh left unexpanded Runner.entitlements behind after failing closed"
+else
+  ok 'build-ios.sh fails closed when $(CFBundleIdentifier) is unexpanded'
+fi
+
+mkdir -p "${TMP_DIR}/MacroRunner.app" "${TMP_DIR}/ios-entitlements-macro"
+cat > "${TMP_DIR}/MacroRunner.app/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+</dict>
+</plist>
+EOF
+if bash "${REPO_ROOT}/packaging/ios/build-ios.sh" \
+  --expand-entitlements "${TMP_DIR}/ios-entitlements-macro" \
+  --team-id "ABCDE12345" \
+  --app-bundle "${TMP_DIR}/MacroRunner.app" >/dev/null 2>&1; then
+  fail "build-ios.sh must fail closed when Info.plist CFBundleIdentifier is still an Xcode macro"
+else
+  ok "build-ios.sh fails closed when Info.plist CFBundleIdentifier contains an unresolved macro"
+fi
+
+cat > "${TMP_DIR}/unknown-macro.entitlements" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>keychain-access-groups</key>
+  <array>
+    <string>$(AppIdentifierPrefix)$(UnknownToken)</string>
+  </array>
+</dict>
+</plist>
+EOF
+if bash "${REPO_ROOT}/packaging/ios/build-ios.sh" \
+  --expand-entitlements "${TMP_DIR}/unknown-macro-out.entitlements" \
+  --entitlements "${TMP_DIR}/unknown-macro.entitlements" \
+  --team-id "ABCDE12345" \
+  --bundle-id "com.freshwarden.app" >/dev/null 2>&1; then
+  fail 'build-ios.sh must fail closed when an arbitrary $(...) token remains unexpanded'
+elif [[ -f "${TMP_DIR}/unknown-macro-out.entitlements" ]]; then
+  fail "build-ios.sh left output file behind after failing closed on unknown macro"
+else
+  ok 'build-ios.sh fails closed when any unresolved $(...) token remains'
 fi
 
 # 3. Structured Python validations
@@ -486,6 +585,40 @@ if not android_hits:
     ok("zero forbidden JNI tokens (NewStringUTF, GetStringUTFChars, freeNativeString) in app/android/")
 else:
     fail(f"forbidden JNI tokens found in app/android/: {android_hits}")
+
+# Verify AndroidKeystoreStore purges stale wrapped_uk_* prefs and ACTIVE_ACCOUNT_KEY when recreating USER_KEY_ALIAS
+def extract_brace_body(code: str, pattern: str) -> str:
+    m = re.search(pattern, code, re.S)
+    if not m:
+        return ""
+    start = m.end() - 1
+    depth = 0
+    for idx in range(start, len(code)):
+        ch = code[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return code[start + 1 : idx]
+    return ""
+
+ks_path = root / "app/android/app/src/main/kotlin/com/freshwarden/AndroidKeystoreStore.kt"
+if ks_path.is_file():
+    ks_code = strip_c_like_comments(ks_path.read_text(encoding="utf-8"))
+    recreate_body = extract_brace_body(ks_code, r"fun\s+recreateBiometricEncryptCipher\s*\([^)]*\)\s*:\s*Cipher\s*\{")
+    purge_body = extract_brace_body(ks_code, r"fun\s+purgeWrappedUserKeys\s*\([^)]*\)\s*\{")
+    combined_body = recreate_body + "\n" + purge_body
+    if (
+        "deleteEntry(USER_KEY_ALIAS)" in recreate_body
+        and ("purgeWrappedUserKeys()" in recreate_body or "WRAPPED_USER_KEY_PREFIX" in recreate_body)
+        and ("WRAPPED_USER_KEY_PREFIX" in combined_body or '"wrapped_uk_"' in combined_body)
+        and "ACTIVE_ACCOUNT_KEY" in combined_body
+        and "editor.remove(" in combined_body
+    ):
+        ok("AndroidKeystoreStore.recreateBiometricEncryptCipher purges stale wrapped_uk_* keys and ACTIVE_ACCOUNT_KEY")
+    else:
+        fail("AndroidKeystoreStore.recreateBiometricEncryptCipher must purge wrapped_uk_* prefs and ACTIVE_ACCOUNT_KEY when deleting USER_KEY_ALIAS")
 
 # --- Exact 8-method com.freshwarden/mobile_platform parity ---
 EXPECTED_METHODS = {

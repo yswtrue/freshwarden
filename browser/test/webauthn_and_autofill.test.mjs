@@ -3627,3 +3627,164 @@ test("handleSpaSubmitClick ignores non-submit buttons inside form (Show password
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(captured.length, 4, 'SPA [role="button"] Continue inside <form> must capture');
 });
+
+test("handleSpaSubmitClick ignores unattributed <button> outside <form> even when DOM .type defaults to 'submit'", async () => {
+  const doc = createMockDocument();
+  const win = {
+    location: { origin: "https://spa.example.com", href: "https://spa.example.com/login" },
+    innerWidth: 1280,
+    innerHeight: 720,
+    addEventListener() {},
+    removeEventListener() {},
+    requestAnimationFrame(cb) {
+      cb();
+      return 1;
+    },
+    cancelAnimationFrame() {},
+    postMessage() {},
+  };
+
+  const captured = [];
+  const runtime = {
+    sendMessage(msg, cb) {
+      if (msg.type === "freshwarden:capture-login") {
+        captured.push(msg);
+        cb({
+          ok: true,
+          data: {
+            action: "save",
+            token: `tok-spa-unwrapped-${captured.length}`,
+            origin: "https://spa.example.com",
+            username: msg.username ?? "",
+          },
+        });
+        return;
+      }
+      cb({ ok: true, data: null });
+    },
+  };
+
+  const controller = createContentController({ doc, win, runtime });
+  controller.start();
+
+  // SPA login page without a <form> wrapper: inputs live directly in doc.
+  const userInput = new MockElement("input");
+  userInput.type = "email";
+  userInput.setAttribute("type", "email");
+  userInput.value = "bob@example.com";
+  const pwInput = new MockElement("input");
+  pwInput.type = "password";
+  pwInput.setAttribute("type", "password");
+  pwInput.value = "s3cr3t-spa-pass";
+  doc.body.appendChild(userInput);
+  doc.body.appendChild(pwInput);
+  doc.querySelectorAll = (sel) => {
+    if (sel === 'input[type="password"]') return [pwInput];
+    if (sel === 'input[type="email"]' || sel.includes('input[type="email"]')) return [userInput];
+    return [];
+  };
+
+  const makeBrowserButtonOutsideForm = ({
+    tag = "button",
+    explicitType = null,
+    domType = tag === "button" ? "submit" : "",
+    formAttr = null,
+    text = "",
+    value = null,
+  } = {}) => {
+    const el = new MockElement(tag);
+    // Simulate real-browser HTMLButtonElement.prototype.type defaulting to "submit"
+    // even when getAttribute("type") is null and the button is outside <form>.
+    el.type = domType;
+    if (explicitType !== null) {
+      el.setAttribute("type", explicitType);
+    }
+    if (formAttr !== null) {
+      el.setAttribute("form", formAttr);
+    }
+    if (value !== null) {
+      el.setAttribute("value", value);
+    }
+    el.textContent = text;
+    el.closest = (sel) => {
+      if (sel === "form") return null;
+      if (sel.includes("button") || sel.includes('input[type="submit"]')) return el;
+      return null;
+    };
+    doc.body.appendChild(el);
+    return el;
+  };
+
+  const showPwBtn = makeBrowserButtonOutsideForm({ text: "Show password" });
+  const cancelBtn = makeBrowserButtonOutsideForm({ text: "Cancel" });
+  const forgotBtn = makeBrowserButtonOutsideForm({ text: "Forgot password?" });
+  const menuBtn = makeBrowserButtonOutsideForm({ text: "Menu" });
+  const explicitButtonWithFormAttr = makeBrowserButtonOutsideForm({
+    explicitType: "button",
+    domType: "button",
+    formAttr: "login-form",
+    text: "Show password",
+  });
+
+  // Verify the mock faithfully reproduces real-browser DOM behavior.
+  assert.equal(showPwBtn.type, "submit");
+  assert.equal(showPwBtn.getAttribute("type"), null);
+
+  for (const btn of [showPwBtn, cancelBtn, forgotBtn, menuBtn, explicitButtonWithFormAttr]) {
+    controller.handleSpaSubmitClick({ target: btn });
+  }
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(
+    captured.length,
+    0,
+    "unattributed <button> outside <form> with defaulted .type='submit' must NOT trigger capture",
+  );
+  assert.equal(
+    doc.getElementById("freshwarden-save-update-bar"),
+    null,
+    "unattributed <button> outside <form> must NOT show save/update banner",
+  );
+
+  // Explicit <button type="submit"> outside <form> DOES capture.
+  const explicitSubmitBtn = makeBrowserButtonOutsideForm({
+    explicitType: "submit",
+    domType: "submit",
+    text: "Go",
+  });
+  controller.handleSpaSubmitClick({ target: explicitSubmitBtn });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(captured.length, 1, 'explicit <button type="submit"> outside <form> must capture');
+  assert.equal(captured[0].username, "bob@example.com");
+  assert.equal(captured[0].password, "s3cr3t-spa-pass");
+
+  // Unattributed <button form="login-form"> outside <form> (implicit form submit via form attr) DOES capture.
+  controller.handlePageHide();
+  const formAttrSubmitBtn = makeBrowserButtonOutsideForm({
+    formAttr: "login-form",
+    text: "Go",
+  });
+  assert.equal(formAttrSubmitBtn.getAttribute("type"), null);
+  assert.equal(formAttrSubmitBtn.type, "submit");
+  controller.handleSpaSubmitClick({ target: formAttrSubmitBtn });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(captured.length, 2, 'implicit <button form="login-form"> outside <form> must capture');
+
+  // Unattributed <button>Sign in</button> outside <form> (submit keyword text) DOES capture.
+  controller.handlePageHide();
+  const spaSignInBtn = makeBrowserButtonOutsideForm({ text: "Sign in" });
+  controller.handleSpaSubmitClick({ target: spaSignInBtn });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(captured.length, 3, 'unattributed SPA <button>Sign in</button> outside <form> must capture');
+
+  // <input type="submit" value="Go"> outside <form> DOES capture.
+  controller.handlePageHide();
+  const inputSubmitBtn = makeBrowserButtonOutsideForm({
+    tag: "input",
+    explicitType: "submit",
+    domType: "submit",
+    value: "Go",
+  });
+  controller.handleSpaSubmitClick({ target: inputSubmitBtn });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(captured.length, 4, '<input type="submit"> outside <form> must capture');
+});
