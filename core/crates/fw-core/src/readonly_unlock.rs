@@ -690,4 +690,100 @@ mod tests {
         assert!(session.list_passkeys("other.example.com").is_empty());
         assert!(session.list_passkeys("com").is_empty());
     }
+
+    #[test]
+    fn org_profile_hint_rejects_unrecognized_non_empty_and_allows_blank_or_absent() {
+        let dir = TempDir::new("org-profile-hint");
+        let db_path = dir.0.join("vault.db");
+        let account_id = AccountId("acct-ro-org-hint".to_string());
+        let user_key = seed_v2_store(&db_path, &account_id.0, false);
+        let crypto = DefaultCryptoEngine;
+
+        let load_with_org_hint = |hint_field: Option<(&str, &str)>| {
+            let mut store = VaultStore::open(&db_path).expect("open rw store");
+            let profile = store
+                .get_account_profile(&account_id)
+                .expect("load profile")
+                .expect("profile present");
+            let mut organizations = store
+                .list_raw_organizations(&account_id)
+                .expect("list orgs");
+            let collections = store
+                .list_raw_collections(&account_id)
+                .expect("list collections");
+            let folders = store.list_raw_folders(&account_id).expect("list folders");
+            let ciphers = store.list_raw_ciphers(&account_id).expect("list ciphers");
+            let mut org_val: serde_json::Value =
+                serde_json::from_str(&organizations[0]).expect("parse org json");
+            let org_obj = org_val.as_object_mut().expect("org object");
+            org_obj.remove("encryptionProfile");
+            org_obj.remove("encryption_profile");
+            if let Some((k, v)) = hint_field {
+                org_obj.insert(k.to_string(), json!(v));
+            }
+            organizations[0] = org_val.to_string();
+            let keyed = |rows: Vec<String>| -> Vec<(String, String)> {
+                rows.into_iter()
+                    .map(|s| {
+                        let v: serde_json::Value = serde_json::from_str(&s).expect("json");
+                        let id = v["id"].as_str().expect("id").to_string();
+                        (id, s)
+                    })
+                    .collect()
+            };
+            let snap = SyncSnapshot {
+                profile,
+                organizations: keyed(organizations),
+                collections: keyed(collections),
+                folders: keyed(folders),
+                ciphers: keyed(ciphers),
+            };
+            store.replace_sync_snapshot(&snap).expect("replace snap");
+            drop(store);
+
+            let ro = VaultStore::open_read_only(&db_path).expect("open ro store");
+            ReadOnlyVaultSession::unlock_with_user_key(
+                &crypto,
+                &ro,
+                &account_id,
+                UserKey::new(user_key.as_bytes().to_vec()),
+            )
+        };
+
+        let err_v3 = load_with_org_hint(Some(("encryptionProfile", "v3")))
+            .err()
+            .expect("unrecognized org encryptionProfile must fail closed");
+        assert_eq!(
+            err_v3,
+            CoreError::Crypto(fw_crypto::CryptoError::UnsupportedEncryptionVersion(
+                "v3".to_string()
+            ))
+        );
+
+        let err_legacy = load_with_org_hint(Some(("encryption_profile", " legacy ")))
+            .err()
+            .expect("unrecognized org encryption_profile must fail closed");
+        assert_eq!(
+            err_legacy,
+            CoreError::Crypto(fw_crypto::CryptoError::UnsupportedEncryptionVersion(
+                "legacy".to_string()
+            ))
+        );
+
+        let session_blank = load_with_org_hint(Some(("encryptionProfile", "   ")))
+            .expect("whitespace-only org profile hint must be allowed");
+        assert_eq!(session_blank.organizations.len(), 1);
+        assert_eq!(
+            session_blank.organizations["org-v2"].profile,
+            EncryptionProfile::V2
+        );
+
+        let session_absent =
+            load_with_org_hint(None).expect("absent org profile hint must be allowed");
+        assert_eq!(session_absent.organizations.len(), 1);
+        assert_eq!(
+            session_absent.organizations["org-v2"].profile,
+            EncryptionProfile::V2
+        );
+    }
 }

@@ -489,8 +489,22 @@ pub(crate) fn build_session_from_snapshot<'a>(
             continue;
         };
         let detected = detect_profile(&enc_org_key);
-        let explicit_profile = get_json_str(obj, &["encryptionProfile", "encryption_profile"])
-            .and_then(|s| parse_profile_hint(&s));
+        let explicit_profile = match get_json_str(obj, &["encryptionProfile", "encryption_profile"])
+        {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(parse_profile_hint(trimmed).ok_or_else(|| {
+                        CoreError::Crypto(CryptoError::UnsupportedEncryptionVersion(
+                            trimmed.to_string(),
+                        ))
+                    })?)
+                }
+            }
+            None => None,
+        };
         if let Some(ref ep) = explicit_profile {
             if (*ep == EncryptionProfile::V1 && detected == EncryptionProfile::V2)
                 || matches!(detected, EncryptionProfile::Unknown(_))
