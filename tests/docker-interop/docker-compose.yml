@@ -1,6 +1,8 @@
 services:
   vaultwarden:
     image: vaultwarden/server:latest
+    depends_on:
+      - mailpit
     ports:
       - "${VW_PORT:-18080}:80"
     environment:
@@ -9,6 +11,10 @@ services:
       SIGNUPS_VERIFY: "false"
       WEBSOCKET_ENABLED: "true"
       ROCKET_LOG: "warn"
+      SMTP_HOST: "mailpit"
+      SMTP_PORT: "1025"
+      SMTP_SECURITY: "off"
+      SMTP_FROM: "noreply@interop.local"
     tmpfs:
       - /data
 

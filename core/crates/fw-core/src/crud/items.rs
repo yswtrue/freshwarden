@@ -135,7 +135,14 @@ impl VaultCore {
             (session.account_id.clone(), raw)
         };
 
-        let saved = api_call_with_refresh!(self, |token| self.api.create_cipher(token, &body))?;
+        let saved = if body.organization_id.is_some() {
+            let cols = body.collection_ids.clone();
+            api_call_with_refresh!(self, |token| self
+                .api
+                .create_org_cipher(token, &body, &cols))?
+        } else {
+            api_call_with_refresh!(self, |token| self.api.create_cipher(token, &body))?
+        };
         let saved_id = saved
             .id
             .clone()

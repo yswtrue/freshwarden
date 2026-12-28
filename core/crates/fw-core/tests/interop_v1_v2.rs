@@ -187,10 +187,16 @@ struct OfflineReadonlyCheck<'a> {
     cipher_id: &'a str,
     expected_name: &'a str,
     attachment: Option<(&'a str, &'a [u8])>,
+    verifying_key: Option<Vec<u8>>,
 }
 
 async fn assert_offline_readonly(check: OfflineReadonlyCheck<'_>) -> Result<(), String> {
     let offline_secrets = Arc::new(InMemorySecretStore::new());
+    if let Some(vk) = check.verifying_key.as_deref() {
+        offline_secrets
+            .set_secret(check.account_id, "verifying_key", vk)
+            .map_err(|err| format!("seed offline verifying_key failed: {err}"))?;
+    }
     let mut offline_core = build_core(check.endpoints, check.db_path, offline_secrets)?;
     offline_core
         .unlock_with_password(check.account_id, check.password)
@@ -414,6 +420,7 @@ async fn run_vaultwarden_v1_interop(
         attachment: uploaded_att_id
             .as_deref()
             .map(|id| (id, att_payload.as_slice())),
+        verifying_key: None,
     })
     .await?;
 
@@ -938,6 +945,10 @@ async fn run_official_bitwarden_v2_interop(
     }
 
     // Offline read-only verification for the personal v2 cipher + cached attachment.
+    let offline_verifying_key = secrets
+        .get_secret(&account_id, "verifying_key")
+        .map_err(|err| format!("read verifying_key for offline check: {err}"))?
+        .map(|b| b.to_vec());
     assert_offline_readonly(OfflineReadonlyCheck {
         endpoints,
         db_path,
@@ -946,6 +957,7 @@ async fn run_official_bitwarden_v2_interop(
         cipher_id: &created_personal.id,
         expected_name: &updated_personal_name,
         attachment: Some((&personal_att_meta.id, &personal_att_bytes)),
+        verifying_key: offline_verifying_key,
     })
     .await?;
 
@@ -1075,79 +1087,99 @@ async fn test_official_bitwarden_v2_personal_org_per_cipher_key_roundtrip() {
 #[tokio::test]
 #[ignore = "requires live Vaultwarden 1.38+ server credentials via FW_TEST_VW_* env vars"]
 async fn test_vaultwarden_blob_cipher_roundtrip() {
-    use fw_crypto::{ContainerKey, CryptoEngine as _, EncryptContext};
-    use serde_json::json;
-
     let vw_url = required_env("FW_TEST_VW_URL");
     let email = required_env("FW_TEST_VW_EMAIL");
     let password = required_env("FW_TEST_VW_PASSWORD");
 
     let endpoints = resolve_endpoints(&vw_url).expect("valid FW_TEST_VW_URL");
+    if let Err(err) = run_vaultwarden_blob_cipher_roundtrip(endpoints, &email, &password).await {
+        panic!("Vaultwarden blob cipher live interop failed: {err}");
+    }
+}
+
+async fn run_vaultwarden_blob_cipher_roundtrip(
+    endpoints: ServerEndpoints,
+    email: &str,
+    password: &str,
+) -> Result<(), String> {
+    use fw_crypto::{ContainerKey, CryptoEngine as _, EncryptContext};
+    use serde_json::json;
+
     let temp_db = TempSqliteDb::new("vw_blob");
     let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
-    let mut core = build_core(endpoints.clone(), temp_db.path(), Arc::clone(&secrets))
-        .expect("construct VaultCore");
+    let mut core = build_core(endpoints.clone(), temp_db.path(), Arc::clone(&secrets))?;
     let account_id = core
-        .login_password(&email, &password, None, None)
+        .login_password(email, password, None, None)
         .await
-        .expect("Vaultwarden login failed");
+        .map_err(|err| format!("Vaultwarden login failed: {err}"))?;
 
     let api = BitwardenApiClient::new(endpoints, "fw-interop-blob".into(), "FreshWarden".into())
-        .expect("api");
+        .map_err(|err| format!("api: {err}"))?;
     let access_bytes = secrets
         .get_secret(&account_id, "access_token")
-        .expect("get access_token")
-        .expect("access_token present");
-    let access_token = String::from_utf8(access_bytes.to_vec()).expect("utf8 token");
+        .map_err(|err| format!("get access_token: {err}"))?
+        .ok_or("access_token present")?;
+    let access_token =
+        String::from_utf8(access_bytes.to_vec()).map_err(|err| format!("utf8 token: {err}"))?;
 
     let engine = DefaultCryptoEngine;
-    let store = VaultStore::open(temp_db.path()).expect("reopen store");
+    let store = VaultStore::open(temp_db.path()).map_err(|err| format!("reopen store: {err}"))?;
     let profile = store
         .get_account_profile(&account_id)
-        .expect("get profile")
-        .expect("profile exists");
-    let kdf_val: Value = serde_json::from_str(&profile.kdf_json).expect("kdf json");
-    let kdf = match kdf_val.get("kdf").and_then(Value::as_u64).unwrap_or(0) {
+        .map_err(|err| format!("get profile: {err}"))?
+        .ok_or("profile exists")?;
+    let kdf_val: Value =
+        serde_json::from_str(&profile.kdf_json).map_err(|err| format!("kdf json: {err}"))?;
+    let kdf = match kdf_val
+        .get("Kdf")
+        .or_else(|| kdf_val.get("kdf"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+    {
         1 => fw_crypto::KdfConfig::Argon2id {
             iterations: kdf_val
-                .get("kdfIterations")
+                .get("KdfIterations")
+                .or_else(|| kdf_val.get("kdfIterations"))
                 .or_else(|| kdf_val.get("iterations"))
                 .and_then(Value::as_u64)
                 .unwrap_or(3) as u32,
             memory_mb: kdf_val
-                .get("kdfMemory")
+                .get("KdfMemory")
+                .or_else(|| kdf_val.get("kdfMemory"))
                 .or_else(|| kdf_val.get("memory"))
                 .and_then(Value::as_u64)
                 .unwrap_or(64) as u32,
             parallelism: kdf_val
-                .get("kdfParallelism")
+                .get("KdfParallelism")
+                .or_else(|| kdf_val.get("kdfParallelism"))
                 .or_else(|| kdf_val.get("parallelism"))
                 .and_then(Value::as_u64)
                 .unwrap_or(4) as u32,
         },
         _ => fw_crypto::KdfConfig::Pbkdf2Sha256 {
             iterations: kdf_val
-                .get("kdfIterations")
+                .get("KdfIterations")
+                .or_else(|| kdf_val.get("kdfIterations"))
                 .or_else(|| kdf_val.get("iterations"))
                 .and_then(Value::as_u64)
                 .unwrap_or(600_000) as u32,
         },
     };
     let mk = engine
-        .derive_master_key(&email, &password, &kdf)
-        .expect("derive mk");
+        .derive_master_key(email, password, &kdf)
+        .map_err(|err| format!("derive mk: {err}"))?;
     let user_key = engine
         .unwrap_user_key(
             &mk,
             &fw_crypto::EncryptedBlob(profile.encrypted_profile_key.clone()),
         )
-        .expect("unwrap user key");
+        .map_err(|err| format!("unwrap user key: {err}"))?;
     let ck = engine
         .generate_cipher_key(&EncryptionProfile::V1)
-        .expect("generate ck");
+        .map_err(|err| format!("generate ck: {err}"))?;
     let enc_ck = engine
         .encrypt_v1(ck.as_bytes(), user_key.as_bytes())
-        .expect("wrap ck");
+        .map_err(|err| format!("wrap ck: {err}"))?;
     let tag = Uuid::new_v4().to_string();
     let sealed = engine
         .seal_cipher_blob(
@@ -1160,7 +1192,7 @@ async fn test_vaultwarden_blob_cipher_roundtrip() {
                     "password": "blob-initial-password!"
                 }
             }))
-            .expect("serialize blob"),
+            .map_err(|err| format!("serialize blob: {err}"))?,
             &EncryptContext {
                 container_profile: EncryptionProfile::V1,
                 container_key: ContainerKey::User(&user_key),
@@ -1170,7 +1202,7 @@ async fn test_vaultwarden_blob_cipher_roundtrip() {
                 allow_explicit_org_v1_downgrade: false,
             },
         )
-        .expect("seal blob");
+        .map_err(|err| format!("seal blob: {err}"))?;
 
     let mut raw = RawCipherJson {
         cipher_type: 1,
@@ -1182,12 +1214,21 @@ async fn test_vaultwarden_blob_cipher_roundtrip() {
     let created = api
         .create_cipher(&access_token, &raw)
         .await
-        .expect("POST blob cipher to Vaultwarden");
-    let cipher_id = created.id.clone().expect("created id");
+        .map_err(|err| format!("POST blob cipher to Vaultwarden failed: {err}"))?;
+    let cipher_id = created.id.clone().ok_or("created id")?;
 
-    core.sync().await.expect("sync blob cipher");
-    let mut item = core.get_item(&cipher_id).expect("decrypt blob cipher");
-    assert_eq!(item.name, format!("fw-blob-{tag}"));
+    core.sync()
+        .await
+        .map_err(|err| format!("sync blob cipher: {err}"))?;
+    let mut item = core
+        .get_item(&cipher_id)
+        .map_err(|err| format!("decrypt blob cipher: {err}"))?;
+    if item.name != format!("fw-blob-{tag}") {
+        return Err(format!(
+            "blob name mismatch: expected fw-blob-{tag}, got {}",
+            item.name
+        ));
+    }
     item.name = format!("fw-blob-updated-{tag}");
     if let VaultItemData::Login(ref mut l) = item.data {
         l.password = Some("blob-rotated-password!".to_string());
@@ -1195,26 +1236,582 @@ async fn test_vaultwarden_blob_cipher_roundtrip() {
     let updated = core
         .update_item(&cipher_id, item)
         .await
-        .expect("update blob cipher");
-    assert_eq!(updated.name, format!("fw-blob-updated-{tag}"));
+        .map_err(|err| format!("update blob cipher: {err}"))?;
+    if updated.name != format!("fw-blob-updated-{tag}") {
+        return Err(format!(
+            "updated blob name mismatch: expected fw-blob-updated-{tag}, got {}",
+            updated.name
+        ));
+    }
 
-    core.sync().await.expect("re-sync updated blob cipher");
-    let refetched = core.get_item(&cipher_id).expect("refetched blob cipher");
-    assert_eq!(refetched.name, format!("fw-blob-updated-{tag}"));
+    core.sync()
+        .await
+        .map_err(|err| format!("re-sync updated blob cipher: {err}"))?;
+    let refetched = core
+        .get_item(&cipher_id)
+        .map_err(|err| format!("refetched blob cipher: {err}"))?;
+    if refetched.name != format!("fw-blob-updated-{tag}") {
+        return Err(format!(
+            "refetched blob name mismatch: expected fw-blob-updated-{tag}, got {}",
+            refetched.name
+        ));
+    }
     match &refetched.data {
         VaultItemData::Login(l) => {
-            assert_eq!(l.password.as_deref(), Some("blob-rotated-password!"))
+            if l.password.as_deref() != Some("blob-rotated-password!") {
+                return Err(format!(
+                    "expected rotated blob password, got {:?}",
+                    l.password
+                ));
+            }
         }
-        other => panic!("expected Login, got {other:?}"),
+        other => return Err(format!("expected Login, got {other:?}")),
     }
-    let stored_raw = find_raw_cipher(&store, &account_id, &cipher_id).expect("stored raw");
-    assert!(stored_raw
+    let stored_raw = find_raw_cipher(&store, &account_id, &cipher_id)?;
+    if !stored_raw
         .extra
         .get("data")
         .and_then(Value::as_str)
-        .is_some_and(fw_crypto::is_cipher_blob));
+        .is_some_and(fw_crypto::is_cipher_blob)
+    {
+        return Err("updated cipher did not stay in SealedCipherBlob format".to_string());
+    }
 
     core.delete_item(&cipher_id)
         .await
-        .expect("delete blob cipher");
+        .map_err(|err| format!("delete blob cipher: {err}"))?;
+    Ok(())
+}
+
+mod mock_interop {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use fw_crypto::{
+        encapsulate_org_key_v2, generate_org_keypair_v2, generate_xaes256_gcm_key,
+        wrap_user_key_v2, ContainerKey, CryptoEngine as _, DefaultCryptoEngine, EncryptContext,
+        EncryptionProfile, KdfConfig, MasterKey, OrgKey, UserKey,
+    };
+    use serde_json::{json, Value};
+    use uuid::Uuid;
+    use wiremock::matchers::{method, path, path_regex};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    use super::{
+        build_core, run_official_bitwarden_v2_interop, run_vaultwarden_blob_cipher_roundtrip,
+        ServerEndpoints, TempSqliteDb, V2InteropConfig,
+    };
+    use fw_storage::{InMemorySecretStore, SecretStore};
+
+    const MOCK_KDF_ITERATIONS: u32 = 10_000;
+
+    #[derive(Default)]
+    struct MockServerState {
+        ciphers: HashMap<String, Value>,
+        attachment_blobs: HashMap<(String, String), Vec<u8>>,
+        create_count: usize,
+        update_count: usize,
+        delete_count: usize,
+        attachment_upload_count: usize,
+    }
+
+    struct SyncResponder {
+        profile: Value,
+        organizations: Vec<Value>,
+        collections: Vec<Value>,
+        state: Arc<Mutex<MockServerState>>,
+    }
+
+    impl Respond for SyncResponder {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let st = self.state.lock().expect("mock state lock");
+            let ciphers: Vec<Value> = st.ciphers.values().cloned().collect();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "profile": self.profile,
+                "organizations": self.organizations,
+                "collections": self.collections,
+                "folders": [],
+                "ciphers": ciphers,
+            }))
+        }
+    }
+
+    struct CreateCipherResponder {
+        state: Arc<Mutex<MockServerState>>,
+        org_create_envelope: bool,
+    }
+
+    impl Respond for CreateCipherResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let parsed: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(err) => return ResponseTemplate::new(400).set_body_string(err.to_string()),
+            };
+            let mut val = if self.org_create_envelope {
+                let Some(mut cipher) = parsed.get("cipher").cloned() else {
+                    return ResponseTemplate::new(400)
+                        .set_body_string("missing cipher field in /api/ciphers/create");
+                };
+                if let (Some(obj), Some(cols)) =
+                    (cipher.as_object_mut(), parsed.get("collectionIds"))
+                {
+                    obj.insert("collectionIds".to_string(), cols.clone());
+                }
+                cipher
+            } else {
+                // Mirror real Bitwarden/Vaultwarden behavior: POST /api/ciphers is personal-only
+                // and strips collectionIds.
+                let mut cipher = parsed;
+                if let Some(obj) = cipher.as_object_mut() {
+                    obj.insert("collectionIds".to_string(), json!([]));
+                }
+                cipher
+            };
+            let id = Uuid::new_v4().to_string();
+            let obj = val.as_object_mut().expect("cipher JSON object");
+            obj.insert("id".to_string(), json!(id));
+            obj.entry("creationDate".to_string())
+                .or_insert_with(|| json!("2026-12-28T00:00:00.0000000Z"));
+            obj.insert("edit".to_string(), json!(true));
+            obj.insert("viewPassword".to_string(), json!(true));
+            obj.insert(
+                "permissions".to_string(),
+                json!({ "delete": true, "edit": true, "viewPassword": true }),
+            );
+            let mut st = self.state.lock().expect("mock state lock");
+            st.create_count += 1;
+            st.ciphers.insert(id, val.clone());
+            ResponseTemplate::new(200).set_body_json(val)
+        }
+    }
+
+    struct UpdateOrDeleteCipherResponder {
+        state: Arc<Mutex<MockServerState>>,
+    }
+
+    impl Respond for UpdateOrDeleteCipherResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let id = req
+                .url
+                .path_segments()
+                .and_then(|mut s| s.next_back())
+                .unwrap_or_default()
+                .to_string();
+            let mut st = self.state.lock().expect("mock state lock");
+            match req.method.as_str() {
+                "PUT" => {
+                    let mut val: Value = match serde_json::from_slice(&req.body) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            return ResponseTemplate::new(400).set_body_string(err.to_string())
+                        }
+                    };
+                    let prev = st.ciphers.get(&id).cloned();
+                    let obj = val.as_object_mut().expect("cipher JSON object");
+                    obj.insert("id".to_string(), json!(id));
+                    if let Some(prev_obj) = prev.as_ref().and_then(Value::as_object) {
+                        for k in [
+                            "creationDate",
+                            "edit",
+                            "viewPassword",
+                            "permissions",
+                            "attachments",
+                        ] {
+                            if !obj.contains_key(k) {
+                                if let Some(v) = prev_obj.get(k) {
+                                    obj.insert(k.to_string(), v.clone());
+                                }
+                            }
+                        }
+                    }
+                    st.update_count += 1;
+                    st.ciphers.insert(id, val.clone());
+                    ResponseTemplate::new(200).set_body_json(val)
+                }
+                "DELETE" => {
+                    st.delete_count += 1;
+                    st.ciphers.remove(&id);
+                    ResponseTemplate::new(200)
+                }
+                _ => ResponseTemplate::new(405),
+            }
+        }
+    }
+
+    struct AttachmentInitResponder {
+        base_url: String,
+        state: Arc<Mutex<MockServerState>>,
+    }
+
+    impl Respond for AttachmentInitResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let segments: Vec<&str> = req
+                .url
+                .path_segments()
+                .map(|s| s.collect())
+                .unwrap_or_default();
+            let cipher_id = segments.get(2).copied().unwrap_or_default().to_string();
+            let body: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(err) => return ResponseTemplate::new(400).set_body_string(err.to_string()),
+            };
+            let att_id = Uuid::new_v4().to_string();
+            let size = body.get("fileSize").and_then(Value::as_u64).unwrap_or(0);
+            let mut st = self.state.lock().expect("mock state lock");
+            let Some(cipher) = st.ciphers.get_mut(&cipher_id) else {
+                return ResponseTemplate::new(404);
+            };
+            let cipher_obj = cipher.as_object_mut().expect("cipher object");
+            let atts = cipher_obj
+                .entry("attachments".to_string())
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .expect("attachments array");
+            atts.push(json!({
+                "id": att_id,
+                "fileName": body.get("fileName").cloned().unwrap_or(json!("")),
+                "key": body.get("key").cloned().unwrap_or(json!("")),
+                "size": size.to_string(),
+                "sizeName": format!("{size} bytes"),
+            }));
+            let updated_cipher = cipher.clone();
+            st.attachment_upload_count += 1;
+            let upload_url = format!("{}/blob/{cipher_id}/{att_id}", self.base_url);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "attachmentId": att_id,
+                "fileUploadType": 1,
+                "url": upload_url,
+                "cipherResponse": updated_cipher,
+            }))
+        }
+    }
+
+    struct AttachmentMetaResponder {
+        base_url: String,
+    }
+
+    impl Respond for AttachmentMetaResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let segments: Vec<&str> = req
+                .url
+                .path_segments()
+                .map(|s| s.collect())
+                .unwrap_or_default();
+            let cipher_id = segments.get(2).copied().unwrap_or_default();
+            let att_id = segments.get(4).copied().unwrap_or_default();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "url": format!("{}/blob/{cipher_id}/{att_id}", self.base_url),
+            }))
+        }
+    }
+
+    struct BlobStorageResponder {
+        state: Arc<Mutex<MockServerState>>,
+    }
+
+    impl Respond for BlobStorageResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let segments: Vec<&str> = req
+                .url
+                .path_segments()
+                .map(|s| s.collect())
+                .unwrap_or_default();
+            let cipher_id = segments.get(1).copied().unwrap_or_default().to_string();
+            let att_id = segments.get(2).copied().unwrap_or_default().to_string();
+            let mut st = self.state.lock().expect("mock state lock");
+            match req.method.as_str() {
+                "PUT" => {
+                    st.attachment_blobs
+                        .insert((cipher_id, att_id), req.body.clone());
+                    ResponseTemplate::new(200)
+                }
+                "GET" => match st.attachment_blobs.get(&(cipher_id, att_id)) {
+                    Some(bytes) => ResponseTemplate::new(200).set_body_bytes(bytes.clone()),
+                    None => ResponseTemplate::new(404),
+                },
+                _ => ResponseTemplate::new(405),
+            }
+        }
+    }
+
+    async fn mount_stateful_mock_server(
+        profile: Value,
+        organizations: Vec<Value>,
+        collections: Vec<Value>,
+        enc_user_key: String,
+    ) -> (MockServer, Arc<Mutex<MockServerState>>) {
+        let server = MockServer::start().await;
+        let state = Arc::new(Mutex::new(MockServerState::default()));
+        let base_url = server.uri();
+
+        Mock::given(method("POST"))
+            .and(path("/identity/accounts/prelogin"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "kdf": 0,
+                "kdfIterations": MOCK_KDF_ITERATIONS,
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/identity/connect/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "mock-access-token",
+                "refresh_token": "mock-refresh-token",
+                "expires_in": 3600,
+                "Key": enc_user_key,
+                "Kdf": 0,
+                "KdfIterations": MOCK_KDF_ITERATIONS,
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/sync"))
+            .respond_with(SyncResponder {
+                profile,
+                organizations,
+                collections,
+                state: Arc::clone(&state),
+            })
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/ciphers"))
+            .respond_with(CreateCipherResponder {
+                state: Arc::clone(&state),
+                org_create_envelope: false,
+            })
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/ciphers/create"))
+            .respond_with(CreateCipherResponder {
+                state: Arc::clone(&state),
+                org_create_envelope: true,
+            })
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PUT"))
+            .and(path_regex("^/api/ciphers/[^/]+$"))
+            .respond_with(UpdateOrDeleteCipherResponder {
+                state: Arc::clone(&state),
+            })
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path_regex("^/api/ciphers/[^/]+$"))
+            .respond_with(UpdateOrDeleteCipherResponder {
+                state: Arc::clone(&state),
+            })
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path_regex("^/api/ciphers/[^/]+/attachment/v2$"))
+            .respond_with(AttachmentInitResponder {
+                base_url: base_url.clone(),
+                state: Arc::clone(&state),
+            })
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path_regex("^/api/ciphers/[^/]+/attachment/[^/]+$"))
+            .respond_with(AttachmentMetaResponder { base_url })
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PUT"))
+            .and(path_regex("^/blob/[^/]+/[^/]+$"))
+            .respond_with(BlobStorageResponder {
+                state: Arc::clone(&state),
+            })
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path_regex("^/blob/[^/]+/[^/]+$"))
+            .respond_with(BlobStorageResponder {
+                state: Arc::clone(&state),
+            })
+            .mount(&server)
+            .await;
+
+        (server, state)
+    }
+
+    #[tokio::test]
+    async fn test_mock_official_bitwarden_v2_personal_org_per_cipher_key_roundtrip() {
+        let email = "mock-bw-v2@example.com";
+        let password = "MockBwV2Password!123";
+        let engine = DefaultCryptoEngine;
+        let kdf = KdfConfig::Pbkdf2Sha256 {
+            iterations: MOCK_KDF_ITERATIONS,
+        };
+        let mk: MasterKey = engine
+            .derive_master_key(email, password, &kdf)
+            .expect("derive master key");
+        let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+        let enc_user_key = wrap_user_key_v2(&mk, &user_key, None)
+            .expect("wrap v2 user key")
+            .0;
+
+        let (org_pub_key, org_priv_key) =
+            generate_org_keypair_v2().expect("generate composite v2 org keypair");
+        let enc_private_key = engine
+            .encrypt_for_container(
+                &org_priv_key,
+                &EncryptContext {
+                    container_profile: EncryptionProfile::V2,
+                    container_key: ContainerKey::User(&user_key),
+                    existing_item_profile: Some(EncryptionProfile::V2),
+                    cipher_key: None,
+                    signing_key: None,
+                    allow_explicit_org_v1_downgrade: false,
+                },
+            )
+            .expect("encrypt composite private key")
+            .0;
+
+        let org_id = "org-mock-v2";
+        let writable_col_id = "col-mock-v2-rw";
+        let readonly_col_id = "col-mock-v2-ro";
+        let org_key = OrgKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+        let enc_org_key = encapsulate_org_key_v2(&org_pub_key, &org_key, None)
+            .expect("encapsulate v2 org key")
+            .0;
+        let enc_col_name = |name: &str| {
+            engine
+                .encrypt_for_container(
+                    name.as_bytes(),
+                    &EncryptContext {
+                        container_profile: EncryptionProfile::V2,
+                        container_key: ContainerKey::Org(&org_key),
+                        existing_item_profile: Some(EncryptionProfile::V2),
+                        cipher_key: None,
+                        signing_key: None,
+                        allow_explicit_org_v1_downgrade: false,
+                    },
+                )
+                .expect("encrypt collection name")
+                .0
+        };
+
+        let profile = json!({
+            "id": "acct-mock-bw-v2",
+            "email": email,
+            "key": enc_user_key,
+            "privateKey": enc_private_key,
+            "encryptionProfileHint": "v2",
+            "userDecryptionOptions": {
+                "publicKey": STANDARD.encode(&org_pub_key),
+            },
+        });
+        let organizations = vec![json!({
+            "id": org_id,
+            "name": "Mock V2 Org",
+            "enabled": true,
+            "key": enc_org_key,
+        })];
+        let collections = vec![
+            json!({
+                "id": writable_col_id,
+                "organizationId": org_id,
+                "name": enc_col_name("V2 Writable"),
+                "readOnly": false,
+            }),
+            json!({
+                "id": readonly_col_id,
+                "organizationId": org_id,
+                "name": enc_col_name("V2 ReadOnly"),
+                "readOnly": true,
+            }),
+        ];
+
+        let (server, state) =
+            mount_stateful_mock_server(profile, organizations, collections, enc_user_key).await;
+        let endpoints = ServerEndpoints::self_hosted(&server.uri(), None).expect("endpoints");
+        let temp_db = TempSqliteDb::new("mock_bw_v2");
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let mut core = build_core(endpoints.clone(), temp_db.path(), Arc::clone(&secrets))
+            .expect("construct VaultCore");
+
+        let mut created_ids = Vec::new();
+        run_official_bitwarden_v2_interop(
+            &mut core,
+            &secrets,
+            V2InteropConfig {
+                endpoints,
+                db_path: temp_db.path(),
+                email,
+                password,
+                org_id,
+                collection_id: writable_col_id,
+            },
+            &mut created_ids,
+        )
+        .await
+        .expect("mock official Bitwarden v2 interop must pass");
+
+        let st = state.lock().expect("mock state lock");
+        assert!(
+            st.ciphers.is_empty(),
+            "expected all created ciphers deleted, found {}",
+            st.ciphers.len()
+        );
+        assert_eq!(
+            st.create_count, 2,
+            "read-only collection write must be blocked locally before HTTP"
+        );
+        assert_eq!(st.update_count, 2);
+        assert_eq!(st.delete_count, 2);
+        assert_eq!(st.attachment_upload_count, 1);
+    }
+
+    #[tokio::test]
+    async fn test_mock_vaultwarden_blob_cipher_roundtrip() {
+        let email = "mock-vw-blob@example.com";
+        let password = "MockVwBlobPassword!123";
+        let engine = DefaultCryptoEngine;
+        let kdf = KdfConfig::Pbkdf2Sha256 {
+            iterations: MOCK_KDF_ITERATIONS,
+        };
+        let mk = engine
+            .derive_master_key(email, password, &kdf)
+            .expect("derive master key");
+        let user_key = UserKey::new(vec![0x33u8; 64]);
+        let enc_user_key = engine.wrap_user_key(&mk, &user_key).expect("wrap uk").0;
+
+        let profile = json!({
+            "id": "acct-mock-vw-blob",
+            "email": email,
+            "key": enc_user_key,
+            "encryptionProfileHint": "v1",
+        });
+
+        let (server, state) =
+            mount_stateful_mock_server(profile, Vec::new(), Vec::new(), enc_user_key).await;
+        let endpoints = ServerEndpoints::self_hosted(&server.uri(), None).expect("endpoints");
+
+        run_vaultwarden_blob_cipher_roundtrip(endpoints, email, password)
+            .await
+            .expect("mock Vaultwarden blob cipher interop must pass");
+
+        let st = state.lock().expect("mock state lock");
+        assert!(
+            st.ciphers.is_empty(),
+            "expected blob cipher deleted, found {}",
+            st.ciphers.len()
+        );
+        assert_eq!(st.create_count, 1);
+        assert_eq!(st.update_count, 1);
+        assert_eq!(st.delete_count, 1);
+    }
 }

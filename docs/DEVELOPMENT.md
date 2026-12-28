@@ -142,7 +142,7 @@ cargo clippy --target aarch64-linux-android -p fw-frb -p fw-ffi -- -D warnings
 
 ### 双 Docker 端到端集成测试（Vaultwarden 最新版 + 官方 Bitwarden Lite 最新版）
 
-仓库内置了 `tests/docker-interop/` 一键脚本，会同时拉起 `vaultwarden/server:latest` 和官方 `ghcr.io/bitwarden/lite:latest`（SQLite 模式），自动注册临时测试账户并跑通 CRUD、附件、离线只读、`ExportVault`、`ChangeMasterPassword`、`DeleteAccount` 以及隔离 `fw-agent`/`fw` CLI 冒烟测试，结束后自动销毁容器与临时卷：
+仓库内置了 `tests/docker-interop/` 一键脚本，会同时拉起 `vaultwarden/server:latest` 和官方 `ghcr.io/bitwarden/lite:latest`（SQLite 模式），自动注册临时测试账户并跑通全部 4 项 `interop_v1_v2` 实时联调用例（Vaultwarden v1 CRUD/离线只读、Vaultwarden `1.38+` blob cipher 往返、Bitwarden Lite 个人完整生命周期、Vaultwarden `1.38+` V2 个人/组织每条目密钥 + 只读集合守卫），以及 `ExportVault`、`ChangeMasterPassword`、`DeleteAccount` 和隔离 `fw-agent`/`fw` CLI 冒烟测试，结束后自动销毁容器与临时卷：
 
 ```bash
 bash tests/docker-interop/run-interop.sh --pull

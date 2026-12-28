@@ -2436,11 +2436,13 @@ async fn test_v2_org_item_write_not_signed_with_personal_key() {
     mount_auth_and_sync(&server, &fixtures, sync_body).await;
 
     Mock::given(method("POST"))
-        .and(path("/api/ciphers"))
+        .and(path("/api/ciphers/create"))
         .respond_with(|req: &Request| {
-            let mut body: Value = serde_json::from_slice(&req.body).unwrap();
-            body["id"] = json!("org-cipher-1");
-            ResponseTemplate::new(200).set_body_json(body)
+            let req_body: Value = serde_json::from_slice(&req.body).unwrap();
+            let mut cipher = req_body["cipher"].clone();
+            cipher["id"] = json!("org-cipher-1");
+            cipher["collectionIds"] = req_body["collectionIds"].clone();
+            ResponseTemplate::new(200).set_body_json(cipher)
         })
         .mount(&server)
         .await;
@@ -6628,6 +6630,15 @@ async fn test_org_collection_guard_rejects_empty_and_cross_org_collections() {
         .and(path("/api/ciphers"))
         .respond_with(move |_req: &Request| {
             write_calls_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({}))
+        })
+        .mount(&server)
+        .await;
+    let org_create_calls = Arc::clone(&write_calls);
+    Mock::given(method("POST"))
+        .and(path("/api/ciphers/create"))
+        .respond_with(move |_req: &Request| {
+            org_create_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             ResponseTemplate::new(200).set_body_json(json!({}))
         })
         .mount(&server)

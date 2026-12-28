@@ -70,7 +70,7 @@ pub struct RawCipherJson {
 }
 
 impl BitwardenApiClient {
-    /// Creates a new cipher via `POST /api/ciphers`.
+    /// Creates a new personal cipher via `POST /api/ciphers`.
     pub async fn create_cipher(
         &self,
         access_token: &str,
@@ -78,6 +78,22 @@ impl BitwardenApiClient {
     ) -> Result<RawCipherJson, ApiError> {
         let url = self.api_url_for(&["ciphers"])?;
         let req = self.http.post(url).bearer_auth(access_token).json(body);
+        self.send_json(req).await
+    }
+
+    /// Creates a new organization cipher with collection assignments via `POST /api/ciphers/create`.
+    pub async fn create_org_cipher(
+        &self,
+        access_token: &str,
+        cipher: &RawCipherJson,
+        collection_ids: &[String],
+    ) -> Result<RawCipherJson, ApiError> {
+        let url = self.api_url_for(&["ciphers", "create"])?;
+        let payload = serde_json::json!({
+            "cipher": cipher,
+            "collectionIds": collection_ids,
+        });
+        let req = self.http.post(url).bearer_auth(access_token).json(&payload);
         self.send_json(req).await
     }
 
