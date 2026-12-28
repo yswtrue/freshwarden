@@ -103,8 +103,13 @@ echo "==> Running mobile build script smoke checks"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
-if bash "${REPO_ROOT}/packaging/android/build-android.sh" --dry-run --abi arm64-v8a >/dev/null 2>&1; then
+if ANDROID_DRY_RUN="$(bash "${REPO_ROOT}/packaging/android/build-android.sh" --dry-run --abi arm64-v8a 2>&1)"; then
   ok "build-android.sh --dry-run --abi arm64-v8a succeeds"
+  if grep -qF 'cargo ndk --platform 26' <<< "${ANDROID_DRY_RUN}" && ! grep -qE 'cargo ndk (-p|--package) [0-9]+' <<< "${ANDROID_DRY_RUN}"; then
+    ok "build-android.sh uses cargo-ndk v4 --platform 26 flag"
+  else
+    fail "build-android.sh must use 'cargo ndk --platform 26' (cargo-ndk v4 removed '-p' for platform)"
+  fi
 else
   fail "build-android.sh --dry-run --abi arm64-v8a failed"
 fi
