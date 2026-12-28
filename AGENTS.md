@@ -33,7 +33,7 @@ Authoritative guidance for coding agents working in `/home/yswtrue/Codes/freshwa
 - **Mise:** [mise.toml](./mise.toml) pins `flutter = "3.50.4"`, `ast-grep = "0.51.4"`, `cargo-deny = "0.22.3"`, and `"cargo:flutter_rust_bridge_codegen" = "2.13.0"`, with `lockfile = true` and `idiomatic_version_file_enable_tools = ["rust"]`. After changing `mise.toml` or `rust-toolchain.toml`, run `mise lock`. (Use `mise install --locked` explicitly when strict lockfile enforcement is desired.)
 - **Linux desktop (NixOS):** Always build/run Linux GUI (`flutter build linux` / `flutter run -d linux`) inside `devenv shell -- bash -c ...` so `libepoxy.so.0`, GTK3, `libayatana-appindicator`, `keybinder3`, `libsecret`, and `clang` are on `PATH`/`LD_LIBRARY_PATH`.
 - **Android cross-compilation:** Always use NDK `28.2.13676358` and `-C link-arg=-Wl,-z,max-page-size=16384`. Keep `disable-abi-filtering=true` in `app/android/gradle.properties`.
-- **Flutter automatic Rust builds:** `flutter run`/`build` automatically builds matching Debug/Release Rust artifacts on Linux (`fw-frb` + `fw-agent`), Windows (`fw-frb` + `fw-agent`), macOS (`app/macos/Runner/build_rust.sh`: `fw-frb` + `fw-agent`), and Android (`buildRustLibs<Variant>` in `app/android/app/build.gradle.kts`: `fw-frb` + `fw-ffi`). Set `FW_SKIP_CARGO_BUILD=1` to reuse prebuilt artifacts.
+- **Flutter automatic Rust builds:** `flutter run`/`build` automatically builds matching Debug/Release Rust artifacts on Linux (`fw-frb` + `fw-agent`), Windows (`fw-frb` + `fw-agent`), macOS (`app/macos/Runner/build_rust.sh`: `fw-frb` + `fw-agent` + `fw`), iOS (`app/ios/Runner/build_rust.sh`: static `libfw_frb.a` linked with `-force_load`), and Android (`buildRustLibs<Variant>` in `app/android/app/build.gradle.kts`: `fw-frb` + `fw-ffi`). Set `FW_SKIP_CARGO_BUILD=1` to reuse prebuilt artifacts.
 
 ## Non-Negotiable Security & Architecture Invariants
 
@@ -41,7 +41,7 @@ Authoritative guidance for coding agents working in `/home/yswtrue/Codes/freshwa
 2. **No silent v2 → v1 downgrade:** Preserve `EncryptionProfile::V2`, per-cipher keys (`raw.key`), and unknown JSON fields (`extra`).
 3. **Fail-closed guards:** Read-only org collections return `CoreError::ReadOnlyCollection` before HTTP; invalid signatures return `CoreError::SignatureInvalid`; offline writes return `CoreError::NetworkRequired`.
 4. **No secret leakage:** Never log secrets/passwords/tokens from Rust libs (`println!`/`eprintln!`/`dbg!`), Dart (`print`), Kotlin (`Log.*`/`println`), or browser JS (`console.log`).
-5. **Secrets stay native on mobile:** Android Keystore runs synchronously over JNI (`android_secret_store.rs` ↔ `FreshWardenSecretStoreBridge.kt`) so secrets never cross the Dart isolate. iOS still needs equivalent Swift `register_mobile_secret_store` wiring on macOS/iOS hardware.
+5. **Secrets stay native on mobile:** Android Keystore runs synchronously over JNI (`android_secret_store.rs` ↔ `FreshWardenSecretStoreBridge.kt`), and iOS Keychain runs synchronously over C callbacks (`ios_secret_store.rs` ↔ `IosKeychainSecretStore.swift`) so secrets never cross the Dart isolate.
 6. **Read-only C ABI:** `fw-ffi` must never mutate vault state and must never panic (`.unwrap()` forbidden).
 7. **Zero browser persistence:** `browser/src/` must never write vault data or secrets to web/extension storage.
 

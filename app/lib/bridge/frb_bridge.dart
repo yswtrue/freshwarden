@@ -137,16 +137,20 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
   static Future<void> ensureRustLibInitialized() async {
     if (_rustLibInitialized) return;
     ExternalLibrary? bundled;
-    final exeDir = File(Platform.resolvedExecutable).parent.path;
-    final candidatePath = switch (Platform.operatingSystem) {
-      'linux' => '$exeDir/lib/libfw_frb.so',
-      'macos' =>
-        '${File(Platform.resolvedExecutable).parent.parent.path}/Frameworks/libfw_frb.dylib',
-      'windows' => '$exeDir\\fw_frb.dll',
-      _ => null,
-    };
-    if (candidatePath != null && File(candidatePath).existsSync()) {
-      bundled = ExternalLibrary.open(candidatePath);
+    if (!kIsWeb && Platform.isIOS) {
+      bundled = ExternalLibrary.process(iKnowHowToUseIt: true);
+    } else {
+      final exeDir = File(Platform.resolvedExecutable).parent.path;
+      final candidatePath = switch (Platform.operatingSystem) {
+        'linux' => '$exeDir/lib/libfw_frb.so',
+        'macos' =>
+          '${File(Platform.resolvedExecutable).parent.parent.path}/Frameworks/libfw_frb.dylib',
+        'windows' => '$exeDir\\fw_frb.dll',
+        _ => null,
+      };
+      if (candidatePath != null && File(candidatePath).existsSync()) {
+        bundled = ExternalLibrary.open(candidatePath);
+      }
     }
     await RustLib.init(externalLibrary: bundled);
     _rustLibInitialized = true;

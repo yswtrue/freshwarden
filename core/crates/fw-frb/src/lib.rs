@@ -17,6 +17,8 @@ pub mod dto;
 pub mod embedded_core;
 pub mod events;
 pub mod ffi_types;
+#[cfg(any(target_os = "ios", test))]
+mod ios_secret_store;
 pub mod nm_host;
 pub mod platform;
 pub mod qr;

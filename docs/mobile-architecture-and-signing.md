@@ -106,6 +106,14 @@ Both iOS and macOS `AutoFillExtension/Info.plist` declare `ProvidesPasswords = t
 
 `packaging/scripts/validate-mobile.sh` enforces exact 8-method parity and exact 10-function `fw_ffi_*` parity across all bridges.
 
+### 4.4 Free Apple ID (Personal Team) Host App Builds
+Paid Apple Developer Program enrollment is only required for the restricted entitlements used by `AutoFillExtension` (`autofill-credential-provider`, App Groups, and shared `keychain-access-groups`). To build and run the iOS host app locally on a free Apple ID (Personal Team):
+
+- `app/ios/Runner.xcodeproj` defaults to `app/ios/Runner/Runner-PersonalTeam.entitlements` (empty entitlements dictionary with no restricted entitlements) and bundle identifier `com.freshwarden.app`. Select your Personal Team in Xcode's **Signing & Capabilities** tab and customize the bundle ID locally if needed.
+- `app/ios/Runner/build_rust.sh` builds `libfw_frb.a` for the active Xcode `PLATFORM_NAME` and `ARCHS` (`aarch64-apple-ios` on device, `aarch64-apple-ios-sim` / `x86_64-apple-ios` on simulator; honors `FW_SKIP_CARGO_BUILD=1`), linked statically via `-force_load` and loaded in Dart through `ExternalLibrary.process(iKnowHowToUseIt: true)`.
+- `core/crates/fw-frb/src/ios_secret_store.rs` (`include/fw_ios_secret_store.h`) and `app/ios/Runner/IosKeychainSecretStore.swift` register a synchronous C-callback `CallbackSecretStore` into `embedded_core::register_mobile_secret_store` before Flutter initializes. Secrets never cross the Dart isolate.
+- When `FWKeychainAccessGroup` is unconfigured/unexpanded (free Personal Team or simulator) or returns `errSecMissingEntitlement`, `IosKeychainSecretStore` and `AppDelegate.swift` automatically fall back to the app-default private Keychain with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` and `.userPresence` `SecAccessControl`. Paid builds keep using `app/ios/Runner/Runner.entitlements` and explicit private/shared Keychain Access Groups.
+
 ## 5. Wrapped-`UserKey` Enrollment Roadmap
 
 The storage primitives, read-only `fw-ffi` contract, and native host/extension scaffolds are in place. Remaining steps to ship end-to-end mobile biometric AutoFill and Passkeys in production:
@@ -113,4 +121,4 @@ The storage primitives, read-only `fw-ffi` contract, and native host/extension s
 1. **Host enrollment bridge**: Wire `EmbeddedCoreClient` (`CallbackSecretStore`) and Flutter unlock settings so opt-in biometric enablement prompts `BiometricPrompt.CryptoObject` (Android) or `SecAccessControl` (iOS) and persists the wrapped `UserKey` in the shared Keystore/Keychain Access Group.
 2. **Invalidation & lock lifecycle**: Handle `KeyPermanentlyInvalidatedException` (Android) and Keychain item invalidation (iOS) by prompting master-password unlock and re-enrolling the wrapped `UserKey`; ensure logout/lock wipes both the wrapped key and in-memory handles.
 3. **Android allowlist pipeline**: Generate and verify `app/android/app/src/main/assets/privileged_browsers.json` against official browser signing digests during release builds and add Gradle instrumentation tests on an API 34+ emulator.
-4. **Xcode target & TestFlight wiring**: Add the `AutoFillExtension` target to `app/ios/Runner.xcodeproj` linking `FreshWardenFfi.xcframework` / `FreshWardenFrb.xcframework`, configure signing profiles for both `Runner` and `AutoFillExtension`, and verify AutoFill + Passkeys on physical iOS hardware.
+4. **Xcode AutoFill target & TestFlight wiring** (requires paid Apple Developer Program): Add the `AutoFillExtension` target to `app/ios/Runner.xcodeproj` linking `FreshWardenFfi.xcframework` / `FreshWardenFrb.xcframework`, switch `CODE_SIGN_ENTITLEMENTS` to `Runner/Runner.entitlements`, configure signing profiles for both `Runner` and `AutoFillExtension`, and verify AutoFill + Passkeys on physical iOS hardware.

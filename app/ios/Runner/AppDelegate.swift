@@ -20,6 +20,10 @@ import UniformTypeIdentifiers
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
+    // Register the synchronous iOS Keychain SecretStore before Dart initializes
+    // EmbeddedCoreClient so secrets never cross the Dart isolate.
+    IosKeychainSecretStore.register()
+
     GeneratedPluginRegistrant.register(with: self)
 
     if let controller = window?.rootViewController as? FlutterViewController {
@@ -400,40 +404,11 @@ import UniformTypeIdentifiers
       return
     }
 
-    guard let baseSharedQuery = Self.wrappedUserKeyBaseQuery(accountId: accountId) else {
-      DispatchQueue.main.async {
-        result(
-          FlutterError(
-            code: "invalid_configuration",
-            message: "Shared Keychain Access Group (FWKeychainAccessGroup) is missing or has an invalid Team ID prefix.",
-            details: nil
-          )
-        )
-      }
-      return
-    }
-
-    guard var readQuery = Self.keystoreBaseQuery(
+    let (readStatus, maybeSecret) = IosKeychainSecretStore.readPrivateSecret(
       accountId: accountId,
       key: Self.biometricUserKeyName
-    ) else {
-      DispatchQueue.main.async {
-        result(
-          FlutterError(
-            code: "invalid_configuration",
-            message: "Private Keychain Access Group (FWPrivateKeychainAccessGroup) is missing or has an invalid Team ID prefix.",
-            details: nil
-          )
-        )
-      }
-      return
-    }
-    readQuery[kSecReturnData as String] = true
-    readQuery[kSecMatchLimit as String] = kSecMatchLimitOne
-
-    var item: CFTypeRef?
-    let readStatus = SecItemCopyMatching(readQuery as CFDictionary, &item)
-    guard readStatus == errSecSuccess, var secretData = item as? Data, !secretData.isEmpty else {
+    )
+    guard readStatus == errSecSuccess, var secretData = maybeSecret, !secretData.isEmpty else {
       let code = readStatus == errSecItemNotFound ? "key_not_found" : "keystore_error"
       DispatchQueue.main.async {
         result(
@@ -472,13 +447,25 @@ import UniformTypeIdentifiers
       return
     }
 
-    _ = SecItemDelete(baseSharedQuery as CFDictionary)
+    let preferShared = Self.sharedKeychainAccessGroup() != nil
+    let baseQuery = Self.wrappedUserKeyBaseQuery(accountId: accountId, includeSharedGroup: preferShared)
+    _ = SecItemDelete(baseQuery as CFDictionary)
 
-    var addQuery = baseSharedQuery
+    var addQuery = baseQuery
     addQuery[kSecValueData as String] = secretData
     addQuery[kSecAttrAccessControl as String] = accessControl
 
-    let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+    var addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+    if preferShared && addStatus == errSecMissingEntitlement {
+      // Free Personal Team builds lack shared Keychain Access Group entitlements;
+      // fall back to the app-default private Keychain with identical SecAccessControl.
+      let fallbackBase = Self.wrappedUserKeyBaseQuery(accountId: accountId, includeSharedGroup: false)
+      _ = SecItemDelete(fallbackBase as CFDictionary)
+      var fallbackAdd = fallbackBase
+      fallbackAdd[kSecValueData as String] = secretData
+      fallbackAdd[kSecAttrAccessControl as String] = accessControl
+      addStatus = SecItemAdd(fallbackAdd as CFDictionary, nil)
+    }
     DispatchQueue.main.async {
       if addStatus == errSecSuccess {
         result(true)
@@ -502,19 +489,29 @@ import UniformTypeIdentifiers
     let accountId = (args?["accountId"] as? String)?.isEmpty == false
       ? args?["accountId"] as? String
       : nil
-    guard let query = Self.wrappedUserKeyBaseQuery(accountId: accountId) else {
+    let preferShared = Self.sharedKeychainAccessGroup() != nil
+    let status = SecItemDelete(
+      Self.wrappedUserKeyBaseQuery(accountId: accountId, includeSharedGroup: preferShared) as CFDictionary
+    )
+    if preferShared && status == errSecMissingEntitlement {
+      let fallbackStatus = SecItemDelete(
+        Self.wrappedUserKeyBaseQuery(accountId: accountId, includeSharedGroup: false) as CFDictionary
+      )
       DispatchQueue.main.async {
-        result(
-          FlutterError(
-            code: "invalid_configuration",
-            message: "Shared Keychain Access Group (FWKeychainAccessGroup) is missing or has an invalid Team ID prefix.",
-            details: nil
+        if fallbackStatus == errSecSuccess || fallbackStatus == errSecItemNotFound {
+          result(nil)
+        } else {
+          result(
+            FlutterError(
+              code: "keystore_error",
+              message: "Failed to clear wrapped biometric UserKey (OSStatus \(fallbackStatus)).",
+              details: nil
+            )
           )
-        )
+        }
       }
       return
     }
-    let status = SecItemDelete(query as CFDictionary)
     DispatchQueue.main.async {
       if status == errSecSuccess || status == errSecItemNotFound {
         result(nil)
@@ -531,9 +528,18 @@ import UniformTypeIdentifiers
   }
 
   private static func hasWrappedUserKey() -> Bool {
-    guard var query = wrappedUserKeyBaseQuery(accountId: nil) else {
-      return false
+    let preferShared = sharedKeychainAccessGroup() != nil
+    if probeWrappedUserKey(includeSharedGroup: preferShared) {
+      return true
     }
+    if preferShared {
+      return probeWrappedUserKey(includeSharedGroup: false)
+    }
+    return false
+  }
+
+  private static func probeWrappedUserKey(includeSharedGroup: Bool) -> Bool {
+    var query = wrappedUserKeyBaseQuery(accountId: nil, includeSharedGroup: includeSharedGroup)
     let silentContext = LAContext()
     silentContext.interactionNotAllowed = true
     query[kSecReturnAttributes as String] = true
@@ -546,36 +552,21 @@ import UniformTypeIdentifiers
     return status == errSecSuccess || status == errSecInteractionNotAllowed
   }
 
-  private static func wrappedUserKeyBaseQuery(accountId: String?) -> [String: Any]? {
-    // Fail closed when the shared AutoFill Keychain Access Group is unconfigured.
-    guard let sharedGroup = sharedKeychainAccessGroup() else {
-      return nil
-    }
+  private static func wrappedUserKeyBaseQuery(
+    accountId: String?,
+    includeSharedGroup: Bool
+  ) -> [String: Any] {
     var query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: wrappedUserKeyService,
-      kSecAttrAccessGroup as String: sharedGroup,
     ]
+    if includeSharedGroup, let sharedGroup = sharedKeychainAccessGroup() {
+      query[kSecAttrAccessGroup as String] = sharedGroup
+    }
     if let accountId, !accountId.isEmpty {
       query[kSecAttrAccount as String] = accountId
     }
     return query
-  }
-
-  private static func keystoreBaseQuery(accountId: String, key: String) -> [String: Any]? {
-    // Fail closed when the private Keychain Access Group is unconfigured so private items
-    // never inherit or leak into the shared AutoFill Keychain Access Group.
-    guard let privateGroup = privateKeychainAccessGroup() else {
-      return nil
-    }
-    // Length-prefixed composite key prevents delimiter collisions across arbitrary account IDs.
-    let scopedAccount = "\(accountId.utf8.count):\(accountId):\(key)"
-    return [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: keystoreService,
-      kSecAttrAccount as String: scopedAccount,
-      kSecAttrAccessGroup as String: privateGroup,
-    ]
   }
 
   private static func resolvedAppGroupIdentifier() -> String? {
@@ -588,42 +579,15 @@ import UniformTypeIdentifiers
   }
 
   private static func sharedKeychainAccessGroup() -> String? {
-    if let configured = Bundle.main.object(forInfoDictionaryKey: "FWKeychainAccessGroup") as? String,
-       !configured.isEmpty,
-       !configured.contains("$("),
-       hasValidTeamIDPrefix(configured) {
-      return configured
-    }
-    return nil
+    IosKeychainSecretStore.sharedKeychainAccessGroup()
   }
 
   private static func privateKeychainAccessGroup() -> String? {
-    if let configured = Bundle.main.object(forInfoDictionaryKey: "FWPrivateKeychainAccessGroup") as? String,
-       !configured.isEmpty,
-       !configured.contains("$("),
-       hasValidTeamIDPrefix(configured) {
-      return configured
-    }
-    if let shared = sharedKeychainAccessGroup(),
-       let dot = shared.firstIndex(of: "."),
-       let bundleId = Bundle.main.bundleIdentifier,
-       !bundleId.isEmpty {
-      return "\(shared[..<dot]).\(bundleId)"
-    }
-    return nil
+    IosKeychainSecretStore.explicitPrivateKeychainAccessGroup()
   }
 
   private static func hasValidTeamIDPrefix(_ value: String) -> Bool {
-    guard let dotIndex = value.firstIndex(of: ".") else {
-      return false
-    }
-    let prefix = value[..<dotIndex]
-    guard prefix.count == 10 else {
-      return false
-    }
-    return prefix.unicodeScalars.allSatisfy { scalar in
-      (scalar >= "A" && scalar <= "Z") || (scalar >= "0" && scalar <= "9")
-    }
+    IosKeychainSecretStore.hasValidTeamIDPrefix(value)
   }
 }
 
@@ -777,7 +741,7 @@ private final class FwQrScannerViewController: UIViewController,
     let callback = onComplete
     onComplete = nil
     if dismiss {
-      dismiss(animated: true) {
+      self.dismiss(animated: true) {
         callback?(value)
       }
     } else {
