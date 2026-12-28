@@ -711,14 +711,17 @@ class AccountActionsSection extends ConsumerWidget {
     WidgetRef ref,
   ) async {
     final clearAfter = ref.read(settingsProvider).clipboardClearDuration;
+    String? completedViaCallback;
     final result = await showDialog<String>(
       context: context,
       builder: (_) => ExportVaultDialog(
         clipboardClearDuration: clearAfter,
+        onCompleted: (msg) => completedViaCallback = msg,
       ),
     );
-    if (!context.mounted || result == null) return;
-    onFeedback(status: result);
+    final effectiveResult = result ?? completedViaCallback;
+    if (!context.mounted || effectiveResult == null) return;
+    onFeedback(status: effectiveResult);
   }
 
   Future<void> _showChangePasswordDialog(

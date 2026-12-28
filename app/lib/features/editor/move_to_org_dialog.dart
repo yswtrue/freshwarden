@@ -56,9 +56,11 @@ class MoveToOrgDialog extends ConsumerStatefulWidget {
   const MoveToOrgDialog({
     super.key,
     required this.item,
+    this.onMoved,
   });
 
   final VaultItem item;
+  final ValueChanged<VaultItem>? onMoved;
 
   @override
   ConsumerState<MoveToOrgDialog> createState() => _MoveToOrgDialogState();
@@ -176,6 +178,7 @@ class _MoveToOrgDialogState extends ConsumerState<MoveToOrgDialog> {
             confirmV1Downgrade: confirmV1Downgrade,
           );
       if (!mounted || !ref.read(sessionProvider).isUnlocked) return;
+      widget.onMoved?.call(moved);
       safeDismissRoute(context, moved);
     } on FreshWardenException catch (e) {
       if (!mounted || !ref.read(sessionProvider).isUnlocked) return;

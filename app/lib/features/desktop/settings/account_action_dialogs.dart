@@ -11,9 +11,11 @@ class ExportVaultDialog extends ConsumerStatefulWidget {
   const ExportVaultDialog({
     super.key,
     required this.clipboardClearDuration,
+    this.onCompleted,
   });
 
   final Duration clipboardClearDuration;
+  final ValueChanged<String>? onCompleted;
 
   @override
   ConsumerState<ExportVaultDialog> createState() => _ExportVaultDialogState();
@@ -91,6 +93,7 @@ class _ExportVaultDialogState extends ConsumerState<ExportVaultDialog> {
         msg = l10n.exportCopiedStatus(exported.format);
       }
       if (mounted) {
+        widget.onCompleted?.call(msg);
         safeDismissRoute(context, msg);
       }
     } on FreshWardenException catch (e) {

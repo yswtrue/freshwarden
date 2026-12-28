@@ -183,18 +183,32 @@ class VaultNotifier extends Notifier<VaultState> {
 
       VaultItem? refreshedSelected;
       String? itemError;
-      var selectedId = state.selectedItemId;
-      if (selectedId != null && items.any((i) => i.id == selectedId)) {
+      final initialSelectedId = state.selectedItemId;
+      var selectedId = initialSelectedId;
+      void preserveConcurrentSelection() {
+        final currentId = state.selectedItemId;
+        if (currentId != null && items.any((i) => i.id == currentId)) {
+          selectedId = currentId;
+          refreshedSelected = state.selectedItem;
+          itemError = state.error;
+        } else {
+          selectedId = null;
+          refreshedSelected = null;
+          itemError = null;
+        }
+      }
+
+      if (initialSelectedId != null &&
+          items.any((i) => i.id == initialSelectedId)) {
         final itemSelectSeq = ++_selectSeq;
         try {
-          final fetched = await _bridge.getItem(selectedId);
+          final fetched = await _bridge.getItem(initialSelectedId);
           if (_epoch != startEpoch || _loadSeq != loadSeq) return;
           if (_selectSeq == itemSelectSeq &&
-              state.selectedItemId == selectedId) {
+              state.selectedItemId == initialSelectedId) {
             refreshedSelected = fetched;
           } else {
-            selectedId = state.selectedItemId;
-            refreshedSelected = state.selectedItem;
+            preserveConcurrentSelection();
           }
         } on FreshWardenException catch (e) {
           if (_epoch != startEpoch || _loadSeq != loadSeq) return;
@@ -203,12 +217,11 @@ class VaultNotifier extends Notifier<VaultState> {
             return;
           }
           if (_selectSeq == itemSelectSeq &&
-              state.selectedItemId == selectedId) {
+              state.selectedItemId == initialSelectedId) {
             refreshedSelected = null;
             itemError = e.message;
           } else {
-            selectedId = state.selectedItemId;
-            refreshedSelected = state.selectedItem;
+            preserveConcurrentSelection();
           }
         }
       } else {

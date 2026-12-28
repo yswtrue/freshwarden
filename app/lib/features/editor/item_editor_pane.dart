@@ -1024,13 +1024,18 @@ class ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
       // actually succeeds so cancelling the dialog preserves dirty protection.
     }
     if (!mounted) return;
+    VaultItem? movedViaCallback;
     final moved = await showDialog<VaultItem>(
       context: context,
-      builder: (_) => MoveToOrgDialog(item: target),
+      builder: (_) => MoveToOrgDialog(
+        item: target,
+        onMoved: (result) => movedViaCallback = result,
+      ),
     );
-    if (moved != null && mounted) {
+    final effectiveMoved = moved ?? movedViaCallback;
+    if (effectiveMoved != null && mounted) {
       setState(() => _isDirty = false);
-      widget.onSaved(moved);
+      widget.onSaved(effectiveMoved);
     }
   }
 
