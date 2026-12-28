@@ -129,7 +129,7 @@ gh variable set APPIMAGETOOL_SHA256 --body "ed4ce84f0d9caff66f50bcca6ff6f35aae54
 `.github/workflows/release.yml` uses GitHub-hosted runners only and decouples release publication from GitHub's macOS queue:
 
 1. **`build-apple` (`macos-15` by default, override via `APPLE_RUNNER`)**: Merges macOS (`arm64` only, producing `FreshWarden-*-macos-arm64.dmg`) and iOS checks/bundling into a single job with `Swatinem/rust-cache@v2`, `actions/cache@v4` (Pub + CocoaPods), and Flutter SDK caching, plus a single unified `cargo build --release --target aarch64-apple-darwin` invocation.
-2. **Non-blocking `publish-release`**: Publishes Linux, Windows, Android, and Browser artifacts immediately without waiting on `build-apple`.
+2. **Non-blocking `publish-release`**: Publishes Linux, Windows, Android, and Browser artifacts immediately without waiting on `build-apple`. Release notes are generated automatically from Conventional Commits since the previous reachable tag via `scripts/generate-release-notes.py` (written to `release-notes.md` and passed as `body_path`). Preview locally before tagging with `python3 scripts/generate-release-notes.py --tag vX.Y.Z --repo yswtrue/freshwarden`.
 3. **Automatic attach (`publish-apple`)**: If `build-apple` finishes successfully during the release run, `publish-apple` automatically merges its SHA-256 entries into `SHA256SUMS.txt` and uploads the Apple assets to the existing GitHub Release via `gh release upload --clobber`.
 4. **Manual backfill when GitHub macOS is unavailable**: If `build-apple` times out, fails, or is skipped (`skip_apple: true`), trigger a backfill anytime:
    - **GitHub UI**: **Actions → Release → Run workflow**, set `dry_run: false` and `backfill_tag: latest-missing` (or an explicit tag such as `v0.3.1`).

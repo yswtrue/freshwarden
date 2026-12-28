@@ -711,6 +711,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository (full history for release notes)
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
       - name: Download non-Apple release artifacts
         uses: actions/download-artifact@v5
         with:
@@ -730,11 +735,23 @@ jobs:
           (cd publish && sha256sum * > SHA256SUMS.txt)
           ls -la publish
 
+      - name: Generate release notes from commits
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_REPO: ${{ github.repository }}
+        run: |
+          python3 scripts/generate-release-notes.py \
+            --tag "${RELEASE_TAG}" \
+            --repo "${RELEASE_REPO}" \
+            --output release-notes.md
+          cat release-notes.md >> "${GITHUB_STEP_SUMMARY}"
+
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: publish/*
-          generate_release_notes: true
+          body_path: release-notes.md
+          generate_release_notes: false
           prerelease: ${{ contains(github.ref_name, '-') }}
 
       - name: Summarize non-blocking Apple publishing and backfill command

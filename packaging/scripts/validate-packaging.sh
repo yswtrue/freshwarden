@@ -56,6 +56,8 @@ REQUIRED_FILES=(
   "scripts/test_publish_browser_extension.py"
   "scripts/detect-ci-changes.py"
   "scripts/test_detect_ci_changes.py"
+  "scripts/generate-release-notes.py"
+  "scripts/test_generate_release_notes.py"
   ".github/workflows/ci.yml"
   ".github/workflows/release.yml"
   "browser/manifest.chrome.json"
@@ -565,6 +567,8 @@ for wf_name in ("ci.yml", "release.yml"):
             "APPIMAGETOOL_SHA256",
             "sha256sum -c",
             "softprops/action-gh-release",
+            "generate-release-notes.py",
+            "body_path: release-notes.md",
             "gh release upload",
             "SHA256SUMS",
         )
@@ -793,6 +797,12 @@ if python3 -m unittest "${REPO_ROOT}/scripts/test_detect_ci_changes.py"; then
   ok "scripts/test_detect_ci_changes.py unit tests"
 else
   fail "scripts/test_detect_ci_changes.py failed"
+fi
+
+if python3 -m unittest "${REPO_ROOT}/scripts/test_generate_release_notes.py"; then
+  ok "scripts/test_generate_release_notes.py unit tests"
+else
+  fail "scripts/test_generate_release_notes.py failed"
 fi
 
 if [[ "${ERRORS}" -gt 0 ]]; then
