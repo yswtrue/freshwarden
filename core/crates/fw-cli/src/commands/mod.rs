@@ -152,9 +152,9 @@ pub enum NativeMessagingSubcommand {
         /// Target browser (chrome, chromium, edge, brave, firefox, or all)
         #[arg(long, value_enum)]
         browser: BrowserTarget,
-        /// Browser extension ID (32-char Chromium ID for Chromium browsers / `all`, or Gecko ID for `firefox`)
+        /// Browser extension ID (omit to use the official FreshWarden store IDs)
         #[arg(long)]
-        extension_id: String,
+        extension_id: Option<String>,
         /// Optional Firefox Gecko add-on ID when using `--browser all`
         #[arg(long)]
         firefox_extension_id: Option<String>,
@@ -209,9 +209,9 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
                 debug,
                 &format!("fw-cli native-messaging install-manifest dry_run={dry_run}"),
             );
-            let payload = nm_manifest::install_manifests(
+            let payload = nm_manifest::install_manifests_optional(
                 browser,
-                &extension_id,
+                extension_id.as_deref(),
                 firefox_extension_id.as_deref(),
                 output_dir.as_deref(),
                 dry_run,

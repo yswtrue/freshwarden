@@ -1341,6 +1341,45 @@ async fn test_nm_manifest_install_validates_extension_ids() {
 }
 
 #[tokio::test]
+async fn test_nm_manifest_install_all_uses_official_extension_ids_by_default() {
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let out_dir = temp.path().to_string_lossy().into_owned();
+    let out = run_fw_blocking(
+        vec![
+            "--json".into(),
+            "native-messaging".into(),
+            "install-manifest".into(),
+            "--browser".into(),
+            "all".into(),
+            "--output-dir".into(),
+            out_dir,
+            "--dry-run".into(),
+        ],
+        None,
+    )
+    .await;
+    let parsed = parse_json_stdout(&out);
+    assert_eq!(parsed["dry_run"], json!(true));
+    let manifests = parsed["manifests"].as_array().expect("manifests");
+    assert_eq!(manifests.len(), 5);
+    assert_eq!(
+        manifests[0]["manifest"]["allowed_origins"],
+        json!(["chrome-extension://mklhjhmjolnhbfimjnnicbgejncfgjjk/"])
+    );
+    assert_eq!(
+        manifests[2]["manifest"]["allowed_origins"],
+        json!([
+            "chrome-extension://hcjnikmmbnbbaocapgdkcclhmboccelp/",
+            "chrome-extension://mklhjhmjolnhbfimjnnicbgejncfgjjk/",
+        ])
+    );
+    assert_eq!(
+        manifests[4]["manifest"]["allowed_extensions"],
+        json!(["freshwarden@yswtrue.github.io"])
+    );
+}
+
+#[tokio::test]
 async fn test_fw_login_ca_cert_flag_rejects_missing_file() {
     let out = run_fw_blocking(
         vec![

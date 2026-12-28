@@ -620,6 +620,26 @@ class AppLocalizations {
         'Auto-Type ($session) — ${available ? 'Available' : 'Restricted'}',
         '自动输入 ($session) — ${available ? '可用' : '受限'}',
       );
+  String get macOsAccessibilityNotificationBody => _t(
+        'Auto-Type needs macOS Accessibility permission. Click this notification to open System Settings.',
+        '自动输入需要 macOS 辅助功能权限。点击此通知即可打开系统设置。',
+      );
+  String get macOsAccessibilityGranted => _t(
+        'macOS Accessibility permission: Granted',
+        'macOS 辅助功能权限：已授权',
+      );
+  String get macOsAccessibilityNotGranted => _t(
+        'macOS Accessibility permission: Not granted',
+        'macOS 辅助功能权限：未授权',
+      );
+  String get macOsAccessibilityGuide => _t(
+        'Enable FreshWarden in System Settings → Privacy & Security → Accessibility. After reinstalling an ad-hoc build, remove (-) and re-add (+) FreshWarden.',
+        '请在「系统设置 → 隐私与安全性 → 辅助功能」中勾选 FreshWarden（覆盖安装新版后请先点「-」删除再点「+」重新添加）。',
+      );
+  String get openAccessibilitySettingsButton =>
+      _t('Open Accessibility Settings', '打开辅助功能设置');
+  String get refreshPermissionStatusButton =>
+      _t('Refresh Status', '刷新状态');
   String get sshAgentTitle => _t('SSH Agent', 'SSH Agent');
   String get refreshSshAgentStatus =>
       _t('Refresh SSH Agent status', '刷新 SSH Agent 状态');
@@ -1013,8 +1033,14 @@ class AppLocalizations {
   String get nmBrowserLabel => _t('Browser', '浏览器');
   String get nmExtensionIdLabel => _t('Extension ID', '扩展 ID');
   String get nmExtensionIdHelper => _t(
-        'Copy the 32-character ID from chrome://extensions (or Gecko ID for Firefox).',
-        '请从 chrome://extensions 复制 32 位扩展 ID（Firefox 填写 Gecko ID）。',
+        'Official store IDs are pre-filled automatically. Edit only for locally loaded development builds.',
+        '已自动填入官方商店固定扩展 ID；仅在本地加载开发版扩展时需要手动修改。',
+      );
+  String get nmInstallAllButton =>
+      _t('One-Click Install for All Browsers', '一键配置全部浏览器');
+  String get nmInstalledAllSuccess => _t(
+        'Installed Native Messaging manifests for all supported browsers. Reload extensions to connect.',
+        '已为全部支持的浏览器配置 Native Messaging 宿主，请在浏览器中重新加载扩展。',
       );
   String get nmInstallButton =>
       _t('Install / Update Host Config', '安装 / 更新宿主配置');

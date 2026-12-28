@@ -566,6 +566,32 @@ impl CoreClient for DesktopAgentClient {
         Self::status_from_value(val, Some(account_id.to_string()), None, None)
     }
 
+    async fn unlock_with_biometrics_fast(
+        &self,
+        account_id: &str,
+    ) -> Result<SessionStatusDto, FrbError> {
+        match self
+            .request(AgentRequest::UnlockWithBiometricsLocal {
+                account_id: account_id.to_string(),
+            })
+            .await
+        {
+            Ok(val) => Self::status_from_value(val, Some(account_id.to_string()), None, None),
+            Err(FrbError::InvalidInput { ref message })
+                if message.contains("UnlockWithBiometricsLocal")
+                    || message.contains("unknown variant") =>
+            {
+                self.unlock_with_biometrics(account_id).await
+            }
+            Err(FrbError::PlatformUnavailable { ref message })
+                if message.contains("connection closed") || message.contains("broken pipe") =>
+            {
+                self.unlock_with_biometrics(account_id).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     async fn lock(&self) -> Result<(), FrbError> {
         self.control_request(AgentRequest::Lock, false).await?;
         Ok(())
@@ -1127,10 +1153,13 @@ mod tests {
     fn unique_test_dir(prefix: &str) -> PathBuf {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "fw-frb-desktop-agent-{prefix}-{}-{n}",
-            std::process::id()
-        ));
+        let base = if std::env::temp_dir().as_os_str().len() > 24 {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base.join(format!("fw-da-{}-{n}", std::process::id()));
+        let _ = prefix;
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp test dir");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))

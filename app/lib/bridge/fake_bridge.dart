@@ -1308,6 +1308,21 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
         installed: false,
         manifestPath: '/home/user/.config/google-chrome/NativeMessagingHosts/com.freshwarden.nm.json',
       ),
+      NativeMessagingBrowserStatus(
+        browser: 'brave',
+        installed: false,
+        manifestPath: '/home/user/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts/com.freshwarden.nm.json',
+      ),
+      NativeMessagingBrowserStatus(
+        browser: 'edge',
+        installed: false,
+        manifestPath: '/home/user/.config/microsoft-edge/NativeMessagingHosts/com.freshwarden.nm.json',
+      ),
+      NativeMessagingBrowserStatus(
+        browser: 'firefox',
+        installed: false,
+        manifestPath: '/home/user/.mozilla/native-messaging-hosts/com.freshwarden.nm.json',
+      ),
     ],
   );
 
@@ -1352,26 +1367,41 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
     required String browser,
     required String extensionId,
   }) async {
-    if (!RegExp(r'^[a-p]{32}$').hasMatch(extensionId.trim()) &&
-        browser != 'firefox') {
+    const officialChrome = 'mklhjhmjolnhbfimjnnicbgejncfgjjk';
+    const officialEdge = 'hcjnikmmbnbbaocapgdkcclhmboccelp';
+    const officialFirefox = 'freshwarden@yswtrue.github.io';
+    final trimmed = extensionId.trim();
+    if (trimmed.isNotEmpty &&
+        browser != 'firefox' &&
+        browser != 'all' &&
+        !RegExp(r'^[a-p]{32}$').hasMatch(trimmed)) {
       throw const FreshWardenException(
         code: FreshWardenErrorCode.invalidInput,
         message: 'Expected a 32-character lowercase Chromium extension ID (a-p).',
       );
     }
+    List<String> allowedIdsFor(String name) {
+      if (name == 'firefox') {
+        return [trimmed.isEmpty || browser == 'all' ? officialFirefox : trimmed];
+      }
+      if (name == 'edge' && trimmed.isEmpty) {
+        return const [
+          'chrome-extension://$officialEdge/',
+          'chrome-extension://$officialChrome/',
+        ];
+      }
+      final effective = trimmed.isEmpty ? officialChrome : trimmed;
+      return ['chrome-extension://$effective/'];
+    }
     final updated = _fakeNmStatus.browsers.map((b) {
-      if (b.browser == browser) {
+      if (browser == 'all' || b.browser == browser) {
         return NativeMessagingBrowserStatus(
           browser: b.browser,
           installed: true,
           manifestPath: b.manifestPath,
           hostPath: '/usr/local/bin/freshwarden-nm-host.sh',
           hostExecutableExists: true,
-          allowedIds: [
-            browser == 'firefox'
-                ? extensionId.trim()
-                : 'chrome-extension://${extensionId.trim()}/',
-          ],
+          allowedIds: allowedIdsFor(b.browser),
         );
       }
       return b;

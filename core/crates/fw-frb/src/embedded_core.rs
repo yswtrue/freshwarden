@@ -608,6 +608,35 @@ impl CoreClient for EmbeddedCoreClient {
         Ok(snapshot)
     }
 
+    async fn unlock_with_biometrics_fast(
+        &self,
+        account_id: &str,
+    ) -> Result<SessionStatusDto, FrbError> {
+        let (was_unlocked, result, unlocked, snapshot) = {
+            let mut guard = self.core.lock().await;
+            let was_unlocked = guard.is_unlocked();
+            let res = guard.unlock_with_biometrics(&AccountId(account_id.to_string()));
+            let unlocked = guard.is_unlocked();
+            (was_unlocked, res, unlocked, self.status_snapshot(&guard))
+        };
+        if let Err(err) = result {
+            if was_unlocked && !unlocked {
+                self.record_debug_event("vault locked during biometric unlock attempt");
+                let _ = self.events_tx.send(VaultUiEvent::Locked);
+            }
+            return Err(FrbError::from(err));
+        }
+        if !unlocked {
+            self.record_debug_event("vault auto-locked during biometric unlock");
+            let _ = self.events_tx.send(VaultUiEvent::Locked);
+            return Err(FrbError::from(CoreError::Locked));
+        }
+        self.ensure_idle_watcher();
+        self.record_debug_event("unlocked locally with biometrics");
+        let _ = self.events_tx.send(VaultUiEvent::Unlocked);
+        Ok(snapshot)
+    }
+
     async fn lock(&self) -> Result<(), FrbError> {
         {
             let mut guard = self.core.lock().await;

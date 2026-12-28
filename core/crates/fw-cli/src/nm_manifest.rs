@@ -9,7 +9,10 @@ use serde_json::Value;
 
 use crate::CliError;
 
-pub use shared::{build_manifest, SingleBrowser, NM_HOST_NAME, NM_MANIFEST_FILE};
+pub use shared::{
+    build_manifest, build_manifest_for_ids, SingleBrowser, NM_HOST_NAME, NM_MANIFEST_FILE,
+    OFFICIAL_CHROME_EXTENSION_ID, OFFICIAL_EDGE_EXTENSION_ID, OFFICIAL_FIREFOX_EXTENSION_ID,
+};
 
 /// Target browser family for Native Messaging manifest installation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -56,7 +59,29 @@ pub fn build_windows_reg_add_args(
 }
 
 /// Generates (and unless `dry_run` is set, writes) Native Messaging host manifests and wrapper
+/// scripts for the requested browser(s), defaulting to official store IDs when `extension_id` is `None`.
+pub fn install_manifests_optional(
+    target: BrowserTarget,
+    extension_id: Option<&str>,
+    firefox_extension_id: Option<&str>,
+    output_dir: Option<&Path>,
+    dry_run: bool,
+) -> Result<Value, CliError> {
+    let fw_exe = env::current_exe()?;
+    shared::install_manifests_for_exe_optional(
+        &fw_exe,
+        target.into(),
+        extension_id,
+        firefox_extension_id,
+        output_dir,
+        dry_run,
+    )
+    .map_err(map_nm_err)
+}
+
+/// Generates (and unless `dry_run` is set, writes) Native Messaging host manifests and wrapper
 /// scripts for the requested browser(s).
+#[allow(dead_code)]
 pub fn install_manifests(
     target: BrowserTarget,
     extension_id: &str,

@@ -7,6 +7,7 @@ import '../../bridge/models.dart';
 import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
 import '../../state/session_notifier.dart';
+import '../../widgets/language_menu_button.dart';
 
 /// Vault lock screen requiring master password or optional platform biometrics to unlock.
 class LockScreen extends ConsumerStatefulWidget {
@@ -197,6 +198,9 @@ class _LockScreenState extends ConsumerState<LockScreen> {
                                   style:
                                       Theme.of(context).textTheme.headlineSmall,
                                 ),
+                              ),
+                              const LanguageMenuButton(
+                                key: Key('lock_language_button'),
                               ),
                             ],
                           ),

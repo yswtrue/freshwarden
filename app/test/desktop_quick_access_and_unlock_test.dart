@@ -8,6 +8,7 @@ import 'package:freshwarden_app/bridge/frb_bridge.dart';
 import 'package:freshwarden_app/bridge/generated/dto.dart' as ffi_dto;
 import 'package:freshwarden_app/bridge/models.dart';
 import 'package:freshwarden_app/features/desktop/quick_access_overlay.dart';
+import 'package:freshwarden_app/features/desktop/quick_access_window.dart';
 import 'package:freshwarden_app/features/desktop/settings/settings_sections.dart';
 import 'package:freshwarden_app/features/editor/attachments_section.dart';
 import 'package:freshwarden_app/features/editor/item_editor_pane.dart';
@@ -1364,6 +1365,33 @@ void main() {
         expect(
           container.read(vaultProvider).items.map((i) => i.id),
           contains('item-ext'),
+        );
+      },
+    );
+
+    test(
+      'isStandaloneQuickAccessPlatformSupported disables multi-window on macOS and mobile',
+      () {
+        expect(
+          isStandaloneQuickAccessPlatformSupported(
+            isDesktop: true,
+            isMacOs: true,
+          ),
+          isFalse,
+        );
+        expect(
+          isStandaloneQuickAccessPlatformSupported(
+            isDesktop: false,
+            isMacOs: false,
+          ),
+          isFalse,
+        );
+        expect(
+          isStandaloneQuickAccessPlatformSupported(
+            isDesktop: true,
+            isMacOs: false,
+          ),
+          isTrue,
         );
       },
     );

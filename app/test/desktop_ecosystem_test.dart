@@ -16,7 +16,8 @@ import 'package:freshwarden_app/state/settings_notifier.dart';
 import 'package:material_ui/material_ui.dart';
 
 class _SpyNotificationHost implements DesktopNotificationHost {
-  final List<({String title, String body, bool urgent})> calls = [];
+  final List<({String title, String body, bool urgent, String? action})> calls =
+      [];
   int dismissCalls = 0;
 
   @override
@@ -24,13 +25,31 @@ class _SpyNotificationHost implements DesktopNotificationHost {
     required String title,
     required String body,
     bool urgent = false,
+    String? action,
   }) async {
-    calls.add((title: title, body: body, urgent: urgent));
+    calls.add((title: title, body: body, urgent: urgent, action: action));
   }
 
   @override
   Future<void> dismissNotifications() async {
     dismissCalls++;
+  }
+}
+
+class _FakePermissionHost implements DesktopPermissionHost {
+  _FakePermissionHost({required this.trusted});
+
+  bool? trusted;
+  int openCalls = 0;
+  bool? lastPrompt;
+
+  @override
+  Future<bool?> getAccessibilityTrusted() async => trusted;
+
+  @override
+  Future<void> openAccessibilitySettings({bool prompt = true}) async {
+    openCalls++;
+    lastPrompt = prompt;
   }
 }
 
@@ -941,6 +960,158 @@ void main() {
         expect(notifHost.calls.single.urgent, isTrue);
         expect(notifHost.calls.single.body, contains('Work Laptop Key'));
         expect(notifHost.calls.single.body, contains('github.com'));
+      },
+    );
+
+    test(
+      'macOS NativeDesktopNotificationHost invokes desktop_native channel and falls back on MissingPluginException',
+      () async {
+        const channel = MethodChannel('com.freshwarden/desktop_native_test');
+        final recorded = <MethodCall>[];
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          recorded.add(call);
+          return null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+        final fallbackCalls = <(String, String)>[];
+        final host = NativeDesktopNotificationHost(
+          channel: channel,
+          isMacOsOverride: true,
+          osascriptFallback: (title, body) async {
+            fallbackCalls.add((title, body));
+          },
+        );
+
+        await host.showNotification(
+          title: 'FreshWarden',
+          body: 'Approval needed',
+          urgent: true,
+          action: desktopNotificationActionOpenAccessibility,
+        );
+        await host.dismissNotifications();
+
+        expect(recorded.map((c) => c.method), [
+          'showNotification',
+          'dismissNotifications',
+        ]);
+        expect(recorded.first.arguments, {
+          'title': 'FreshWarden',
+          'body': 'Approval needed',
+          'urgent': true,
+          'action': desktopNotificationActionOpenAccessibility,
+        });
+        expect(fallbackCalls, isEmpty);
+
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          throw MissingPluginException('not registered');
+        });
+        await host.showNotification(
+          title: 'Fallback Title',
+          body: 'Fallback Body',
+        );
+        expect(fallbackCalls, [('Fallback Title', 'Fallback Body')]);
+
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          throw PlatformException(code: 'unbundled_app');
+        });
+        await host.showNotification(
+          title: 'Unbundled Title',
+          body: 'Unbundled Body',
+        );
+        expect(fallbackCalls, [
+          ('Fallback Title', 'Fallback Body'),
+          ('Unbundled Title', 'Unbundled Body'),
+        ]);
+      },
+    );
+
+    test(
+      'NativeDesktopPermissionHost queries and opens macOS Accessibility settings',
+      () async {
+        const channel = MethodChannel('com.freshwarden/desktop_perm_test');
+        final recorded = <MethodCall>[];
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          recorded.add(call);
+          if (call.method == 'getAccessibilityStatus') {
+            return {'trusted': false};
+          }
+          if (call.method == 'openAccessibilitySettings') {
+            return false;
+          }
+          return null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+        const host = NativeDesktopPermissionHost(
+          channel: channel,
+          isMacOsOverride: true,
+        );
+        expect(await host.getAccessibilityTrusted(), isFalse);
+        await host.openAccessibilitySettings(prompt: true);
+        expect(recorded.map((c) => c.method), [
+          'getAccessibilityStatus',
+          'openAccessibilitySettings',
+        ]);
+        expect(recorded.last.arguments, {'prompt': true});
+      },
+    );
+
+    testWidgets(
+      'SettingsScreen displays macOS Accessibility status, opens settings, and refreshes',
+      (tester) async {
+        await setDesktopViewport(tester);
+        final bridge = FakeFreshWardenBridge.seeded(
+          initialAuthState: SessionAuthState.unlocked,
+        );
+        final permHost = _FakePermissionHost(trusted: false);
+        addTearDown(bridge.dispose);
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              bridgeProvider.overrideWithValue(bridge),
+              desktopPermissionHostProvider.overrideWithValue(permHost),
+            ],
+            child: const MaterialApp(
+              locale: Locale('en'),
+              home: SettingsScreen(isMobile: false),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const Key('settings_accessibility_status_badge')),
+          findsOneWidget,
+        );
+        expect(
+          find.text('macOS Accessibility permission: Not granted'),
+          findsOneWidget,
+        );
+
+        final openBtn =
+            find.byKey(const Key('settings_open_accessibility_button'));
+        await tester.ensureVisible(openBtn);
+        await tester.tap(openBtn);
+        await tester.pumpAndSettle();
+        expect(permHost.openCalls, 1);
+        expect(permHost.lastPrompt, isTrue);
+
+        permHost.trusted = true;
+        final refreshBtn =
+            find.byKey(const Key('settings_refresh_accessibility_button'));
+        await tester.ensureVisible(refreshBtn);
+        await tester.tap(refreshBtn);
+        await tester.pumpAndSettle();
+        expect(
+          find.text('macOS Accessibility permission: Granted'),
+          findsOneWidget,
+        );
       },
     );
   });

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -18,7 +19,7 @@ DialogRoute<void> buildQuickAccessDialogRoute(
   BuildContext context, {
   VoidCallback? onHotkeyDismiss,
   Future<void> Function()? onBeforeAutoType,
-  void Function(String message)? onAutoTypeFailure,
+  void Function(String message, {bool isPermissionDenied})? onAutoTypeFailure,
 }) {
   return DialogRoute<void>(
     context: context,
@@ -43,7 +44,7 @@ Future<void> showQuickAccessDialog(
   BuildContext context, {
   VoidCallback? onHotkeyDismiss,
   Future<void> Function()? onBeforeAutoType,
-  void Function(String message)? onAutoTypeFailure,
+  void Function(String message, {bool isPermissionDenied})? onAutoTypeFailure,
 }) {
   return Navigator.of(context).push(
     buildQuickAccessDialogRoute(
@@ -71,7 +72,8 @@ class QuickAccessOverlay extends ConsumerStatefulWidget {
   final VoidCallback? onHotkeyDismiss;
   final VoidCallback? onStartDragging;
   final Future<void> Function()? onBeforeAutoType;
-  final void Function(String message)? onAutoTypeFailure;
+  final void Function(String message, {bool isPermissionDenied})?
+      onAutoTypeFailure;
 
   @override
   ConsumerState<QuickAccessOverlay> createState() => _QuickAccessOverlayState();
@@ -476,12 +478,13 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
       setState(() => _busy = false);
       _showToast(l10n.quickAccessAutoTyped(summary.name));
     } on AutoTypeError catch (e) {
+      final isPerm = e.code == AutoTypeErrorCode.permissionDenied;
       if (!mounted) {
         final msg = e.code == AutoTypeErrorCode.waylandRestricted
             ? (PlatformCopy.waylandAutoTypeHint(platform, l10n, e.message) ??
                 e.message)
             : e.message;
-        onAutoTypeFailure?.call(msg);
+        onAutoTypeFailure?.call(msg, isPermissionDenied: isPerm);
         return;
       }
       if (e.code == AutoTypeErrorCode.waylandRestricted) {
@@ -495,16 +498,23 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
       } else {
         setState(() => _busy = false);
         _showToast(e.message, isError: true);
+        if (isPerm && Platform.isMacOS) {
+          onAutoTypeFailure?.call(e.message, isPermissionDenied: true);
+        }
       }
     } on FreshWardenException catch (e) {
+      final lowerMsg = e.message.toLowerCase();
       final isWayland = e.code == FreshWardenErrorCode.platformUnavailable &&
-          e.message.toLowerCase().contains('wayland');
+          lowerMsg.contains('wayland');
+      final isPerm = lowerMsg.contains('accessibility') ||
+          lowerMsg.contains('permissiondenied') ||
+          lowerMsg.contains('not authorized to send apple events');
       if (!mounted) {
         final msg = isWayland
             ? (PlatformCopy.waylandAutoTypeHint(platform, l10n, e.message) ??
                 e.message)
             : e.message;
-        onAutoTypeFailure?.call(msg);
+        onAutoTypeFailure?.call(msg, isPermissionDenied: isPerm);
         return;
       }
       if (isWayland) {
@@ -518,6 +528,9 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
       } else {
         setState(() => _busy = false);
         _showToast(e.message, isError: true);
+        if (isPerm && Platform.isMacOS) {
+          onAutoTypeFailure?.call(e.message, isPermissionDenied: true);
+        }
       }
     }
   }

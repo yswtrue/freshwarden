@@ -111,9 +111,12 @@ class _SecurityTimeoutsSectionState
               title: Text(l10n.autoLockOnExitOnlyTitle),
               subtitle: Text(l10n.autoLockOnExitOnlySubtitle),
               value: autoLockOnExitOnly,
-              onChanged: (value) => ref
-                  .read(settingsProvider.notifier)
-                  .setAutoLockOnExitOnly(value),
+              onChanged: (value) {
+                ref
+                    .read(settingsProvider.notifier)
+                    .setAutoLockOnExitOnly(value);
+                widget.onFeedback(status: l10n.timeoutSaved);
+              },
             ),
             const SizedBox(height: 12),
             if (widget.showMobileLayout)
@@ -294,11 +297,13 @@ class BiometricSettingsSection extends ConsumerWidget {
               contentPadding: EdgeInsets.zero,
               title: Text(l10n.enableBiometricTitle),
               subtitle: Text(
-                PlatformCopy.biometricEnableSubtitle(
-                  platform,
-                  l10n,
-                  available: isBioAvailable,
-                ),
+                (!isBioAvailable && (bio?.notice?.trim().isNotEmpty ?? false))
+                    ? bio!.notice!
+                    : PlatformCopy.biometricEnableSubtitle(
+                        platform,
+                        l10n,
+                        available: isBioAvailable,
+                      ),
               ),
               value: isBioEnabled,
               onChanged: isBioAvailable
@@ -377,21 +382,54 @@ class DesktopSettingsSection extends ConsumerStatefulWidget {
 }
 
 class _DesktopSettingsSectionState
-    extends ConsumerState<DesktopSettingsSection> {
+    extends ConsumerState<DesktopSettingsSection> with WidgetsBindingObserver {
   late final TextEditingController _hotkeyController;
+  bool? _accessibilityTrusted;
+  bool _checkingAccessibility = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _hotkeyController = TextEditingController(
       text: ref.read(settingsProvider).globalHotkey,
     );
+    unawaited(_refreshAccessibilityStatus());
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _hotkeyController.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_refreshAccessibilityStatus());
+    }
+  }
+
+  Future<void> _refreshAccessibilityStatus() async {
+    if (_checkingAccessibility) return;
+    _checkingAccessibility = true;
+    try {
+      final trusted =
+          await ref.read(desktopPermissionHostProvider).getAccessibilityTrusted();
+      if (!mounted) return;
+      setState(() {
+        _accessibilityTrusted = trusted;
+      });
+    } finally {
+      _checkingAccessibility = false;
+    }
+  }
+
+  Future<void> _openAccessibilitySettings() async {
+    await ref
+        .read(desktopPermissionHostProvider)
+        .openAccessibilitySettings(prompt: true);
   }
 
   void _applyHotkey() {
@@ -465,59 +503,142 @@ class _DesktopSettingsSectionState
               ],
             ),
             const SizedBox(height: 12),
-            Container(
-              key: const Key('settings_autotype_status_card'),
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: autoTypeStatus.available
-                    ? scheme.surfaceContainerHighest
-                    : scheme.tertiaryContainer,
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(
-                  color: autoTypeStatus.available
-                      ? scheme.outlineVariant
-                      : scheme.tertiary,
-                ),
-              ),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Icon(
-                    autoTypeStatus.available
-                        ? Icons.keyboard_outlined
-                        : Icons.warning_amber_rounded,
-                    size: 18,
-                    color: autoTypeStatus.available
-                        ? scheme.primary
-                        : scheme.onTertiaryContainer,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          l10n.autoTypeStatusTitle(
-                            autoTypeStatus.session,
-                            autoTypeStatus.available,
-                          ),
-                          style: Theme.of(context)
-                              .textTheme
-                              .labelLarge
-                              ?.copyWith(fontWeight: FontWeight.w600),
-                        ),
-                        if (autoTypeStatus.notice != null) ...[
-                          const SizedBox(height: 4),
-                          Text(
-                            autoTypeStatus.notice!,
-                            style: Theme.of(context).textTheme.bodySmall,
-                          ),
-                        ],
-                      ],
+            Builder(
+              builder: (context) {
+                final trusted = _accessibilityTrusted;
+                final isReady =
+                    autoTypeStatus.available && (trusted ?? true);
+                return Container(
+                  key: const Key('settings_autotype_status_card'),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: isReady
+                        ? scheme.surfaceContainerHighest
+                        : scheme.tertiaryContainer,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: isReady
+                          ? scheme.outlineVariant
+                          : scheme.tertiary,
                     ),
                   ),
-                ],
-              ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        isReady
+                            ? Icons.keyboard_outlined
+                            : Icons.warning_amber_rounded,
+                        size: 18,
+                        color: isReady
+                            ? scheme.primary
+                            : scheme.onTertiaryContainer,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              l10n.autoTypeStatusTitle(
+                                autoTypeStatus.session,
+                                autoTypeStatus.available,
+                              ),
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .labelLarge
+                                  ?.copyWith(fontWeight: FontWeight.w600),
+                            ),
+                            if (autoTypeStatus.notice != null) ...[
+                              const SizedBox(height: 4),
+                              Text(
+                                autoTypeStatus.notice!,
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                            ],
+                            if (trusted != null) ...[
+                              const SizedBox(height: 8),
+                              Row(
+                                key: const Key(
+                                  'settings_accessibility_status_badge',
+                                ),
+                                children: [
+                                  Icon(
+                                    trusted
+                                        ? Icons.verified_user_outlined
+                                        : Icons.gpp_maybe_outlined,
+                                    size: 16,
+                                    color: trusted
+                                        ? scheme.primary
+                                        : scheme.onTertiaryContainer,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: Text(
+                                      trusted
+                                          ? l10n.macOsAccessibilityGranted
+                                          : l10n.macOsAccessibilityNotGranted,
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodySmall
+                                          ?.copyWith(
+                                            fontWeight: FontWeight.w600,
+                                            color: trusted
+                                                ? scheme.onSurface
+                                                : scheme.onTertiaryContainer,
+                                          ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              if (!trusted) ...[
+                                const SizedBox(height: 4),
+                                Text(
+                                  l10n.macOsAccessibilityGuide,
+                                  style: Theme.of(context).textTheme.bodySmall,
+                                ),
+                              ],
+                              const SizedBox(height: 8),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 6,
+                                children: [
+                                  FilledButton.tonalIcon(
+                                    key: const Key(
+                                      'settings_open_accessibility_button',
+                                    ),
+                                    onPressed: _openAccessibilitySettings,
+                                    icon: const Icon(
+                                      Icons.open_in_new_outlined,
+                                      size: 16,
+                                    ),
+                                    label: Text(
+                                      l10n.openAccessibilitySettingsButton,
+                                    ),
+                                  ),
+                                  TextButton.icon(
+                                    key: const Key(
+                                      'settings_refresh_accessibility_button',
+                                    ),
+                                    onPressed: _refreshAccessibilityStatus,
+                                    icon: const Icon(
+                                      Icons.refresh_outlined,
+                                      size: 16,
+                                    ),
+                                    label: Text(
+                                      l10n.refreshPermissionStatusButton,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
             ),
           ],
         ),
@@ -845,10 +966,27 @@ class NativeMessagingSection extends ConsumerStatefulWidget {
       _NativeMessagingSectionState();
 }
 
+/// Official fixed browser store Extension IDs for FreshWarden.
+const String officialChromeExtensionId = 'mklhjhmjolnhbfimjnnicbgejncfgjjk';
+const String officialEdgeExtensionId = 'hcjnikmmbnbbaocapgdkcclhmboccelp';
+const String officialFirefoxExtensionId = 'freshwarden@yswtrue.github.io';
+
+/// Returns the official store Extension ID matching [browser].
+String officialExtensionIdForBrowser(String browser) => switch (browser) {
+      'edge' => officialEdgeExtensionId,
+      'firefox' => officialFirefoxExtensionId,
+      _ => officialChromeExtensionId,
+    };
+
+bool _isOfficialExtensionId(String id) =>
+    id == officialChromeExtensionId ||
+    id == officialEdgeExtensionId ||
+    id == officialFirefoxExtensionId;
+
 class _NativeMessagingSectionState
     extends ConsumerState<NativeMessagingSection> {
   final TextEditingController _nmExtensionIdController =
-      TextEditingController();
+      TextEditingController(text: officialChromeExtensionId);
   String _nmBrowser = 'chromium';
   NativeMessagingStatus? _nmStatus;
   bool _nmBusy = false;
@@ -877,20 +1015,44 @@ class _NativeMessagingSectionState
     }
   }
 
+  Future<void> _installAllNmManifests() async {
+    final l10n = AppLocalizations.of(context);
+    setState(() => _nmBusy = true);
+    widget.onFeedback();
+    try {
+      final updated =
+          await ref.read(bridgeProvider).installNativeMessagingManifest(
+                browser: 'all',
+                extensionId: '',
+              );
+      if (!mounted) return;
+      setState(() {
+        _nmBusy = false;
+        _nmStatus = updated;
+      });
+      widget.onFeedback(status: l10n.nmInstalledAllSuccess);
+    } on FreshWardenException catch (e) {
+      if (!mounted) return;
+      setState(() => _nmBusy = false);
+      widget.onFeedback(error: e.message);
+    }
+  }
+
   Future<void> _installNmManifest() async {
     final l10n = AppLocalizations.of(context);
-    final extId = _nmExtensionIdController.text.trim();
-    if (extId.isEmpty) {
-      widget.onFeedback(error: l10n.nmExtensionIdHelper);
-      return;
-    }
+    final rawExtId = _nmExtensionIdController.text.trim();
+    final officialId = officialExtensionIdForBrowser(_nmBrowser);
+    // Pass empty string when matching the official ID so Rust applies all official IDs
+    // (including dual Edge Add-ons + Chrome Web Store origins for Edge).
+    final extIdToSend =
+        (rawExtId.isEmpty || rawExtId == officialId) ? '' : rawExtId;
     setState(() => _nmBusy = true);
     widget.onFeedback();
     try {
       final updated =
           await ref.read(bridgeProvider).installNativeMessagingManifest(
                 browser: _nmBrowser,
-                extensionId: extId,
+                extensionId: extIdToSend,
               );
       if (!mounted) return;
       setState(() {
@@ -938,24 +1100,45 @@ class _NativeMessagingSectionState
               Wrap(
                 spacing: 8,
                 runSpacing: 6,
-                children: _nmStatus!.browsers
-                    .map(
-                      (b) => Chip(
-                        key: Key('nm_status_chip_${b.browser}'),
-                        avatar: Icon(
-                          b.installed
+                children: _nmStatus!.browsers.map((b) {
+                  final hasBrokenHost = b.installed && !b.hostExecutableExists;
+                  final tipLines = <String>[
+                    if (b.manifestPath.isNotEmpty) b.manifestPath,
+                    if (b.allowedIds.isNotEmpty)
+                      'ID: ${b.allowedIds.join(', ')}',
+                  ];
+                  final chip = Chip(
+                    key: Key('nm_status_chip_${b.browser}'),
+                    avatar: Icon(
+                      hasBrokenHost
+                          ? Icons.warning_amber_rounded
+                          : (b.installed
                               ? Icons.check_circle_outline
-                              : Icons.cancel_outlined,
-                          size: 16,
-                        ),
-                        label: Text(
-                          '${b.browser}: ${b.installed ? l10n.nmInstalledLabel : l10n.nmNotInstalledLabel}',
-                        ),
-                      ),
-                    )
-                    .toList(growable: false),
+                              : Icons.cancel_outlined),
+                      size: 16,
+                    ),
+                    label: Text(
+                      '${b.browser}: ${b.installed ? l10n.nmInstalledLabel : l10n.nmNotInstalledLabel}',
+                    ),
+                  );
+                  if (tipLines.isEmpty) return chip;
+                  return Tooltip(
+                    message: tipLines.join('\n'),
+                    child: chip,
+                  );
+                }).toList(growable: false),
               ),
             ],
+            const SizedBox(height: 12),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: FilledButton.icon(
+                key: const Key('nm_install_all_button'),
+                onPressed: _nmBusy ? null : _installAllNmManifests,
+                icon: const Icon(Icons.done_all_outlined),
+                label: Text(l10n.nmInstallAllButton),
+              ),
+            ),
             const SizedBox(height: 12),
             DropdownButtonFormField<String>(
               key: const Key('nm_browser_dropdown'),
@@ -973,6 +1156,11 @@ class _NativeMessagingSectionState
                   ? null
                   : (value) {
                       if (value != null) {
+                        final current = _nmExtensionIdController.text.trim();
+                        if (current.isEmpty || _isOfficialExtensionId(current)) {
+                          _nmExtensionIdController.text =
+                              officialExtensionIdForBrowser(value);
+                        }
                         setState(() => _nmBrowser = value);
                       }
                     },
@@ -1227,26 +1415,35 @@ class AppearanceSection extends ConsumerWidget {
               style: Theme.of(context).textTheme.titleMedium,
             ),
             const SizedBox(height: 10),
-            SegmentedButton<AppLanguage>(
-              key: const Key('settings_language_segmented'),
-              segments: [
-                ButtonSegment(
-                  value: AppLanguage.system,
-                  label: Text(l10n.languageSystem),
+            KeyedSubtree(
+              key: ValueKey<AppLanguage>(language),
+              child: DropdownButtonFormField<AppLanguage>(
+                key: const Key('settings_language_dropdown'),
+                initialValue: language,
+                isExpanded: true,
+                decoration: const InputDecoration(
+                  prefixIcon: Icon(Icons.language),
                 ),
-                ButtonSegment(
-                  value: AppLanguage.en,
-                  label: Text(l10n.languageEnglish),
-                ),
-                ButtonSegment(
-                  value: AppLanguage.zh,
-                  label: Text(l10n.languageChinese),
-                ),
-              ],
-              selected: {language},
-              onSelectionChanged: (selection) {
-                ref.read(settingsProvider.notifier).setLanguage(selection.first);
-              },
+                items: [
+                  DropdownMenuItem(
+                    value: AppLanguage.system,
+                    child: Text(l10n.languageSystem),
+                  ),
+                  DropdownMenuItem(
+                    value: AppLanguage.en,
+                    child: Text(l10n.languageEnglish),
+                  ),
+                  DropdownMenuItem(
+                    value: AppLanguage.zh,
+                    child: Text(l10n.languageChinese),
+                  ),
+                ],
+                onChanged: (value) {
+                  if (value != null) {
+                    ref.read(settingsProvider.notifier).setLanguage(value);
+                  }
+                },
+              ),
             ),
           ],
         ),

@@ -57,6 +57,8 @@ class JsonFileSettingsStorage implements SettingsStorage {
   final File? _explicitFile;
   final MobilePlatformHost? _mobilePlatformHost;
   File? _cachedFile;
+  Future<void> _writeQueue = Future<void>.value();
+  int _tempSeq = 0;
 
   Future<File?> _resolveFile() async {
     if (_explicitFile != null) return _explicitFile;
@@ -123,13 +125,30 @@ class JsonFileSettingsStorage implements SettingsStorage {
   }
 
   @override
-  Future<void> write(Map<String, Object?> values) async {
+  Future<void> write(Map<String, Object?> values) {
+    final encoded = jsonEncode(values);
+    final next = _writeQueue.then((_) => _writeAtomic(encoded));
+    _writeQueue = next.catchError((_) {});
+    return next;
+  }
+
+  Future<void> _writeAtomic(String encoded) async {
     final file = await _resolveFile();
     if (file == null) return;
+    File? tmpFile;
     try {
       await file.parent.create(recursive: true);
-      await file.writeAsString(jsonEncode(values));
+      tmpFile = File('${file.path}.tmp.$pid.${++_tempSeq}');
+      await tmpFile.writeAsString(encoded, flush: true);
+      await tmpFile.rename(file.path);
     } catch (_) {
+      if (tmpFile != null) {
+        try {
+          if (await tmpFile.exists()) {
+            await tmpFile.delete();
+          }
+        } catch (_) {}
+      }
       // Ignore read-only/sandboxed filesystem errors gracefully.
     }
   }
@@ -240,10 +259,15 @@ class AppSettings {
 }
 
 class SettingsNotifier extends Notifier<AppSettings> {
+  final Set<String> _dirtyFields = <String>{};
+
   SettingsStorage get _storage => ref.read(settingsStorageProvider);
 
   @override
-  AppSettings build() => const AppSettings();
+  AppSettings build() {
+    _dirtyFields.clear();
+    return const AppSettings();
+  }
 
   /// Loads persisted non-secret preferences from [settingsStorageProvider].
   Future<void> loadFromStorage() async {
@@ -251,67 +275,83 @@ class SettingsNotifier extends Notifier<AppSettings> {
     if (raw == null) return;
 
     final themeName = raw['themeMode'];
-    final themeMode = AppThemeMode.values
-            .where((m) => m.name == themeName)
-            .firstOrNull ??
-        state.themeMode;
+    final themeMode = _dirtyFields.contains('themeMode')
+        ? state.themeMode
+        : (AppThemeMode.values
+                .where((m) => m.name == themeName)
+                .firstOrNull ??
+            state.themeMode);
 
     final languageName = raw['language'];
-    final language = AppLanguage.values
-            .where((l) => l.name == languageName)
-            .firstOrNull ??
-        state.language;
+    final language = _dirtyFields.contains('language')
+        ? state.language
+        : (AppLanguage.values
+                .where((l) => l.name == languageName)
+                .firstOrNull ??
+            state.language);
 
     final autoLockRaw = raw['autoLockTimeoutSeconds'];
-    final autoLock = autoLockRaw is num
-        ? autoLockRaw.toInt().clamp(30, 86400)
-        : state.autoLockTimeoutSeconds;
+    final autoLock = _dirtyFields.contains('autoLockTimeoutSeconds')
+        ? state.autoLockTimeoutSeconds
+        : (autoLockRaw is num
+            ? autoLockRaw.toInt().clamp(30, 86400)
+            : state.autoLockTimeoutSeconds);
 
     final autoLockOnExitRaw = raw['autoLockOnExitOnly'];
-    final autoLockOnExitOnly = autoLockOnExitRaw is bool
-        ? autoLockOnExitRaw
-        : state.autoLockOnExitOnly;
+    final autoLockOnExitOnly = _dirtyFields.contains('autoLockOnExitOnly')
+        ? state.autoLockOnExitOnly
+        : (autoLockOnExitRaw is bool
+            ? autoLockOnExitRaw
+            : state.autoLockOnExitOnly);
 
     final clipRaw = raw['clipboardClearSeconds'];
-    final clipSecs = clipRaw is num
-        ? clipRaw.toInt().clamp(5, 300)
-        : state.clipboardClearSeconds;
+    final clipSecs = _dirtyFields.contains('clipboardClearSeconds')
+        ? state.clipboardClearSeconds
+        : (clipRaw is num
+            ? clipRaw.toInt().clamp(5, 300)
+            : state.clipboardClearSeconds);
 
     final hotkeyRaw = raw['globalHotkey'];
     final trimmedHotkey = hotkeyRaw is String ? hotkeyRaw.trim() : '';
-    final hotkey = (trimmedHotkey.isNotEmpty &&
-            parseHotkeyAccelerator(trimmedHotkey) != null)
-        ? trimmedHotkey
-        : state.globalHotkey;
+    final hotkey = _dirtyFields.contains('globalHotkey')
+        ? state.globalHotkey
+        : ((trimmedHotkey.isNotEmpty &&
+                parseHotkeyAccelerator(trimmedHotkey) != null)
+            ? trimmedHotkey
+            : state.globalHotkey);
 
     final autoPromptRaw = raw['autoPromptSystemAuthOnLock'];
-    final autoPromptSystemAuthOnLock = autoPromptRaw is bool
-        ? autoPromptRaw
-        : state.autoPromptSystemAuthOnLock;
+    final autoPromptSystemAuthOnLock =
+        _dirtyFields.contains('autoPromptSystemAuthOnLock')
+            ? state.autoPromptSystemAuthOnLock
+            : (autoPromptRaw is bool
+                ? autoPromptRaw
+                : state.autoPromptSystemAuthOnLock);
 
     final closeRaw = raw['closeToTray'];
-    final closeToTray = closeRaw is bool ? closeRaw : state.closeToTray;
+    final closeToTray = _dirtyFields.contains('closeToTray')
+        ? state.closeToTray
+        : (closeRaw is bool ? closeRaw : state.closeToTray);
 
     final mobileLockRaw = raw['mobileLockOnBackground'];
-    final mobileLockOnBackground = mobileLockRaw is bool
-        ? mobileLockRaw
-        : state.mobileLockOnBackground;
+    final mobileLockOnBackground =
+        _dirtyFields.contains('mobileLockOnBackground')
+            ? state.mobileLockOnBackground
+            : (mobileLockRaw is bool
+                ? mobileLockRaw
+                : state.mobileLockOnBackground);
 
     final debugRaw = raw['debugMode'];
-    final debugMode = debugRaw is bool ? debugRaw : state.debugMode;
+    final debugMode = _dirtyFields.contains('debugMode')
+        ? state.debugMode
+        : (debugRaw is bool ? debugRaw : state.debugMode);
     final sortRaw = raw['vaultSortOrder'];
-    final vaultSortOrder = VaultSortOrder.values
-            .where((o) => o.name == sortRaw)
-            .firstOrNull ??
-        state.vaultSortOrder;
-    AppDebugLog.debugMode.value = debugMode;
-    if (debugMode) {
-      try {
-        await ref.read(bridgeProvider).setDebugMode(true);
-      } catch (_) {
-        // Ignore if backing agent is unavailable during early startup.
-      }
-    }
+    final vaultSortOrder = _dirtyFields.contains('vaultSortOrder')
+        ? state.vaultSortOrder
+        : (VaultSortOrder.values
+                .where((o) => o.name == sortRaw)
+                .firstOrNull ??
+            state.vaultSortOrder);
 
     state = state.copyWith(
       themeMode: themeMode,
@@ -326,6 +366,17 @@ class SettingsNotifier extends Notifier<AppSettings> {
       debugMode: debugMode,
       vaultSortOrder: vaultSortOrder,
     );
+    AppDebugLog.debugMode.value = debugMode;
+    if (_dirtyFields.isNotEmpty) {
+      unawaited(_persist());
+    }
+    if (debugMode) {
+      try {
+        await ref.read(bridgeProvider).setDebugMode(true);
+      } catch (_) {
+        // Ignore if backing agent is unavailable during early startup.
+      }
+    }
   }
 
   /// Syncs the effective auto-lock timeout (`0` when exit-only) to the backing agent/core.
@@ -341,28 +392,33 @@ class SettingsNotifier extends Notifier<AppSettings> {
   Future<void> _persist() => _storage.write(state.toJson());
 
   void setThemeMode(AppThemeMode mode) {
+    _dirtyFields.add('themeMode');
     state = state.copyWith(themeMode: mode);
     _persist();
   }
 
   void setLanguage(AppLanguage language) {
+    _dirtyFields.add('language');
     state = state.copyWith(language: language);
     _persist();
   }
 
   void setAutoLockTimeoutSeconds(int seconds) {
+    _dirtyFields.add('autoLockTimeoutSeconds');
     state = state.copyWith(autoLockTimeoutSeconds: seconds.clamp(30, 86400));
     _persist();
     unawaited(syncAutoLockTimeout());
   }
 
   void setAutoLockOnExitOnly(bool enabled) {
+    _dirtyFields.add('autoLockOnExitOnly');
     state = state.copyWith(autoLockOnExitOnly: enabled);
     _persist();
     unawaited(syncAutoLockTimeout());
   }
 
   void setClipboardClearSeconds(int seconds) {
+    _dirtyFields.add('clipboardClearSeconds');
     state = state.copyWith(clipboardClearSeconds: seconds.clamp(5, 300));
     _persist();
   }
@@ -381,11 +437,13 @@ class SettingsNotifier extends Notifier<AppSettings> {
   }
 
   void setMobileLockOnBackground(bool enabled) {
+    _dirtyFields.add('mobileLockOnBackground');
     state = state.copyWith(mobileLockOnBackground: enabled);
     _persist();
   }
 
   void setAutoPromptSystemAuthOnLock(bool enabled) {
+    _dirtyFields.add('autoPromptSystemAuthOnLock');
     state = state.copyWith(autoPromptSystemAuthOnLock: enabled);
     _persist();
   }
@@ -393,21 +451,25 @@ class SettingsNotifier extends Notifier<AppSettings> {
   void setGlobalHotkey(String hotkey) {
     final trimmed = hotkey.trim();
     if (trimmed.isEmpty || parseHotkeyAccelerator(trimmed) == null) return;
+    _dirtyFields.add('globalHotkey');
     state = state.copyWith(globalHotkey: trimmed);
     _persist();
   }
 
   void setCloseToTray(bool closeToTray) {
+    _dirtyFields.add('closeToTray');
     state = state.copyWith(closeToTray: closeToTray);
     _persist();
   }
 
   void setVaultSortOrder(VaultSortOrder order) {
+    _dirtyFields.add('vaultSortOrder');
     state = state.copyWith(vaultSortOrder: order);
     _persist();
   }
 
   Future<void> setDebugMode(bool enabled) async {
+    _dirtyFields.add('debugMode');
     AppDebugLog.debugMode.value = enabled;
     AppDebugLog.record('settings', 'debug mode set to $enabled');
     state = state.copyWith(debugMode: enabled);

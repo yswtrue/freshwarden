@@ -16,6 +16,15 @@ pub const NM_HOST_NAME: &str = "com.freshwarden.nm";
 /// Standard manifest filename expected by browsers for [`NM_HOST_NAME`].
 pub const NM_MANIFEST_FILE: &str = "com.freshwarden.nm.json";
 
+/// Official Chrome Web Store extension ID (also used for Chromium / Brave / Edge Web Store installs).
+pub const OFFICIAL_CHROME_EXTENSION_ID: &str = "mklhjhmjolnhbfimjnnicbgejncfgjjk";
+
+/// Official Microsoft Edge Add-ons extension ID.
+pub const OFFICIAL_EDGE_EXTENSION_ID: &str = "hcjnikmmbnbbaocapgdkcclhmboccelp";
+
+/// Official Firefox Add-ons (AMO) Gecko extension ID.
+pub const OFFICIAL_FIREFOX_EXTENSION_ID: &str = "freshwarden@yswtrue.github.io";
+
 /// Errors returned while validating, inspecting, or installing Native Messaging manifests.
 #[derive(Debug, Error)]
 pub enum NmManifestError {
@@ -84,6 +93,26 @@ impl SingleBrowser {
     /// Returns `true` when this browser uses the Firefox/Gecko manifest format.
     pub fn is_firefox(self) -> bool {
         matches!(self, Self::Firefox)
+    }
+
+    /// Returns the primary official store extension ID for this browser.
+    pub fn official_extension_id(self) -> &'static str {
+        match self {
+            Self::Edge => OFFICIAL_EDGE_EXTENSION_ID,
+            Self::Firefox => OFFICIAL_FIREFOX_EXTENSION_ID,
+            Self::Chrome | Self::Chromium | Self::Brave => OFFICIAL_CHROME_EXTENSION_ID,
+        }
+    }
+
+    /// Returns all official store extension IDs accepted for this browser.
+    ///
+    /// Edge accepts both Edge Add-ons and Chrome Web Store installs.
+    pub fn official_extension_ids(self) -> &'static [&'static str] {
+        match self {
+            Self::Edge => &[OFFICIAL_EDGE_EXTENSION_ID, OFFICIAL_CHROME_EXTENSION_ID],
+            Self::Firefox => &[OFFICIAL_FIREFOX_EXTENSION_ID],
+            Self::Chrome | Self::Chromium | Self::Brave => &[OFFICIAL_CHROME_EXTENSION_ID],
+        }
     }
 
     /// Converts a single browser into the corresponding [`BrowserTarget`].
@@ -417,8 +446,12 @@ fn register_windows_manifest(
     })
 }
 
-/// Builds the browser-specific Native Messaging manifest JSON object.
-pub fn build_manifest(browser: SingleBrowser, wrapper_path: &Path, extension_id: &str) -> Value {
+/// Builds the browser-specific Native Messaging manifest JSON object for one or more extension IDs.
+pub fn build_manifest_for_ids(
+    browser: SingleBrowser,
+    wrapper_path: &Path,
+    extension_ids: &[&str],
+) -> Value {
     let path_str = wrapper_path.to_string_lossy();
     if browser.is_firefox() {
         json!({
@@ -426,22 +459,156 @@ pub fn build_manifest(browser: SingleBrowser, wrapper_path: &Path, extension_id:
             "description": "FreshWarden Native Messaging Host",
             "path": path_str,
             "type": "stdio",
-            "allowed_extensions": [extension_id],
+            "allowed_extensions": extension_ids,
         })
     } else {
+        let origins: Vec<String> = extension_ids
+            .iter()
+            .map(|id| format!("chrome-extension://{id}/"))
+            .collect();
         json!({
             "name": NM_HOST_NAME,
             "description": "FreshWarden Native Messaging Host",
             "path": path_str,
             "type": "stdio",
-            "allowed_origins": [format!("chrome-extension://{extension_id}/")],
+            "allowed_origins": origins,
         })
     }
+}
+
+/// Builds the browser-specific Native Messaging manifest JSON object.
+pub fn build_manifest(browser: SingleBrowser, wrapper_path: &Path, extension_id: &str) -> Value {
+    build_manifest_for_ids(browser, wrapper_path, &[extension_id])
 }
 
 #[cfg(any(windows, test))]
 fn should_register_windows_manifest(dry_run: bool, output_dir: Option<&Path>) -> bool {
     !dry_run && output_dir.is_none()
+}
+
+/// Generates (and unless `dry_run` is set, writes) Native Messaging host manifests and wrapper
+/// scripts pointing at `fw_exe`. When `extension_id` is `None` or empty, official FreshWarden
+/// store IDs are used automatically (with Edge accepting both Edge Add-ons and Chrome Web Store IDs).
+pub fn install_manifests_for_exe_optional(
+    fw_exe: &Path,
+    target: BrowserTarget,
+    extension_id: Option<&str>,
+    firefox_extension_id: Option<&str>,
+    output_dir: Option<&Path>,
+    dry_run: bool,
+) -> Result<Value, NmManifestError> {
+    let trimmed_ext = extension_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(explicit_id) = trimmed_ext {
+        return install_manifests_for_exe(
+            fw_exe,
+            target,
+            explicit_id,
+            firefox_extension_id,
+            output_dir,
+            dry_run,
+        );
+    }
+
+    if target != BrowserTarget::All && firefox_extension_id.is_some() {
+        return Err(NmManifestError::InvalidInput(
+            "`--firefox-extension-id` is only valid with `--browser all`".into(),
+        ));
+    }
+
+    let browsers = expand_browsers(target);
+    let firefox_id = firefox_extension_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    for &browser in browsers {
+        if browser.is_firefox() && target == BrowserTarget::All {
+            if let Some(id) = firefox_id {
+                validate_extension_id(browser, id)?;
+            } else {
+                for &id in browser.official_extension_ids() {
+                    validate_extension_id(browser, id)?;
+                }
+            }
+        } else {
+            for &id in browser.official_extension_ids() {
+                validate_extension_id(browser, id)?;
+            }
+        }
+    }
+
+    let wrapper_script = render_wrapper_script(fw_exe)?;
+    let mut entries = Vec::with_capacity(browsers.len());
+
+    for &browser in browsers {
+        let owned_ff: Vec<&str>;
+        let effective_ids: &[&str] = if browser.is_firefox() && target == BrowserTarget::All {
+            if let Some(id) = firefox_id {
+                owned_ff = vec![id];
+                &owned_ff
+            } else {
+                browser.official_extension_ids()
+            }
+        } else {
+            browser.official_extension_ids()
+        };
+        let base_dir = match output_dir {
+            Some(custom) => {
+                let abs = absolutize(custom)?;
+                if target == BrowserTarget::All {
+                    abs.join(browser.as_str())
+                } else {
+                    abs
+                }
+            }
+            None => browser.default_manifest_dir()?,
+        };
+        let wrapper_path = base_dir.join(wrapper_filename());
+        let manifest_path = base_dir.join(NM_MANIFEST_FILE);
+        let manifest = build_manifest_for_ids(browser, &wrapper_path, effective_ids);
+
+        if !dry_run {
+            fs::create_dir_all(&base_dir)?;
+            fs::write(&wrapper_path, wrapper_script.as_bytes())?;
+            let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+            fs::write(&manifest_path, manifest_bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&wrapper_path, fs::Permissions::from_mode(0o755))?;
+                fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o644))?;
+            }
+            #[cfg(windows)]
+            if should_register_windows_manifest(dry_run, output_dir) {
+                let reg_key = browser.windows_registry_key();
+                register_windows_manifest(&reg_key, &manifest_path)?;
+            }
+        }
+
+        #[cfg(not(windows))]
+        let entry = json!({
+            "browser": browser.as_str(),
+            "manifest_path": manifest_path.display().to_string(),
+            "wrapper_path": wrapper_path.display().to_string(),
+            "written": !dry_run,
+            "manifest": manifest,
+        });
+        #[cfg(windows)]
+        let entry = json!({
+            "browser": browser.as_str(),
+            "manifest_path": manifest_path.display().to_string(),
+            "wrapper_path": wrapper_path.display().to_string(),
+            "written": !dry_run,
+            "manifest": manifest,
+            "registry_key": browser.windows_registry_key(),
+            "registry_written": should_register_windows_manifest(dry_run, output_dir),
+        });
+        entries.push(entry);
+    }
+
+    Ok(json!({
+        "host_name": NM_HOST_NAME,
+        "dry_run": dry_run,
+        "manifests": entries,
+    }))
 }
 
 /// Generates (and unless `dry_run` is set, writes) Native Messaging host manifests and wrapper
@@ -636,5 +803,70 @@ mod tests {
             true,
             Some(Path::new("/tmp/staging"))
         ));
+    }
+
+    #[test]
+    fn test_official_extension_ids_and_optional_install() {
+        assert_eq!(
+            SingleBrowser::Chrome.official_extension_id(),
+            OFFICIAL_CHROME_EXTENSION_ID
+        );
+        assert_eq!(
+            SingleBrowser::Edge.official_extension_ids(),
+            &[OFFICIAL_EDGE_EXTENSION_ID, OFFICIAL_CHROME_EXTENSION_ID]
+        );
+        assert_eq!(
+            SingleBrowser::Firefox.official_extension_ids(),
+            &[OFFICIAL_FIREFOX_EXTENSION_ID]
+        );
+
+        let fw_exe = Path::new("/Applications/FreshWarden.app/Contents/MacOS/fw");
+        let tmp = std::env::temp_dir().join("fw-nm-official-dry-run");
+
+        let single = install_manifests_for_exe_optional(
+            fw_exe,
+            BrowserTarget::Edge,
+            None,
+            None,
+            Some(&tmp),
+            true,
+        )
+        .expect("edge optional dry-run");
+        assert_eq!(
+            single["manifests"][0]["manifest"]["allowed_origins"],
+            json!([
+                format!("chrome-extension://{OFFICIAL_EDGE_EXTENSION_ID}/"),
+                format!("chrome-extension://{OFFICIAL_CHROME_EXTENSION_ID}/"),
+            ])
+        );
+
+        let all = install_manifests_for_exe_optional(
+            fw_exe,
+            BrowserTarget::All,
+            Some("   "),
+            None,
+            Some(&tmp),
+            true,
+        )
+        .expect("all optional dry-run");
+        let manifests = all["manifests"].as_array().expect("manifests array");
+        assert_eq!(manifests.len(), 5);
+        assert_eq!(
+            manifests[0]["manifest"]["allowed_origins"],
+            json!([format!(
+                "chrome-extension://{OFFICIAL_CHROME_EXTENSION_ID}/"
+            )])
+        );
+        assert_eq!(
+            manifests[2]["manifest"]["allowed_origins"],
+            json!([
+                format!("chrome-extension://{OFFICIAL_EDGE_EXTENSION_ID}/"),
+                format!("chrome-extension://{OFFICIAL_CHROME_EXTENSION_ID}/"),
+            ])
+        );
+        assert_eq!(
+            manifests[4]["manifest"]["allowed_extensions"],
+            json!([OFFICIAL_FIREFOX_EXTENSION_ID])
+        );
     }
 }

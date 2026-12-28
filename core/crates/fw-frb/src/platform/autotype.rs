@@ -519,6 +519,8 @@ fn run_macos_osascript_sequence(
         let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
         if stderr.contains("not allowed to send keystrokes")
             || stderr.contains("assistive access")
+            || stderr.contains("not authorized to send apple events")
+            || stderr.contains("-1743")
             || stderr.contains("-1719")
             || stderr.contains("1002")
         {

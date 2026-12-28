@@ -354,10 +354,21 @@ class SessionNotifier extends Notifier<SessionState> {
     try {
       final status = await _bridge.unlockWithBiometrics(accountId: accountId);
       if (_disposed || _epoch != startEpoch) return;
-      final bio = await _safeGetBiometricCapability();
+      final cachedBio = state.biometricCapability;
+      final bio = (cachedBio != null &&
+              cachedBio.available &&
+              cachedBio.enabledByUser)
+          ? cachedBio
+          : await _safeGetBiometricCapability();
       if (_disposed || _epoch != startEpoch) return;
       _applyStatus(status, biometricCapability: bio);
       await ref.read(vaultProvider.notifier).loadAll();
+      if (!_disposed &&
+          _epoch == startEpoch &&
+          state.isUnlocked &&
+          !status.online) {
+        unawaited(_reconnectOnlineSilently(startEpoch));
+      }
     } on FreshWardenException catch (e) {
       if (!_disposed && _epoch == startEpoch) {
         if (state.isUnlocked) {
@@ -368,6 +379,21 @@ class SessionNotifier extends Notifier<SessionState> {
         }
       }
       rethrow;
+    }
+  }
+
+  Future<void> _reconnectOnlineSilently(int startEpoch) async {
+    try {
+      await _bridge.sync();
+    } catch (_) {
+      // Stay quietly in offline read-only mode when server/network is unreachable.
+      return;
+    }
+    if (_disposed || _epoch != startEpoch || !state.isUnlocked) return;
+    if (!state.online) {
+      await refreshStatus();
+      if (_disposed || _epoch != startEpoch || !state.isUnlocked) return;
+      await ref.read(vaultProvider.notifier).loadAll();
     }
   }
 

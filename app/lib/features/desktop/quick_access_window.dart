@@ -1,6 +1,7 @@
 // ignore_for_file: invalid_use_of_internal_member, implementation_imports
 
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter/src/foundation/_features.dart' as fw_features;
@@ -15,11 +16,32 @@ import '../../theme/desktop_theme.dart';
 import '../mobile/mobile_platform_channel.dart';
 import 'quick_access_overlay.dart';
 
+/// Returns `true` when the platform supports Flutter's experimental standalone
+/// Quick Access multi-window host.
+///
+/// macOS is excluded because Flutter 3.50.x `MainFlutterWindow` attaches a
+/// single-view `FlutterViewController` before Dart starts; calling
+/// `InternalFlutter_WindowController_CreateRegularWindow` triggers
+/// `-[FlutterEngine enableMultiView]`, which aborts with
+/// `NSInternalInconsistencyException` ("Multiview can only be enabled before
+/// adding any view controllers."). macOS uses the in-window
+/// [QuickAccessOverlay] dialog instead.
+bool isStandaloneQuickAccessPlatformSupported({
+  required bool isDesktop,
+  required bool isMacOs,
+}) =>
+    isDesktop && !isMacOs;
+
 /// Enables Flutter 3.50.x experimental multi-window APIs on desktop platforms.
 ///
 /// Must be invoked in `main()` before `WidgetsFlutterBinding.ensureInitialized()`.
 void enableDesktopMultiWindowIfSupported() {
-  if (!isDesktopPlatform) return;
+  if (!isStandaloneQuickAccessPlatformSupported(
+    isDesktop: isDesktopPlatform,
+    isMacOs: Platform.isMacOS,
+  )) {
+    return;
+  }
   try {
     fw_features.isWindowingEnabled = true;
   } catch (_) {
@@ -29,10 +51,15 @@ void enableDesktopMultiWindowIfSupported() {
 
 /// Returns `true` when the runtime can open a native standalone Quick Access window.
 ///
-/// Returns `false` on mobile targets and in headless `flutter test` environments
-/// where `platformDispatcher.engineId` is `null`.
+/// Returns `false` on mobile targets, macOS (single-view FlutterEngine), and in
+/// headless `flutter test` environments where `platformDispatcher.engineId` is `null`.
 bool canUseStandaloneQuickAccessWindow() {
-  if (!isDesktopPlatform) return false;
+  if (!isStandaloneQuickAccessPlatformSupported(
+    isDesktop: isDesktopPlatform,
+    isMacOs: Platform.isMacOS,
+  )) {
+    return false;
+  }
   try {
     return fw_features.isWindowingEnabled &&
         WidgetsBinding.instance.platformDispatcher.engineId != null;
@@ -191,7 +218,8 @@ class QuickAccessStandaloneWindow extends StatelessWidget {
   final VoidCallback onDismiss;
   final VoidCallback? onHotkeyDismiss;
   final Future<void> Function()? onBeforeAutoType;
-  final void Function(String message)? onAutoTypeFailure;
+  final void Function(String message, {bool isPermissionDenied})?
+      onAutoTypeFailure;
   final VoidCallback? onUserActivity;
 
   @override

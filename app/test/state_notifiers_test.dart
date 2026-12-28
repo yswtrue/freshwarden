@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -428,6 +430,123 @@ void main() {
       expect(fakeBridge.lastAutoLockTimeoutSeconds, 120);
     });
 
+    test('JsonFileSettingsStorage serializes concurrent writes atomically without temp leftovers', () async {
+      final tmpDir = await Directory.systemTemp.createTemp('fw-settings-test-');
+      addTearDown(() async {
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      });
+      final settingsFile = File('${tmpDir.path}/settings.json');
+      final storage = JsonFileSettingsStorage(file: settingsFile);
+
+      await Future.wait([
+        for (var i = 0; i < 8; i++)
+          storage.write({
+            'autoLockOnExitOnly': i.isOdd,
+            'clipboardClearSeconds': 10 + i,
+          }),
+      ]);
+
+      final decoded =
+          jsonDecode(await settingsFile.readAsString()) as Map<String, Object?>;
+      expect(decoded['autoLockOnExitOnly'], isTrue);
+      expect(decoded['clipboardClearSeconds'], 17);
+
+      final entries = await tmpDir.list().toList();
+      final leftovers =
+          entries.where((e) => e.path.contains('.tmp.')).toList();
+      expect(leftovers, isEmpty);
+    });
+
+    test('SettingsNotifier.loadFromStorage preserves dirty autoLockOnExitOnly edited while reading', () async {
+      final readGate = Completer<Map<String, Object?>?>();
+      final storage = _GatedSettingsStorage(readGate: readGate);
+      final fakeBridge = FakeFreshWardenBridge(
+        initialAuthState: SessionAuthState.unlocked,
+      );
+      addTearDown(fakeBridge.dispose);
+      final container = ProviderContainer(
+        overrides: [
+          bridgeProvider.overrideWithValue(fakeBridge),
+          settingsStorageProvider.overrideWithValue(storage),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final loadFuture = container.read(settingsProvider.notifier).loadFromStorage();
+      container.read(settingsProvider.notifier).setAutoLockOnExitOnly(true);
+      readGate.complete({
+        'autoLockOnExitOnly': false,
+        'autoLockTimeoutSeconds': 180,
+      });
+      await loadFuture;
+
+      final current = container.read(settingsProvider);
+      expect(current.autoLockOnExitOnly, isTrue);
+      expect(current.autoLockTimeoutSeconds, 180);
+      expect(storage.lastWritten?['autoLockOnExitOnly'], isTrue);
+      expect(storage.lastWritten?['autoLockTimeoutSeconds'], 180);
+    });
+
+    test('SessionNotifier.unlockWithBiometrics unlocks offline immediately and reconnects in background', () async {
+      final syncGate = Completer<void>();
+      final bridge = _OfflineBiometricUnlockBridge(syncGate: syncGate);
+      addTearDown(bridge.dispose);
+      final container = ProviderContainer(
+        overrides: [bridgeProvider.overrideWithValue(bridge)],
+      );
+      addTearDown(container.dispose);
+
+      await container.read(sessionProvider.notifier).initialize();
+      await container
+          .read(sessionProvider.notifier)
+          .unlockWithBiometrics(accountId: 'acct-1');
+
+      expect(container.read(sessionProvider).isUnlocked, isTrue);
+      expect(container.read(sessionProvider).online, isFalse);
+      expect(
+        container.read(vaultProvider).items.map((i) => i.id),
+        contains('item-bio-local'),
+      );
+      expect(bridge.syncCalls, 1);
+
+      bridge.nextOnline = true;
+      syncGate.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      expect(container.read(sessionProvider).isUnlocked, isTrue);
+      expect(container.read(sessionProvider).online, isTrue);
+      expect(container.read(sessionProvider).error, isNull);
+    });
+
+    test('SessionNotifier.unlockWithBiometrics stays unlocked offline when background sync fails', () async {
+      final syncGate = Completer<void>();
+      final bridge = _OfflineBiometricUnlockBridge(
+        syncGate: syncGate,
+        syncError: const FreshWardenException(
+          code: FreshWardenErrorCode.networkRequired,
+          message: 'offline',
+        ),
+      );
+      addTearDown(bridge.dispose);
+      final container = ProviderContainer(
+        overrides: [bridgeProvider.overrideWithValue(bridge)],
+      );
+      addTearDown(container.dispose);
+
+      await container.read(sessionProvider.notifier).initialize();
+      await container
+          .read(sessionProvider.notifier)
+          .unlockWithBiometrics(accountId: 'acct-1');
+      syncGate.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      expect(container.read(sessionProvider).isUnlocked, isTrue);
+      expect(container.read(sessionProvider).online, isFalse);
+      expect(container.read(sessionProvider).error, isNull);
+    });
+
     test('FrbFreshWardenBridge reports PlatformUnavailable when native lib is absent', () async {
       final frb = FrbFreshWardenBridge();
       addTearDown(frb.dispose);
@@ -517,5 +636,92 @@ class _DelayedReadBridge extends FakeFreshWardenBridge {
       await itemGate.future;
     }
     return result;
+  }
+}
+
+class _GatedSettingsStorage implements SettingsStorage {
+  _GatedSettingsStorage({required this.readGate});
+
+  final Completer<Map<String, Object?>?> readGate;
+  Map<String, Object?>? lastWritten;
+
+  @override
+  Future<Map<String, Object?>?> read() => readGate.future;
+
+  @override
+  Future<void> write(Map<String, Object?> values) async {
+    lastWritten = Map<String, Object?>.from(values);
+  }
+}
+
+class _OfflineBiometricUnlockBridge extends FakeFreshWardenBridge {
+  _OfflineBiometricUnlockBridge({
+    required this.syncGate,
+    this.syncError,
+  }) : super(
+          initialAuthState: SessionAuthState.locked,
+          accountId: 'acct-1',
+          email: 'alice@example.com',
+          serverUrl: 'https://vault.example.com',
+          online: false,
+          biometricCapability: const BiometricCapabilityDto(
+            available: true,
+            enabledByUser: true,
+            assurance: BiometricAssurance.hardwareBound,
+          ),
+        ) {
+    seedItem(
+      const VaultItem(
+        id: 'item-bio-local',
+        name: 'Local Item',
+        data: LoginData(username: 'alice', password: 'pw'),
+      ),
+    );
+  }
+
+  final Completer<void> syncGate;
+  final FreshWardenException? syncError;
+  bool nextOnline = false;
+  int syncCalls = 0;
+  bool _unlocked = false;
+
+  @override
+  Future<SessionStatus> getStatus() async {
+    final base = await super.getStatus();
+    return SessionStatus(
+      authState:
+          _unlocked ? SessionAuthState.unlocked : base.authState,
+      accountId: base.accountId,
+      email: base.email,
+      serverUrl: base.serverUrl,
+      online: nextOnline,
+      encryptionProfile: base.encryptionProfile,
+      lastSyncUtc: base.lastSyncUtc,
+    );
+  }
+
+  @override
+  Future<SessionStatus> unlockWithBiometrics({required String accountId}) async {
+    _unlocked = true;
+    await super.unlockWithBiometrics(accountId: accountId);
+    return SessionStatus(
+      authState: SessionAuthState.unlocked,
+      accountId: accountId,
+      email: 'alice@example.com',
+      serverUrl: 'https://vault.example.com',
+      online: false,
+      encryptionProfile: EncryptionProfile.v2,
+    );
+  }
+
+  @override
+  Future<SessionStatus> sync() async {
+    syncCalls += 1;
+    await syncGate.future;
+    final err = syncError;
+    if (err != null) {
+      throw err;
+    }
+    return getStatus();
   }
 }

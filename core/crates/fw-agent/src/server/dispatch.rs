@@ -911,6 +911,18 @@ async fn dispatch_request_inner(
             )
             .await
         }
+        AgentRequest::UnlockWithBiometricsLocal { account_id } => {
+            // Security contract: same OS-verification gate as `UnlockWithBiometrics`, returning
+            // immediately after local mirror unlock so callers can reconnect online in background.
+            run_unlock_and_reconnect(
+                ctx,
+                shutdown_rx,
+                lock_cancel_rx,
+                account_id,
+                async |guard| guard.unlock_with_biometrics(&AccountId(account_id.clone())),
+            )
+            .await
+        }
         AgentRequest::Totp { secret_or_uri } => {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)

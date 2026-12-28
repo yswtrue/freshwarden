@@ -760,13 +760,22 @@ void main() {
       expect(find.textContaining('wayland'), findsWidgets);
 
       // Persist auto-lock timeout & clipboard clear timeout.
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_auto_lock_field')),
+      );
       await tester.enterText(
         find.byKey(const Key('settings_auto_lock_field')),
         '600',
       );
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_clipboard_clear_field')),
+      );
       await tester.enterText(
         find.byKey(const Key('settings_clipboard_clear_field')),
         '45',
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_save_timeouts_button')),
       );
       await tester.tap(find.byKey(const Key('settings_save_timeouts_button')));
       await tester.pumpAndSettle();

@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../bridge/bridge.dart';
 import '../bridge/frb_bridge.dart';
 import '../bridge/models.dart';
+import '../features/desktop/desktop_notification.dart';
 import '../features/mobile/mobile_platform_channel.dart';
 import 'session_notifier.dart';
 import 'settings_notifier.dart';
@@ -88,6 +89,11 @@ final sshAgentStatusProvider =
   ref.watch(sessionProvider.select((s) => s.isUnlocked));
   return bridge.sshAgentStatus();
 });
+
+/// Provides platform-channel access to OS permission checks & settings links.
+final desktopPermissionHostProvider = Provider<DesktopPermissionHost>(
+  (_) => const NativeDesktopPermissionHost(),
+);
 
 /// Provides platform-channel access to native mobile biometrics, sensitive
 /// clipboard, camera QR scanning, and Keystore/Keychain secret storage.

@@ -1,13 +1,18 @@
+import 'dart:async';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../l10n/app_localizations.dart';
+import '../../state/providers.dart';
 import '../mobile/mobile_platform_channel.dart';
 import 'settings/settings_sections.dart';
 
-/// Settings screen for lock/clipboard timeouts, restart-requires-password
-/// policy, opt-in biometrics, and (on desktop) tray lifecycle, global hotkey,
-/// Auto-Type status, SSH Agent, Native Messaging, Diagnostics, and Appearance.
-class SettingsScreen extends StatefulWidget {
+/// Settings screen for appearance/language, lock/clipboard timeouts,
+/// restart-requires-password policy, opt-in biometrics, and (on desktop) tray
+/// lifecycle, global hotkey, Auto-Type status, SSH Agent, Native Messaging, and
+/// Diagnostics.
+class SettingsScreen extends ConsumerStatefulWidget {
   const SettingsScreen({
     super.key,
     this.onHotkeyChanged,
@@ -18,12 +23,22 @@ class SettingsScreen extends StatefulWidget {
   final bool? isMobile;
 
   @override
-  State<SettingsScreen> createState() => _SettingsScreenState();
+  ConsumerState<SettingsScreen> createState() => _SettingsScreenState();
 }
 
-class _SettingsScreenState extends State<SettingsScreen> {
+class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   String? _statusMessage;
   String? _errorMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    Future.microtask(() {
+      if (mounted) {
+        unawaited(ref.read(sessionProvider.notifier).refreshBiometricCapability());
+      }
+    });
+  }
 
   void _setFeedback({String? status, String? error}) {
     if (!mounted) return;
@@ -67,6 +82,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       style: TextStyle(color: scheme.primary),
                     ),
                   ),
+                const AppearanceSection(),
+                const SizedBox(height: 16),
                 SecurityTimeoutsSection(
                   showMobileLayout: showMobileLayout,
                   onFeedback: _setFeedback,
@@ -89,8 +106,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ],
                 const SizedBox(height: 16),
                 DiagnosticsSection(onFeedback: _setFeedback),
-                const SizedBox(height: 16),
-                const AppearanceSection(),
               ],
             ),
           ),

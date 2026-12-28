@@ -210,7 +210,16 @@ impl ClipboardProvider for SystemClipboardProvider {
         }
         #[cfg(target_os = "macos")]
         {
-            pipe_to_command_detached("/usr/bin/pbcopy", &[], text.as_bytes())
+            let bytes = text.as_bytes();
+            // SAFETY: macos_clipboard.m borrows bytes synchronously during the call.
+            let ok = unsafe { fw_macos_clipboard_copy_sensitive(bytes.as_ptr(), bytes.len()) };
+            if ok {
+                Ok(())
+            } else {
+                Err(FrbError::PlatformUnavailable {
+                    message: "NSPasteboard failed to store sensitive clipboard content".to_string(),
+                })
+            }
         }
         #[cfg(target_os = "windows")]
         {
@@ -306,18 +315,37 @@ impl ClipboardProvider for SystemClipboardProvider {
         }
         #[cfg(target_os = "macos")]
         {
-            let output = std::process::Command::new("/usr/bin/pbpaste")
-                .stdin(std::process::Stdio::null())
-                .output()
-                .map_err(|err| FrbError::PlatformUnavailable {
-                    message: format!("failed to run pbpaste: {err}"),
-                })?;
-            if !output.status.success() {
+            let mut out_ptr: *mut u8 = std::ptr::null_mut();
+            let mut out_len: usize = 0;
+            // SAFETY: macos_clipboard.m writes a malloc-owned buffer or leaves out_len == 0.
+            let status = unsafe { fw_macos_clipboard_get_text(&mut out_ptr, &mut out_len) };
+            let raw = if status != 0 {
+                if !out_ptr.is_null() {
+                    // SAFETY: Clean up any buffer unexpectedly returned on error.
+                    unsafe { fw_macos_clipboard_free(out_ptr, out_len) };
+                }
                 return Err(FrbError::PlatformUnavailable {
-                    message: "pbpaste failed to read clipboard".to_string(),
+                    message: "NSPasteboard failed to read clipboard".to_string(),
                 });
-            }
-            bytes_to_optional_zeroizing_string(output.stdout)
+            } else if out_len == 0 {
+                if !out_ptr.is_null() {
+                    // SAFETY: Release non-null empty buffer.
+                    unsafe { fw_macos_clipboard_free(out_ptr, 0) };
+                }
+                Vec::new()
+            } else if out_ptr.is_null() {
+                return Err(FrbError::PlatformUnavailable {
+                    message: "NSPasteboard returned NULL pointer with non-zero length".to_string(),
+                });
+            } else {
+                // SAFETY: Copy out bytes, then let macOS free and memset_s the allocation.
+                unsafe {
+                    let copied = std::slice::from_raw_parts(out_ptr, out_len).to_vec();
+                    fw_macos_clipboard_free(out_ptr, out_len);
+                    copied
+                }
+            };
+            bytes_to_optional_zeroizing_string(raw)
         }
         #[cfg(target_os = "windows")]
         {
@@ -364,7 +392,15 @@ impl ClipboardProvider for SystemClipboardProvider {
         }
         #[cfg(target_os = "macos")]
         {
-            pipe_to_command_detached("/usr/bin/pbcopy", &[], &[])
+            // SAFETY: Thread-safe ObjC wrapper around [NSPasteboard generalPasteboard].
+            let ok = unsafe { fw_macos_clipboard_clear() };
+            if ok {
+                Ok(())
+            } else {
+                Err(FrbError::PlatformUnavailable {
+                    message: "NSPasteboard failed to clear clipboard".to_string(),
+                })
+            }
         }
         #[cfg(target_os = "windows")]
         {
@@ -418,7 +454,7 @@ fn bytes_to_optional_zeroizing_string(raw: Vec<u8>) -> Result<Option<Zeroizing<S
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn new_platform_command(program: &str) -> std::process::Command {
     #[cfg(target_os = "windows")]
     {
@@ -430,7 +466,7 @@ fn new_platform_command(program: &str) -> std::process::Command {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn pipe_to_command_detached(program: &str, args: &[&str], input: &[u8]) -> Result<(), FrbError> {
     use std::io::Write;
     use std::process::Stdio;
@@ -467,6 +503,32 @@ fn pipe_to_command_detached(program: &str, args: &[&str], input: &[u8]) -> Resul
         });
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn fw_macos_clipboard_copy_sensitive(ptr: *const u8, len: usize) -> bool;
+    fn fw_macos_clipboard_get_text(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32;
+    fn fw_macos_clipboard_free(ptr: *mut u8, len: usize);
+    fn fw_macos_clipboard_clear() -> bool;
+    #[cfg(test)]
+    fn fw_macos_clipboard_test_unique_roundtrip(ptr: *const u8, len: usize) -> bool;
+}
+
+#[cfg(all(target_os = "macos", test))]
+mod tests {
+    use super::fw_macos_clipboard_test_unique_roundtrip;
+
+    #[test]
+    fn test_macos_nspasteboard_concealed_markers_and_clear() {
+        for sample in ["s3cr3t-ascii-password!", "密码测试-🔐-UTF8", ""] {
+            let bytes = sample.as_bytes();
+            // SAFETY: sample bytes remain valid for the synchronous call.
+            let ok =
+                unsafe { fw_macos_clipboard_test_unique_roundtrip(bytes.as_ptr(), bytes.len()) };
+            assert!(ok, "unique NSPasteboard roundtrip failed for {sample:?}");
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]

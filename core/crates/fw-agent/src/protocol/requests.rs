@@ -146,6 +146,14 @@ pub enum AgentRequest {
     UnlockWithBiometrics {
         account_id: String,
     },
+    /// Unlocks locally with biometrics without blocking on online network reconnect.
+    ///
+    /// **Security contract:** Same as [`Self::UnlockWithBiometrics`] — desktop callers (`fw-frb` /
+    /// Flutter shell) must gate this request behind genuine platform biometric verification
+    /// (`LocalAuthentication` / Windows Hello / software-gated `fprintd`/Polkit).
+    UnlockWithBiometricsLocal {
+        account_id: String,
+    },
     Totp {
         secret_or_uri: String,
     },
@@ -257,6 +265,7 @@ impl AgentRequest {
             Self::BiometricStatus => "BiometricStatus",
             Self::SetBiometricUnlock { .. } => "SetBiometricUnlock",
             Self::UnlockWithBiometrics { .. } => "UnlockWithBiometrics",
+            Self::UnlockWithBiometricsLocal { .. } => "UnlockWithBiometricsLocal",
             Self::Totp { .. } => "Totp",
             Self::GeneratePassword { .. } => "GeneratePassword",
             Self::PasskeyList { .. } => "PasskeyList",
@@ -457,6 +466,10 @@ impl fmt::Debug for AgentRequest {
                 .finish(),
             Self::UnlockWithBiometrics { account_id } => f
                 .debug_struct("UnlockWithBiometrics")
+                .field("account_id", account_id)
+                .finish(),
+            Self::UnlockWithBiometricsLocal { account_id } => f
+                .debug_struct("UnlockWithBiometricsLocal")
                 .field("account_id", account_id)
                 .finish(),
             Self::Totp { .. } => f

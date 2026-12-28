@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../bridge/models.dart';
 import '../../l10n/app_localizations.dart';
 import '../../state/providers.dart';
+import '../../widgets/language_menu_button.dart';
 import 'new_device_otp_dialog.dart';
 import 'two_factor_dialog.dart';
 
@@ -265,6 +266,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                                   style:
                                       Theme.of(context).textTheme.headlineSmall,
                                 ),
+                              ),
+                              const LanguageMenuButton(
+                                key: Key('login_language_button'),
                               ),
                             ],
                           ),

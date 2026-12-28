@@ -547,6 +547,9 @@ void main() {
         tester.element(find.byType(SettingsScreen)),
       );
       expect(container.read(mobileLockOnBackgroundProvider), isTrue);
+      await tester.ensureVisible(
+        find.byKey(const Key('settings_mobile_lock_background_toggle')),
+      );
       await tester.tap(
         find.byKey(const Key('settings_mobile_lock_background_toggle')),
       );

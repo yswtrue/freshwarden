@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -217,10 +218,16 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
     required String title,
     required String body,
     bool urgent = false,
+    String? action,
   }) async {
     final host = _effectiveNotificationHost;
     if (host == null) return;
-    await host.showNotification(title: title, body: body, urgent: urgent);
+    await host.showNotification(
+      title: title,
+      body: body,
+      urgent: urgent,
+      action: action,
+    );
   }
 
   Future<void> _showMainWindow({bool urgent = false}) async {
@@ -331,7 +338,21 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
     await Future<void>.delayed(const Duration(milliseconds: 220));
   }
 
-  void _handleQuickAccessAutoTypeFailure(String message) {
+  void _handleQuickAccessAutoTypeFailure(
+    String message, {
+    bool isPermissionDenied = false,
+  }) {
+    if (Platform.isMacOS && isPermissionDenied) {
+      unawaited(
+        _notifyDesktop(
+          title: 'FreshWarden',
+          body: _currentL10n().macOsAccessibilityNotificationBody,
+          urgent: true,
+          action: desktopNotificationActionOpenAccessibility,
+        ),
+      );
+      return;
+    }
     unawaited(_notifyDesktop(title: 'FreshWarden', body: message));
   }
 

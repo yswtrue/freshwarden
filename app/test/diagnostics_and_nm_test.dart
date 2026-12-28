@@ -58,6 +58,10 @@ void main() {
 
     final idField = find.byKey(const Key('nm_extension_id_field'));
     await tester.ensureVisible(idField);
+    expect(
+      tester.widget<TextField>(idField).controller?.text,
+      'mklhjhmjolnhbfimjnnicbgejncfgjjk',
+    );
     await tester.enterText(idField, 'abcdefghijklmnopabcdefghijklmnop');
 
     final installBtn = find.byKey(const Key('nm_install_button'));
@@ -66,6 +70,48 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('chromium: Installed'), findsOneWidget);
+  });
+
+  testWidgets(
+      'Native Messaging pre-fills official IDs per browser and installs all in one click',
+      (tester) async {
+    final bridge = FakeFreshWardenBridge.seeded(
+      initialAuthState: SessionAuthState.unlocked,
+    );
+    await tester.pumpWidget(_buildSettings(bridge));
+    await tester.pumpAndSettle();
+
+    final idField = find.byKey(const Key('nm_extension_id_field'));
+    final dropdown = find.byKey(const Key('nm_browser_dropdown'));
+    await tester.ensureVisible(dropdown);
+    await tester.tap(dropdown);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Microsoft Edge').last);
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<TextField>(idField).controller?.text,
+      'hcjnikmmbnbbaocapgdkcclhmboccelp',
+    );
+
+    await tester.tap(dropdown);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Firefox').last);
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<TextField>(idField).controller?.text,
+      'freshwarden@yswtrue.github.io',
+    );
+
+    final installAllBtn = find.byKey(const Key('nm_install_all_button'));
+    await tester.ensureVisible(installAllBtn);
+    await tester.tap(installAllBtn);
+    await tester.pumpAndSettle();
+
+    expect(find.text('chromium: Installed'), findsOneWidget);
+    expect(find.text('chrome: Installed'), findsOneWidget);
+    expect(find.text('brave: Installed'), findsOneWidget);
+    expect(find.text('edge: Installed'), findsOneWidget);
+    expect(find.text('firefox: Installed'), findsOneWidget);
   });
 
   testWidgets('Debug Mode toggle updates viewer and clears logs',

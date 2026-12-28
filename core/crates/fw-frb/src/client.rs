@@ -26,6 +26,15 @@ pub trait CoreClient: Send + Sync {
     /// **Security contract:** Callers must gate this call behind genuine OS biometric
     /// verification (`LocalAuthentication` / Windows Hello / software-gated `fprintd`/Polkit).
     async fn unlock_with_biometrics(&self, account_id: &str) -> Result<SessionStatusDto, FrbError>;
+    /// Unlocks locally with biometrics without blocking on online network reconnect.
+    ///
+    /// Defaults to [`Self::unlock_with_biometrics`] for mock/test clients.
+    async fn unlock_with_biometrics_fast(
+        &self,
+        account_id: &str,
+    ) -> Result<SessionStatusDto, FrbError> {
+        self.unlock_with_biometrics(account_id).await
+    }
     async fn lock(&self) -> Result<(), FrbError>;
     async fn shutdown_agent(&self) -> Result<(), FrbError>;
     async fn sync(&self) -> Result<(), FrbError>;

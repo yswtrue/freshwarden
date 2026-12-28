@@ -344,7 +344,7 @@ pub async fn unlock_with_biometrics_gated(
         });
     }
 
-    client.unlock_with_biometrics(account_id).await
+    client.unlock_with_biometrics_fast(account_id).await
 }
 
 /// Unlocks with biometrics after verifying OS capability, user opt-in, and live OS biometrics.
@@ -378,7 +378,7 @@ pub async fn unlock_with_host_verified_biometrics_with_client(
             message: "system authentication unlock is not enabled for this account".to_string(),
         });
     }
-    client.unlock_with_biometrics(account_id).await
+    client.unlock_with_biometrics_fast(account_id).await
 }
 
 /// Host-verified system authentication unlock entry point for Android, iOS, and macOS.

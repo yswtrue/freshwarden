@@ -1,7 +1,10 @@
 //! Desktop helper for inspecting and installing browser Native Messaging host manifests.
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-use fw_agent::nm_manifest::{install_manifests_for_exe, NmManifestError, SingleBrowser};
+use fw_agent::nm_manifest::{
+    install_manifests_for_exe_optional, BrowserTarget, NmManifestError, SingleBrowser,
+    OFFICIAL_FIREFOX_EXTENSION_ID,
+};
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::dto::NativeMessagingBrowserStatusDto;
@@ -148,29 +151,41 @@ pub async fn install_native_messaging_manifest(
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let browser_norm = browser.trim().to_ascii_lowercase();
-        let target = SingleBrowser::from_name(&browser_norm).ok_or_else(|| FrbError::InvalidInput {
-            message: format!(
-                "unsupported browser '{browser_norm}' (expected chromium, chrome, brave, edge, or firefox)"
-            ),
-        })?;
+        let target = if browser_norm == "all" {
+            BrowserTarget::All
+        } else {
+            SingleBrowser::from_name(&browser_norm)
+                .ok_or_else(|| FrbError::InvalidInput {
+                    message: format!(
+                        "unsupported browser '{browser_norm}' (expected chromium, chrome, brave, edge, firefox, or all)"
+                    ),
+                })?
+                .into_target()
+        };
         let ext_id = extension_id.trim().to_string();
-        if ext_id.is_empty() {
-            return Err(FrbError::InvalidInput {
-                message: "extension ID must not be empty".to_string(),
-            });
-        }
+        let ext_opt = if ext_id.is_empty() {
+            None
+        } else {
+            Some(ext_id.as_str())
+        };
+        let ff_override = if target == BrowserTarget::All && ext_opt.is_some() {
+            Some(OFFICIAL_FIREFOX_EXTENSION_ID.to_string())
+        } else {
+            None
+        };
         let fw_path = locate_fw_binary().ok_or_else(|| FrbError::PlatformUnavailable {
             message: "FreshWarden CLI binary (`fw`) was not found next to the app or in PATH"
                 .to_string(),
         })?;
 
         let fw_path_for_task = fw_path.clone();
+        let ext_owned = ext_opt.map(ToString::to_string);
         tokio::task::spawn_blocking(move || {
-            install_manifests_for_exe(
+            install_manifests_for_exe_optional(
                 &fw_path_for_task,
-                target.into_target(),
-                &ext_id,
-                None,
+                target,
+                ext_owned.as_deref(),
+                ff_override.as_deref(),
                 None,
                 false,
             )

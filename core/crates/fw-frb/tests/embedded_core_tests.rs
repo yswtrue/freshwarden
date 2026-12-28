@@ -1248,3 +1248,140 @@ async fn test_embedded_core_unlock_and_biometric_unlock_idle_expiry_mid_reconnec
         "vault must remain locked"
     );
 }
+
+#[tokio::test]
+async fn test_embedded_core_unlock_with_biometrics_fast_returns_before_slow_sync() {
+    let mock = MockServer::start().await;
+    let engine = DefaultCryptoEngine;
+    let kdf = KdfConfig::Pbkdf2Sha256 {
+        iterations: TEST_KDF_ITERATIONS,
+    };
+    let master_key = engine
+        .derive_master_key(TEST_EMAIL, TEST_PASSWORD, &kdf)
+        .expect("derive master key");
+    let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+    let enc_user_key = wrap_user_key_v2(&master_key, &user_key, None)
+        .expect("wrap user key v2")
+        .0;
+
+    let sync_body = json!({
+        "profile": {
+            "id": TEST_ACCOUNT_ID,
+            "email": TEST_EMAIL,
+            "key": enc_user_key
+        },
+        "ciphers": [],
+        "folders": [],
+        "collections": [],
+        "organizations": []
+    });
+
+    Mock::given(method("POST"))
+        .and(path("/identity/accounts/prelogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kdf": 0,
+            "kdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/identity/connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "emb-fast-bio-access",
+            "refresh_token": "emb-fast-bio-refresh",
+            "expires_in": 3600,
+            "Key": enc_user_key,
+            "Kdf": 0,
+            "KdfIterations": TEST_KDF_ITERATIONS
+        })))
+        .mount(&mock)
+        .await;
+
+    let delay_sync = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    Mock::given(method("GET"))
+        .and(path("/api/sync"))
+        .respond_with({
+            let delay_sync = Arc::clone(&delay_sync);
+            move |_req: &Request| {
+                let tmpl = ResponseTemplate::new(200).set_body_json(sync_body.clone());
+                if delay_sync.load(Ordering::SeqCst) {
+                    tmpl.set_delay(Duration::from_secs(3))
+                } else {
+                    tmpl
+                }
+            }
+        })
+        .mount(&mock)
+        .await;
+
+    let dir = TempDir::new("fw-emb-bio-fast");
+    let client = EmbeddedCoreClient::open(
+        EmbeddedCoreConfig {
+            db_path: dir.db_path(),
+            server_url: Some(mock.uri()),
+            custom_ca_pem: None,
+            idle_timeout_secs: 300,
+            idle_check_interval: Duration::from_secs(60),
+            device_id: "test-mobile-bio-fast".to_string(),
+            device_name: "Test Mobile Bio Fast".to_string(),
+        },
+        Arc::new(InMemorySecretStore::new()),
+        Arc::new(MockClock::new(1_700_000_000)),
+    )
+    .expect("open embedded client");
+
+    let mut events = client.subscribe_events().await.expect("subscribe events");
+    client
+        .login_password(LoginPasswordRequest {
+            server_url: mock.uri(),
+            custom_ca_pem: None,
+            email: TEST_EMAIL.to_string(),
+            password: Zeroizing::new(TEST_PASSWORD.to_string()),
+            two_factor: None,
+            new_device_otp: None,
+        })
+        .await
+        .expect("login");
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .unwrap()
+            .unwrap(),
+        VaultUiEvent::Unlocked
+    );
+
+    client
+        .set_biometric_unlock(true)
+        .await
+        .expect("enable biometric unlock");
+    client.lock().await.expect("lock");
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .unwrap()
+            .unwrap(),
+        VaultUiEvent::Locked
+    );
+
+    delay_sync.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let status = client
+        .unlock_with_biometrics_fast(TEST_ACCOUNT_ID)
+        .await
+        .expect("fast biometric unlock");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "unlock_with_biometrics_fast must not wait on 3s /api/sync (took {elapsed:?})"
+    );
+    assert!(status.unlocked);
+    assert!(!status.online);
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.next())
+            .await
+            .unwrap()
+            .unwrap(),
+        VaultUiEvent::Unlocked
+    );
+}
