@@ -9,7 +9,10 @@ use zeroize::Zeroizing;
 use super::state::{
     decrypt_strict, SECRET_BIOMETRIC_ENABLED, SECRET_BIOMETRIC_USER_KEY, SECRET_BIOMETRIC_WRAP_KEY,
 };
-use super::sync::{finalize_user_profile, parse_profile_hint, validate_outer_envelope_profile};
+use super::sync::{
+    finalize_user_profile, parse_profile_hint, promote_profile_hint,
+    validate_outer_envelope_profile,
+};
 use super::VaultCore;
 use crate::error::CoreError;
 use crate::models::BiometricStatus;
@@ -235,7 +238,7 @@ impl VaultCore {
                 })?,
         );
 
-        let profile_row = self
+        let mut profile_row = self
             .store
             .get_account_profile(account_id)?
             .ok_or(CoreError::NotFound)?;
@@ -288,6 +291,11 @@ impl VaultCore {
             return Err(CoreError::Crypto(CryptoError::DowngradeBlocked));
         }
         let session = self.open_session_with_user_key(&profile_row, user_key, expected_profile)?;
+        let prev_hint = profile_row.encryption_profile_hint.clone();
+        promote_profile_hint(&mut profile_row, &session.user_profile);
+        if profile_row.encryption_profile_hint != prev_hint {
+            self.store.upsert_account_profile(&profile_row)?;
+        }
         self.session = Some(session);
         self.last_account_id = Some(account_id.clone());
         self.lock_policy.touch(self.clock.as_ref());

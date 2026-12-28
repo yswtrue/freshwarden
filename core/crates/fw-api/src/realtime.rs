@@ -18,6 +18,7 @@ use url::Url;
 const SIGNALR_RECORD_SEPARATOR: char = '\x1e';
 const SIGNALR_HANDSHAKE_JSON: &str = "{\"protocol\":\"json\",\"version\":1}\x1e";
 const SIGNALR_PING_JSON: &str = "{\"type\":6}\x1e";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_POLL_BACKOFF_SECS: u64 = 5;
 
@@ -166,6 +167,15 @@ impl BitwardenApiClient {
         &self,
         access_token: &str,
     ) -> Result<NotificationStream, ApiError> {
+        self.subscribe_notifications_with_connect_timeout(access_token, CONNECT_TIMEOUT)
+            .await
+    }
+
+    async fn subscribe_notifications_with_connect_timeout(
+        &self,
+        access_token: &str,
+        connect_timeout: Duration,
+    ) -> Result<NotificationStream, ApiError> {
         let mut negotiate_url = self.notifications_url_for(&["hub", "negotiate"])?;
         negotiate_url
             .query_pairs_mut()
@@ -250,19 +260,27 @@ impl BitwardenApiClient {
             }
         }
 
-        let (mut ws, _) = match connect_async_tls_with_config(
-            req,
-            None,
-            false,
-            Some(Connector::Rustls(Arc::new(tls_config))),
+        let (mut ws, _) = match tokio::time::timeout(
+            connect_timeout,
+            connect_async_tls_with_config(
+                req,
+                None,
+                false,
+                Some(Connector::Rustls(Arc::new(tls_config))),
+            ),
         )
         .await
         {
-            Ok(pair) => pair,
-            Err(err) => {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => {
                 return Ok(polling_fallback(format!(
                     "WebSocket connection failed: {err}"
                 )));
+            }
+            Err(_) => {
+                return Ok(polling_fallback(
+                    "WebSocket connection timed out".to_string(),
+                ));
             }
         };
 
@@ -716,6 +734,66 @@ mod tests {
         assert_eq!(ws_stream.next_event().await.expect("closed"), None);
         assert_eq!(ws_stream.next_event().await.expect("still closed"), None);
 
+        server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn test_subscribe_notifications_ws_connect_timeout_falls_back_to_polling() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tcp");
+        let ws_addr = listener.local_addr().expect("local_addr");
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            let (_tcp, _) = listener.accept().await.expect("accept tcp");
+            // Hold the TCP connection open without replying to the HTTP 101 WebSocket upgrade.
+            let _ = release_rx.await;
+        });
+
+        let http_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/notifications/hub/negotiate"))
+            .and(query_param("negotiateVersion", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "connectionToken": "conn-stalled-ws",
+                "availableTransports": [
+                    { "transport": "WebSockets", "transferFormats": ["Text"] }
+                ],
+                "url": format!("http://{ws_addr}/hub"),
+                "accessToken": "ws-tok"
+            })))
+            .expect(1)
+            .mount(&http_server)
+            .await;
+
+        let endpoints = ServerEndpoints::self_hosted(&http_server.uri(), None).expect("endpoints");
+        let client =
+            BitwardenApiClient::new(endpoints, "dev-ws-timeout".into(), "FreshWarden".into())
+                .unwrap();
+
+        let started = tokio::time::Instant::now();
+        let stream = client
+            .subscribe_notifications_with_connect_timeout("tok-ws", Duration::from_millis(100))
+            .await
+            .expect("subscribe falls back cleanly on connect timeout");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "stalled WebSocket connect must time out promptly"
+        );
+
+        match stream {
+            NotificationStream::PollingFallback {
+                reason,
+                suggested_backoff_secs,
+            } => {
+                assert_eq!(reason, "WebSocket connection timed out");
+                assert_eq!(suggested_backoff_secs, DEFAULT_POLL_BACKOFF_SECS);
+            }
+            NotificationStream::WebSocket(_) => {
+                panic!("expected PollingFallback when WebSocket connect stalls");
+            }
+        }
+
+        let _ = release_tx.send(());
         server_task.await.expect("server task");
     }
 }

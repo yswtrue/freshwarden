@@ -253,7 +253,7 @@ impl VaultCore {
         account_id: &AccountId,
         master_password: &str,
     ) -> Result<(StoredAccountProfile, KdfConfig, MasterKey), CoreError> {
-        let profile = self
+        let mut profile = self
             .store
             .get_account_profile(account_id)?
             .ok_or(CoreError::NotFound)?;
@@ -263,6 +263,11 @@ impl VaultCore {
             .derive_master_key(&profile.email, master_password, &kdf)?;
 
         let session = self.open_session_with_master_key(&profile, &master_key)?;
+        let prev_hint = profile.encryption_profile_hint.clone();
+        promote_profile_hint(&mut profile, &session.user_profile);
+        if profile.encryption_profile_hint != prev_hint {
+            self.store.upsert_account_profile(&profile)?;
+        }
         tracing::info!(
             account_id = %account_id.0,
             online = false,
@@ -320,6 +325,7 @@ impl VaultCore {
         {
             Ok(t) => t,
             Err(err) => {
+                let _ = self.check_idle_timeout();
                 tracing::warn!(
                     account_id = %account_id.0,
                     error = %err,
@@ -335,6 +341,7 @@ impl VaultCore {
         let sync_resp = match self.api.sync(&tokens.access_token).await {
             Ok(s) => s,
             Err(err) => {
+                let _ = self.check_idle_timeout();
                 tracing::warn!(
                     account_id = %account_id.0,
                     error = %err,

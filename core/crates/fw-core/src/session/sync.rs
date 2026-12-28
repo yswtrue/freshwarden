@@ -672,8 +672,14 @@ pub(crate) fn validate_outer_envelope_profile(
             CryptoError::UnsupportedEncryptionVersion(tag.clone()),
         ));
     }
-    if parse_profile_hint(hint) == Some(EncryptionProfile::V1) && detected == EncryptionProfile::V2
-    {
+    let trimmed_hint = hint.trim();
+    let parsed_hint = parse_profile_hint(trimmed_hint);
+    if !trimmed_hint.is_empty() && parsed_hint.is_none() {
+        return Err(CoreError::Crypto(
+            CryptoError::UnsupportedEncryptionVersion(trimmed_hint.to_string()),
+        ));
+    }
+    if parsed_hint == Some(EncryptionProfile::V1) && detected == EncryptionProfile::V2 {
         return Err(CoreError::Crypto(
             CryptoError::UnsupportedEncryptionVersion(format!(
                 "profile hint mismatch: hint={:?}, detected={detected:?}",
