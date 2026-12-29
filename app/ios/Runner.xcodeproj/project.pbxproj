@@ -279,6 +279,7 @@
 			);
 			name = "Build Rust Libraries";
 			outputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/libfw_frb.a",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
