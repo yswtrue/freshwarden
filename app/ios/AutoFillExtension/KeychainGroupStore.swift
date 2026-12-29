@@ -152,8 +152,9 @@ final class KeychainGroupStore {
         return dbURL
     }
 
-    /// Checks whether a wrapped `UserKey` metadata entry exists without triggering biometric UI.
-    func findFirstStoredAccountID() throws -> String? {
+    /// Checks whether any wrapped `UserKey` entry exists without triggering biometric UI.
+    /// Treats `errSecInteractionNotAllowed` as present (matches `AppDelegate.probeWrappedUserKey`).
+    func hasStoredWrappedUserKey() throws -> Bool {
         let silentContext = LAContext()
         silentContext.interactionNotAllowed = true
 
@@ -162,6 +163,36 @@ final class KeychainGroupStore {
         query[kSecReturnData as String] = false
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         query[kSecUseAuthenticationContext as String] = silentContext
+
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecSuccess || status == errSecInteractionNotAllowed {
+            return true
+        }
+        if status == errSecItemNotFound {
+            return false
+        }
+        throw Self.mapStatus(status)
+    }
+
+    /// Looks up the first stored wrapped `UserKey` account ID.
+    /// Pass an authenticated `LAContext` when unlocking so `SecAccessControl` items do not
+    /// fail spuriously with `errSecInteractionNotAllowed`.
+    func findFirstStoredAccountID(context: LAContext? = nil) throws -> String? {
+        let authContext: LAContext
+        if let context {
+            authContext = context
+        } else {
+            let silentContext = LAContext()
+            silentContext.interactionNotAllowed = true
+            authContext = silentContext
+        }
+
+        var query = try baseQuery(accountID: nil)
+        query[kSecReturnAttributes as String] = true
+        query[kSecReturnData as String] = false
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        query[kSecUseAuthenticationContext as String] = authContext
 
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)

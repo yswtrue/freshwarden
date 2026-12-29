@@ -86,19 +86,28 @@ endif()
 
 # Build and bundle fw-frb Rust shared library, fw-agent, and fw CLI alongside the Linux executable.
 set(FW_WORKSPACE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+if(DEFINED ENV{CARGO_TARGET_DIR} AND NOT "$ENV{CARGO_TARGET_DIR}" STREQUAL "")
+  if(IS_ABSOLUTE "$ENV{CARGO_TARGET_DIR}")
+    set(FW_CARGO_TARGET_ROOT "$ENV{CARGO_TARGET_DIR}")
+  else()
+    set(FW_CARGO_TARGET_ROOT "${FW_WORKSPACE_ROOT}/$ENV{CARGO_TARGET_DIR}")
+  endif()
+else()
+  set(FW_CARGO_TARGET_ROOT "${FW_WORKSPACE_ROOT}/target")
+endif()
 set(FW_FRB_LIB_NAME "libfw_frb.so")
 set(FW_AGENT_BIN_NAME "fw-agent")
 set(FW_CLI_BIN_NAME "fw")
 if(CMAKE_BUILD_TYPE MATCHES "Debug")
   set(FW_CARGO_PROFILE_DIR "debug")
-  set(FW_CARGO_FLAGS "")
+  set(FW_CARGO_FLAGS)
 else()
   set(FW_CARGO_PROFILE_DIR "release")
-  set(FW_CARGO_FLAGS "--release")
+  set(FW_CARGO_FLAGS --release)
 endif()
-set(FW_FRB_LIB_PATH "${FW_WORKSPACE_ROOT}/target/${FW_CARGO_PROFILE_DIR}/${FW_FRB_LIB_NAME}")
-set(FW_AGENT_BIN_PATH "${FW_WORKSPACE_ROOT}/target/${FW_CARGO_PROFILE_DIR}/${FW_AGENT_BIN_NAME}")
-set(FW_CLI_BIN_PATH "${FW_WORKSPACE_ROOT}/target/${FW_CARGO_PROFILE_DIR}/${FW_CLI_BIN_NAME}")
+set(FW_FRB_LIB_PATH "${FW_CARGO_TARGET_ROOT}/${FW_CARGO_PROFILE_DIR}/${FW_FRB_LIB_NAME}")
+set(FW_AGENT_BIN_PATH "${FW_CARGO_TARGET_ROOT}/${FW_CARGO_PROFILE_DIR}/${FW_AGENT_BIN_NAME}")
+set(FW_CLI_BIN_PATH "${FW_CARGO_TARGET_ROOT}/${FW_CARGO_PROFILE_DIR}/${FW_CLI_BIN_NAME}")
 
 option(FW_SKIP_CARGO_BUILD "Skip invoking cargo during CMake build (use prebuilt Rust artifacts)" OFF)
 set(FW_SKIP_CARGO_ENV "$ENV{FW_SKIP_CARGO_BUILD}")
@@ -107,10 +116,11 @@ if(FW_SKIP_CARGO_BUILD OR (DEFINED ENV{FW_SKIP_CARGO_BUILD} AND NOT FW_SKIP_CARG
 else()
   find_program(CARGO_EXECUTABLE cargo REQUIRED)
   add_custom_target(fw_frb_build ALL
-    COMMAND ${CARGO_EXECUTABLE} build -p fw-frb -p fw-agent -p fw-cli ${FW_CARGO_FLAGS}
+    COMMAND "${CARGO_EXECUTABLE}" build -p fw-frb -p fw-agent -p fw-cli ${FW_CARGO_FLAGS}
     WORKING_DIRECTORY "${FW_WORKSPACE_ROOT}"
     BYPRODUCTS "${FW_FRB_LIB_PATH}" "${FW_AGENT_BIN_PATH}" "${FW_CLI_BIN_PATH}"
     COMMENT "Building fw-frb, fw-agent, and fw Rust artifacts (${FW_CARGO_PROFILE_DIR})"
+    VERBATIM
   )
   add_dependencies(${BINARY_NAME} fw_frb_build)
 endif()

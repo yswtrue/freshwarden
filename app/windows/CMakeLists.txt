@@ -59,10 +59,19 @@ include(flutter/generated_plugins.cmake)
 
 # Build and bundle fw-frb Rust shared library, fw-agent, and fw CLI alongside the Windows executable.
 set(FW_WORKSPACE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+if(DEFINED ENV{CARGO_TARGET_DIR} AND NOT "$ENV{CARGO_TARGET_DIR}" STREQUAL "")
+  if(IS_ABSOLUTE "$ENV{CARGO_TARGET_DIR}")
+    set(FW_CARGO_TARGET_ROOT "$ENV{CARGO_TARGET_DIR}")
+  else()
+    set(FW_CARGO_TARGET_ROOT "${FW_WORKSPACE_ROOT}/$ENV{CARGO_TARGET_DIR}")
+  endif()
+else()
+  set(FW_CARGO_TARGET_ROOT "${FW_WORKSPACE_ROOT}/target")
+endif()
 set(FW_CARGO_PROFILE_EXPR "$<IF:$<CONFIG:Debug>,debug,release>")
-set(FW_FRB_LIB_PATH "${FW_WORKSPACE_ROOT}/target/${FW_CARGO_PROFILE_EXPR}/fw_frb.dll")
-set(FW_AGENT_BIN_PATH "${FW_WORKSPACE_ROOT}/target/${FW_CARGO_PROFILE_EXPR}/fw-agent.exe")
-set(FW_CLI_BIN_PATH "${FW_WORKSPACE_ROOT}/target/${FW_CARGO_PROFILE_EXPR}/fw.exe")
+set(FW_FRB_LIB_PATH "${FW_CARGO_TARGET_ROOT}/${FW_CARGO_PROFILE_EXPR}/fw_frb.dll")
+set(FW_AGENT_BIN_PATH "${FW_CARGO_TARGET_ROOT}/${FW_CARGO_PROFILE_EXPR}/fw-agent.exe")
+set(FW_CLI_BIN_PATH "${FW_CARGO_TARGET_ROOT}/${FW_CARGO_PROFILE_EXPR}/fw.exe")
 
 option(FW_SKIP_CARGO_BUILD "Skip invoking cargo during CMake build (use prebuilt Rust artifacts)" OFF)
 set(FW_SKIP_CARGO_ENV "$ENV{FW_SKIP_CARGO_BUILD}")
@@ -71,10 +80,12 @@ if(FW_SKIP_CARGO_BUILD OR (DEFINED ENV{FW_SKIP_CARGO_BUILD} AND NOT FW_SKIP_CARG
 else()
   find_program(CARGO_EXECUTABLE cargo REQUIRED)
   add_custom_target(fw_frb_build ALL
-    COMMAND ${CARGO_EXECUTABLE} build -p fw-frb -p fw-agent -p fw-cli "$<$<NOT:$<CONFIG:Debug>>:--release>"
+    COMMAND "${CARGO_EXECUTABLE}" build -p fw-frb -p fw-agent -p fw-cli "$<$<NOT:$<CONFIG:Debug>>:--release>"
+    BYPRODUCTS "${FW_FRB_LIB_PATH}" "${FW_AGENT_BIN_PATH}" "${FW_CLI_BIN_PATH}"
     COMMAND_EXPAND_LISTS
     WORKING_DIRECTORY "${FW_WORKSPACE_ROOT}"
     COMMENT "Building fw-frb, fw-agent, and fw Rust artifacts"
+    VERBATIM
   )
   add_dependencies(${BINARY_NAME} fw_frb_build)
 endif()

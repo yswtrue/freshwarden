@@ -1,6 +1,7 @@
 package com.freshwarden
 
 import android.util.Base64
+import androidx.annotation.Keep
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Closeable
@@ -135,6 +136,7 @@ data class FfiPasskeyAssertionResponse(
  * - Excludes tampered-signature items in `matchDomain` and rejects them in `getCredential`.
  * - Never logs credentials, keys, tokens, or JSON payloads.
  */
+@Keep
 class FreshWardenFfi private constructor(
     private var handle: Long,
 ) : Closeable {

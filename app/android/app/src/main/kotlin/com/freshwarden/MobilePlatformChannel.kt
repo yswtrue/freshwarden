@@ -4,7 +4,7 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -38,7 +38,7 @@ class MobilePlatformChannel(
     private var channel: MethodChannel? = null
 
     /** Optional camera QR scanner launcher wired by `MainActivity`. */
-    var onScanQrCode: ((callback: (String?) -> Unit) -> Unit)? = null
+    var onScanQrCode: ((callback: (scanned: String?, errorCode: String?, errorMessage: String?) -> Unit) -> Unit)? = null
 
     fun attach(messenger: BinaryMessenger) {
         val ch = MethodChannel(messenger, CHANNEL_NAME)
@@ -84,10 +84,14 @@ class MobilePlatformChannel(
         if (strongStatus == BiometricManager.BIOMETRIC_SUCCESS) {
             val rawAssurance = keystoreStore.biometricKeyAssurance()
             val assurance = if (rawAssurance == "hardwareBound") "hardwareBound" else "softwareGated"
-            val notice = if (assurance == "hardwareBound") {
+            val notice = if (rawAssurance == "hardwareBound") {
                 null
-            } else {
+            } else if (rawAssurance == "uninitialized") {
+                "Biometric wrapping key has not been enrolled yet; hardware backing (TEE / StrongBox) will be verified after enrollment."
+            } else if (rawAssurance == "softwareGated") {
                 "Android Keystore could not verify biometric key hardware backing."
+            } else {
+                "Android Keystore biometric key backing status is currently unavailable."
             }
             result.success(
                 mapOf(
@@ -218,13 +222,10 @@ class MobilePlatformChannel(
     }
 
     private fun handleScanQrCode(result: MethodChannel.Result) {
-        val intent = Intent(ZXING_SCAN_ACTION).apply {
-            putExtra("SCAN_MODE", "QR_CODE_MODE")
-        }
-        if (intent.resolveActivity(activity.packageManager) == null) {
+        if (!activity.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
             result.error(
                 "UNAVAILABLE",
-                "No camera QR scanner activity is available; use manual or image QR import.",
+                "No camera is available on this device; use manual or image QR import.",
                 null,
             )
             return
@@ -241,9 +242,13 @@ class MobilePlatformChannel(
         }
 
         val replied = AtomicBoolean(false)
-        hook { scanned ->
+        hook { scanned, errorCode, errorMessage ->
             if (replied.compareAndSet(false, true)) {
-                result.success(scanned)
+                if (errorCode != null) {
+                    result.error(errorCode, errorMessage ?: "QR scanner error.", null)
+                } else {
+                    result.success(scanned)
+                }
             }
         }
     }
@@ -385,7 +390,6 @@ class MobilePlatformChannel(
 
     companion object {
         const val CHANNEL_NAME = "com.freshwarden/mobile_platform"
-        internal const val ZXING_SCAN_ACTION = "com.google.zxing.client.android.SCAN"
         private const val BIOMETRIC_USER_KEY_SECRET = "biometric_user_key"
         private const val EXTRA_IS_SENSITIVE_COMPAT = "android.content.extra.IS_SENSITIVE"
 

@@ -1,10 +1,51 @@
 import java.io.File
+import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     id("com.android.application")
     id("dev.flutter.flutter-gradle-plugin")
 }
+
+val fwRequestedAbis: List<String> = (project.findProperty("target-platform") as String?)
+    ?.split(',')
+    ?.mapNotNull {
+        when (it.trim()) {
+            "android-arm64" -> "arm64-v8a"
+            "android-x64" -> "x86_64"
+            else -> null
+        }
+    }
+    ?.distinct()
+    ?.takeIf { it.isNotEmpty() }
+    ?: listOf("arm64-v8a", "x86_64")
+
+val fwKeystoreProperties = Properties().apply {
+    val propsFile = rootProject.file("key.properties")
+    if (propsFile.isFile) {
+        propsFile.inputStream().use { load(it) }
+    }
+}
+
+fun fwSigningProp(propName: String, envName: String): String? =
+    System.getenv(envName)?.takeIf { it.isNotBlank() }
+        ?: fwKeystoreProperties.getProperty(propName)?.takeIf { it.isNotBlank() }
+
+val fwReleaseStorePath = fwSigningProp("storeFile", "FW_ANDROID_KEYSTORE_PATH")
+val fwReleaseStoreFile = fwReleaseStorePath?.let { path ->
+    val f = File(path)
+    if (f.isAbsolute) f else rootProject.file(path)
+}
+val fwReleaseStorePassword = fwSigningProp("storePassword", "FW_ANDROID_KEYSTORE_PASSWORD")
+val fwReleaseKeyAlias = fwSigningProp("keyAlias", "FW_ANDROID_KEY_ALIAS")
+val fwReleaseKeyPassword = fwSigningProp("keyPassword", "FW_ANDROID_KEY_PASSWORD")
+val fwHasReleaseSigning = fwReleaseStoreFile?.isFile == true &&
+    fwReleaseStorePassword != null &&
+    fwReleaseKeyAlias != null &&
+    fwReleaseKeyPassword != null
+
+val fwEnableR8 = (project.findProperty("fwEnableR8")?.toString() != "false") &&
+    (System.getenv("FW_ENABLE_R8") != "0")
 
 android {
     namespace = "com.freshwarden"
@@ -23,21 +64,8 @@ android {
         versionCode = flutter.versionCode
         versionName = flutter.versionName
 
-        val requestedAbis = (project.findProperty("target-platform") as String?)
-            ?.split(',')
-            ?.mapNotNull {
-                when (it.trim()) {
-                    "android-arm64" -> "arm64-v8a"
-                    "android-x64" -> "x86_64"
-                    else -> null
-                }
-            }
-            ?.distinct()
-            ?.takeIf { it.isNotEmpty() }
-            ?: listOf("arm64-v8a", "x86_64")
-
         ndk {
-            abiFilters += requestedAbis
+            abiFilters += fwRequestedAbis
         }
 
         externalNativeBuild {
@@ -46,7 +74,7 @@ android {
                     "-DCMAKE_C_STANDARD=11",
                     "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
                 )
-                abiFilters += requestedAbis
+                abiFilters += fwRequestedAbis
             }
         }
     }
@@ -65,10 +93,31 @@ android {
         }
     }
 
+    if (fwHasReleaseSigning) {
+        signingConfigs {
+            create("release") {
+                storeFile = fwReleaseStoreFile
+                storePassword = fwReleaseStorePassword
+                keyAlias = fwReleaseKeyAlias
+                keyPassword = fwReleaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
-            isShrinkResources = false
+            // Keep rules in proguard-rules.pro protect JNI/Keystore/Autofill/CredentialProvider
+            // entry points. Opt in with -PfwEnableR8=true or FW_ENABLE_R8=1 once validated with
+            // Gradle + Android SDK in CI/device testing.
+            isMinifyEnabled = fwEnableR8
+            isShrinkResources = fwEnableR8
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+            if (fwHasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 }
@@ -83,30 +132,24 @@ kotlin {
     }
 }
 
+val cameraxVersion = "1.4.2"
+
 dependencies {
     implementation("androidx.biometric:biometric:1.1.0")
+    implementation("androidx.camera:camera-camera2:$cameraxVersion")
+    implementation("androidx.camera:camera-core:$cameraxVersion")
+    implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
+    implementation("androidx.camera:camera-view:$cameraxVersion")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.credentials:credentials:1.3.0")
     implementation("androidx.fragment:fragment-ktx:1.8.5")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("com.google.zxing:core:3.5.4")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 }
 
 // Automatically compile and stage matching Debug/Release Rust libraries (`libfw_frb.so` and
 // `libfw_ffi.a`) before CMake/JNI packaging during `flutter run` / `flutter build`.
-val fwRequestedAbis = (project.findProperty("target-platform") as String?)
-    ?.split(',')
-    ?.mapNotNull {
-        when (it.trim()) {
-            "android-arm64" -> "arm64-v8a"
-            "android-x64" -> "x86_64"
-            else -> null
-        }
-    }
-    ?.distinct()
-    ?.takeIf { it.isNotEmpty() }
-    ?: listOf("arm64-v8a", "x86_64")
-
 fun fwAbiToRustTarget(abi: String): String = when (abi) {
     "arm64-v8a" -> "aarch64-linux-android"
     "x86_64" -> "x86_64-linux-android"

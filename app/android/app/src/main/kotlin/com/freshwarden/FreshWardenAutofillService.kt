@@ -27,15 +27,20 @@ import androidx.fragment.app.FragmentActivity
 import java.util.Locale
 
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Build
+import android.view.WindowManager
 import androidx.annotation.RequiresApi
 import androidx.credentials.provider.CallingAppInfo
+import org.json.JSONObject
 import java.net.URI
+import java.security.MessageDigest
 
 internal object TrustedBrowserAllowlist {
     /**
-     * Explicit allowlist of trusted Android browsers whose `node.webDomain` (Autofill)
-     * or verified `CallingAppInfo.getOrigin(...)` (Passkeys) may be used for web matching.
+     * Explicit allowlist of trusted Android browsers whose signing certificate fingerprints
+     * are bundled in `assets/privileged_browsers.json`. Entries without verified SHA-256
+     * fingerprints are intentionally excluded so web matching fails closed.
      */
     val BROWSER_PACKAGES: Set<String> = setOf(
         "com.android.chrome",
@@ -49,17 +54,13 @@ internal object TrustedBrowserAllowlist {
         "org.mozilla.firefox",
         "org.mozilla.firefox_beta",
         "org.mozilla.fenix",
-        "org.mozilla.focus",
         "com.brave.browser",
         "com.brave.browser_beta",
         "com.brave.browser_nightly",
-        "org.chromium.chrome",
         "com.vivaldi.browser",
         "com.vivaldi.browser.snapshot",
         "com.opera.browser",
         "com.opera.browser.beta",
-        "com.opera.mini.native",
-        "com.opera.touch",
         "com.duckduckgo.mobile.android",
         "com.sec.android.app.sbrowser",
         "com.sec.android.app.sbrowser.beta",
@@ -67,6 +68,11 @@ internal object TrustedBrowserAllowlist {
 
     private const val PRIVILEGED_ALLOWLIST_ASSET = "privileged_browsers.json"
     private const val EMPTY_ALLOWLIST_JSON = "{\"apps\":[]}"
+    private val allowlistLock = Any()
+    @Volatile
+    private var cachedAllowlistJson: String? = null
+    @Volatile
+    private var cachedFingerprints: Map<String, Set<String>>? = null
 
     fun isTrustedBrowserPackage(packageName: String?): Boolean =
         !packageName.isNullOrBlank() && BROWSER_PACKAGES.contains(packageName)
@@ -76,12 +82,96 @@ internal object TrustedBrowserAllowlist {
      * (`assets/privileged_browsers.json`). Defaults to an empty allowlist so origin
      * verification fails closed unless verified browser signing certificates are bundled.
      */
-    fun loadPrivilegedAllowlistJson(context: Context): String =
-        runCatching {
-            context.assets.open(PRIVILEGED_ALLOWLIST_ASSET).bufferedReader(Charsets.UTF_8).use {
-                it.readText()
+    fun loadPrivilegedAllowlistJson(context: Context): String {
+        cachedAllowlistJson?.let { return it }
+        return synchronized(allowlistLock) {
+            cachedAllowlistJson?.let { return@synchronized it }
+            val json = runCatching {
+                context.assets.open(PRIVILEGED_ALLOWLIST_ASSET).bufferedReader(Charsets.UTF_8).use {
+                    it.readText()
+                }
+            }.getOrDefault(EMPTY_ALLOWLIST_JSON)
+            cachedAllowlistJson = json
+            json
+        }
+    }
+
+    private fun loadPrivilegedFingerprints(context: Context): Map<String, Set<String>> {
+        cachedFingerprints?.let { return it }
+        return synchronized(allowlistLock) {
+            cachedFingerprints?.let { return@synchronized it }
+            val map = HashMap<String, MutableSet<String>>()
+            runCatching {
+                val root = JSONObject(loadPrivilegedAllowlistJson(context))
+                val apps = root.optJSONArray("apps") ?: return@runCatching
+                for (i in 0 until apps.length()) {
+                    val entry = apps.optJSONObject(i) ?: continue
+                    if (entry.optString("type") != "android") continue
+                    val info = entry.optJSONObject("info") ?: continue
+                    val pkg = info.optString("package_name").takeIf { it.isNotBlank() } ?: continue
+                    val sigs = info.optJSONArray("signatures") ?: continue
+                    val fps = map.getOrPut(pkg) { HashSet() }
+                    for (j in 0 until sigs.length()) {
+                        val fp = sigs.optJSONObject(j)
+                            ?.optString("cert_fingerprint_sha256")
+                            ?.trim()
+                            ?.uppercase(Locale.ROOT)
+                            ?.takeIf { it.isNotEmpty() }
+                            ?: continue
+                        fps.add(fp)
+                    }
+                }
             }
-        }.getOrDefault(EMPTY_ALLOWLIST_JSON)
+            cachedFingerprints = map
+            map
+        }
+    }
+
+    /**
+     * Verifies that an Autofill caller package is listed in `privileged_browsers.json` AND
+     * that all of its active APK signing certificates match bundled SHA-256 fingerprints.
+     * Fails closed on missing packages, unverified signatures, or lookup exceptions.
+     */
+    fun isVerifiedBrowserCaller(context: Context, packageName: String?): Boolean {
+        if (packageName.isNullOrBlank() || !isTrustedBrowserPackage(packageName)) {
+            return false
+        }
+        val allowedFingerprints = loadPrivilegedFingerprints(context)[packageName]
+            ?.takeIf { it.isNotEmpty() }
+            ?: return false
+        return try {
+            val pm = context.packageManager
+            val signerBytes: List<ByteArray> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val info = pm.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+                val signingInfo = info.signingInfo ?: return false
+                signingInfo.apkContentsSigners?.map { it.toByteArray() }.orEmpty()
+            } else {
+                @Suppress("DEPRECATION")
+                val info = pm.getPackageInfo(packageName, PackageManager.GET_SIGNATURES)
+                @Suppress("DEPRECATION")
+                info.signatures?.map { it.toByteArray() }.orEmpty()
+            }
+            signerBytes.isNotEmpty() && signerBytes.all { cert ->
+                sha256ColonHex(cert) in allowedFingerprints
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun sha256ColonHex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        return buildString(digest.size * 3 - 1) {
+            for (i in digest.indices) {
+                if (i > 0) append(':')
+                val v = digest[i].toInt() and 0xFF
+                append(HEX_UPPER[v ushr 4])
+                append(HEX_UPPER[v and 0x0F])
+            }
+        }
+    }
+
+    private val HEX_UPPER = "0123456789ABCDEF".toCharArray()
 
     /**
      * Verifies that a Passkey caller is a trusted browser whose signing certificate matches
@@ -144,7 +234,9 @@ internal data class AutofillTarget(
 }
 
 internal object AssistStructureParser {
-    fun parse(structure: AssistStructure): AutofillTarget {
+    private const val MAX_TRAVERSAL_DEPTH = 128
+
+    fun parse(structure: AssistStructure, context: Context? = null): AutofillTarget {
         val usernameIds = LinkedHashSet<AutofillId>()
         val passwordIds = LinkedHashSet<AutofillId>()
         var webDomain: String? = null
@@ -153,9 +245,15 @@ internal object AssistStructureParser {
         var invalidWebScheme = false
 
         val packageName = structure.activityComponent?.packageName?.takeIf { it.isNotBlank() }
-        val trustedBrowser = TrustedBrowserAllowlist.isTrustedBrowserPackage(packageName)
+        val knownBrowserPackage = TrustedBrowserAllowlist.isTrustedBrowserPackage(packageName)
+        val trustedBrowser = knownBrowserPackage &&
+            context != null &&
+            TrustedBrowserAllowlist.isVerifiedBrowserCaller(context, packageName)
 
-        fun visit(node: AssistStructure.ViewNode) {
+        fun visit(node: AssistStructure.ViewNode?, depth: Int) {
+            if (node == null || depth > MAX_TRAVERSAL_DEPTH) {
+                return
+            }
             // Anti-phishing: trust `node.webDomain` ONLY for explicitly allowlisted browsers,
             // and fail closed if conflicting domains appear across frames or if webScheme is
             // present and not http/https.
@@ -223,32 +321,51 @@ internal object AssistStructureParser {
             }
 
             for (i in 0 until node.childCount) {
-                visit(node.getChildAt(i))
+                visit(node.getChildAt(i), depth + 1)
             }
         }
 
         for (i in 0 until structure.windowNodeCount) {
-            visit(structure.getWindowNodeAt(i).rootViewNode)
+            visit(structure.getWindowNodeAt(i)?.rootViewNode, 0)
         }
 
         val normalizedWebUrl = if (trustedBrowser && !webDomainConflict && !invalidWebScheme) {
             webDomain?.let { rawDomain ->
                 val cleanDomain = rawDomain.trim()
                 val scheme = webScheme ?: "https"
-                if (cleanDomain.isEmpty() || cleanDomain.contains('@') || cleanDomain.any { it.isWhitespace() }) {
-                    null
-                } else if (cleanDomain.contains("://")) {
-                    val lower = cleanDomain.lowercase(Locale.ROOT)
-                    if (lower.startsWith("https://") || lower.startsWith("http://")) cleanDomain else null
-                } else {
-                    "$scheme://$cleanDomain"
+                val candidate = when {
+                    cleanDomain.isEmpty() ||
+                        cleanDomain.contains('@') ||
+                        cleanDomain.contains('\\') ||
+                        cleanDomain.any { it.isWhitespace() } -> null
+                    cleanDomain.contains("://") -> {
+                        val lower = cleanDomain.lowercase(Locale.ROOT)
+                        if (lower.startsWith("https://") || lower.startsWith("http://")) cleanDomain else null
+                    }
+                    else -> {
+                        if (cleanDomain.contains('/') || cleanDomain.contains('?') || cleanDomain.contains('#')) {
+                            null
+                        } else {
+                            "$scheme://$cleanDomain"
+                        }
+                    }
+                }
+                candidate?.takeIf { url ->
+                    runCatching {
+                        val parsed = URI(url)
+                        val parsedScheme = parsed.scheme?.lowercase(Locale.ROOT)
+                        (parsedScheme == "https" || parsedScheme == "http") &&
+                            parsed.userInfo == null &&
+                            !parsed.host.isNullOrBlank()
+                    }.getOrDefault(false)
                 }
             }
         } else {
             null
         }
-        // For trusted browsers, never fall back to `androidapp://<browser>` to avoid cross-site autofill.
-        val appUri = if (!trustedBrowser) packageName?.let { "androidapp://$it" } else null
+        // For known browser packages (even if signature verification fails), never fall back to
+        // `androidapp://<browser>` to avoid cross-site autofill or spoofed browser matching.
+        val appUri = if (!knownBrowserPackage) packageName?.let { "androidapp://$it" } else null
 
         return AutofillTarget(
             usernameIds = usernameIds.toList(),
@@ -275,50 +392,54 @@ class FreshWardenAutofillService : AutofillService() {
         cancellationSignal: CancellationSignal,
         callback: FillCallback,
     ) {
-        if (cancellationSignal.isCanceled) {
+        try {
+            if (cancellationSignal.isCanceled) {
+                callback.onSuccess(null)
+                return
+            }
+
+            val keystore = AndroidKeystoreStore(this)
+            val dbFile = keystore.sharedVaultDatabaseFile()
+            val accountId = keystore.findStoredAccountId()
+            if (!dbFile.isFile || accountId == null || !keystore.hasWrappedUserKey(accountId)) {
+                callback.onSuccess(null)
+                return
+            }
+
+            val structure = request.fillContexts.lastOrNull()?.structure
+            if (structure == null) {
+                callback.onSuccess(null)
+                return
+            }
+
+            val target = AssistStructureParser.parse(structure, this)
+            if (!target.hasFillableFields || target.candidateUrls.isEmpty()) {
+                callback.onSuccess(null)
+                return
+            }
+
+            val allIds = (target.usernameIds + target.passwordIds).distinct().toTypedArray()
+            val authIntent = Intent(this, AutofillUnlockActivity::class.java).apply {
+                putExtra(EXTRA_ACCOUNT_ID, accountId)
+            }
+            val pendingIntent = PendingIntent.getActivity(
+                this,
+                request.id,
+                authIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
+            )
+
+            val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_1).apply {
+                setTextViewText(android.R.id.text1, "Unlock FreshWarden AutoFill")
+            }
+
+            val response = FillResponse.Builder()
+                .setAuthentication(allIds, pendingIntent.intentSender, presentation)
+                .build()
+            callback.onSuccess(response)
+        } catch (_: Exception) {
             callback.onSuccess(null)
-            return
         }
-
-        val keystore = AndroidKeystoreStore(this)
-        val dbFile = keystore.sharedVaultDatabaseFile()
-        val accountId = keystore.findStoredAccountId()
-        if (!dbFile.isFile || accountId == null || !keystore.hasWrappedUserKey(accountId)) {
-            callback.onSuccess(null)
-            return
-        }
-
-        val structure = request.fillContexts.lastOrNull()?.structure
-        if (structure == null) {
-            callback.onSuccess(null)
-            return
-        }
-
-        val target = AssistStructureParser.parse(structure)
-        if (!target.hasFillableFields || target.candidateUrls.isEmpty()) {
-            callback.onSuccess(null)
-            return
-        }
-
-        val allIds = (target.usernameIds + target.passwordIds).distinct().toTypedArray()
-        val authIntent = Intent(this, AutofillUnlockActivity::class.java).apply {
-            putExtra(EXTRA_ACCOUNT_ID, accountId)
-        }
-        val pendingIntent = PendingIntent.getActivity(
-            this,
-            request.id,
-            authIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
-        )
-
-        val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_1).apply {
-            setTextViewText(android.R.id.text1, "Unlock FreshWarden AutoFill")
-        }
-
-        val response = FillResponse.Builder()
-            .setAuthentication(allIds, pendingIntent.intentSender, presentation)
-            .build()
-        callback.onSuccess(response)
     }
 
     override fun onSaveRequest(request: SaveRequest, callback: SaveCallback) {
@@ -340,6 +461,7 @@ class AutofillUnlockActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         keystore = AndroidKeystoreStore(this)
 
         val accountId = intent.getStringExtra(FreshWardenAutofillService.EXTRA_ACCOUNT_ID)
@@ -356,7 +478,7 @@ class AutofillUnlockActivity : FragmentActivity() {
             return
         }
 
-        val target = AssistStructureParser.parse(structure)
+        val target = AssistStructureParser.parse(structure, this)
         if (!target.hasFillableFields || target.candidateUrls.isEmpty()) {
             finishCanceled()
             return

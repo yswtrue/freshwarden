@@ -8,7 +8,16 @@ export PATH="${HOME}/.cargo/bin:${HOME}/.local/share/mise/shims:/opt/homebrew/bi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
-CARGO_TARGET_ROOT="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  if [[ "${CARGO_TARGET_DIR}" = /* ]]; then
+    CARGO_TARGET_ROOT="${CARGO_TARGET_DIR}"
+  else
+    CARGO_TARGET_ROOT="${REPO_ROOT}/${CARGO_TARGET_DIR}"
+  fi
+else
+  CARGO_TARGET_ROOT="${REPO_ROOT}/target"
+fi
+export CARGO_TARGET_DIR="${CARGO_TARGET_ROOT}"
 
 CONFIG="${CONFIGURATION:-Debug}"
 if [[ "${CONFIG}" == "Debug" ]]; then
@@ -80,6 +89,12 @@ if [[ "${#REQUESTED_ARCHS[@]}" -eq 1 ]]; then
     AGENT_SRC="${CARGO_TARGET_ROOT}/${TRIPLE}/${PROFILE_DIR}/fw-agent"
     CLI_SRC="${CARGO_TARGET_ROOT}/${TRIPLE}/${PROFILE_DIR}/fw"
   fi
+  for required_artifact in "${FRB_SRC}" "${AGENT_SRC}" "${CLI_SRC}"; do
+    if [[ ! -f "${required_artifact}" ]]; then
+      echo "Expected macOS Rust artifact missing: ${required_artifact}" >&2
+      exit 1
+    fi
+  done
   cp "${FRB_SRC}" "${FRAMEWORKS_DEST}/libfw_frb.dylib"
   cp "${AGENT_SRC}" "${BIN_DEST}/fw-agent"
   cp "${CLI_SRC}" "${BIN_DEST}/fw"
@@ -96,13 +111,19 @@ else
     AGENT_INPUTS+=("${CARGO_TARGET_ROOT}/${TRIPLE}/${PROFILE_DIR}/fw-agent")
     CLI_INPUTS+=("${CARGO_TARGET_ROOT}/${TRIPLE}/${PROFILE_DIR}/fw")
   done
+  for required_artifact in "${FRB_INPUTS[@]}" "${AGENT_INPUTS[@]}" "${CLI_INPUTS[@]}"; do
+    if [[ ! -f "${required_artifact}" ]]; then
+      echo "Expected macOS Rust artifact missing: ${required_artifact}" >&2
+      exit 1
+    fi
+  done
   lipo -create "${FRB_INPUTS[@]}" -output "${FRAMEWORKS_DEST}/libfw_frb.dylib"
   lipo -create "${AGENT_INPUTS[@]}" -output "${BIN_DEST}/fw-agent"
   lipo -create "${CLI_INPUTS[@]}" -output "${BIN_DEST}/fw"
 fi
 
 if command -v install_name_tool >/dev/null 2>&1; then
-  install_name_tool -id "@rpath/libfw_frb.dylib" "${FRAMEWORKS_DEST}/libfw_frb.dylib" || true
+  install_name_tool -id "@rpath/libfw_frb.dylib" "${FRAMEWORKS_DEST}/libfw_frb.dylib"
 fi
 chmod +x "${BIN_DEST}/fw-agent" "${BIN_DEST}/fw"
 
@@ -111,7 +132,11 @@ if command -v codesign >/dev/null 2>&1; then
   if [[ -z "${SIGN_ID}" ]]; then
     SIGN_ID="-"
   fi
-  codesign --force --sign "${SIGN_ID}" "${FRAMEWORKS_DEST}/libfw_frb.dylib"
-  codesign --force --sign "${SIGN_ID}" "${BIN_DEST}/fw-agent"
-  codesign --force --sign "${SIGN_ID}" "${BIN_DEST}/fw"
+  CODESIGN_EXTRA_FLAGS=()
+  if [[ "${SIGN_ID}" != "-" ]]; then
+    CODESIGN_EXTRA_FLAGS=(--options runtime --timestamp)
+  fi
+  codesign --force --sign "${SIGN_ID}" ${CODESIGN_EXTRA_FLAGS[@]+"${CODESIGN_EXTRA_FLAGS[@]}"} "${FRAMEWORKS_DEST}/libfw_frb.dylib"
+  codesign --force --sign "${SIGN_ID}" ${CODESIGN_EXTRA_FLAGS[@]+"${CODESIGN_EXTRA_FLAGS[@]}"} "${BIN_DEST}/fw-agent"
+  codesign --force --sign "${SIGN_ID}" ${CODESIGN_EXTRA_FLAGS[@]+"${CODESIGN_EXTRA_FLAGS[@]}"} "${BIN_DEST}/fw"
 fi

@@ -13,7 +13,16 @@ export PATH="${HOME}/.cargo/bin:${HOME}/.local/share/mise/shims:/opt/homebrew/bi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 MANIFEST_PATH="${REPO_ROOT}/Cargo.toml"
-CARGO_TARGET_ROOT="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  if [[ "${CARGO_TARGET_DIR}" = /* ]]; then
+    CARGO_TARGET_ROOT="${CARGO_TARGET_DIR}"
+  else
+    CARGO_TARGET_ROOT="${REPO_ROOT}/${CARGO_TARGET_DIR}"
+  fi
+else
+  CARGO_TARGET_ROOT="${REPO_ROOT}/target"
+fi
+export CARGO_TARGET_DIR="${CARGO_TARGET_ROOT}"
 
 CONFIG="${CONFIGURATION:-Debug}"
 if [[ "${CONFIG}" == "Debug" ]]; then

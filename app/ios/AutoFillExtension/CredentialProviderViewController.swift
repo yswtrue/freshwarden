@@ -231,19 +231,21 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             dbStatus = status.readOnly
                 ? "Shared vault mirror found (read-only WAL mode)."
                 : "Shared vault mirror found."
+        } catch KeychainGroupStoreError.vaultDatabaseMissing {
+            dbStatus = "Shared read-only vault mirror was not found."
         } catch {
-            dbStatus = error.localizedDescription
+            dbStatus = "Shared vault mirror is unavailable."
         }
 
         let keyStatus: String
         do {
-            if let _ = try keychainStore.findFirstStoredAccountID() {
+            if try keychainStore.hasStoredWrappedUserKey() {
                 keyStatus = "Biometric-protected wrapped UserKey is configured."
             } else {
                 keyStatus = "Open FreshWarden and enable biometric AutoFill to enroll a wrapped UserKey."
             }
         } catch {
-            keyStatus = error.localizedDescription
+            keyStatus = "Unable to verify wrapped UserKey configuration."
         }
 
         statusLabel.text = "\(dbStatus)\n\(keyStatus)"
@@ -693,7 +695,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
     private func openAndUnlockBridge(context: LAContext) throws -> (bridge: FwFfiBridge, accountID: String) {
         let dbURL = try keychainStore.sharedVaultDatabaseURL()
-        guard let accountID = try keychainStore.findFirstStoredAccountID() else {
+        guard let accountID = try keychainStore.findFirstStoredAccountID(context: context) else {
             throw KeychainGroupStoreError.keyNotFound
         }
         var wrappedKey = try keychainStore.loadWrappedUserKey(accountID: accountID, context: context)
@@ -716,7 +718,12 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         bridge: FwFfiBridge,
         identity: ASPasswordCredentialIdentity
     ) throws -> ASPasswordCredential {
+        let queryURL = Self.normalizedURL(for: identity.serviceIdentifier)
+        let summaries = try bridge.matchDomain(url: queryURL)
         if let recordID = identity.recordIdentifier, !recordID.isEmpty {
+            guard summaries.contains(where: { $0.id == recordID && !$0.signature.isInvalid }) else {
+                throw FwFfiError.notFound
+            }
             let item = try bridge.getCredential(cipherId: recordID)
             guard !item.signature.isInvalid else {
                 throw FwFfiError.signatureInvalid
@@ -728,8 +735,6 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             throw FwFfiError.notFound
         }
 
-        let queryURL = Self.normalizedURL(for: identity.serviceIdentifier)
-        let summaries = try bridge.matchDomain(url: queryURL)
         for summary in summaries where !summary.signature.isInvalid {
             let item = try bridge.getCredential(cipherId: summary.id)
             guard !item.signature.isInvalid else {

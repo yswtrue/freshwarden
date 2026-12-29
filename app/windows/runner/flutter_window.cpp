@@ -4,6 +4,13 @@
 
 #include "flutter/generated_plugin_registrant.h"
 
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
+#ifndef WDA_MONITOR
+#define WDA_MONITOR 0x00000001
+#endif
+
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
 
@@ -26,6 +33,13 @@ bool FlutterWindow::OnCreate() {
   }
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
+
+  // Exclude vault window contents from screenshots and screen-capture streams.
+  // Fall back to WDA_MONITOR on Windows 10 builds earlier than 2004.
+  HWND hwnd = GetHandle();
+  if (hwnd != nullptr && !::SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)) {
+    ::SetWindowDisplayAffinity(hwnd, WDA_MONITOR);
+  }
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();

@@ -20,9 +20,22 @@ final class IosKeychainSecretStore {
   private static let statusOk: Int32 = 0
   private static let statusNotFound: Int32 = 1
   private static let statusError: Int32 = -1
+  private static let maxSecretLen = 1024 * 1024
 
   private static var registered = false
   private static let lock = NSLock()
+  private static let keychainOpLock = NSLock()
+
+  /// Overwrites `data` bytes in place using `memset_s` when uniquely referenced.
+  static func zeroizeData(_ data: inout Data) {
+    guard !data.isEmpty else { return }
+    data.withUnsafeMutableBytes { rawBuf in
+      if let base = rawBuf.baseAddress, rawBuf.count > 0 {
+        _ = memset_s(base, rawBuf.count, 0, rawBuf.count)
+      }
+    }
+    data.removeAll(keepingCapacity: false)
+  }
 
   @discardableResult
   static func register() -> Bool {
@@ -64,8 +77,8 @@ final class IosKeychainSecretStore {
       },
       free_buf: { _, ptr, len in
         guard let ptr else { return }
-        if len > 0 {
-          ptr.initialize(repeating: 0, count: len)
+        if len > 0 && len <= IosKeychainSecretStore.maxSecretLen {
+          _ = memset_s(ptr, len, 0, len)
         }
         ptr.deallocate()
       }
@@ -190,17 +203,21 @@ final class IosKeychainSecretStore {
       return statusError
     }
 
-    let (status, maybeData) = readPrivateSecret(accountId: accountId, key: key)
+    keychainOpLock.lock()
+    defer { keychainOpLock.unlock() }
+
+    var readResult = readPrivateSecret(accountId: accountId, key: key)
+    let status = readResult.0
     if status == errSecItemNotFound {
       return statusNotFound
     }
-    guard status == errSecSuccess, var data = maybeData else {
+    guard status == errSecSuccess, var data = readResult.1 else {
       return statusError
     }
+    // Drop the tuple's reference before mutating/zeroizing to avoid Swift CoW copying.
+    readResult.1 = nil
     defer {
-      if !data.isEmpty {
-        data.resetBytes(in: 0..<data.count)
-      }
+      zeroizeData(&data)
     }
 
     if data.isEmpty {
@@ -234,38 +251,40 @@ final class IosKeychainSecretStore {
       ? Data(bytes: valPtr!, count: valLen)
       : Data()
     defer {
-      if !valueData.isEmpty {
-        valueData.resetBytes(in: 0..<valueData.count)
-      }
+      zeroizeData(&valueData)
     }
+
+    keychainOpLock.lock()
+    defer { keychainOpLock.unlock() }
 
     let hasExplicitGroup = explicitPrivateKeychainAccessGroup() != nil
-    let updateAttrs: [String: Any] = [
-      kSecValueData as String: valueData,
-      kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-    ]
-
-    let status = upsertPrivateSecret(
-      accountId: accountId,
-      key: key,
-      updateAttrs: updateAttrs,
-      valueData: valueData,
-      includeExplicitGroup: hasExplicitGroup
-    )
-    if status == errSecSuccess {
-      return statusOk
-    }
-    if hasExplicitGroup && status == errSecMissingEntitlement {
-      let retryStatus = upsertPrivateSecret(
+    // Build Keychain attribute dictionaries inside a nested scope so all dictionary
+    // references to `valueData` are released before `defer { zeroizeData(&valueData) }`
+    // runs (otherwise refcount > 1 triggers Swift CoW and leaves original bytes intact).
+    let finalStatus: OSStatus = {
+      let updateAttrs: [String: Any] = [
+        kSecValueData as String: valueData,
+        kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+      ]
+      let status = upsertPrivateSecret(
         accountId: accountId,
         key: key,
         updateAttrs: updateAttrs,
         valueData: valueData,
-        includeExplicitGroup: false
+        includeExplicitGroup: hasExplicitGroup
       )
-      return retryStatus == errSecSuccess ? statusOk : statusError
-    }
-    return statusError
+      if hasExplicitGroup && status == errSecMissingEntitlement {
+        return upsertPrivateSecret(
+          accountId: accountId,
+          key: key,
+          updateAttrs: updateAttrs,
+          valueData: valueData,
+          includeExplicitGroup: false
+        )
+      }
+      return status
+    }()
+    return finalStatus == errSecSuccess ? statusOk : statusError
   }
 
   private static func upsertPrivateSecret(
@@ -290,7 +309,12 @@ final class IosKeychainSecretStore {
     var addQuery = baseQuery
     addQuery[kSecValueData as String] = valueData
     addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-    return SecItemAdd(addQuery as CFDictionary, nil)
+    let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+    if addStatus == errSecDuplicateItem {
+      // Retry update once if a concurrent writer created the item between update and add.
+      return SecItemUpdate(baseQuery as CFDictionary, updateAttrs as CFDictionary)
+    }
+    return addStatus
   }
 
   private static func handleDelete(
@@ -303,6 +327,9 @@ final class IosKeychainSecretStore {
           let key = decodeUTF8(ptr: keyPtr, len: keyLen) else {
       return statusError
     }
+
+    keychainOpLock.lock()
+    defer { keychainOpLock.unlock() }
 
     let hasExplicitGroup = explicitPrivateKeychainAccessGroup() != nil
     let query = privateKeychainQuery(

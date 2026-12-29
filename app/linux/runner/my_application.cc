@@ -261,6 +261,7 @@ static gboolean remove_active_notif_id(MyApplication* self, guint32 notif_id) {
 static void on_notify_reply(GObject* source_object,
                             GAsyncResult* res,
                             gpointer user_data) {
+  g_autoptr(MyApplication) self = MY_APPLICATION(user_data);
   g_autoptr(GError) error = nullptr;
   g_autoptr(GVariant) reply = g_dbus_connection_call_finish(
       G_DBUS_CONNECTION(source_object), res, &error);
@@ -268,7 +269,6 @@ static void on_notify_reply(GObject* source_object,
       !g_variant_is_of_type(reply, G_VARIANT_TYPE("(u)"))) {
     return;
   }
-  MyApplication* self = MY_APPLICATION(user_data);
   guint32 notif_id = 0;
   g_variant_get(reply, "(u)", &notif_id);
   if (notif_id != 0 && self->active_notif_ids != nullptr) {
@@ -559,7 +559,7 @@ static void handle_show_notification(MyApplication* self, FlValue* args) {
                     APPLICATION_ID, title, body, &actions_builder,
                     &hints_builder, static_cast<gint32>(urgent ? 8000 : 5000)),
       nullptr, G_DBUS_CALL_FLAGS_NONE, 3000, self->dbus_cancellable,
-      on_notify_reply, self);
+      on_notify_reply, g_object_ref(self));
 }
 
 static void desktop_native_method_call_cb(FlMethodChannel* /*channel*/,

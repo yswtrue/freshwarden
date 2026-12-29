@@ -2,6 +2,8 @@ package com.freshwarden
 
 import android.app.Activity
 import android.content.Intent
+import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.result.contract.ActivityResultContracts
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -12,7 +14,13 @@ import io.flutter.embedding.engine.FlutterEngine
  */
 class MainActivity : FlutterFragmentActivity() {
     private var mobilePlatformChannel: MobilePlatformChannel? = null
-    private var pendingQrCallback: ((String?) -> Unit)? = null
+    private var pendingQrCallback: ((String?, String?, String?) -> Unit)? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // Prevent vault contents from appearing in screenshots and Recents thumbnails.
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    }
 
     private val qrScanLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -20,12 +28,24 @@ class MainActivity : FlutterFragmentActivity() {
         val callback = pendingQrCallback
         pendingQrCallback = null
         if (callback == null) return@registerForActivityResult
-        val scanned = if (activityResult.resultCode == Activity.RESULT_OK) {
-            activityResult.data?.getStringExtra("SCAN_RESULT")?.takeIf { it.isNotBlank() }
-        } else {
-            null
+        when (activityResult.resultCode) {
+            Activity.RESULT_OK -> {
+                val scanned = activityResult.data
+                    ?.getStringExtra(QrScannerActivity.EXTRA_SCAN_RESULT)
+                    ?.takeIf { it.isNotBlank() }
+                callback(scanned, null, null)
+            }
+            QrScannerActivity.RESULT_SCAN_ERROR -> {
+                val code = activityResult.data
+                    ?.getStringExtra(QrScannerActivity.EXTRA_ERROR_CODE)
+                    ?: QrScannerActivity.ERROR_SCANNER_UNAVAILABLE
+                val message = activityResult.data
+                    ?.getStringExtra(QrScannerActivity.EXTRA_ERROR_MESSAGE)
+                    ?: "Failed to launch in-app QR scanner."
+                callback(null, code, message)
+            }
+            else -> callback(null, null, null)
         }
-        callback(scanned)
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -56,18 +76,12 @@ class MainActivity : FlutterFragmentActivity() {
         super.onDestroy()
     }
 
-    private fun launchQrScanner(callback: (String?) -> Unit) {
+    private fun launchQrScanner(callback: (String?, String?, String?) -> Unit) {
         if (pendingQrCallback != null) {
-            callback(null)
+            callback(null, null, null)
             return
         }
-        val intent = Intent(MobilePlatformChannel.ZXING_SCAN_ACTION).apply {
-            putExtra("SCAN_MODE", "QR_CODE_MODE")
-        }
-        if (intent.resolveActivity(packageManager) == null) {
-            callback(null)
-            return
-        }
+        val intent = Intent(this, QrScannerActivity::class.java)
         pendingQrCallback = callback
         try {
             qrScanLauncher.launch(intent)
@@ -79,6 +93,6 @@ class MainActivity : FlutterFragmentActivity() {
     private fun cancelPendingQrCallback() {
         val callback = pendingQrCallback
         pendingQrCallback = null
-        callback?.invoke(null)
+        callback?.invoke(null, null, null)
     }
 }

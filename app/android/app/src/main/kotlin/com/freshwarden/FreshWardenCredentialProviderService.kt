@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.OutcomeReceiver
 import android.util.Base64
+import android.view.WindowManager
 import androidx.annotation.RequiresApi
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
@@ -54,55 +55,60 @@ class FreshWardenCredentialProviderService : CredentialProviderService() {
         cancellationSignal: CancellationSignal,
         callback: OutcomeReceiver<BeginGetCredentialResponse, GetCredentialException>,
     ) {
-        if (cancellationSignal.isCanceled) {
-            callback.onError(GetCredentialCancellationException("Credential request cancelled."))
-            return
-        }
-
-        val keystore = AndroidKeystoreStore(this)
-        val dbFile = keystore.sharedVaultDatabaseFile()
-        val accountId = keystore.findStoredAccountId()
-        if (!dbFile.isFile || accountId == null || !keystore.hasWrappedUserKey(accountId)) {
-            callback.onResult(BeginGetCredentialResponse())
-            return
-        }
-
-        val entries = ArrayList<PublicKeyCredentialEntry>()
-        for (option in request.beginGetCredentialOptions) {
-            if (option !is BeginGetPublicKeyCredentialOption) continue
-            val rpId = runCatching {
-                JSONObject(option.requestJson).optString("rpId").takeIf { it.isNotBlank() }
-            }.getOrNull() ?: continue
-
-            // Fail closed unless caller is an allowlisted browser with verified origin matching rpId.
-            if (!TrustedBrowserAllowlist.verifyWebCallerOrigin(this, request.callingAppInfo, rpId)) {
-                continue
+        try {
+            if (cancellationSignal.isCanceled) {
+                callback.onError(GetCredentialCancellationException("Credential request cancelled."))
+                return
             }
 
-            val unlockIntent = Intent(this, CredentialProviderUnlockActivity::class.java).apply {
-                putExtra(EXTRA_ACCOUNT_ID, accountId)
-                putExtra(EXTRA_RP_ID, rpId)
+            val keystore = AndroidKeystoreStore(this)
+            val dbFile = keystore.sharedVaultDatabaseFile()
+            val accountId = keystore.findStoredAccountId()
+            if (!dbFile.isFile || accountId == null || !keystore.hasWrappedUserKey(accountId)) {
+                callback.onResult(BeginGetCredentialResponse())
+                return
             }
-            val pendingIntent = PendingIntent.getActivity(
-                this,
-                nextRequestCode.getAndIncrement(),
-                unlockIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
-            )
 
-            entries.add(
-                PublicKeyCredentialEntry.Builder(
-                    context = this,
-                    username = "FreshWarden Passkey",
-                    pendingIntent = pendingIntent,
-                    beginGetPublicKeyCredentialOption = option,
+            val entries = ArrayList<PublicKeyCredentialEntry>()
+            for (option in request.beginGetCredentialOptions) {
+                if (option !is BeginGetPublicKeyCredentialOption) continue
+                val rpId = runCatching {
+                    val obj = JSONObject(option.requestJson)
+                    if (obj.isNull("rpId")) null else obj.optString("rpId").takeIf { it.isNotBlank() }
+                }.getOrNull() ?: continue
+
+                // Fail closed unless caller is an allowlisted browser with verified origin matching rpId.
+                if (!TrustedBrowserAllowlist.verifyWebCallerOrigin(this, request.callingAppInfo, rpId)) {
+                    continue
+                }
+
+                val unlockIntent = Intent(this, CredentialProviderUnlockActivity::class.java).apply {
+                    putExtra(EXTRA_ACCOUNT_ID, accountId)
+                    putExtra(EXTRA_RP_ID, rpId)
+                }
+                val pendingIntent = PendingIntent.getActivity(
+                    this,
+                    nextRequestCode.getAndIncrement(),
+                    unlockIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
                 )
-                    .setDisplayName(rpId)
-                    .build(),
-            )
-        }
 
-        callback.onResult(BeginGetCredentialResponse(credentialEntries = entries))
+                entries.add(
+                    PublicKeyCredentialEntry.Builder(
+                        context = this,
+                        username = "FreshWarden Passkey",
+                        pendingIntent = pendingIntent,
+                        beginGetPublicKeyCredentialOption = option,
+                    )
+                        .setDisplayName(rpId)
+                        .build(),
+                )
+            }
+
+            callback.onResult(BeginGetCredentialResponse(credentialEntries = entries))
+        } catch (_: Exception) {
+            callback.onResult(BeginGetCredentialResponse())
+        }
     }
 
     override fun onBeginCreateCredentialRequest(
@@ -146,6 +152,7 @@ class CredentialProviderUnlockActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         keystore = AndroidKeystoreStore(this)
 
         val providerRequest = PendingIntentHandler.retrieveProviderGetCredentialRequest(intent)
@@ -392,6 +399,9 @@ class CredentialProviderUnlockActivity : FragmentActivity() {
         } catch (e: FwFfiException) {
             finishWithError(GetCredentialUnknownException(e.message ?: "Passkey signing failed."))
             return
+        } catch (_: Exception) {
+            finishWithError(GetCredentialUnknownException("Passkey signing failed."))
+            return
         } finally {
             closeFfi()
         }
@@ -400,7 +410,7 @@ class CredentialProviderUnlockActivity : FragmentActivity() {
 
     private fun parseRequestJson(rawJson: String): ParsedPasskeyRequest {
         val obj = JSONObject(rawJson)
-        val rpId = obj.optString("rpId").trim()
+        val rpId = if (obj.isNull("rpId")) "" else obj.optString("rpId").trim()
         require(rpId.isNotEmpty()) { "Missing rpId in WebAuthn request." }
         val uvRaw = obj.optString("userVerification", "preferred").lowercase()
         val userVerification = when (uvRaw) {

@@ -8,6 +8,7 @@ import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
 import android.util.Base64
+import androidx.annotation.Keep
 import java.io.File
 import java.security.InvalidKeyException
 import java.security.KeyStore
@@ -39,12 +40,17 @@ class AndroidKeystoreStore(context: Context) {
     /** Resolves the shared read-only SQLite ciphertext mirror inside `noBackupFilesDir`. */
     fun sharedVaultDatabaseFile(): File = File(appContext.noBackupFilesDir, VAULT_DB_FILE_NAME)
 
-    fun findStoredAccountId(): String? =
-        prefs.getString(ACTIVE_ACCOUNT_KEY, null)?.takeIf { it.isNotEmpty() }
+    fun findStoredAccountId(): String? {
+        return synchronized(keystoreLock) {
+            prefs.getString(ACTIVE_ACCOUNT_KEY, null)?.takeIf { it.isNotEmpty() }
+        }
+    }
 
     fun hasWrappedUserKey(accountId: String? = findStoredAccountId()): Boolean {
-        if (accountId.isNullOrEmpty()) return false
-        return prefs.contains(wrappedUserKeyPrefKey(accountId))
+        return synchronized(keystoreLock) {
+            if (accountId.isNullOrEmpty()) return@synchronized false
+            prefs.contains(wrappedUserKeyPrefKey(accountId))
+        }
     }
 
     /**
@@ -56,13 +62,15 @@ class AndroidKeystoreStore(context: Context) {
      * preferences, regenerates a fresh biometric-bound key, and retries initialization once.
      */
     fun prepareUserKeyEncryptCipher(): Cipher {
-        val key = getOrCreateBiometricKey()
-        return try {
-            initEncryptCipher(key)
-        } catch (_: KeyPermanentlyInvalidatedException) {
-            recreateBiometricEncryptCipher()
-        } catch (_: InvalidKeyException) {
-            recreateBiometricEncryptCipher()
+        return synchronized(keystoreLock) {
+            val key = getOrCreateBiometricKey()
+            try {
+                initEncryptCipher(key)
+            } catch (_: KeyPermanentlyInvalidatedException) {
+                recreateBiometricEncryptCipher()
+            } catch (_: InvalidKeyException) {
+                recreateBiometricEncryptCipher()
+            }
         }
     }
 
@@ -72,54 +80,65 @@ class AndroidKeystoreStore(context: Context) {
         }
 
     private fun recreateBiometricEncryptCipher(): Cipher {
-        loadKeyStore().deleteEntry(USER_KEY_ALIAS)
-        purgeWrappedUserKeys()
-        val newKey = generateAesGcmKey(alias = USER_KEY_ALIAS, requireBiometric = true)
-        return initEncryptCipher(newKey)
+        return synchronized(keystoreLock) {
+            loadKeyStore().deleteEntry(USER_KEY_ALIAS)
+            purgeWrappedUserKeys()
+            val newKey = generateAesGcmKey(alias = USER_KEY_ALIAS, requireBiometric = true)
+            initEncryptCipher(newKey)
+        }
     }
 
     private fun purgeWrappedUserKeys() {
-        val editor = prefs.edit()
-        for (key in prefs.all.keys) {
-            if (key.startsWith(WRAPPED_USER_KEY_PREFIX)) {
-                editor.remove(key)
+        synchronized(keystoreLock) {
+            val editor = prefs.edit()
+            for (key in prefs.all.keys) {
+                if (key.startsWith(WRAPPED_USER_KEY_PREFIX)) {
+                    editor.remove(key)
+                }
             }
+            editor.remove(ACTIVE_ACCOUNT_KEY)
+            check(editor.commit()) { "Failed to commit purge of wrapped UserKey entries." }
         }
-        editor.remove(ACTIVE_ACCOUNT_KEY)
-        editor.apply()
     }
 
     /** Prepares a decryption `Cipher` for unwrapping the stored `UserKey` via `BiometricPrompt.CryptoObject`. */
     fun prepareUserKeyDecryptCipher(accountId: String): Cipher? {
-        val encoded = prefs.getString(wrappedUserKeyPrefKey(accountId), null) ?: return null
-        val envelope = decodeEnvelope(encoded) ?: return null
-        val key = getBiometricKey() ?: return null
-        return try {
-            Cipher.getInstance(AES_GCM_TRANSFORMATION).apply {
-                init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, envelope.iv))
+        return synchronized(keystoreLock) {
+            val encoded = prefs.getString(wrappedUserKeyPrefKey(accountId), null)
+                ?: return@synchronized null
+            val envelope = decodeEnvelope(encoded) ?: return@synchronized null
+            val key = getBiometricKey() ?: return@synchronized null
+            try {
+                Cipher.getInstance(AES_GCM_TRANSFORMATION).apply {
+                    init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, envelope.iv))
+                }
+            } finally {
+                envelope.iv.fill(0)
+                envelope.ciphertext.fill(0)
             }
-        } finally {
-            envelope.iv.fill(0)
-            envelope.ciphertext.fill(0)
         }
     }
 
     /** Encrypts and persists `userKey` using an authenticated `BiometricPrompt.CryptoObject` cipher. */
     fun finishWrapAndStoreUserKey(accountId: String, userKey: ByteArray, authenticatedCipher: Cipher) {
-        require(accountId.isNotEmpty()) { "accountId must be non-empty." }
-        require(userKey.isNotEmpty()) { "userKey must be non-empty." }
-        val keyCopy = userKey.copyOf()
-        try {
-            authenticatedCipher.updateAAD(secretAad(accountId, WRAPPED_USER_KEY_AAD_KEY))
-            val ciphertext = authenticatedCipher.doFinal(keyCopy)
-            val iv = authenticatedCipher.iv
-            val encoded = encodeEnvelope(ENVELOPE_VERSION, iv, ciphertext)
-            prefs.edit()
-                .putString(wrappedUserKeyPrefKey(accountId), encoded)
-                .putString(ACTIVE_ACCOUNT_KEY, accountId)
-                .apply()
-        } finally {
-            keyCopy.fill(0)
+        synchronized(keystoreLock) {
+            require(accountId.isNotEmpty()) { "accountId must be non-empty." }
+            require(userKey.isNotEmpty()) { "userKey must be non-empty." }
+            val keyCopy = userKey.copyOf()
+            try {
+                authenticatedCipher.updateAAD(secretAad(accountId, WRAPPED_USER_KEY_AAD_KEY))
+                val ciphertext = authenticatedCipher.doFinal(keyCopy)
+                val iv = authenticatedCipher.iv
+                val encoded = encodeEnvelope(ENVELOPE_VERSION, iv, ciphertext)
+                check(
+                    prefs.edit()
+                        .putString(wrappedUserKeyPrefKey(accountId), encoded)
+                        .putString(ACTIVE_ACCOUNT_KEY, accountId)
+                        .commit(),
+                ) { "Failed to commit wrapped UserKey." }
+            } finally {
+                keyCopy.fill(0)
+            }
         }
     }
 
@@ -128,100 +147,122 @@ class AndroidKeystoreStore(context: Context) {
      * Callers MUST call `fill(0)` on the returned `ByteArray` in a `finally` block.
      */
     fun finishUnwrapUserKey(accountId: String, authenticatedCipher: Cipher): ByteArray {
-        val encoded = prefs.getString(wrappedUserKeyPrefKey(accountId), null)
-            ?: throw IllegalStateException("No wrapped UserKey stored for account.")
-        val envelope = decodeEnvelope(encoded)
-            ?: throw IllegalStateException("Stored wrapped UserKey envelope is corrupted.")
-        return try {
-            if (envelope.version == ENVELOPE_VERSION) {
-                authenticatedCipher.updateAAD(secretAad(accountId, WRAPPED_USER_KEY_AAD_KEY))
+        return synchronized(keystoreLock) {
+            val encoded = prefs.getString(wrappedUserKeyPrefKey(accountId), null)
+                ?: throw IllegalStateException("No wrapped UserKey stored for account.")
+            val envelope = decodeEnvelope(encoded)
+                ?: throw IllegalStateException("Stored wrapped UserKey envelope is corrupted.")
+            try {
+                if (envelope.version == ENVELOPE_VERSION) {
+                    authenticatedCipher.updateAAD(secretAad(accountId, WRAPPED_USER_KEY_AAD_KEY))
+                }
+                authenticatedCipher.doFinal(envelope.ciphertext)
+            } finally {
+                envelope.iv.fill(0)
+                envelope.ciphertext.fill(0)
             }
-            authenticatedCipher.doFinal(envelope.ciphertext)
-        } finally {
-            envelope.iv.fill(0)
-            envelope.ciphertext.fill(0)
         }
     }
 
     fun deleteWrappedUserKey(accountId: String) {
-        val editor = prefs.edit().remove(wrappedUserKeyPrefKey(accountId))
-        if (prefs.getString(ACTIVE_ACCOUNT_KEY, null) == accountId) {
-            editor.remove(ACTIVE_ACCOUNT_KEY)
+        synchronized(keystoreLock) {
+            val editor = prefs.edit().remove(wrappedUserKeyPrefKey(accountId))
+            if (prefs.getString(ACTIVE_ACCOUNT_KEY, null) == accountId) {
+                editor.remove(ACTIVE_ACCOUNT_KEY)
+            }
+            check(editor.commit()) { "Failed to commit wrapped UserKey deletion." }
         }
-        editor.apply()
     }
 
     fun hasSecret(accountId: String, key: String): Boolean {
-        if (accountId.isEmpty() || key.isEmpty()) return false
-        return prefs.contains(secretPrefKey(accountId, key))
+        return synchronized(keystoreLock) {
+            if (accountId.isEmpty() || key.isEmpty()) return@synchronized false
+            prefs.contains(secretPrefKey(accountId, key))
+        }
     }
 
     /** Stores an app-private Keystore AES-256-GCM encrypted secret blob bound to `(accountId, key)` via AAD. */
+    @Keep
     fun setSecret(accountId: String, key: String, plaintext: ByteArray) {
-        require(accountId.isNotEmpty()) { "accountId must be non-empty." }
-        require(key.isNotEmpty()) { "key must be non-empty." }
-        val plainCopy = plaintext.copyOf()
-        try {
-            val secretKey = getOrCreateSecretStoreKey()
-            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION).apply {
-                init(Cipher.ENCRYPT_MODE, secretKey)
-                updateAAD(secretAad(accountId, key))
+        synchronized(keystoreLock) {
+            require(accountId.isNotEmpty()) { "accountId must be non-empty." }
+            require(key.isNotEmpty()) { "key must be non-empty." }
+            val plainCopy = plaintext.copyOf()
+            try {
+                val secretKey = getOrCreateSecretStoreKey()
+                val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION).apply {
+                    init(Cipher.ENCRYPT_MODE, secretKey)
+                    updateAAD(secretAad(accountId, key))
+                }
+                val ciphertext = cipher.doFinal(plainCopy)
+                val encoded = encodeEnvelope(ENVELOPE_VERSION, cipher.iv, ciphertext)
+                check(prefs.edit().putString(secretPrefKey(accountId, key), encoded).commit()) {
+                    "Failed to commit encrypted secret blob."
+                }
+            } finally {
+                plainCopy.fill(0)
             }
-            val ciphertext = cipher.doFinal(plainCopy)
-            val encoded = encodeEnvelope(ENVELOPE_VERSION, cipher.iv, ciphertext)
-            prefs.edit().putString(secretPrefKey(accountId, key), encoded).apply()
-        } finally {
-            plainCopy.fill(0)
         }
     }
 
     /** Reads and decrypts an app-private secret blob (v2 AAD-bound or backward-compatible v1), or returns `null` if absent. */
+    @Keep
     fun getSecret(accountId: String, key: String): ByteArray? {
-        require(accountId.isNotEmpty()) { "accountId must be non-empty." }
-        require(key.isNotEmpty()) { "key must be non-empty." }
-        val encoded = prefs.getString(secretPrefKey(accountId, key), null) ?: return null
-        val envelope = decodeEnvelope(encoded) ?: return null
-        val secretKey = getSecretStoreKey() ?: return null
-        return try {
-            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION).apply {
-                init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, envelope.iv))
-                if (envelope.version == ENVELOPE_VERSION) {
-                    updateAAD(secretAad(accountId, key))
+        return synchronized(keystoreLock) {
+            require(accountId.isNotEmpty()) { "accountId must be non-empty." }
+            require(key.isNotEmpty()) { "key must be non-empty." }
+            val encoded = prefs.getString(secretPrefKey(accountId, key), null)
+                ?: return@synchronized null
+            val envelope = decodeEnvelope(encoded) ?: return@synchronized null
+            val secretKey = getSecretStoreKey() ?: return@synchronized null
+            try {
+                val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION).apply {
+                    init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, envelope.iv))
+                    if (envelope.version == ENVELOPE_VERSION) {
+                        updateAAD(secretAad(accountId, key))
+                    }
                 }
+                cipher.doFinal(envelope.ciphertext)
+            } finally {
+                envelope.iv.fill(0)
+                envelope.ciphertext.fill(0)
             }
-            cipher.doFinal(envelope.ciphertext)
-        } finally {
-            envelope.iv.fill(0)
-            envelope.ciphertext.fill(0)
         }
     }
 
+    @Keep
     fun deleteSecret(accountId: String, key: String) {
-        require(accountId.isNotEmpty()) { "accountId must be non-empty." }
-        require(key.isNotEmpty()) { "key must be non-empty." }
-        prefs.edit().remove(secretPrefKey(accountId, key)).apply()
+        synchronized(keystoreLock) {
+            require(accountId.isNotEmpty()) { "accountId must be non-empty." }
+            require(key.isNotEmpty()) { "key must be non-empty." }
+            check(prefs.edit().remove(secretPrefKey(accountId, key)).commit()) {
+                "Failed to commit secret deletion."
+            }
+        }
     }
 
     /**
      * Reports whether an existing biometric wrapping key resides in TEE/StrongBox hardware.
      * Does not eagerly create a Keystore key during read-only capability queries.
-     * Returns `"hardwareBound"`, `"softwareGated"`, or `"unavailable"`.
+     * Returns `"hardwareBound"`, `"softwareGated"`, `"uninitialized"`, or `"unavailable"`.
      */
     fun biometricKeyAssurance(): String {
-        return try {
-            val key = getBiometricKey() ?: return "softwareGated"
-            val factory = SecretKeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE)
-            val keyInfo = factory.getKeySpec(key, KeyInfo::class.java) as KeyInfo
-            val hardwareBacked = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                keyInfo.securityLevel == KeyProperties.SECURITY_LEVEL_STRONGBOX ||
-                    keyInfo.securityLevel == KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT
-            } else {
-                @Suppress("DEPRECATION")
-                keyInfo.isInsideSecureHardware
+        return synchronized(keystoreLock) {
+            try {
+                val key = getBiometricKey() ?: return@synchronized "uninitialized"
+                val factory = SecretKeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE)
+                val keyInfo = factory.getKeySpec(key, KeyInfo::class.java) as KeyInfo
+                val hardwareBacked = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    keyInfo.securityLevel == KeyProperties.SECURITY_LEVEL_STRONGBOX ||
+                        keyInfo.securityLevel == KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT
+                } else {
+                    @Suppress("DEPRECATION")
+                    keyInfo.isInsideSecureHardware
+                }
+                if (hardwareBacked) "hardwareBound" else "softwareGated"
+            } catch (_: Exception) {
+                "unavailable"
             }
-            if (hardwareBacked) "hardwareBound" else "softwareGated"
-        } catch (_: Exception) {
-            "unavailable"
         }
     }
 
@@ -363,6 +404,7 @@ class AndroidKeystoreStore(context: Context) {
     }
 
     companion object {
+        private val keystoreLock = Any()
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val USER_KEY_ALIAS = "freshwarden.user_key_wrapper"
         private const val SECRET_STORE_ALIAS = "freshwarden.secret_store_wrapper"

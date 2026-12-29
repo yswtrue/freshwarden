@@ -15,6 +15,7 @@ import UniformTypeIdentifiers
 
   private var mobileChannel: FlutterMethodChannel?
   private var activeQrCompletion: ((String?) -> Void)?
+  private var privacyOverlayView: UIView?
 
   override func application(
     _ application: UIApplication,
@@ -38,6 +39,31 @@ import UniformTypeIdentifiers
     }
 
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  override func applicationWillResignActive(_ application: UIApplication) {
+    showPrivacyOverlay()
+    super.applicationWillResignActive(application)
+  }
+
+  override func applicationDidBecomeActive(_ application: UIApplication) {
+    super.applicationDidBecomeActive(application)
+    hidePrivacyOverlay()
+  }
+
+  private func showPrivacyOverlay() {
+    guard privacyOverlayView == nil, let targetWindow = window else { return }
+    let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
+    blur.frame = targetWindow.bounds
+    blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    blur.isUserInteractionEnabled = false
+    targetWindow.addSubview(blur)
+    privacyOverlayView = blur
+  }
+
+  private func hidePrivacyOverlay() {
+    privacyOverlayView?.removeFromSuperview()
+    privacyOverlayView = nil
   }
 
   private func handleMobilePlatformCall(
@@ -191,12 +217,12 @@ import UniformTypeIdentifiers
     }
 
     let ttlSeconds = (args["ttlSeconds"] as? NSNumber)?.intValue ?? 30
-    guard ttlSeconds > 0 else {
+    guard ttlSeconds > 0 && ttlSeconds <= 86400 else {
       DispatchQueue.main.async {
         result(
           FlutterError(
             code: "invalid_args",
-            message: "copySensitiveClipboard requires 'ttlSeconds' > 0.",
+            message: "copySensitiveClipboard requires 'ttlSeconds' in 1...86400.",
             details: nil
           )
         )
@@ -404,11 +430,12 @@ import UniformTypeIdentifiers
       return
     }
 
-    let (readStatus, maybeSecret) = IosKeychainSecretStore.readPrivateSecret(
+    var readResult = IosKeychainSecretStore.readPrivateSecret(
       accountId: accountId,
       key: Self.biometricUserKeyName
     )
-    guard readStatus == errSecSuccess, var secretData = maybeSecret, !secretData.isEmpty else {
+    let readStatus = readResult.0
+    guard readStatus == errSecSuccess, var secretData = readResult.1, !secretData.isEmpty else {
       let code = readStatus == errSecItemNotFound ? "key_not_found" : "keystore_error"
       DispatchQueue.main.async {
         result(
@@ -421,10 +448,10 @@ import UniformTypeIdentifiers
       }
       return
     }
+    // Drop the tuple's reference before mutating/zeroizing to avoid Swift CoW copying.
+    readResult.1 = nil
     defer {
-      if !secretData.isEmpty {
-        secretData.resetBytes(in: 0..<secretData.count)
-      }
+      IosKeychainSecretStore.zeroizeData(&secretData)
     }
 
     var accessControlError: Unmanaged<CFError>?

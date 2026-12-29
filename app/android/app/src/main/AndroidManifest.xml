@@ -10,12 +10,6 @@
         android:name="android.hardware.camera"
         android:required="false" />
 
-    <queries>
-        <intent>
-            <action android:name="com.google.zxing.client.android.SCAN" />
-        </intent>
-    </queries>
-
     <application
         android:name="${applicationName}"
         android:allowBackup="false"
@@ -58,6 +52,13 @@
             android:taskAffinity=""
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
             tools:targetApi="34" />
+
+        <activity
+            android:name=".QrScannerActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/FreshWardenTheme" />
 
         <service
             android:name=".FreshWardenAutofillService"
