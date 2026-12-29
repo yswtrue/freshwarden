@@ -384,8 +384,11 @@ pub(crate) async fn spawn_and_wait_agent(
         }
         let now = Instant::now();
         if now >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = child.kill();
+                let _ = child.wait();
+            })
+            .await;
             let mut missing = Vec::new();
             if !primary_ready {
                 missing.push(format!("primary ({})", primary.display()));
@@ -423,12 +426,7 @@ fn write_pid_file(primary: &Path, pid: u32) {
             let _ = builder.create(parent);
         }
     }
-    let _ = fs::write(&path, format!("{pid}\n"));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
+    let _ = fw_storage::write_atomic_0600(&path, format!("{pid}\n").as_bytes());
 }
 
 pub(super) fn is_fw_agent_exe_name(name: &str) -> bool {

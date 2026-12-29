@@ -71,7 +71,9 @@ pub(super) async fn run_export_command(
     )
     .await?;
     if let Some(output_path) = args.output {
-        let data = val["data"].as_str().unwrap_or("");
+        let data = val["data"].as_str().ok_or_else(|| {
+            CliError::Protocol("export response missing string `data` field".into())
+        })?;
         write_sensitive_file(&output_path, data.as_bytes())?;
         let summary = json!({
             "format": val["format"],

@@ -136,7 +136,7 @@ fn seed_wal_vault(
                 "id": "att-1",
                 "fileName": enc_v1(&crypto, user_key, "recovery.txt"),
                 "size": 128,
-                "key": enc_v1(&crypto, user_key, "attachment-secret-key-material")
+                "key": enc_v1(&crypto, user_key, "attachment-secret-key-material--0123456789abcdef0123456789abcdef")
             }
         ],
         "login": {

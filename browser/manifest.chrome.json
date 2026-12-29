@@ -11,6 +11,9 @@
     "contextMenus",
     "privacy"
   ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+  },
   "background": {
     "service_worker": "background.mjs",
     "type": "module"

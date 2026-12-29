@@ -228,11 +228,17 @@ pub async fn configure_embedded_client(
             message: "db_path must not be empty".to_string(),
         });
     }
-    let client: Arc<dyn CoreClient> = Arc::new(EmbeddedCoreClient::open_default(
-        PathBuf::from(db_path),
-        server_url,
-        idle_timeout_secs,
-    )?);
+    let db_path = PathBuf::from(db_path);
+    let embedded = tokio::task::spawn_blocking(move || {
+        EmbeddedCoreClient::open_default(db_path, server_url, idle_timeout_secs)
+    })
+    .await
+    .map_err(|err| FrbError::Internal {
+        message: format!("failed to initialize embedded client: {err}"),
+    })??;
+    // `spawn_blocking` runs without a current Tokio runtime handle, so arm the idle watcher here.
+    embedded.ensure_idle_watcher();
+    let client: Arc<dyn CoreClient> = Arc::new(embedded);
     let mut guard = client_slot().write().await;
     *guard = Some(client);
     Ok(())

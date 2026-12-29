@@ -45,7 +45,7 @@ pub enum AgentRequest {
         email: String,
         password: Zeroizing<String>,
         two_factor: Option<TwoFactorDto>,
-        new_device_otp: Option<String>,
+        new_device_otp: Option<Zeroizing<String>>,
     },
     LoginApiKey {
         server_url: String,
@@ -155,7 +155,7 @@ pub enum AgentRequest {
         account_id: String,
     },
     Totp {
-        secret_or_uri: String,
+        secret_or_uri: Zeroizing<String>,
     },
     GeneratePassword {
         opts: Value,
@@ -177,6 +177,11 @@ pub enum AgentRequest {
     },
     PasskeyAssert {
         req: Value,
+    },
+    PasskeyCancel {
+        request_id: String,
+        #[serde(default)]
+        origin: Option<String>,
     },
     RequestDesktopEdit {
         draft: Value,
@@ -272,6 +277,7 @@ impl AgentRequest {
             Self::PasskeyCreateContext { .. } => "PasskeyCreateContext",
             Self::PasskeyCreate { .. } => "PasskeyCreate",
             Self::PasskeyAssert { .. } => "PasskeyAssert",
+            Self::PasskeyCancel { .. } => "PasskeyCancel",
             Self::RequestDesktopEdit { .. } => "RequestDesktopEdit",
             Self::RequestDesktopUnlock { .. } => "RequestDesktopUnlock",
             Self::RespondPasskeyUv { .. } => "RespondPasskeyUv",
@@ -507,6 +513,11 @@ impl fmt::Debug for AgentRequest {
             Self::PasskeyAssert { .. } => f
                 .debug_struct("PasskeyAssert")
                 .field("req", &"[REDACTED]")
+                .finish(),
+            Self::PasskeyCancel { request_id, origin } => f
+                .debug_struct("PasskeyCancel")
+                .field("request_id", request_id)
+                .field("origin", origin)
                 .finish(),
             Self::RequestDesktopEdit { .. } => f
                 .debug_struct("RequestDesktopEdit")

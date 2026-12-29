@@ -42,7 +42,7 @@ export function safeHostFromOrigin(origin) {
   }
 }
 
-export function isSameSiteOrigin(originA, originB) {
+export function isExactOrigin(originA, originB) {
   if (!isUsableHttpOrigin(originA) || !isUsableHttpOrigin(originB)) {
     return false;
   }
@@ -54,6 +54,9 @@ export function isSameSiteOrigin(originA, originB) {
     return false;
   }
 }
+
+// Deprecated alias kept for callers/tests expecting the historical name; enforces exact origin match.
+export const isSameSiteOrigin = isExactOrigin;
 
 export function extractSenderUrl(sender) {
   const origin = extractSenderOrigin(sender);

@@ -3756,10 +3756,16 @@ impl SseDecode for crate::events::VaultUiEvent {
                 };
             }
             7 => {
+                let mut var_requestId = <String>::sse_decode(deserializer);
+                return crate::events::VaultUiEvent::PasskeyUvCancelled {
+                    request_id: var_requestId,
+                };
+            }
+            8 => {
                 let mut var_reason = <String>::sse_decode(deserializer);
                 return crate::events::VaultUiEvent::DesktopUnlockRequested { reason: var_reason };
             }
-            8 => {
+            9 => {
                 return crate::events::VaultUiEvent::Disconnected;
             }
             _ => {
@@ -5100,10 +5106,13 @@ impl flutter_rust_bridge::IntoDart for crate::events::VaultUiEvent {
                 uv_required.into_into_dart().into_dart(),
             ]
             .into_dart(),
-            crate::events::VaultUiEvent::DesktopUnlockRequested { reason } => {
-                [7.into_dart(), reason.into_into_dart().into_dart()].into_dart()
+            crate::events::VaultUiEvent::PasskeyUvCancelled { request_id } => {
+                [7.into_dart(), request_id.into_into_dart().into_dart()].into_dart()
             }
-            crate::events::VaultUiEvent::Disconnected => [8.into_dart()].into_dart(),
+            crate::events::VaultUiEvent::DesktopUnlockRequested { reason } => {
+                [8.into_dart(), reason.into_into_dart().into_dart()].into_dart()
+            }
+            crate::events::VaultUiEvent::Disconnected => [9.into_dart()].into_dart(),
             _ => {
                 unimplemented!("");
             }
@@ -6160,12 +6169,16 @@ impl SseEncode for crate::events::VaultUiEvent {
                 <Option<String>>::sse_encode(target_item_name, serializer);
                 <bool>::sse_encode(uv_required, serializer);
             }
-            crate::events::VaultUiEvent::DesktopUnlockRequested { reason } => {
+            crate::events::VaultUiEvent::PasskeyUvCancelled { request_id } => {
                 <i32>::sse_encode(7, serializer);
+                <String>::sse_encode(request_id, serializer);
+            }
+            crate::events::VaultUiEvent::DesktopUnlockRequested { reason } => {
+                <i32>::sse_encode(8, serializer);
                 <String>::sse_encode(reason, serializer);
             }
             crate::events::VaultUiEvent::Disconnected => {
-                <i32>::sse_encode(8, serializer);
+                <i32>::sse_encode(9, serializer);
             }
             _ => {
                 unimplemented!("");

@@ -16,7 +16,49 @@ pub const INFO_FILTER: &str = "fw_api=info,fw_core=info,fw_agent=info,fw_frb=inf
 pub const DEBUG_FILTER: &str = "fw_api=debug,fw_core=debug,fw_agent=debug,fw_frb=debug,info";
 const MAX_RING_ENTRIES: usize = 500;
 const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_LOG_LINE_LEN: usize = 1024;
 const DEBUG_MARKER_FILE: &str = "debug-mode";
+
+/// Strips CR/LF, redacts common secret key/value or URI markers, and caps line length.
+pub fn redact_log_line(input: &str) -> String {
+    let mut out = input.replace(['\r', '\n'], " ");
+    for marker in [
+        "password=",
+        "password:",
+        "\"password\"",
+        "secret=",
+        "secret:",
+        "\"secret\"",
+        "\"client_secret\"",
+        "token=",
+        "token:",
+        "\"access_token\"",
+        "\"refresh_token\"",
+        "api_key=",
+        "api_key:",
+        "\"api_key\"",
+        "authorization:",
+        "bearer ",
+        "cookie:",
+        "otpauth://",
+        "otpauth-migration://",
+    ] {
+        let lower = out.to_ascii_lowercase();
+        if let Some(idx) = lower.find(marker) {
+            let prefix = &out[..idx + marker.len()];
+            out = format!("{prefix}[REDACTED]");
+        }
+    }
+    if out.len() > MAX_LOG_LINE_LEN {
+        let mut end = MAX_LOG_LINE_LEN;
+        while !out.is_char_boundary(end) && end > 0 {
+            end -= 1;
+        }
+        out.truncate(end);
+        out.push_str("...");
+    }
+    out
+}
 
 struct LogBuffer {
     entries: VecDeque<String>,
@@ -25,31 +67,48 @@ struct LogBuffer {
 }
 
 impl LogBuffer {
-    fn push_line(&mut self, line: &str) {
+    fn push_entry(&mut self, line: &str) -> Option<(String, Option<PathBuf>, bool)> {
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
-            return;
+            return None;
         }
+        let sanitized = redact_log_line(trimmed);
         if self.entries.len() >= MAX_RING_ENTRIES {
             self.entries.pop_front();
         }
-        self.entries.push_back(trimmed.to_string());
-
-        if let Some(ref path) = self.log_file {
-            append_line_0600(path, trimmed);
-        }
-        if self.write_stderr {
-            let mut stderr = io::stderr().lock();
-            let _ = writeln!(stderr, "{trimmed}");
-        }
+        self.entries.push_back(sanitized.clone());
+        Some((sanitized, self.log_file.clone(), self.write_stderr))
     }
 }
 
 struct SharedState {
     debug_enabled: AtomicBool,
     buffer: Mutex<LogBuffer>,
+    file_lock: Mutex<()>,
     marker_path: Option<PathBuf>,
     reload_handle: Mutex<Option<reload::Handle<EnvFilter, Registry>>>,
+}
+
+impl SharedState {
+    fn record_line(&self, line: &str) {
+        let pending = self
+            .buffer
+            .lock()
+            .ok()
+            .and_then(|mut buf| buf.push_entry(line));
+        let Some((sanitized, log_file, write_stderr)) = pending else {
+            return;
+        };
+        if let Some(ref path) = log_file {
+            if let Ok(_file_guard) = self.file_lock.lock() {
+                append_line_0600(path, &sanitized);
+            }
+        }
+        if write_stderr {
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(stderr, "{sanitized}");
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -83,10 +142,8 @@ impl Write for RingWriter {
         }
         let text = String::from_utf8_lossy(&self.pending).into_owned();
         self.pending.clear();
-        if let Ok(mut guard) = self.state.buffer.lock() {
-            for line in text.lines() {
-                guard.push_line(line);
-            }
+        for line in text.lines() {
+            self.state.record_line(line);
         }
         Ok(())
     }
@@ -112,6 +169,7 @@ fn resolve_state_dir_unix(
     xdg_data_home: Option<std::ffi::OsString>,
     home: Option<std::ffi::OsString>,
     temp_dir: PathBuf,
+    uid: u32,
 ) -> PathBuf {
     xdg_state_home
         .filter(|v| !v.is_empty())
@@ -121,8 +179,8 @@ fn resolve_state_dir_unix(
             home.filter(|v| !v.is_empty())
                 .map(|h| PathBuf::from(h).join(".local/state"))
         })
-        .unwrap_or(temp_dir)
-        .join("freshwarden")
+        .map(|base| base.join("freshwarden"))
+        .unwrap_or_else(|| temp_dir.join(format!("freshwarden-{uid}")))
 }
 
 #[cfg(any(windows, test))]
@@ -146,6 +204,7 @@ pub fn default_state_dir() -> PathBuf {
             env::var_os("XDG_DATA_HOME"),
             env::var_os("HOME"),
             env::temp_dir(),
+            crate::transport::current_uid(),
         )
     }
     #[cfg(windows)]
@@ -169,8 +228,7 @@ pub fn env_or_marker_debug_enabled() -> bool {
     default_state_dir().join(DEBUG_MARKER_FILE).exists()
 }
 
-/// Appends a single sanitized line to `path` with mode `0600` on Unix and size capping.
-pub fn append_line_0600(path: &Path, line: &str) {
+fn ensure_private_parent_for_log(path: &Path) -> bool {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
@@ -180,32 +238,85 @@ pub fn append_line_0600(path: &Path, line: &str) {
             builder.mode(0o700);
         }
         let _ = builder.create(parent);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(meta) = fs::symlink_metadata(parent) else {
+                return false;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return false;
+            }
+            if meta.uid() != crate::transport::current_uid() {
+                return false;
+            }
+        }
     }
+    true
+}
 
-    let truncate = fs::metadata(path)
-        .map(|m| m.len() >= MAX_LOG_FILE_BYTES)
-        .unwrap_or(false);
-
+fn open_0600_no_follow(path: &Path, truncate: bool, append: bool) -> io::Result<fs::File> {
     let mut opts = OpenOptions::new();
     opts.create(true).write(true);
     if truncate {
         opts.truncate(true);
-    } else {
+    } else if append {
         opts.append(true);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
 
-    if let Ok(mut file) = opts.open(path) {
-        let _ = writeln!(file, "{line}");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-        }
+fn truncate_existing_0600_no_follow(path: &Path) -> io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
+
+fn write_marker_0600(path: &Path, bytes: &[u8]) {
+    if !ensure_private_parent_for_log(path) {
+        return;
+    }
+    if let Ok(mut file) = open_0600_no_follow(path, true, false) {
+        let _ = file.write_all(bytes);
+    }
+}
+
+/// Appends a single sanitized line to `path` with mode `0600` (`O_NOFOLLOW` on Unix) and size capping.
+pub fn append_line_0600(path: &Path, line: &str) {
+    if !ensure_private_parent_for_log(path) {
+        return;
+    }
+    let sanitized = redact_log_line(line);
+
+    let truncate = fs::symlink_metadata(path)
+        .map(|m| m.len() >= MAX_LOG_FILE_BYTES)
+        .unwrap_or(false);
+
+    if let Ok(mut file) = open_0600_no_follow(path, truncate, !truncate) {
+        let _ = writeln!(file, "{sanitized}");
     }
 }
 
@@ -246,6 +357,7 @@ impl AgentLogController {
                 log_file: Some(log_file),
                 write_stderr,
             }),
+            file_lock: Mutex::new(()),
             marker_path: Some(marker_path),
             reload_handle: Mutex::new(Some(reload_handle)),
         });
@@ -282,6 +394,7 @@ impl AgentLogController {
                             log_file: None,
                             write_stderr: false,
                         }),
+                        file_lock: Mutex::new(()),
                         marker_path: None,
                         reload_handle: Mutex::new(None),
                     }),
@@ -303,11 +416,11 @@ impl AgentLogController {
         }
         if let Ok(mut buf) = self.state.buffer.lock() {
             buf.write_stderr = enabled;
-            let level = if enabled { "DEBUG" } else { "INFO" };
-            buf.push_line(&format!(
-                "fw_agent::logging: debug mode set to {enabled} (filter={level})"
-            ));
         }
+        let level = if enabled { "DEBUG" } else { "INFO" };
+        self.state.record_line(&format!(
+            "fw_agent::logging: debug mode set to {enabled} (filter={level})"
+        ));
         self.sync_marker(enabled);
     }
 
@@ -328,11 +441,20 @@ impl AgentLogController {
 
     /// Clears the in-memory log buffer and truncates the on-disk log file (if configured).
     pub fn clear_entries(&self) {
-        if let Ok(mut buf) = self.state.buffer.lock() {
+        let log_file = self.state.buffer.lock().ok().and_then(|mut buf| {
             buf.entries.clear();
-            if let Some(ref path) = buf.log_file {
-                if let Ok(file) = OpenOptions::new().write(true).truncate(true).open(path) {
-                    drop(file);
+            buf.log_file.clone()
+        });
+        if let Some(ref path) = log_file {
+            if let Ok(_file_guard) = self.state.file_lock.lock() {
+                if !ensure_private_parent_for_log(path) {
+                    return;
+                }
+                let exists_regular = fs::symlink_metadata(path)
+                    .map(|m| m.is_file())
+                    .unwrap_or(false);
+                if exists_regular {
+                    let _ = truncate_existing_0600_no_follow(path);
                 }
             }
         }
@@ -352,9 +474,13 @@ impl AgentLogController {
             return;
         };
         if enabled {
-            append_line_0600(path, "1");
+            if let Ok(_file_guard) = self.state.file_lock.lock() {
+                write_marker_0600(path, b"1\n");
+            }
         } else {
-            let _ = fs::remove_file(path);
+            if let Ok(_file_guard) = self.state.file_lock.lock() {
+                let _ = fs::remove_file(path);
+            }
         }
     }
 }
@@ -373,6 +499,7 @@ mod tests {
                     log_file: None,
                     write_stderr: false,
                 }),
+                file_lock: Mutex::new(()),
                 marker_path: None,
                 reload_handle: Mutex::new(None),
             }),
@@ -401,6 +528,7 @@ mod tests {
                 Some(OsString::from("/data")),
                 Some(OsString::from("/home/alice")),
                 tmp.clone(),
+                1000,
             ),
             PathBuf::from("/data/freshwarden")
         );
@@ -410,6 +538,7 @@ mod tests {
                 Some(OsString::from("")),
                 Some(OsString::from("/home/alice")),
                 tmp.clone(),
+                1000,
             ),
             PathBuf::from("/home/alice/.local/state/freshwarden")
         );
@@ -419,8 +548,9 @@ mod tests {
                 Some(OsString::from("")),
                 Some(OsString::from("")),
                 tmp.clone(),
+                1000,
             ),
-            PathBuf::from("/tmp/fallback/freshwarden")
+            PathBuf::from("/tmp/fallback/freshwarden-1000")
         );
         assert_eq!(
             resolve_state_dir_windows(Some(OsString::from("")), tmp.clone()),
@@ -430,5 +560,154 @@ mod tests {
             resolve_state_dir_windows(Some(OsString::from(r"C:\Users\alice\AppData\Local")), tmp),
             PathBuf::from(r"C:\Users\alice\AppData\Local").join("FreshWarden")
         );
+    }
+
+    #[test]
+    fn test_redact_log_line_scrubs_secrets_and_newlines() {
+        assert_eq!(
+            redact_log_line("login password=super-secret\ntail"),
+            "login password=[REDACTED]"
+        );
+        assert_eq!(
+            redact_log_line("Authorization: Bearer abc.def.ghi"),
+            "Authorization:[REDACTED]"
+        );
+        assert_eq!(
+            redact_log_line("otpauth://totp/Example?secret=JBSWY3DPEHPK3PXP"),
+            "otpauth://[REDACTED]"
+        );
+        assert!(!redact_log_line("ok\r\nnext").contains(['\r', '\n']));
+    }
+
+    #[test]
+    fn test_redact_log_line_json_colon_api_key_and_utf8_truncation() {
+        assert_eq!(
+            redact_log_line(r#"{"password":"top-secret","email":"a@b"}"#),
+            r#"{"password"[REDACTED]"#
+        );
+        assert_eq!(
+            redact_log_line(r#"{"access_token":"tok1","refresh_token":"tok2"}"#),
+            r#"{"access_token"[REDACTED]"#
+        );
+        assert_eq!(
+            redact_log_line(r#"{"refresh_token":"tok2"}"#),
+            r#"{"refresh_token"[REDACTED]"#
+        );
+        assert_eq!(
+            redact_log_line(r#"{"client_secret":"cs","api_key":"ak"}"#),
+            r#"{"client_secret"[REDACTED]"#
+        );
+        assert_eq!(
+            redact_log_line(r#"{"api_key":"ak"}"#),
+            r#"{"api_key"[REDACTED]"#
+        );
+        assert_eq!(
+            redact_log_line(r#"{"secret":"shh"}"#),
+            r#"{"secret"[REDACTED]"#
+        );
+        assert_eq!(redact_log_line("password: p"), "password:[REDACTED]");
+        assert_eq!(redact_log_line("secret: s"), "secret:[REDACTED]");
+        assert_eq!(redact_log_line("token: t"), "token:[REDACTED]");
+        assert_eq!(redact_log_line("api_key: k"), "api_key:[REDACTED]");
+        assert_eq!(redact_log_line("cookie: sid=1"), "cookie:[REDACTED]");
+        assert_eq!(redact_log_line("req api_key=abc"), "req api_key=[REDACTED]");
+
+        // Multi-byte UTF-8 boundary truncation (3-byte chars spanning byte offset 1024).
+        let long_utf8 = "中".repeat(400);
+        let truncated = redact_log_line(&long_utf8);
+        assert!(truncated.ends_with("..."));
+        assert!(truncated.len() <= MAX_LOG_LINE_LEN + 3);
+    }
+
+    #[test]
+    fn test_clear_entries_does_not_create_missing_log_file() {
+        let dir = env::temp_dir().join(format!("fw-log-clear-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod dir");
+        }
+        let log_path = dir.join("fw-agent.log");
+        let controller = AgentLogController {
+            state: Arc::new(SharedState {
+                debug_enabled: AtomicBool::new(false),
+                buffer: Mutex::new(LogBuffer {
+                    entries: VecDeque::from(["line1".to_string()]),
+                    log_file: Some(log_path.clone()),
+                    write_stderr: false,
+                }),
+                file_lock: Mutex::new(()),
+                marker_path: None,
+                reload_handle: Mutex::new(None),
+            }),
+        };
+        controller.clear_entries();
+        assert!(controller.recent_entries(10).is_empty());
+        assert!(
+            !log_path.exists(),
+            "clear_entries must not create a new empty log file when absent"
+        );
+
+        fs::write(&log_path, b"old-log\n").expect("seed log file");
+        controller.clear_entries();
+        assert_eq!(fs::read_to_string(&log_path).expect("read log"), "");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sync_marker_overwrites_instead_of_appending() {
+        let dir = env::temp_dir().join(format!("fw-log-marker-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create marker test dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod dir");
+        }
+        let marker = dir.join("debug-mode");
+        let controller = AgentLogController {
+            state: Arc::new(SharedState {
+                debug_enabled: AtomicBool::new(false),
+                buffer: Mutex::new(LogBuffer {
+                    entries: VecDeque::with_capacity(MAX_RING_ENTRIES),
+                    log_file: None,
+                    write_stderr: false,
+                }),
+                file_lock: Mutex::new(()),
+                marker_path: Some(marker.clone()),
+                reload_handle: Mutex::new(None),
+            }),
+        };
+        controller.sync_marker(true);
+        controller.sync_marker(true);
+        assert_eq!(fs::read_to_string(&marker).expect("read marker"), "1\n");
+        controller.sync_marker(false);
+        assert!(!marker.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_append_line_0600_refuses_symlink_target() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = env::temp_dir().join(format!("fw-log-symlink-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod dir");
+        let victim = dir.join("victim.txt");
+        let link = dir.join("agent.log");
+        fs::write(&victim, b"original").expect("write victim");
+        symlink(&victim, &link).expect("create symlink");
+
+        append_line_0600(&link, "attacker-line");
+        assert_eq!(
+            fs::read_to_string(&victim).expect("read victim"),
+            "original",
+            "O_NOFOLLOW must refuse writing through a symlink"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

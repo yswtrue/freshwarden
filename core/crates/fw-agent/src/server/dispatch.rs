@@ -5,6 +5,7 @@ use fw_core::{CoreError, ExportFormat, VaultCore, VaultItemData};
 use fw_storage::AccountId;
 use serde_json::{json, Value};
 use tokio::sync::watch;
+use zeroize::Zeroizing;
 
 use crate::logging::AgentLogController;
 use crate::protocol::{
@@ -18,7 +19,9 @@ use crate::protocol::{
 use crate::ssh_agent::{self, SshApprovalDecision};
 use crate::transport::LocalStream;
 
-use super::passkey_uv::{handle_passkey_assert, handle_passkey_create, handle_respond_passkey_uv};
+use super::passkey_uv::{
+    handle_passkey_assert, handle_passkey_cancel, handle_passkey_create, handle_respond_passkey_uv,
+};
 use super::{
     run_cancellable, run_cancellable_tracked, signal_lock_cancel, snapshot_lock_cancel,
     ServerContext,
@@ -253,7 +256,12 @@ async fn dispatch_request_inner(
                     let _ = ctx.events_tx.send(AgentEvent::Locked);
                 }
                 let res = run_cancellable(
-                    guard.login_password(email, password.as_str(), tf, new_device_otp.as_deref()),
+                    guard.login_password(
+                        email,
+                        password.as_str(),
+                        tf,
+                        new_device_otp.as_deref().map(String::as_str),
+                    ),
                     shutdown_rx,
                     lock_cancel_rx,
                     cancel_baseline,
@@ -619,7 +627,7 @@ async fn dispatch_request_inner(
                                         item.id.clone(),
                                         item.name.clone(),
                                         login.username.clone(),
-                                        login.password.clone(),
+                                        login.password.clone().map(Zeroizing::new),
                                     ));
                                 }
                             }
@@ -637,7 +645,9 @@ async fn dispatch_request_inner(
                             .to_ascii_lowercase();
                         let user_matches = (!req_user.is_empty() && norm_existing == req_user)
                             || req_user.is_empty();
-                        if user_matches && existing_pw.as_deref() == Some(password.as_str()) {
+                        if user_matches
+                            && existing_pw.as_deref().map(String::as_str) == Some(password.as_str())
+                        {
                             return Ok(json!({
                                 "action": "unchanged",
                                 "item_id": id,
@@ -684,7 +694,9 @@ async fn dispatch_request_inner(
             }
         }
         AgentRequest::Get { id } => {
-            let result = ctx.with_core_idle_checked(|guard| guard.get_item(id)).await;
+            let result = ctx
+                .with_core_idle_checked(|guard| guard.get_item_for_inspection(id))
+                .await;
             match result {
                 Ok(item) => AgentResponse::Ok(vault_item_to_json(&item)),
                 Err(err) => core_error_to_response(err),
@@ -929,7 +941,7 @@ async fn dispatch_request_inner(
                 .unwrap_or_default()
                 .as_secs() as i64;
             let result = ctx
-                .with_core_sync(|guard| guard.compute_totp(secret_or_uri, now))
+                .with_core_sync(|guard| guard.compute_totp(secret_or_uri.as_str(), now))
                 .await;
             match result {
                 Ok(code) => AgentResponse::Ok(totp_to_json(&code)),
@@ -981,6 +993,9 @@ async fn dispatch_request_inner(
         }
         AgentRequest::PasskeyCreate { .. } | AgentRequest::PasskeyAssert { .. } => {
             unreachable!("PasskeyCreate/PasskeyAssert are dispatched in dispatch_request")
+        }
+        AgentRequest::PasskeyCancel { request_id, origin } => {
+            handle_passkey_cancel(ctx, endpoint, request_id, origin.as_deref()).await
         }
         AgentRequest::RespondPasskeyUv {
             request_id,
@@ -1146,15 +1161,49 @@ async fn dispatch_request_inner(
                 Ok(fmt) => fmt,
                 Err(err) => return core_error_to_response(err),
             };
-            let result = ctx
-                .with_core_idle_checked(|guard| {
-                    guard.export_vault(
-                        master_password.as_str(),
-                        parsed_format,
-                        export_password.as_deref().map(String::as_str),
-                    )
-                })
-                .await;
+            let (result, newly_locked) = {
+                let mut guard = ctx.core.clone().lock_owned().await;
+                let was_unlocked = guard.is_unlocked();
+                let idle_locked = guard.check_idle_timeout();
+                let mut state = ctx.session_state.lock().await;
+                if idle_locked {
+                    state.reset_on_lock();
+                    state.sync_activity(guard.activity_state());
+                    (Err(CoreError::Locked), true)
+                } else {
+                    drop(state);
+                    let mp = master_password.clone();
+                    let ep = export_password.clone();
+                    let (guard, res) = match tokio::task::spawn_blocking(move || {
+                        let res = guard.export_vault(
+                            mp.as_str(),
+                            parsed_format,
+                            ep.as_deref().map(String::as_str),
+                        );
+                        (guard, res)
+                    })
+                    .await
+                    {
+                        Ok(pair) => pair,
+                        Err(_) => {
+                            return AgentResponse::err(
+                                "INTERNAL_ERROR",
+                                "vault export task failed",
+                            );
+                        }
+                    };
+                    let newly_locked = was_unlocked && !guard.is_unlocked();
+                    let mut state = ctx.session_state.lock().await;
+                    if newly_locked {
+                        state.reset_on_lock();
+                    }
+                    state.sync_activity(guard.activity_state());
+                    (res, newly_locked)
+                }
+            };
+            if newly_locked {
+                let _ = ctx.events_tx.send(AgentEvent::Locked);
+            }
             match result {
                 Ok(data) => AgentResponse::Ok(json!({
                     "format": parsed_format.as_str(),

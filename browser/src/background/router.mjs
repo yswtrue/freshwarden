@@ -11,7 +11,7 @@ import {
 import {
   extractSenderOrigin,
   extractSenderUrl,
-  isSameSiteOrigin,
+  isExactOrigin,
   isUsableHttpOrigin,
   safeHostFromOrigin,
 } from "./origin_utils.mjs";
@@ -37,6 +37,29 @@ const CONTENT_SCRIPT_ALLOWED_TYPES = new Set([
   "freshwarden:request-desktop-edit",
 ]);
 
+const MAX_UNLOCK_REASON_LEN = 128;
+const ALLOWED_CONTENT_UNLOCK_PREFIXES = [
+  "passkey_create",
+  "passkey_assert",
+  "inline_autofill",
+  "webauthn_locked",
+];
+
+function sanitizeUnlockReason(rawReason, senderOrigin) {
+  const cleaned =
+    typeof rawReason === "string"
+      ? rawReason.replace(/[\r\n\t\x00-\x1f\x7f]/g, " ").trim().slice(0, MAX_UNLOCK_REASON_LEN)
+      : "";
+  if (!senderOrigin) {
+    return cleaned || "browser_user_request";
+  }
+  const tag = cleaned.split(":", 1)[0].trim();
+  const safeTag = ALLOWED_CONTENT_UNLOCK_PREFIXES.includes(tag)
+    ? tag
+    : "content_script";
+  return `${safeTag}:${senderOrigin}`.slice(0, MAX_UNLOCK_REASON_LEN);
+}
+
 export function forbidden(message) {
   return {
     ok: false,
@@ -52,6 +75,8 @@ export function createMessageRouter({
   extensionId,
   ext = globalThis.chrome ?? globalThis.browser,
   pendingSaveTtlMs = 60000,
+  unlockCooldownMs = 3000,
+  nowFn = () => Date.now(),
   setTimeoutFn = globalThis.setTimeout?.bind(globalThis),
   clearTimeoutFn = globalThis.clearTimeout?.bind(globalThis),
 }) {
@@ -61,6 +86,7 @@ export function createMessageRouter({
 
   // Strictly ephemeral tab-scoped memory; wiped on confirm, dismiss, tab close, or TTL expiry.
   const pendingSaves = new Map();
+  const lastUnlockRequestAt = new Map();
   let nextPendingToken = 1;
 
   function clearPendingSave(tabKey) {
@@ -98,6 +124,30 @@ export function createMessageRouter({
     return sender?.tab?.id ?? "__default__";
   }
 
+  function hasValidContentTabId(sender) {
+    return sender?.tab?.id !== undefined && sender?.tab?.id !== null;
+  }
+
+  function passkeyCancelPrefix(tabKey, originScope) {
+    return originScope ? `${tabKey}:${originScope}:` : `${tabKey}:`;
+  }
+
+  function safeSendPasskeyCancel(cancelKey, originScope, reason) {
+    if (!originScope || !cancelKey) return;
+    try {
+      if (typeof bridge.notifyPasskeyCancel === "function") {
+        bridge.notifyPasskeyCancel(cancelKey, originScope, reason);
+        return;
+      }
+      const res = bridge.send(requests.passkeyCancel(cancelKey, originScope));
+      if (res && typeof res.catch === "function") {
+        res.catch(() => {});
+      }
+    } catch {
+      // Fire-and-forget: never let cancel notification errors break local cleanup.
+    }
+  }
+
   async function handleMessage(message, sender) {
     if (typeof message !== "object" || message === null) {
       return {
@@ -117,6 +167,12 @@ export function createMessageRouter({
         return forbidden(
           `content script is not permitted to invoke ${String(message.type)}`,
         );
+      }
+      if (sender?.tab && sender.frameId !== undefined && sender.frameId !== 0) {
+        return forbidden("subframe content scripts are not permitted to invoke vault actions");
+      }
+      if (sender?.tab && !hasValidContentTabId(sender)) {
+        return forbidden("content script message missing tab id");
       }
     }
 
@@ -384,7 +440,7 @@ export function createMessageRouter({
               }
             })();
         const entry = pendingSaves.get(tabKeyFor(sender));
-        if (!entry || !targetOrigin || !isSameSiteOrigin(entry.origin, targetOrigin)) {
+        if (!entry || !targetOrigin || !isExactOrigin(entry.origin, targetOrigin)) {
           return { ok: true, data: null };
         }
         return { ok: true, data: publicPendingSummary(entry) };
@@ -412,14 +468,14 @@ export function createMessageRouter({
           typeof message.token !== "string" ||
           entry.token !== message.token ||
           !targetOrigin ||
-          !isSameSiteOrigin(entry.origin, targetOrigin)
+          !isExactOrigin(entry.origin, targetOrigin)
         ) {
           return forbidden("no matching pending save for tab/origin");
         }
         const snapshot = { ...entry };
         clearPendingSave(tabKey);
         const mode =
-          message.mode === "update"
+          message.mode === "update" && snapshot.itemId
             ? "update"
             : message.mode === "save"
               ? "save"
@@ -540,6 +596,7 @@ export function createMessageRouter({
       case "freshwarden:passkey-create": {
         try {
           const payload = sanitizePasskeyPayload(message.req, "create");
+          let originScope = "";
           if (isContentScript) {
             const senderOrigin = extractSenderOrigin(sender);
             if (!senderOrigin) {
@@ -549,13 +606,22 @@ export function createMessageRouter({
               return forbidden("passkey create origin does not match sender origin");
             }
             payload.origin = senderOrigin;
+            originScope = senderOrigin;
           }
+          const cancelPrefix = passkeyCancelPrefix(tabKeyFor(sender), originScope);
           const cancelKey =
             typeof message.requestId === "string" && message.requestId.length > 0
-              ? `${tabKeyFor(sender)}:${message.requestId}`
-              : `${tabKeyFor(sender)}:passkey`;
+              ? `${cancelPrefix}${message.requestId}`
+              : `${cancelPrefix}passkey`;
+          const passkeyOrigin =
+            originScope || (typeof payload.origin === "string" ? payload.origin : "");
+          payload.client_request_id = cancelKey;
           // Returns LOCKED / UV_REQUIRED / USER_CANCELLED verbatim without auto-unlock or retry.
-          return await bridge.send(requests.passkeyCreate(payload), { cancelKey });
+          return await bridge.send(requests.passkeyCreate(payload), {
+            cancelKey,
+            origin: passkeyOrigin,
+            clientRequestId: cancelKey,
+          });
         } catch (err) {
           return {
             ok: false,
@@ -570,6 +636,7 @@ export function createMessageRouter({
       case "freshwarden:passkey-assert": {
         try {
           const payload = sanitizePasskeyPayload(message.req, "assert");
+          let originScope = "";
           if (isContentScript) {
             const senderOrigin = extractSenderOrigin(sender);
             if (!senderOrigin) {
@@ -579,13 +646,22 @@ export function createMessageRouter({
               return forbidden("passkey assert origin does not match sender origin");
             }
             payload.origin = senderOrigin;
+            originScope = senderOrigin;
           }
+          const cancelPrefix = passkeyCancelPrefix(tabKeyFor(sender), originScope);
           const cancelKey =
             typeof message.requestId === "string" && message.requestId.length > 0
-              ? `${tabKeyFor(sender)}:${message.requestId}`
-              : `${tabKeyFor(sender)}:passkey`;
+              ? `${cancelPrefix}${message.requestId}`
+              : `${cancelPrefix}passkey`;
+          const passkeyOrigin =
+            originScope || (typeof payload.origin === "string" ? payload.origin : "");
+          payload.client_request_id = cancelKey;
           // Returns LOCKED / UV_REQUIRED / USER_CANCELLED verbatim without auto-unlock or retry.
-          return await bridge.send(requests.passkeyAssert(payload), { cancelKey });
+          return await bridge.send(requests.passkeyAssert(payload), {
+            cancelKey,
+            origin: passkeyOrigin,
+            clientRequestId: cancelKey,
+          });
         } catch (err) {
           return {
             ok: false,
@@ -598,19 +674,38 @@ export function createMessageRouter({
       }
 
       case "freshwarden:passkey-cancel": {
-        if (isContentScript && !extractSenderOrigin(sender)) {
-          return forbidden("missing or opaque sender origin for passkey cancel");
+        let originScope = "";
+        if (isContentScript) {
+          const senderOrigin = extractSenderOrigin(sender);
+          if (!senderOrigin) {
+            return forbidden("missing or opaque sender origin for passkey cancel");
+          }
+          if (
+            typeof message.origin === "string" &&
+            message.origin.length > 0 &&
+            message.origin !== senderOrigin
+          ) {
+            return forbidden("passkey cancel origin does not match sender origin");
+          }
+          originScope = senderOrigin;
+        } else if (typeof message.origin === "string" && message.origin.trim().length > 0) {
+          originScope = message.origin.trim();
         }
         const tabKey = tabKeyFor(sender);
+        const cancelPrefix = passkeyCancelPrefix(tabKey, originScope);
         const reason =
           typeof message.reason === "string" && message.reason.length > 0
             ? message.reason
             : "passkey request cancelled";
         let cancelled = 0;
         if (typeof message.requestId === "string" && message.requestId.length > 0) {
-          cancelled = bridge.cancel?.(`${tabKey}:${message.requestId}`, reason) ?? 0;
+          const cancelKey = `${cancelPrefix}${message.requestId}`;
+          cancelled = bridge.cancel?.(cancelKey, reason) ?? 0;
+          if (cancelled === 0 && originScope) {
+            safeSendPasskeyCancel(cancelKey, originScope, reason);
+          }
         } else {
-          cancelled = bridge.cancelPrefix?.(`${tabKey}:`, reason) ?? 0;
+          cancelled = bridge.cancelPrefix?.(cancelPrefix, reason) ?? 0;
         }
         return { ok: true, data: { cancelled: cancelled > 0, count: cancelled } };
       }
@@ -642,14 +737,40 @@ export function createMessageRouter({
         return bridge.send(requests.requestDesktopEdit(draft));
       }
 
-      case "freshwarden:request-desktop-unlock":
+      case "freshwarden:request-desktop-unlock": {
+        let senderOrigin = "";
+        if (isContentScript) {
+          senderOrigin = extractSenderOrigin(sender) || "";
+          if (!senderOrigin) {
+            return forbidden("missing or opaque sender origin for desktop unlock request");
+          }
+          if (unlockCooldownMs > 0) {
+            const now = nowFn();
+            if (lastUnlockRequestAt.size >= 64) {
+              for (const [originKey, ts] of lastUnlockRequestAt) {
+                if (now - ts >= unlockCooldownMs) {
+                  lastUnlockRequestAt.delete(originKey);
+                }
+              }
+            }
+            const prev = lastUnlockRequestAt.get(senderOrigin) ?? 0;
+            if (prev > 0 && now - prev < unlockCooldownMs) {
+              return {
+                ok: false,
+                error: classifyError({
+                  code: ERROR_CODES.RATE_LIMITED,
+                  message: "unlock request rate limited; please wait before retrying",
+                }),
+              };
+            }
+            lastUnlockRequestAt.set(senderOrigin, now);
+          }
+        }
+        const safeReason = sanitizeUnlockReason(message.reason, senderOrigin);
         return bridge.send(
-          requests.requestDesktopUnlock(
-            typeof message.reason === "string" && message.reason.length > 0
-              ? message.reason
-              : "browser_user_request",
-          ),
+          requests.requestDesktopUnlock(safeReason),
         );
+      }
 
       default:
         return {

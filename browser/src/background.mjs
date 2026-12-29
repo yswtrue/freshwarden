@@ -14,7 +14,7 @@ import {
   setDefaultPasswordManager,
 } from "./background/default_pm.mjs";
 import { createNativeBridge } from "./background/native_bridge.mjs";
-import { isSameSiteOrigin } from "./background/origin_utils.mjs";
+import { isExactOrigin, isSameSiteOrigin } from "./background/origin_utils.mjs";
 import { sanitizePasskeyPayload } from "./background/passkey_sanitize.mjs";
 import { createMessageRouter, forbidden } from "./background/router.mjs";
 
@@ -22,6 +22,7 @@ export {
   createMessageRouter,
   createNativeBridge,
   getDefaultPasswordManagerState,
+  isExactOrigin,
   isSameSiteOrigin,
   registerContextMenuClickListener,
   registerContextMenus,
@@ -74,11 +75,8 @@ export function initBackground(ext = globalThis.chrome ?? globalThis.browser) {
   });
 
   if (ext.runtime.onInstalled) {
-    ext.runtime.onInstalled.addListener((details) => {
+    ext.runtime.onInstalled.addListener(() => {
       setupContextMenus(ext);
-      if (details?.reason === "install") {
-        void setDefaultPasswordManager(ext, true);
-      }
     });
   }
 

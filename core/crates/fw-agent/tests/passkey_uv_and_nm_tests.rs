@@ -623,6 +623,314 @@ async fn test_passkey_uv_required_blocks_without_approval_and_locked_returns_imm
 }
 
 #[tokio::test]
+async fn test_passkey_cancel_matches_client_request_id_and_rejects_cross_origin() {
+    let dir = TempEndpointDir::new("fw-agent-pk-cancel");
+    let (server, handle) = spawn_server(&dir).await;
+
+    let mut primary = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect primary");
+    let mut primary_events = AgentClient::connect(&dir.primary())
+        .await
+        .expect("connect primary events")
+        .subscribe_events()
+        .await
+        .expect("subscribe primary events");
+    let mut nm_events = AgentClient::connect(&dir.nm())
+        .await
+        .expect("connect nm events")
+        .subscribe_events()
+        .await
+        .expect("subscribe nm events");
+    let mut nm = AgentClient::connect(&dir.nm()).await.expect("connect nm");
+
+    // nm_scope allows PasskeyCancel on RestrictedNativeMessaging.
+    assert!(is_request_allowed(
+        EndpointKind::RestrictedNativeMessaging,
+        &AgentRequest::PasskeyCancel {
+            request_id: "tab-1:https://example.com:r1".into(),
+            origin: Some("https://example.com".into()),
+        }
+    ));
+    assert!(!is_event_allowed(
+        EndpointKind::RestrictedNativeMessaging,
+        &AgentEvent::PasskeyUvCancelled {
+            request_id: "pk-uv-1".into(),
+        }
+    ));
+
+    assert!(matches!(
+        primary
+            .call(AgentRequest::Unlock {
+                account_id: TEST_ACCOUNT_ID.to_string(),
+                password: zeroize::Zeroizing::new(TEST_PASSWORD.to_string()),
+            })
+            .await
+            .expect("unlock"),
+        AgentResponse::Ok(_)
+    ));
+    assert_eq!(
+        timeout(Duration::from_secs(2), primary_events.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        AgentEvent::Unlocked
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), nm_events.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        AgentEvent::Unlocked
+    );
+
+    fn make_create(rp_id: &str, origin: &str, client_request_id: &str) -> AgentRequest {
+        AgentRequest::PasskeyCreate {
+            req: json!({
+                "rp_id": rp_id,
+                "rp_name": "Cancel Test",
+                "user_id": URL_SAFE_NO_PAD.encode(b"user-cancel"),
+                "user_name": "alice@example.com",
+                "user_display_name": "Alice",
+                "challenge": URL_SAFE_NO_PAD.encode(b"challenge-cancel"),
+                "origin": origin,
+                "user_verification": "required",
+                "client_request_id": client_request_id
+            }),
+        }
+    }
+
+    // Start a pending UV request bound to origin `https://example.com` and `client_request_id`.
+    let nm_ep = dir.nm();
+    let client_id = "tab-7:https://example.com:fw-pk-cancel-1";
+    let create_task = tokio::spawn(async move {
+        let mut c = AgentClient::connect(&nm_ep).await.expect("connect nm");
+        c.call(make_create("example.com", "https://example.com", client_id))
+            .await
+            .expect("create call")
+    });
+    let internal_uv_id = match timeout(Duration::from_secs(2), primary_events.next())
+        .await
+        .expect("uv event timeout")
+        .unwrap()
+        .unwrap()
+    {
+        AgentEvent::PasskeyUvRequested { request_id, .. } => request_id,
+        other => panic!("expected PasskeyUvRequested, got {other:?}"),
+    };
+
+    // 1. Missing origin on NM fails closed with FORBIDDEN_SCOPE.
+    let missing_origin = nm
+        .call(AgentRequest::PasskeyCancel {
+            request_id: client_id.into(),
+            origin: None,
+        })
+        .await
+        .expect("missing origin cancel");
+    assert!(
+        matches!(missing_origin, AgentResponse::Err { ref code, .. } if code == "FORBIDDEN_SCOPE"),
+        "expected FORBIDDEN_SCOPE without origin, got {missing_origin:?}"
+    );
+
+    // 2. Cross-origin cancel fails closed with FORBIDDEN_SCOPE and keeps request pending.
+    let cross_origin = nm
+        .call(AgentRequest::PasskeyCancel {
+            request_id: client_id.into(),
+            origin: Some("https://evil.example".into()),
+        })
+        .await
+        .expect("cross origin cancel");
+    assert!(
+        matches!(cross_origin, AgentResponse::Err { ref code, .. } if code == "FORBIDDEN_SCOPE"),
+        "expected FORBIDDEN_SCOPE on cross-origin cancel, got {cross_origin:?}"
+    );
+
+    // 3. Guessing internal pk-uv-* id on NM when client_request_id is bound returns NOT_FOUND.
+    let guessed_internal = nm
+        .call(AgentRequest::PasskeyCancel {
+            request_id: internal_uv_id.clone(),
+            origin: Some("https://example.com".into()),
+        })
+        .await
+        .expect("guessed internal id cancel");
+    assert!(
+        matches!(guessed_internal, AgentResponse::Err { ref code, .. } if code == "NOT_FOUND"),
+        "expected NOT_FOUND when bypassing client_request_id on NM, got {guessed_internal:?}"
+    );
+    assert!(
+        !create_task.is_finished(),
+        "rejected cancel calls must leave pending UV request alive"
+    );
+
+    // Record a failed UV master-password attempt so we confirm PasskeyCancel clears attempts too.
+    let bad_pw = primary
+        .call(AgentRequest::RespondPasskeyUv {
+            request_id: internal_uv_id.clone(),
+            approved: true,
+            uv_verified: false,
+            master_password: Some(zeroize::Zeroizing::new("wrong-password".into())),
+        })
+        .await
+        .expect("bad pw");
+    assert!(matches!(
+        bad_pw,
+        AgentResponse::Err { ref code, .. } if code == "INVALID_MASTER_PASSWORD"
+    ));
+
+    // 4. Matching origin + client_request_id cancels immediately with USER_CANCELLED.
+    let ok_cancel = nm
+        .call(AgentRequest::PasskeyCancel {
+            request_id: client_id.into(),
+            origin: Some("https://example.com".into()),
+        })
+        .await
+        .expect("matching cancel");
+    assert!(
+        matches!(ok_cancel, AgentResponse::Ok(ref v) if v["cancelled"] == json!(true)),
+        "expected Ok(cancelled: true), got {ok_cancel:?}"
+    );
+    let create_resp = timeout(Duration::from_secs(2), create_task)
+        .await
+        .expect("create finish timeout")
+        .expect("join");
+    assert!(
+        matches!(create_resp, AgentResponse::Err { ref code, .. } if code == "USER_CANCELLED"),
+        "expected USER_CANCELLED after PasskeyCancel, got {create_resp:?}"
+    );
+    let cancelled_ev = timeout(Duration::from_secs(2), primary_events.next())
+        .await
+        .expect("cancelled event timeout")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cancelled_ev,
+        AgentEvent::PasskeyUvCancelled {
+            request_id: internal_uv_id.clone(),
+        }
+    );
+
+    // Pending slot is evicted: subsequent RespondPasskeyUv returns NOT_FOUND.
+    let stale = primary
+        .call(AgentRequest::RespondPasskeyUv {
+            request_id: internal_uv_id,
+            approved: true,
+            uv_verified: true,
+            master_password: None,
+        })
+        .await
+        .expect("stale respond");
+    assert!(
+        matches!(stale, AgentResponse::Err { ref code, .. } if code == "NOT_FOUND"),
+        "expected NOT_FOUND after cancel eviction, got {stale:?}"
+    );
+
+    // 5. Two origins sharing identical client_request_id cancel independently without interference.
+    let nm_ep_a = dir.nm();
+    let task_a = tokio::spawn(async move {
+        let mut c = AgentClient::connect(&nm_ep_a).await.expect("connect nm a");
+        c.call(make_create("a.example", "https://a.example", "shared-id"))
+            .await
+            .expect("create a")
+    });
+    let uv_id_a = match timeout(Duration::from_secs(2), primary_events.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    {
+        AgentEvent::PasskeyUvRequested { request_id, .. } => request_id,
+        other => panic!("expected PasskeyUvRequested a, got {other:?}"),
+    };
+    let nm_ep_b = dir.nm();
+    let task_b = tokio::spawn(async move {
+        let mut c = AgentClient::connect(&nm_ep_b).await.expect("connect nm b");
+        c.call(make_create("b.example", "https://b.example", "shared-id"))
+            .await
+            .expect("create b")
+    });
+    let uv_id_b = match timeout(Duration::from_secs(2), primary_events.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    {
+        AgentEvent::PasskeyUvRequested { request_id, .. } => request_id,
+        other => panic!("expected PasskeyUvRequested b, got {other:?}"),
+    };
+
+    let cancel_b = nm
+        .call(AgentRequest::PasskeyCancel {
+            request_id: "shared-id".into(),
+            origin: Some("https://b.example".into()),
+        })
+        .await
+        .expect("cancel b");
+    assert!(matches!(cancel_b, AgentResponse::Ok(ref v) if v["cancelled"] == json!(true)));
+    let resp_b = timeout(Duration::from_secs(2), task_b)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        resp_b,
+        AgentResponse::Err { ref code, .. } if code == "USER_CANCELLED"
+    ));
+    let cancelled_ev_b = timeout(Duration::from_secs(2), primary_events.next())
+        .await
+        .expect("cancelled event b timeout")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cancelled_ev_b,
+        AgentEvent::PasskeyUvCancelled {
+            request_id: uv_id_b,
+        }
+    );
+    assert!(
+        !task_a.is_finished(),
+        "cancelling origin B must not cancel origin A with the same client_request_id"
+    );
+
+    assert!(matches!(
+        primary
+            .call(AgentRequest::RespondPasskeyUv {
+                request_id: uv_id_a,
+                approved: true,
+                uv_verified: true,
+                master_password: None,
+            })
+            .await
+            .expect("approve a"),
+        AgentResponse::Ok(_)
+    ));
+    assert!(matches!(
+        timeout(Duration::from_secs(2), task_a)
+            .await
+            .unwrap()
+            .unwrap(),
+        AgentResponse::Ok(_)
+    ));
+
+    // NM subscriber must never receive PasskeyUvRequested or PasskeyUvCancelled (internal pk-uv-* IDs).
+    assert!(matches!(
+        primary.call(AgentRequest::Lock).await.expect("lock"),
+        AgentResponse::Ok(_)
+    ));
+    assert_eq!(
+        timeout(Duration::from_secs(2), nm_events.next())
+            .await
+            .expect("nm locked timeout")
+            .unwrap()
+            .unwrap(),
+        AgentEvent::Locked
+    );
+
+    server.shutdown();
+    handle.await.expect("server join");
+}
+
+#[tokio::test]
 async fn test_pending_desktop_edit_replayed_to_first_primary_subscriber() {
     let dir = TempEndpointDir::new("fw-agent-edit-replay");
     let (server, handle) = spawn_server(&dir).await;

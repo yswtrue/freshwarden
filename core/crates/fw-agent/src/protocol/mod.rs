@@ -4,6 +4,7 @@ mod requests;
 mod wire;
 
 use std::fmt;
+use std::time::Duration;
 
 use fw_api::ApiError;
 use fw_core::CoreError;
@@ -32,6 +33,10 @@ pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 
 /// Maximum decoded attachment payload size permitted over local IPC (10 MiB).
 pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+
+/// Maximum time allowed to finish reading a frame's remaining header bytes and body once the
+/// first header byte has arrived (prevents slow-loris stalls without dropping idle connections).
+pub const IPC_FRAME_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Security boundary classification for the two `fw-agent` IPC endpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -86,6 +91,9 @@ pub enum AgentEvent {
         #[serde(default = "default_true")]
         uv_required: bool,
     },
+    PasskeyUvCancelled {
+        request_id: String,
+    },
     DesktopUnlockRequested {
         reason: String,
     },
@@ -135,6 +143,10 @@ impl fmt::Debug for AgentEvent {
                 .field("persist_mode", persist_mode)
                 .field("target_item_name", target_item_name)
                 .field("uv_required", uv_required)
+                .finish(),
+            Self::PasskeyUvCancelled { request_id } => f
+                .debug_struct("PasskeyUvCancelled")
+                .field("request_id", request_id)
                 .finish(),
             Self::DesktopUnlockRequested { reason } => f
                 .debug_struct("DesktopUnlockRequested")
@@ -269,6 +281,43 @@ where
         1 => {}
         _ => unreachable!("single-byte slice read cannot exceed 1"),
     }
+    read_frame_after_first_byte(reader, header).await
+}
+
+/// Reads a single 4-byte big-endian length-prefixed JSON frame, enforcing `body_timeout`
+/// once the first header byte arrives so stalled/slow-loris senders cannot pin connection permits
+/// or 16 MiB frame buffers while long-lived idle connections remain open.
+pub async fn read_frame_timed<R, T>(
+    reader: &mut R,
+    body_timeout: Duration,
+) -> Result<Option<AgentFrame<T>>, AgentError>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    let mut header = [0u8; 4];
+    match reader.read(&mut header[..1]).await? {
+        0 => return Ok(None),
+        1 => {}
+        _ => unreachable!("single-byte slice read cannot exceed 1"),
+    }
+    match tokio::time::timeout(body_timeout, read_frame_after_first_byte(reader, header)).await {
+        Ok(res) => res,
+        Err(_) => Err(AgentError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out reading IPC frame body",
+        ))),
+    }
+}
+
+async fn read_frame_after_first_byte<R, T>(
+    reader: &mut R,
+    mut header: [u8; 4],
+) -> Result<Option<AgentFrame<T>>, AgentError>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
     reader.read_exact(&mut header[1..]).await?;
 
     let len = u32::from_be_bytes(header) as usize;
@@ -350,5 +399,43 @@ pub fn core_error_to_response(err: CoreError) -> AgentResponse {
         code: code.to_string(),
         message,
         details,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_read_frame_timed_times_out_on_stalled_header_and_body() {
+        // Stalled mid-header (sent 1 byte, then nothing).
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_all(&[0x00]).await.expect("write 1 byte");
+        let err = read_frame_timed::<_, AgentRequest>(&mut reader, Duration::from_millis(40))
+            .await
+            .expect_err("stalled mid-header must time out");
+        match err {
+            AgentError::Io(io_err) => assert_eq!(io_err.kind(), std::io::ErrorKind::TimedOut),
+            other => panic!("expected TimedOut, got {other:?}"),
+        }
+        drop(writer);
+
+        // Stalled frame body (sent full 4-byte length header, then truncated body).
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer
+            .write_all(&128u32.to_be_bytes())
+            .await
+            .expect("write len header");
+        writer
+            .write_all(b"{\"partial\":")
+            .await
+            .expect("write partial");
+        let err = read_frame_timed::<_, AgentRequest>(&mut reader, Duration::from_millis(40))
+            .await
+            .expect_err("stalled frame body must time out");
+        match err {
+            AgentError::Io(io_err) => assert_eq!(io_err.kind(), std::io::ErrorKind::TimedOut),
+            other => panic!("expected TimedOut, got {other:?}"),
+        }
     }
 }

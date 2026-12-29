@@ -531,31 +531,59 @@ async fn read_message(
     let mut len_buf = [0u8; 4];
     tokio::select! {
         _ = shutdown_rx.changed() => return Ok(None),
-        res = stream.read_exact(&mut len_buf) => match res {
-            Ok(_) => {}
+        res = stream.read(&mut len_buf[..1]) => match res {
+            Ok(0) => return Ok(None),
+            Ok(1) => {}
+            Ok(_) => unreachable!("single-byte slice read cannot exceed 1"),
             Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
             Err(err) => return Err(AgentError::Io(err)),
         }
     }
 
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_SSH_AGENT_MSG_LEN {
-        return Err(AgentError::InvalidFrame(format!(
-            "invalid SSH agent message length {len}"
-        )));
-    }
-
-    let mut payload = vec![0u8; len];
-    tokio::select! {
-        _ = shutdown_rx.changed() => Ok(None),
-        res = stream.read_exact(&mut payload) => match res {
+    let read_rest = async {
+        match stream.read_exact(&mut len_buf[1..]).await {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(err) => return Err(AgentError::Io(err)),
+        }
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > MAX_SSH_AGENT_MSG_LEN {
+            return Err(AgentError::InvalidFrame(format!(
+                "invalid SSH agent message length {len}"
+            )));
+        }
+        let mut payload = vec![0u8; len];
+        match stream.read_exact(&mut payload).await {
             Ok(_) => Ok(Some(payload)),
             Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
             Err(err) => Err(AgentError::Io(err)),
         }
+    };
+
+    read_message_after_first_byte(read_rest, shutdown_rx, SSH_READ_TIMEOUT).await
+}
+
+async fn read_message_after_first_byte<F>(
+    read_rest: F,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    timeout_duration: Duration,
+) -> Result<Option<Vec<u8>>, AgentError>
+where
+    F: std::future::Future<Output = Result<Option<Vec<u8>>, AgentError>>,
+{
+    tokio::select! {
+        _ = shutdown_rx.changed() => Ok(None),
+        timed = tokio::time::timeout(timeout_duration, read_rest) => match timed {
+            Ok(res) => res,
+            Err(_) => Err(AgentError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out reading SSH agent message",
+            ))),
+        }
     }
 }
 
+const SSH_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SSH_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn write_message(stream: &mut LocalStream, payload: &[u8]) -> Result<(), AgentError> {
@@ -1021,16 +1049,26 @@ pub async fn list_identities(path: &Path) -> Result<Vec<SshIdentitySummary>, Age
     let mut stream = ssh_transport::connect(path).await?;
     write_message(&mut stream, &[SSH_AGENTC_REQUEST_IDENTITIES]).await?;
 
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).await?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_SSH_AGENT_MSG_LEN {
-        return Err(AgentError::InvalidFrame(format!(
-            "invalid SSH agent response length {len}"
-        )));
-    }
-    let mut buf = vec![0u8; len];
-    stream.read_exact(&mut buf).await?;
+    let buf = tokio::time::timeout(SSH_READ_TIMEOUT, async {
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).await?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > MAX_SSH_AGENT_MSG_LEN {
+            return Err(AgentError::InvalidFrame(format!(
+                "invalid SSH agent response length {len}"
+            )));
+        }
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf).await?;
+        Ok::<Vec<u8>, AgentError>(buf)
+    })
+    .await
+    .map_err(|_| {
+        AgentError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out reading SSH agent identities response",
+        ))
+    })??;
 
     let Some((&msg_type, body)) = buf.split_first() else {
         return Err(AgentError::InvalidFrame(
@@ -1141,5 +1179,21 @@ mod tests {
         assert_eq!(state.session_epoch, 1);
         assert!(state.pending_ssh_approvals.is_empty());
         assert!(state.ssh_grace_grants.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_read_message_after_first_byte_times_out() {
+        let (_tx, mut shutdown_rx) = watch::channel(false);
+        let err = read_message_after_first_byte(
+            std::future::pending(),
+            &mut shutdown_rx,
+            Duration::from_millis(40),
+        )
+        .await
+        .expect_err("stalled SSH body must time out");
+        match err {
+            AgentError::Io(io_err) => assert_eq!(io_err.kind(), std::io::ErrorKind::TimedOut),
+            other => panic!("expected TimedOut, got {other:?}"),
+        }
     }
 }

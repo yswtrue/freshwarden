@@ -16,6 +16,7 @@ pub fn is_request_allowed(endpoint: EndpointKind, req: &AgentRequest) -> bool {
             | AgentRequest::PasskeyList { .. }
             | AgentRequest::PasskeyCreateContext { .. }
             | AgentRequest::PasskeyAssert { .. }
+            | AgentRequest::PasskeyCancel { .. }
             | AgentRequest::RequestDesktopEdit { .. }
             | AgentRequest::RequestDesktopUnlock { .. }
             | AgentRequest::SubscribeEvents => true,

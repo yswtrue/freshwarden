@@ -13,6 +13,16 @@ use zeroize::Zeroize;
 
 const STATUS_OK: i32 = 0;
 const STATUS_NOT_FOUND: i32 = 1;
+const MAX_IOS_SECRET_LEN: usize = 1024 * 1024;
+
+fn validate_out_len(out_len: usize) -> Result<(), StorageError> {
+    if out_len > isize::MAX as usize || out_len > MAX_IOS_SECRET_LEN {
+        return Err(StorageError::SecretStore(format!(
+            "iOS Keychain callback returned invalid secret length ({out_len} bytes)"
+        )));
+    }
+    Ok(())
+}
 
 pub type FwIosSecretGetFn = unsafe extern "C" fn(
     ctx: *mut c_void,
@@ -123,6 +133,14 @@ impl IosCallbacks {
                                     .to_string(),
                             ));
                         }
+                        if let Err(err) = validate_out_len(out_len) {
+                            // SAFETY: Release host-allocated buffer without creating a Rust slice
+                            // over an invalid or oversized length.
+                            unsafe {
+                                (get_cb.free_buf)(get_cb.ctx_ptr(), out_ptr, out_len);
+                            }
+                            return Err(err);
+                        }
                         // SAFETY: Host returned out_ptr valid for out_len writable bytes.
                         // We copy the bytes out, wipe the host buffer in place, and free it.
                         let bytes = unsafe {
@@ -138,7 +156,7 @@ impl IosCallbacks {
                         if !out_ptr.is_null() {
                             // SAFETY: Clean up any buffer unexpectedly allocated on not-found.
                             unsafe {
-                                if out_len > 0 {
+                                if out_len > 0 && validate_out_len(out_len).is_ok() {
                                     std::slice::from_raw_parts_mut(out_ptr, out_len).zeroize();
                                 }
                                 (get_cb.free_buf)(get_cb.ctx_ptr(), out_ptr, out_len);
@@ -150,7 +168,7 @@ impl IosCallbacks {
                         if !out_ptr.is_null() {
                             // SAFETY: Clean up any buffer unexpectedly allocated on error.
                             unsafe {
-                                if out_len > 0 {
+                                if out_len > 0 && validate_out_len(out_len).is_ok() {
                                     std::slice::from_raw_parts_mut(out_ptr, out_len).zeroize();
                                 }
                                 (get_cb.free_buf)(get_cb.ctx_ptr(), out_ptr, out_len);
@@ -214,6 +232,10 @@ impl IosCallbacks {
 ///
 /// Must be called from `AppDelegate.application(_:didFinishLaunchingWithOptions:)`
 /// before Dart invokes `configureEmbeddedClient`.
+///
+/// # Safety contract
+/// - `callbacks.ctx` must remain valid for the entire process lifetime (`'static`) and be safe to
+///   pass and invoke concurrently from any native or blocking worker thread (`Send + Sync`).
 #[no_mangle]
 pub extern "C" fn fw_ios_register_secret_store(callbacks: FwIosSecretStoreCallbacks) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
@@ -381,7 +403,10 @@ mod tests {
         let acct = AccountId("acct-123".to_string());
         let binary_secret = b"\x00key\xff\x01secret\x00";
 
-        assert_eq!(store.get_secret(&acct, "biometric_user_key").unwrap(), None);
+        assert!(store
+            .get_secret(&acct, "biometric_user_key")
+            .unwrap()
+            .is_none());
 
         store
             .set_secret(&acct, "biometric_user_key", binary_secret)
@@ -389,7 +414,10 @@ mod tests {
         let got = store
             .get_secret(&acct, "biometric_user_key")
             .expect("get_secret");
-        assert_eq!(got.as_deref(), Some(binary_secret.as_slice()));
+        assert_eq!(
+            got.as_deref().map(Vec::as_slice),
+            Some(binary_secret.as_slice())
+        );
         assert_eq!(
             *state.freed_all_zero.lock().expect("lock"),
             vec![true],
@@ -415,7 +443,86 @@ mod tests {
         store
             .delete_secret(&acct, "biometric_user_key")
             .expect("delete_secret");
-        assert_eq!(store.get_secret(&acct, "biometric_user_key").unwrap(), None);
+        assert!(store
+            .get_secret(&acct, "biometric_user_key")
+            .unwrap()
+            .is_none());
         assert!(fw_ios_register_secret_store(cbs));
+    }
+
+    #[test]
+    fn test_ios_validate_out_len_rejects_excessive_and_ub_lengths() {
+        assert!(validate_out_len(0).is_ok());
+        assert!(validate_out_len(MAX_IOS_SECRET_LEN).is_ok());
+        assert!(validate_out_len(MAX_IOS_SECRET_LEN + 1).is_err());
+        assert!(validate_out_len(isize::MAX as usize + 1).is_err());
+    }
+
+    #[test]
+    fn test_ios_status_ok_with_invalid_out_len_still_calls_free_buf() {
+        struct InvalidLenState {
+            freed: Mutex<Vec<usize>>,
+        }
+        unsafe extern "C" fn get_oversized(
+            _ctx: *mut c_void,
+            _account_ptr: *const u8,
+            _account_len: usize,
+            _key_ptr: *const u8,
+            _key_len: usize,
+            out_data_ptr: *mut *mut u8,
+            out_data_len: *mut usize,
+        ) -> i32 {
+            let mut b = vec![0xAAu8; 8].into_boxed_slice();
+            let p = b.as_mut_ptr();
+            std::mem::forget(b);
+            *out_data_ptr = p;
+            *out_data_len = MAX_IOS_SECRET_LEN + 1;
+            STATUS_OK
+        }
+        unsafe extern "C" fn noop_set(
+            _ctx: *mut c_void,
+            _a: *const u8,
+            _al: usize,
+            _k: *const u8,
+            _kl: usize,
+            _v: *const u8,
+            _vl: usize,
+        ) -> i32 {
+            STATUS_OK
+        }
+        unsafe extern "C" fn noop_del(
+            _ctx: *mut c_void,
+            _a: *const u8,
+            _al: usize,
+            _k: *const u8,
+            _kl: usize,
+        ) -> i32 {
+            STATUS_OK
+        }
+        unsafe extern "C" fn free_tracked(ctx: *mut c_void, ptr: *mut u8, len: usize) {
+            let state = &*(ctx as *const InvalidLenState);
+            state.freed.lock().expect("lock").push(len);
+            // Reclaim the real 8-byte test allocation.
+            let _ = Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, 8));
+        }
+
+        let state = InvalidLenState {
+            freed: Mutex::new(Vec::new()),
+        };
+        let cbs = FwIosSecretStoreCallbacks {
+            ctx: &state as *const InvalidLenState as *mut c_void,
+            get_secret: Some(get_oversized),
+            set_secret: Some(noop_set),
+            delete_secret: Some(noop_del),
+            free_buf: Some(free_tracked),
+        };
+        let store = IosCallbacks::from_raw(cbs).expect("valid").build_store();
+        let err = store.get_secret(&AccountId("acct".to_string()), "k");
+        assert!(matches!(err, Err(StorageError::SecretStore(_))));
+        assert_eq!(
+            *state.freed.lock().expect("lock"),
+            vec![MAX_IOS_SECRET_LEN + 1],
+            "free_buf must be called even when STATUS_OK returns an invalid out_len"
+        );
     }
 }

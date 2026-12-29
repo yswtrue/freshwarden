@@ -894,7 +894,7 @@ fn test_sensitive_ipc_types_redact_debug_output() {
     assert!(!format!("{unlock:?}").contains("super-secret-master-password"));
 
     let totp = AgentRequest::Totp {
-        secret_or_uri: "JBSWY3DPEHPK3PXP".to_string(),
+        secret_or_uri: Zeroizing::new("JBSWY3DPEHPK3PXP".to_string()),
     };
     assert!(!format!("{totp:?}").contains("JBSWY3DPEHPK3PXP"));
 
@@ -1106,7 +1106,7 @@ async fn test_restricted_nm_endpoint_rejects_all_new_privileged_requests() {
                 token: Zeroizing::new("123456".to_string()),
                 remember: false,
             }),
-            new_device_otp: Some("654321".to_string()),
+            new_device_otp: Some(Zeroizing::new("654321".to_string())),
         },
         AgentRequest::LoginApiKey {
             server_url: "https://vault.example.com".to_string(),
@@ -1181,7 +1181,7 @@ async fn test_agent_login_logout_folder_and_attachment_ipc() {
                 token: Zeroizing::new("987654".to_string()),
                 remember: false,
             }),
-            new_device_otp: Some("112233".to_string()),
+            new_device_otp: Some(Zeroizing::new("112233".to_string())),
         }
     );
     assert!(!login_dbg.contains("ultra-secret-login-pw"));
@@ -1521,7 +1521,7 @@ async fn test_agent_login_logout_folder_and_attachment_ipc() {
                 token: Zeroizing::new("123456".to_string()),
                 remember: false,
             }),
-            new_device_otp: Some("654321".to_string()),
+            new_device_otp: Some(Zeroizing::new("654321".to_string())),
         })
         .await
         .expect("login success");

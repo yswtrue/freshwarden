@@ -29,8 +29,12 @@ use zeroize::{Zeroize, Zeroizing};
 
 /// Upper bound on caller-supplied wrapped `UserKey` byte length to guard against bogus sizes.
 const MAX_USER_KEY_LEN: usize = 4096;
-/// Minimum pre-allocated buffer size for direct JSON serialization into `Zeroizing<Vec<u8>>`.
-const MIN_JSON_BUF_CAPACITY: usize = 4096;
+/// Upper bound on caller-supplied passkey assertion JSON payload length.
+const MAX_REQ_JSON_LEN: usize = 64 * 1024;
+/// Upper bound on decoded WebAuthn assertion challenge length.
+const MAX_PASSKEY_CHALLENGE_LEN: usize = 4096;
+/// Upper bound on serialized JSON output size returned across the C ABI.
+const MAX_FFI_JSON_OUTPUT_LEN: usize = 16 * 1024 * 1024;
 
 struct FfiState {
     store: VaultStore,
@@ -558,8 +562,8 @@ struct JsonOut(*mut *mut c_char);
 
 impl JsonOut {
     #[inline]
-    fn write<T: Serialize>(self, value: &T, initial_capacity: usize) -> FwFfiResult {
-        write_serialized_out(self.0, value, initial_capacity)
+    fn write<T: Serialize>(self, value: &T) -> FwFfiResult {
+        write_serialized_out(self.0, value)
     }
 }
 
@@ -732,7 +736,7 @@ pub unsafe extern "C" fn fw_ffi_session_status(
             },
         };
 
-        write_serialized_out(out_json, &status, 256)
+        write_serialized_out(out_json, &status)
     })
 }
 
@@ -759,7 +763,7 @@ pub unsafe extern "C" fn fw_ffi_match_domain(
             let summaries = session.match_uris(url_str);
             let payload: Vec<SummaryPayload<'_>> =
                 summaries.iter().map(SummaryPayload::from).collect();
-            out.write(&payload, MIN_JSON_BUF_CAPACITY)
+            out.write(&payload)
         },
     )
 }
@@ -790,9 +794,8 @@ pub unsafe extern "C" fn fw_ffi_get_credential(
                 Ok(item) => item,
                 Err(err) => return map_core_error(err),
             };
-            let capacity = estimate_item_json_capacity(&item);
             let payload = CredentialPayload::from(&item);
-            out.write(&payload, capacity)
+            out.write(&payload)
         },
     )
 }
@@ -822,7 +825,7 @@ pub unsafe extern "C" fn fw_ffi_list_passkeys(
             let passkeys = session.list_passkeys(rp_id_str);
             let payload: Vec<PasskeySummaryPayload<'_>> =
                 passkeys.iter().map(PasskeySummaryPayload::from).collect();
-            out.write(&payload, MIN_JSON_BUF_CAPACITY)
+            out.write(&payload)
         },
     )
 }
@@ -846,7 +849,7 @@ pub unsafe extern "C" fn fw_ffi_passkey_assert(
     with_unlocked_json_out(
         handle,
         out_json,
-        || parse_non_empty_c_str(req_json),
+        || parse_bounded_non_empty_c_str(req_json, MAX_REQ_JSON_LEN),
         |session, raw_req, out| {
             let req = match parse_passkey_assertion_request(raw_req) {
                 Ok(r) => r,
@@ -857,7 +860,7 @@ pub unsafe extern "C" fn fw_ffi_passkey_assert(
                 Err(err) => return map_core_error(err),
             };
             let payload = PasskeyAssertionPayload::from(&resp);
-            out.write(&payload, 1024)
+            out.write(&payload)
         },
     )
 }
@@ -883,7 +886,7 @@ pub unsafe extern "C" fn fw_ffi_passkey_assert_client_data_hash(
     with_unlocked_json_out(
         handle,
         out_json,
-        || parse_non_empty_c_str(req_json),
+        || parse_bounded_non_empty_c_str(req_json, MAX_REQ_JSON_LEN),
         |session, raw_req, out| {
             let req = match parse_passkey_assertion_hash_request(raw_req) {
                 Ok(r) => r,
@@ -899,7 +902,7 @@ pub unsafe extern "C" fn fw_ffi_passkey_assert_client_data_hash(
                 Err(err) => return map_core_error(err),
             };
             let payload = PasskeyAssertionPayload::from(&resp);
-            out.write(&payload, 1024)
+            out.write(&payload)
         },
     )
 }
@@ -965,6 +968,17 @@ unsafe fn parse_non_empty_c_str<'a>(ptr: *const c_char) -> Result<&'a str, FwFfi
     Ok(s)
 }
 
+unsafe fn parse_bounded_non_empty_c_str<'a>(
+    ptr: *const c_char,
+    max_len: usize,
+) -> Result<&'a str, FwFfiResult> {
+    let s = parse_non_empty_c_str(ptr)?;
+    if s.len() > max_len {
+        return Err(FwFfiResult::InvalidArg);
+    }
+    Ok(s)
+}
+
 fn validate_user_verification_policy(
     user_verification: Option<&str>,
     uv_verified: bool,
@@ -986,12 +1000,21 @@ fn validate_user_verification_policy(
 }
 
 fn parse_passkey_assertion_request(raw_json: &str) -> Result<PasskeyAssertionRequest, FwFfiResult> {
+    if raw_json.len() > MAX_REQ_JSON_LEN {
+        return Err(FwFfiResult::InvalidArg);
+    }
     let dto: PasskeyAssertionRequestDto =
         serde_json::from_str(raw_json).map_err(|_| FwFfiResult::InvalidArg)?;
     validate_user_verification_policy(dto.user_verification.as_deref(), dto.uv_verified)?;
+    if dto.challenge.len() > MAX_PASSKEY_CHALLENGE_LEN.saturating_mul(2) {
+        return Err(FwFfiResult::InvalidArg);
+    }
     let challenge = URL_SAFE_NO_PAD
         .decode(dto.challenge.as_bytes())
         .map_err(|_| FwFfiResult::InvalidArg)?;
+    if challenge.len() > MAX_PASSKEY_CHALLENGE_LEN {
+        return Err(FwFfiResult::InvalidArg);
+    }
     Ok(PasskeyAssertionRequest {
         rp_id: dto.rp_id,
         challenge,
@@ -1005,6 +1028,9 @@ fn parse_passkey_assertion_request(raw_json: &str) -> Result<PasskeyAssertionReq
 fn parse_passkey_assertion_hash_request(
     raw_json: &str,
 ) -> Result<ParsedPasskeyAssertionHashRequest, FwFfiResult> {
+    if raw_json.len() > MAX_REQ_JSON_LEN {
+        return Err(FwFfiResult::InvalidArg);
+    }
     let dto: PasskeyAssertionHashRequestDto =
         serde_json::from_str(raw_json).map_err(|_| FwFfiResult::InvalidArg)?;
     validate_user_verification_policy(dto.user_verification.as_deref(), dto.uv_verified)?;
@@ -1039,110 +1065,101 @@ fn map_core_error(err: CoreError) -> FwFfiResult {
     }
 }
 
-fn estimate_item_json_capacity(item: &VaultItem) -> usize {
-    let opt_len = |s: &Option<String>| s.as_ref().map_or(0, String::len);
-    let mut approx = 512usize;
-    approx = approx.saturating_add(item.id.len());
-    approx = approx.saturating_add(item.name.len().saturating_mul(2));
-    approx = approx.saturating_add(opt_len(&item.notes).saturating_mul(2));
-    for f in &item.fields {
-        approx = approx
-            .saturating_add(opt_len(&f.name).saturating_mul(2))
-            .saturating_add(opt_len(&f.value).saturating_mul(2))
-            .saturating_add(64);
-    }
-    for a in &item.attachments {
-        approx = approx
-            .saturating_add(a.id.len())
-            .saturating_add(a.file_name.len().saturating_mul(2))
-            .saturating_add(64);
-    }
-    match &item.data {
-        VaultItemData::Login(login) => {
-            approx = approx
-                .saturating_add(opt_len(&login.username).saturating_mul(2))
-                .saturating_add(opt_len(&login.password).saturating_mul(2))
-                .saturating_add(opt_len(&login.totp).saturating_mul(2));
-            for u in &login.uris {
-                approx = approx
-                    .saturating_add(u.uri.len().saturating_mul(2))
-                    .saturating_add(48);
-            }
-            for c in &login.fido2_credentials {
-                approx = approx
-                    .saturating_add(c.credential_id.len())
-                    .saturating_add(c.rp_id.len())
-                    .saturating_add(c.user_handle.len())
-                    .saturating_add(opt_len(&c.user_name).saturating_mul(2))
-                    .saturating_add(opt_len(&c.user_display_name).saturating_mul(2))
-                    .saturating_add(256);
-            }
-        }
-        VaultItemData::Card(card) => {
-            approx = approx
-                .saturating_add(opt_len(&card.cardholder_name).saturating_mul(2))
-                .saturating_add(opt_len(&card.brand).saturating_mul(2))
-                .saturating_add(opt_len(&card.number).saturating_mul(2))
-                .saturating_add(opt_len(&card.code).saturating_mul(2));
-        }
-        VaultItemData::Identity(id) => {
-            approx = approx
-                .saturating_add(opt_len(&id.email).saturating_mul(2))
-                .saturating_add(opt_len(&id.phone).saturating_mul(2))
-                .saturating_add(opt_len(&id.ssn).saturating_mul(2))
-                .saturating_add(opt_len(&id.address1).saturating_mul(2))
-                .saturating_add(512);
-        }
-        VaultItemData::SshKey(ssh) => {
-            approx = approx
-                .saturating_add(opt_len(&ssh.public_key).saturating_mul(2))
-                .saturating_add(opt_len(&ssh.key_fingerprint));
-        }
-        VaultItemData::BankAccount(bank) => {
-            approx = approx
-                .saturating_add(opt_len(&bank.bank_name).saturating_mul(2))
-                .saturating_add(opt_len(&bank.account_number).saturating_mul(2))
-                .saturating_add(opt_len(&bank.iban).saturating_mul(2))
-                .saturating_add(256);
-        }
-        VaultItemData::DriversLicense(dl) => {
-            approx = approx
-                .saturating_add(opt_len(&dl.first_name).saturating_mul(2))
-                .saturating_add(opt_len(&dl.last_name).saturating_mul(2))
-                .saturating_add(opt_len(&dl.license_number).saturating_mul(2))
-                .saturating_add(256);
-        }
-        VaultItemData::Passport(passport) => {
-            approx = approx
-                .saturating_add(opt_len(&passport.surname).saturating_mul(2))
-                .saturating_add(opt_len(&passport.given_name).saturating_mul(2))
-                .saturating_add(opt_len(&passport.passport_number).saturating_mul(2))
-                .saturating_add(opt_len(&passport.national_identification_number).saturating_mul(2))
-                .saturating_add(256);
-        }
-        VaultItemData::SecureNote(_) => {}
-    }
-    approx.max(MIN_JSON_BUF_CAPACITY)
+struct CountingZeroCheckWriter {
+    len: usize,
+    limit: usize,
 }
 
-fn write_serialized_out<T: Serialize>(
-    out_json: *mut *mut c_char,
-    value: &T,
-    initial_capacity: usize,
-) -> FwFfiResult {
-    let mut buf = Zeroizing::new(Vec::with_capacity(initial_capacity.max(256)));
-    if serde_json::to_writer(&mut *buf, value).is_err() || buf.contains(&0) {
+impl std::io::Write for CountingZeroCheckWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "embedded NUL byte in JSON output",
+            ));
+        }
+        let next = self.len.checked_add(data.len()).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "JSON size overflow")
+        })?;
+        if next > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "JSON output exceeds maximum size",
+            ));
+        }
+        self.len = next;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct ExactNoReallocWriter {
+    buf: Zeroizing<Vec<u8>>,
+    max_len: usize,
+}
+
+impl std::io::Write for ExactNoReallocWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "embedded NUL byte in JSON output",
+            ));
+        }
+        let next = self.buf.len().checked_add(data.len()).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "JSON size overflow")
+        })?;
+        if next > self.max_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "JSON output exceeded precomputed capacity",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Two-pass exact-capacity JSON serializer directly into a single `Vec<u8>` (+ NUL terminator).
+///
+/// Eliminates buffer reallocations that could otherwise leave unzeroized plaintext fragments in
+/// freed heap allocations, and fails closed on embedded NUL bytes or oversized outputs.
+fn write_serialized_out<T: Serialize>(out_json: *mut *mut c_char, value: &T) -> FwFfiResult {
+    let mut counter = CountingZeroCheckWriter {
+        len: 0,
+        limit: MAX_FFI_JSON_OUTPUT_LEN,
+    };
+    if serde_json::to_writer(&mut counter, value).is_err() {
         return FwFfiResult::InternalError;
     }
 
-    // Always copy into an exact-capacity Vec so CString::from_vec_with_nul -> into_boxed_slice
-    // never reallocates/shrinks and leaves unzeroized plaintext in a freed heap buffer.
-    let mut raw = Vec::with_capacity(buf.len() + 1);
-    raw.extend_from_slice(&buf);
-    raw.push(0);
-    buf.zeroize();
+    let Some(total_cap) = counter.len.checked_add(1) else {
+        return FwFfiResult::InternalError;
+    };
+    let mut raw = Vec::new();
+    if raw.try_reserve_exact(total_cap).is_err() || raw.capacity() != total_cap {
+        return FwFfiResult::InternalError;
+    }
 
-    let cstr = match CString::from_vec_with_nul(raw) {
+    let mut writer = ExactNoReallocWriter {
+        buf: Zeroizing::new(raw),
+        max_len: counter.len,
+    };
+    if serde_json::to_writer(&mut writer, value).is_err() || writer.buf.len() != counter.len {
+        return FwFfiResult::InternalError;
+    }
+
+    let mut finished = std::mem::take(&mut *writer.buf);
+    finished.push(0);
+
+    let cstr = match CString::from_vec_with_nul(finished) {
         Ok(s) => s,
         Err(err) => {
             let mut leftover = err.into_bytes();
@@ -1234,5 +1251,76 @@ mod tests {
             .into_bytes_with_nul();
         bytes.zeroize();
         assert!(bytes.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn test_write_serialized_out_exact_capacity_handles_heavy_escapes() {
+        let payload = json!({
+            "secret": "\u{0000}\u{0001}\"\\\n".repeat(1500),
+            "notes": "line\twith\r\ncontrol\u{0007}chars".repeat(400),
+        });
+        let expected = serde_json::to_string(&payload).expect("serialize expected");
+        assert!(expected.len() > 8192);
+
+        let mut out_ptr: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            write_serialized_out(&mut out_ptr, &payload),
+            FwFfiResult::Ok
+        );
+        assert!(!out_ptr.is_null());
+
+        let roundtrip = unsafe { CStr::from_ptr(out_ptr) }
+            .to_str()
+            .expect("valid utf8")
+            .to_owned();
+        unsafe { fw_ffi_string_free(out_ptr) };
+        assert_eq!(roundtrip, expected);
+    }
+
+    #[test]
+    fn test_parse_passkey_request_rejects_oversized_payload_and_challenge() {
+        let huge_req = "x".repeat(MAX_REQ_JSON_LEN + 1);
+        assert_eq!(
+            parse_passkey_assertion_request(&huge_req),
+            Err(FwFfiResult::InvalidArg)
+        );
+        assert!(matches!(
+            parse_passkey_assertion_hash_request(&huge_req),
+            Err(FwFfiResult::InvalidArg)
+        ));
+
+        let huge_challenge = URL_SAFE_NO_PAD.encode(vec![0xABu8; MAX_PASSKEY_CHALLENGE_LEN + 1]);
+        let req = json!({
+            "rp_id": "example.com",
+            "origin": "https://example.com",
+            "challenge": huge_challenge,
+        })
+        .to_string();
+        assert_eq!(
+            parse_passkey_assertion_request(&req),
+            Err(FwFfiResult::InvalidArg)
+        );
+    }
+
+    #[test]
+    fn test_exact_writer_rejects_nul_and_overflow() {
+        use std::io::Write as _;
+
+        let mut counter = CountingZeroCheckWriter { len: 0, limit: 8 };
+        assert!(counter.write(b"abc\0").is_err());
+        assert!(counter.write(b"123456789").is_err());
+        assert_eq!(counter.write(b"1234").expect("within limit"), 4);
+        assert_eq!(counter.len, 4);
+
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(5).expect("reserve exact");
+        let mut exact = ExactNoReallocWriter {
+            buf: Zeroizing::new(buf),
+            max_len: 4,
+        };
+        assert!(exact.write(b"a\0b").is_err());
+        assert!(exact.write(b"12345").is_err());
+        assert_eq!(exact.write(b"1234").expect("exact fit"), 4);
+        assert!(exact.write(b"x").is_err());
     }
 }

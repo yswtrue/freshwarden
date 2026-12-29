@@ -112,10 +112,14 @@ pub enum Command {
     Restore { id: String },
     /// Compute a live TOTP code for an item ID, otpauth URI, or Base32 secret
     Totp {
-        target: String,
-        /// Treat `target` directly as a raw Base32 secret or otpauth:// URI
-        #[arg(long)]
+        #[arg(required_unless_present = "secret_stdin")]
+        target: Option<String>,
+        /// Treat `target` directly as a raw Base32 secret or otpauth:// URI (deprecated: prefer --secret-stdin)
+        #[arg(long, conflicts_with = "secret_stdin")]
         secret: bool,
+        /// Read raw Base32 secret or otpauth:// URI from stdin
+        #[arg(long, conflicts_with = "secret", conflicts_with = "target")]
+        secret_stdin: bool,
     },
     /// Generate a random password
     Gen(GenArgs),
@@ -218,7 +222,11 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
             )?;
             print_output(json_mode, OutputKind::NmManifest, &payload)
         }
-        Command::NativeMessaging { action: None, .. } => {
+        Command::NativeMessaging {
+            action: None,
+            _browser_args,
+        } => {
+            native_messaging::validate_browser_origin_args(&_browser_args)?;
             let nm_endpoint = match cli.socket {
                 Some(path) => path,
                 None => default_endpoints()?.nm,
@@ -415,6 +423,28 @@ mod tests {
             "--totp-stdin",
         ]);
         assert!(conflict.is_err(), "--totp and --totp-stdin must conflict");
+    }
+
+    #[test]
+    fn test_parse_totp_secret_stdin_and_notes_stdin_conflicts() {
+        let parsed = parse_cli_from(["fw", "totp", "--secret-stdin"]).expect("totp --secret-stdin");
+        match parsed.command {
+            Command::Totp {
+                target,
+                secret,
+                secret_stdin,
+            } => {
+                assert!(target.is_none());
+                assert!(!secret);
+                assert!(secret_stdin);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(parse_cli_from(["fw", "totp", "--secret-stdin", "--secret", "ABC"]).is_err());
+        assert!(
+            parse_cli_from(["fw", "add", "--name", "N", "--notes", "a", "--notes-stdin"]).is_err()
+        );
+        assert!(parse_cli_from(["fw", "edit", "id-1", "--notes", "a", "--notes-stdin"]).is_err());
     }
 
     #[test]

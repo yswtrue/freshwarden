@@ -190,7 +190,12 @@ impl DesktopAgentClient {
         let remote_pid = status_val.get("pid").and_then(Value::as_u64);
 
         #[cfg(target_os = "linux")]
-        let exe_stale = is_linux_agent_exe_stale(remote_pid, binary);
+        let exe_stale = {
+            let bin_owned = binary.to_path_buf();
+            tokio::task::spawn_blocking(move || is_linux_agent_exe_stale(remote_pid, &bin_owned))
+                .await
+                .unwrap_or(false)
+        };
         #[cfg(not(target_os = "linux"))]
         let exe_stale = false;
 
@@ -207,17 +212,15 @@ impl DesktopAgentClient {
         #[cfg(unix)]
         let stopped = if !stopped {
             if let Some(pid) = remote_pid {
-                if pid > 0 && pid != u64::from(std::process::id()) {
-                    let _ = Command::new("kill")
-                        .args(["-TERM", &pid.to_string()])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .await;
-                    self.wait_for_endpoint_down(Duration::from_secs(1)).await
-                } else {
-                    false
+                match i32::try_from(pid) {
+                    Ok(pid_i32) if pid_i32 > 0 && pid != u64::from(std::process::id()) => {
+                        // SAFETY: `pid_i32` is strictly positive (never 0 or -1) and not self.
+                        unsafe {
+                            let _ = libc::kill(pid_i32, libc::SIGTERM);
+                        }
+                        self.wait_for_endpoint_down(Duration::from_secs(1)).await
+                    }
+                    _ => false,
                 }
             } else {
                 false
@@ -513,16 +516,13 @@ impl CoreClient for DesktopAgentClient {
                 server_url: req.server_url,
                 custom_ca_pem: req.custom_ca_pem,
                 email: req.email,
-                password: req.password.clone(),
+                password: req.password,
                 two_factor: req.two_factor.as_ref().map(|tf| TwoFactorDto {
                     provider: tf.provider,
                     token: tf.token.clone(),
                     remember: tf.remember,
                 }),
-                new_device_otp: req
-                    .new_device_otp
-                    .as_ref()
-                    .map(|otp| otp.as_str().to_string()),
+                new_device_otp: req.new_device_otp,
             })
             .await?;
         Self::status_from_value(val, None, email_fallback, server_url_fallback)
@@ -535,7 +535,7 @@ impl CoreClient for DesktopAgentClient {
                 server_url: req.server_url,
                 custom_ca_pem: req.custom_ca_pem,
                 client_id: req.client_id,
-                client_secret: req.client_secret.clone(),
+                client_secret: req.client_secret,
             })
             .await?;
         Self::status_from_value(val, None, None, server_url_fallback)
@@ -851,7 +851,7 @@ impl CoreClient for DesktopAgentClient {
     async fn compute_totp(&self, secret_or_uri: &str) -> Result<TotpCodeDto, FrbError> {
         let val = self
             .request(AgentRequest::Totp {
-                secret_or_uri: secret_or_uri.to_string(),
+                secret_or_uri: Zeroizing::new(secret_or_uri.to_string()),
             })
             .await?;
         totp_from_wire(&val)

@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 
 use clap::Args;
@@ -36,6 +36,9 @@ pub struct AddArgs {
     pub uris: Vec<String>,
     #[arg(long)]
     pub notes: Option<String>,
+    /// Read item notes from stdin (cannot be combined with other stdin flags)
+    #[arg(long, conflicts_with = "notes")]
+    pub notes_stdin: bool,
     #[arg(long)]
     pub folder_id: Option<String>,
     #[arg(long)]
@@ -56,6 +59,9 @@ pub struct EditArgs {
     pub password_stdin: bool,
     #[arg(long)]
     pub notes: Option<String>,
+    /// Read item notes from stdin (cannot be combined with --password-stdin or --from-json -)
+    #[arg(long, conflicts_with = "notes")]
+    pub notes_stdin: bool,
     #[arg(long)]
     pub favorite: Option<bool>,
 }
@@ -168,9 +174,27 @@ pub(super) async fn run_vault_command(
             let val = call_agent(client, AgentRequest::Restore { id }).await?;
             print_output(json_mode, OutputKind::Restore, &val)
         }
-        Command::Totp { target, secret } => {
-            let (secret_or_uri, matched_item_id) =
-                resolve_totp_target(client, target, secret).await?;
+        Command::Totp {
+            target,
+            secret,
+            secret_stdin,
+        } => {
+            let (secret_or_uri, matched_item_id) = if secret_stdin {
+                (
+                    read_password_secure("TOTP secret or otpauth URI: ", true)?,
+                    None,
+                )
+            } else {
+                if secret {
+                    warn_deprecated_argv(
+                        "warning: --secret exposes TOTP material in process arguments; prefer --secret-stdin",
+                    );
+                }
+                let t = target.ok_or_else(|| {
+                    CliError::InvalidInput("item ID or secret is required for totp".into())
+                })?;
+                resolve_totp_target(client, t, secret).await?
+            };
             let val = call_agent(client, AgentRequest::Totp { secret_or_uri }).await?;
             if let Some(id) = matched_item_id {
                 let _ = call_agent(
@@ -261,9 +285,9 @@ async fn resolve_totp_target(
     client: &mut AgentClient,
     target: String,
     force_secret: bool,
-) -> Result<(String, Option<String>), CliError> {
+) -> Result<(Zeroizing<String>, Option<String>), CliError> {
     if force_secret || target.starts_with("otpauth://") {
-        return Ok((target, None));
+        return Ok((Zeroizing::new(target), None));
     }
 
     match call_agent(client, AgentRequest::Get { id: target.clone() }).await {
@@ -272,14 +296,27 @@ async fn resolve_totp_target(
                 .get("data")
                 .and_then(|d| d.get("totp"))
                 .and_then(Value::as_str)
-                .map(str::to_owned);
+                .map(|s| Zeroizing::new(s.to_owned()));
             totp.map(|s| (s, Some(target.clone()))).ok_or_else(|| {
                 CliError::InvalidInput(format!("item `{target}` has no TOTP secret configured"))
             })
         }
-        Err(CliError::Remote { code, .. }) if code == "NOT_FOUND" => Ok((target, None)),
+        Err(CliError::Remote { code, .. }) if code == "NOT_FOUND" => {
+            Ok((Zeroizing::new(target), None))
+        }
         Err(err) => Err(err),
     }
+}
+
+fn warn_deprecated_argv(message: &str) {
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(stderr, "{message}");
+}
+
+fn read_notes_from_stdin() -> Result<Zeroizing<String>, CliError> {
+    let mut buf = Zeroizing::new(String::new());
+    std::io::stdin().lock().read_to_string(&mut buf)?;
+    Ok(buf)
 }
 
 fn build_password_gen_opts(args: &GenArgs) -> Value {
@@ -321,8 +358,34 @@ fn build_password_gen_opts(args: &GenArgs) -> Value {
 
 fn build_new_item_json(args: AddArgs) -> Result<Value, CliError> {
     if let Some(spec) = args.from_json {
+        if args.notes_stdin && spec == "-" {
+            return Err(CliError::InvalidInput(
+                "`--notes-stdin` cannot be combined with `--from-json -`".into(),
+            ));
+        }
         return load_json_arg(&spec);
     }
+
+    if args.notes_stdin && (args.password_stdin || args.totp_stdin) {
+        return Err(CliError::InvalidInput(
+            "`--notes-stdin` cannot be combined with `--password-stdin` or `--totp-stdin`".into(),
+        ));
+    }
+    if args.totp.is_some() {
+        warn_deprecated_argv(
+            "warning: --totp exposes TOTP material in process arguments; prefer --totp-stdin",
+        );
+    }
+    let notes = if args.notes_stdin {
+        Some((*read_notes_from_stdin()?).clone())
+    } else {
+        if args.notes.is_some() {
+            warn_deprecated_argv(
+                "warning: --notes may expose sensitive content in process arguments; prefer --notes-stdin",
+            );
+        }
+        args.notes
+    };
 
     let name = args
         .name
@@ -376,7 +439,7 @@ fn build_new_item_json(args: AddArgs) -> Result<Value, CliError> {
 
     Ok(json!({
         "name": name,
-        "notes": args.notes,
+        "notes": notes,
         "folder_id": args.folder_id,
         "favorite": args.favorite,
         "data": data,
@@ -388,8 +451,28 @@ async fn build_updated_item_json(
     args: EditArgs,
 ) -> Result<Value, CliError> {
     if let Some(spec) = args.from_json {
+        if args.notes_stdin && spec == "-" {
+            return Err(CliError::InvalidInput(
+                "`--notes-stdin` cannot be combined with `--from-json -`".into(),
+            ));
+        }
         return load_json_arg(&spec);
     }
+    if args.notes_stdin && args.password_stdin {
+        return Err(CliError::InvalidInput(
+            "`--notes-stdin` cannot be combined with `--password-stdin`".into(),
+        ));
+    }
+    let notes_stdin_val = if args.notes_stdin {
+        Some(read_notes_from_stdin()?)
+    } else {
+        if args.notes.is_some() {
+            warn_deprecated_argv(
+                "warning: --notes may expose sensitive content in process arguments; prefer --notes-stdin",
+            );
+        }
+        None
+    };
 
     let mut item = call_agent(
         client,
@@ -407,6 +490,8 @@ async fn build_updated_item_json(
     }
     if let Some(notes) = args.notes {
         obj.insert("notes".into(), json!(notes));
+    } else if let Some(notes_val) = notes_stdin_val {
+        obj.insert("notes".into(), json!(&*notes_val));
     }
     if let Some(fav) = args.favorite {
         obj.insert("favorite".into(), json!(fav));
@@ -442,6 +527,9 @@ fn load_json_arg(spec: &str) -> Result<Value, CliError> {
     } else if let Some(path) = spec.strip_prefix('@') {
         Zeroizing::new(fs::read_to_string(path)?)
     } else {
+        warn_deprecated_argv(
+            "warning: inline --from-json exposes item data in process arguments; prefer --from-json - or --from-json @path",
+        );
         Zeroizing::new(spec.to_owned())
     };
     Ok(serde_json::from_str(&raw)?)

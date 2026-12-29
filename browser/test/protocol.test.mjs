@@ -265,3 +265,28 @@ test("passkeyList, passkeyCreateContext, and passkey error classifications", () 
   assert.equal(classifyError({ code: ERROR_CODES.READ_ONLY_COLLECTION }).kind, "read_only_collection");
   assert.equal(classifyError({ code: ERROR_CODES.SIGNATURE_INVALID }).kind, "signature_invalid");
 });
+
+test("requests.passkeyCancel formats PasskeyCancel with optional origin", () => {
+  assert.deepEqual(
+    buildRequest(12, requests.passkeyCancel("5:https://example.com:r1", "https://example.com")),
+    {
+      version: 1,
+      request_id: 12,
+      request: {
+        PasskeyCancel: {
+          request_id: "5:https://example.com:r1",
+          origin: "https://example.com",
+        },
+      },
+    },
+  );
+  assert.deepEqual(buildRequest(13, requests.passkeyCancel("legacy-id")), {
+    version: 1,
+    request_id: 13,
+    request: {
+      PasskeyCancel: {
+        request_id: "legacy-id",
+      },
+    },
+  });
+});

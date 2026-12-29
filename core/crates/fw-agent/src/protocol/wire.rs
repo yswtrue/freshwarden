@@ -18,6 +18,23 @@ use super::{AgentResponse, TwoFactorDto, MAX_ATTACHMENT_BYTES, MAX_FRAME_LEN};
 
 /// Maximum standard base64 string length for an attachment upload (`ceil(10 MiB / 3) * 4`).
 const MAX_ATTACHMENT_BASE64_LEN: usize = MAX_ATTACHMENT_BYTES.div_ceil(3) * 4;
+const MAX_CLIENT_REQUEST_ID_LEN: usize = 512;
+
+fn normalize_client_request_id(raw: Option<String>) -> Result<Option<String>, CoreError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_CLIENT_REQUEST_ID_LEN || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(CoreError::InvalidInput(
+            "invalid `client_request_id` value".into(),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
 
 pub(crate) fn parse_two_factor_dto(dto: &TwoFactorDto) -> Result<TwoFactorSubmission, CoreError> {
     let provider = TwoFactorProvider::from_u8(dto.provider).ok_or_else(|| {
@@ -1003,6 +1020,8 @@ struct PasskeyCreateRequestDto {
     item_name: Option<String>,
     #[serde(default)]
     exclude_credential_ids: Vec<String>,
+    #[serde(default)]
+    client_request_id: Option<String>,
 }
 
 pub(crate) struct ParsedPasskeyCreateRequest {
@@ -1010,6 +1029,7 @@ pub(crate) struct ParsedPasskeyCreateRequest {
     pub(crate) user_verification: Option<String>,
     pub(crate) persist_mode: Option<String>,
     pub(crate) item_name: Option<String>,
+    pub(crate) client_request_id: Option<String>,
 }
 
 fn validate_persist_mode(mode: Option<&str>) -> Result<(), CoreError> {
@@ -1044,6 +1064,7 @@ pub(crate) fn parse_passkey_create_request(
         .map_err(|e| CoreError::InvalidInput(format!("invalid passkey create request: {e}")))?;
     validate_user_verification(dto.user_verification.as_deref())?;
     validate_persist_mode(dto.persist_mode.as_deref())?;
+    let client_request_id = normalize_client_request_id(dto.client_request_id)?;
     Ok(ParsedPasskeyCreateRequest {
         request: PasskeyCreateRequest {
             rp_id: dto.rp_id,
@@ -1060,6 +1081,7 @@ pub(crate) fn parse_passkey_create_request(
         user_verification: dto.user_verification,
         persist_mode: dto.persist_mode,
         item_name: dto.item_name,
+        client_request_id,
     })
 }
 
@@ -1077,11 +1099,14 @@ struct PasskeyAssertionRequestDto {
     uv_verified: bool,
     #[serde(default)]
     allow_credential_ids: Vec<String>,
+    #[serde(default)]
+    client_request_id: Option<String>,
 }
 
 pub(crate) struct ParsedPasskeyAssertionRequest {
     pub(crate) request: PasskeyAssertionRequest,
     pub(crate) user_verification: Option<String>,
+    pub(crate) client_request_id: Option<String>,
 }
 
 pub(crate) fn parse_passkey_assertion_request(
@@ -1090,6 +1115,7 @@ pub(crate) fn parse_passkey_assertion_request(
     let dto: PasskeyAssertionRequestDto = serde_json::from_value(value)
         .map_err(|e| CoreError::InvalidInput(format!("invalid passkey assertion request: {e}")))?;
     validate_user_verification(dto.user_verification.as_deref())?;
+    let client_request_id = normalize_client_request_id(dto.client_request_id)?;
     Ok(ParsedPasskeyAssertionRequest {
         request: PasskeyAssertionRequest {
             rp_id: dto.rp_id,
@@ -1100,5 +1126,6 @@ pub(crate) fn parse_passkey_assertion_request(
             allow_credential_ids: dto.allow_credential_ids,
         },
         user_verification: dto.user_verification,
+        client_request_id,
     })
 }

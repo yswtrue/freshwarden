@@ -23,11 +23,38 @@ fn zeroize_jbyte_array(env: &mut Env<'_>, byte_array: &JByteArray<'_>, len: usiz
     if len == 0 {
         return;
     }
-    if env.exception_check() {
+    const ZERO_CHUNK: [i8; 256] = [0i8; 256];
+    let saved_exc = if env.exception_check() {
+        env.exception_occurred()
+    } else {
+        None
+    };
+    if saved_exc.is_some() {
         env.exception_clear();
     }
-    let zeros = vec![0i8; len];
-    let _ = byte_array.set_region(env, 0, &zeros);
+    let mut offset = 0usize;
+    while offset < len {
+        let Ok(start) = jni::sys::jsize::try_from(offset) else {
+            break;
+        };
+        let chunk = (len - offset).min(ZERO_CHUNK.len());
+        if byte_array
+            .set_region(env, start, &ZERO_CHUNK[..chunk])
+            .is_err()
+        {
+            if env.exception_check() {
+                env.exception_clear();
+            }
+            break;
+        }
+        offset += chunk;
+    }
+    if let Some(throwable) = saved_exc {
+        let _ = env.throw(throwable);
+    }
+}
+
+fn clear_pending_exception(env: &Env<'_>) {
     if env.exception_check() {
         env.exception_clear();
     }
@@ -63,21 +90,41 @@ pub extern "system" fn Java_com_freshwarden_FreshWardenSecretStoreBridge_nativeR
                     .attach_current_thread(|env| -> Result<Option<Vec<u8>>, JniStoreErr> {
                         let j_account = env.new_string(account_id.0.as_str())?;
                         let j_key = env.new_string(key)?;
-                        let result = env
-                            .call_method(
-                                get_store.as_obj(),
-                                jni_str!("getSecret"),
-                                jni_sig!("(Ljava/lang/String;Ljava/lang/String;)[B"),
-                                &[JValue::Object(&j_account), JValue::Object(&j_key)],
-                            )?
-                            .l()?;
+                        let call_res = env.call_method(
+                            get_store.as_obj(),
+                            jni_str!("getSecret"),
+                            jni_sig!("(Ljava/lang/String;Ljava/lang/String;)[B"),
+                            &[JValue::Object(&j_account), JValue::Object(&j_key)],
+                        );
+                        if call_res.is_err() {
+                            clear_pending_exception(env);
+                        }
+                        let obj_res = call_res?.l();
+                        if obj_res.is_err() {
+                            clear_pending_exception(env);
+                        }
+                        let result = obj_res?;
                         if result.is_null() {
                             return Ok(None);
                         }
-                        let byte_array = env.cast_local::<JByteArray>(result)?;
-                        let len = byte_array.len(env).unwrap_or(0);
+                        let cast_res = env.cast_local::<JByteArray>(result);
+                        if cast_res.is_err() {
+                            clear_pending_exception(env);
+                        }
+                        let byte_array = cast_res?;
+                        let len_res = byte_array.len(env);
+                        if len_res.is_err() {
+                            clear_pending_exception(env);
+                        }
                         let bytes_res = env.convert_byte_array(&byte_array);
-                        zeroize_jbyte_array(env, &byte_array, len);
+                        if let Ok(len) = len_res {
+                            zeroize_jbyte_array(env, &byte_array, len);
+                        } else if let Ok(ref bytes) = bytes_res {
+                            zeroize_jbyte_array(env, &byte_array, bytes.len());
+                        }
+                        if bytes_res.is_err() {
+                            clear_pending_exception(env);
+                        }
                         let bytes = bytes_res?;
                         Ok(Some(bytes))
                     })
@@ -100,6 +147,9 @@ pub extern "system" fn Java_com_freshwarden_FreshWardenSecretStoreBridge_nativeR
                             ],
                         );
                         zeroize_jbyte_array(env, &j_value, value.len());
+                        if call_res.is_err() {
+                            clear_pending_exception(env);
+                        }
                         call_res?;
                         Ok(())
                     })
@@ -110,12 +160,16 @@ pub extern "system" fn Java_com_freshwarden_FreshWardenSecretStoreBridge_nativeR
                     .attach_current_thread(|env| -> Result<(), JniStoreErr> {
                         let j_account = env.new_string(account_id.0.as_str())?;
                         let j_key = env.new_string(key)?;
-                        env.call_method(
+                        let call_res = env.call_method(
                             del_store.as_obj(),
                             jni_str!("deleteSecret"),
                             jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
                             &[JValue::Object(&j_account), JValue::Object(&j_key)],
-                        )?;
+                        );
+                        if call_res.is_err() {
+                            clear_pending_exception(env);
+                        }
+                        call_res?;
                         Ok(())
                     })
                     .map_err(|err| StorageError::SecretStore(err.0))

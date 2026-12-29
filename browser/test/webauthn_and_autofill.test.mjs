@@ -2615,7 +2615,8 @@ test("popup checks runtime.lastError, awaits sendTabMessage feedback on LAN HTTP
     query(_q, cb) {
       cb([{ id: 5, url: currentUrl }]);
     },
-    sendMessage(_tabId, _msg, cb) {
+    sendMessage(_tabId, _msg, opts, cb) {
+      assert.deepEqual(opts, { frameId: 0 });
       lastErr = { message: "Could not establish connection. Receiving end does not exist." };
       cb(undefined);
       lastErr = null;
@@ -2651,6 +2652,392 @@ test("popup checks runtime.lastError, awaits sendTabMessage feedback on LAN HTTP
   assert.equal(elements.get("fw-error-banner").hidden, false);
   assert.match(elements.get("fw-error-banner").textContent, /HTTP|loopback|不支持/);
 });
+
+test("popup fill guards against navigation TOCTOU, clears secrets on lock, and content verifies targetOrigin", async () => {
+  const { createPopupController } = await import("../src/popup.mjs");
+  const elements = new Map();
+  const doc = createMockDocument();
+  const makeEl = (id) => {
+    const el = new MockElement("div");
+    el.setAttribute("id", id);
+    el.hidden = true;
+    el.replaceChildren = function (...nodes) {
+      this.children = [];
+      for (const n of nodes) this.appendChild(n);
+    };
+    elements.set(id, el);
+    return el;
+  };
+  for (const id of [
+    "fw-status-badge",
+    "fw-refresh-btn",
+    "fw-version-banner",
+    "fw-error-banner",
+    "fw-permission-banner",
+    "fw-permission-text",
+    "fw-permission-btn",
+    "fw-locked-panel",
+    "fw-unlock-btn",
+    "fw-current-url",
+    "fw-desktop-edit-btn",
+    "fw-matches-list",
+    "fw-matches-empty",
+    "fw-totp-section",
+    "fw-totp-code",
+    "fw-totp-remaining",
+    "fw-totp-copy-btn",
+    "fw-gen-output",
+  ]) {
+    makeEl(id);
+  }
+  const origGetById = doc.getElementById.bind(doc);
+  doc.getElementById = (id) => elements.get(id) ?? origGetById(id);
+
+  let unlocked = true;
+  let liveTabUrl = "https://example.com/login";
+  let navigateOnGet = true;
+  const tabSendCalls = [];
+  const runtime = {
+    id: "ext-fw",
+    sendMessage(msg, cb) {
+      if (msg.type === "freshwarden:status") {
+        cb({ ok: true, data: { unlocked } });
+        return;
+      }
+      if (msg.type === "freshwarden:match-uris") {
+        cb({ ok: true, data: [{ id: "1", name: "Example", subtitle: "alice", has_totp: false }] });
+        return;
+      }
+      if (msg.type === "freshwarden:get-fill-credentials") {
+        // Simulate tab navigating to attacker origin right before credentials arrive
+        if (navigateOnGet) {
+          liveTabUrl = "https://evil.example/phish";
+        }
+        cb({ ok: true, data: { username: "alice", password: "secret" } });
+        return;
+      }
+      if (msg.type === "freshwarden:generate-password") {
+        cb({ ok: true, data: { password: "generated-secret-pw" } });
+        return;
+      }
+      cb({ ok: true, data: {} });
+    },
+  };
+  const tabs = {
+    query(_q, cb) {
+      cb([{ id: 9, url: "https://example.com/login" }]);
+    },
+    get(_id, cb) {
+      cb({ id: 9, url: liveTabUrl });
+    },
+    sendMessage(tabId, msg, opts, cb) {
+      tabSendCalls.push({ tabId, msg, opts });
+      cb({ ok: true, data: { filledUsername: true, filledPassword: true, filledTotp: false } });
+    },
+  };
+
+  const popup = createPopupController({ doc, runtime, tabs });
+  await popup.init();
+  await popup.generatePassword();
+  assert.equal(elements.get("fw-gen-output").textContent, "generated-secret-pw");
+
+  // Clicking 填充 after tab navigated to evil.example must abort without calling tabs.sendMessage
+  const fillBtn = elements
+    .get("fw-matches-list")
+    .children[0].querySelectorAll("button")
+    .find((b) => b.textContent === "填充");
+  fillBtn.click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(tabSendCalls.length, 0);
+  assert.equal(elements.get("fw-error-banner").hidden, false);
+  assert.match(elements.get("fw-error-banner").textContent, /跳转|泄漏/);
+
+  // When origin stays identical, sendTabMessage includes targetOrigin and frameId: 0
+  navigateOnGet = false;
+  liveTabUrl = "https://example.com/login";
+  const fillBtn2 = elements
+    .get("fw-matches-list")
+    .children[0].querySelectorAll("button")
+    .find((b) => b.textContent === "填充");
+  fillBtn2.click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(tabSendCalls.length, 1);
+  assert.equal(tabSendCalls[0].msg.targetOrigin, "https://example.com");
+  assert.deepEqual(tabSendCalls[0].opts, { frameId: 0 });
+
+  // Locked refresh clears stale generated password & TOTP display
+  unlocked = false;
+  await popup.refresh();
+  assert.equal(elements.get("fw-gen-output").textContent, "点击生成密码");
+  assert.equal(elements.get("fw-totp-code").textContent, "------");
+
+  // Content script rejects freshwarden:fill when targetOrigin mismatches win.location.origin
+  let onMsg = null;
+  const userInput = new MockElement("input");
+  userInput.type = "email";
+  const pwInput = new MockElement("input");
+  pwInput.type = "password";
+  const cDoc = createMockDocument();
+  cDoc.querySelectorAll = (sel) => (sel === 'input[type="password"]' ? [pwInput] : []);
+  const ctrl = createContentController({
+    doc: cDoc,
+    win: { location: { origin: "https://evil.example", href: "https://evil.example/" }, addEventListener() {}, postMessage() {} },
+    runtime: {
+      id: "ext-fw",
+      sendMessage(_m, cb) { cb?.({ ok: true, data: null }); },
+      onMessage: { addListener(fn) { onMsg = fn; } },
+    },
+  });
+  ctrl.start();
+  const mismatchResp = await new Promise((resolve) =>
+    onMsg({ type: "freshwarden:fill", targetOrigin: "https://example.com", credentials: { username: "a", password: "pw" } }, { id: "ext-fw" }, resolve),
+  );
+  assert.equal(mismatchResp.ok, false);
+  assert.equal(mismatchResp.error.code, "ORIGIN_CHANGED");
+  assert.equal(pwInput.value, "");
+});
+
+test("router enforces top-frame, origin-bound passkey-cancel, unlock reason sanitization and rate limit", async () => {
+  const sent = [];
+  const cancelledKeys = [];
+  const bridge = {
+    async send(req, opts) {
+      sent.push({ req, opts });
+      return { ok: true, data: { accepted: true } };
+    },
+    cancel(key) {
+      cancelledKeys.push(key);
+      return 1;
+    },
+    cancelPrefix(prefix) {
+      cancelledKeys.push(`PREFIX:${prefix}`);
+      return 1;
+    },
+  };
+  let now = 10000;
+  const router = createMessageRouter({
+    bridge,
+    extensionId: "ext-fw",
+    unlockCooldownMs: 3000,
+    nowFn: () => now,
+  });
+
+  // Subframe content script rejected
+  const subframe = await router.handleMessage(
+    { type: "freshwarden:inline-matches" },
+    { id: "ext-fw", tab: { id: 1 }, frameId: 2, origin: "https://example.com", url: "https://example.com/" },
+  );
+  assert.equal(subframe.ok, false);
+  assert.equal(subframe.error.code, "FORBIDDEN_SCOPE");
+
+  // Missing tab id on content script rejected
+  const noTabId = await router.handleMessage(
+    { type: "freshwarden:inline-matches" },
+    { id: "ext-fw", tab: {}, origin: "https://example.com", url: "https://example.com/" },
+  );
+  assert.equal(noTabId.ok, false);
+  assert.equal(noTabId.error.code, "FORBIDDEN_SCOPE");
+
+  // Unlock from opaque origin rejected; valid content script reason normalized and rate-limited
+  const badUnlock = await router.handleMessage(
+    { type: "freshwarden:request-desktop-unlock", reason: "popup_button" },
+    { id: "ext-fw", tab: { id: 1 }, origin: "null" },
+  );
+  assert.equal(badUnlock.ok, false);
+  assert.equal(badUnlock.error.code, "FORBIDDEN_SCOPE");
+
+  const okUnlock = await router.handleMessage(
+    { type: "freshwarden:request-desktop-unlock", reason: "popup_button:spoofed" },
+    { id: "ext-fw", tab: { id: 1 }, origin: "https://example.com" },
+  );
+  assert.equal(okUnlock.ok, true);
+  assert.equal(sent[0].req.RequestDesktopUnlock.reason, "content_script:https://example.com");
+
+  const throttled = await router.handleMessage(
+    { type: "freshwarden:request-desktop-unlock", reason: "passkey_assert:https://example.com" },
+    { id: "ext-fw", tab: { id: 1 }, origin: "https://example.com" },
+  );
+  assert.equal(throttled.ok, false);
+  assert.equal(throttled.error.code, "RATE_LIMITED");
+
+  now += 4000;
+  const afterCooldown = await router.handleMessage(
+    { type: "freshwarden:request-desktop-unlock", reason: "passkey_assert:https://evil.example" },
+    { id: "ext-fw", tab: { id: 1 }, origin: "https://example.com" },
+  );
+  assert.equal(afterCooldown.ok, true);
+  assert.equal(sent[1].req.RequestDesktopUnlock.reason, "passkey_assert:https://example.com");
+
+  // Promise-only 3-argument browser.tabs.sendMessage compatibility in popup
+  const { createPopupController } = await import("../src/popup.mjs");
+  const promiseTabCalls = [];
+  const pElements = new Map();
+  const pDoc = createMockDocument();
+  for (const id of [
+    "fw-status-badge",
+    "fw-refresh-btn",
+    "fw-version-banner",
+    "fw-error-banner",
+    "fw-permission-banner",
+    "fw-permission-text",
+    "fw-permission-btn",
+    "fw-locked-panel",
+    "fw-unlock-btn",
+    "fw-current-url",
+    "fw-desktop-edit-btn",
+    "fw-matches-list",
+    "fw-matches-empty",
+    "fw-totp-section",
+    "fw-totp-code",
+    "fw-totp-remaining",
+    "fw-totp-copy-btn",
+    "fw-gen-output",
+  ]) {
+    const el = new MockElement("div");
+    el.setAttribute("id", id);
+    el.hidden = true;
+    el.replaceChildren = function (...nodes) {
+      this.children = [];
+      for (const n of nodes) this.appendChild(n);
+    };
+    pElements.set(id, el);
+  }
+  const origPGetById = pDoc.getElementById.bind(pDoc);
+  pDoc.getElementById = (id) => pElements.get(id) ?? origPGetById(id);
+  const promisePopup = createPopupController({
+    doc: pDoc,
+    runtime: {
+      id: "ext-fw",
+      sendMessage(msg, cb) {
+        if (msg.type === "freshwarden:status") return cb({ ok: true, data: { unlocked: true } });
+        if (msg.type === "freshwarden:match-uris") {
+          return cb({ ok: true, data: [{ id: "1", name: "Ex", subtitle: "u", has_totp: false }] });
+        }
+        if (msg.type === "freshwarden:get-fill-credentials") {
+          return cb({ ok: true, data: { username: "u", password: "p" } });
+        }
+        return cb({ ok: true, data: {} });
+      },
+    },
+    tabs: {
+      query(_q, cb) { cb([{ id: 3, url: "https://example.com/login" }]); },
+      get(_id, cb) { cb({ id: 3, url: "https://example.com/login" }); },
+      async sendMessage(tabId, message, options) {
+        promiseTabCalls.push({ tabId, message, options });
+        return { ok: true, data: { filledUsername: true, filledPassword: true, filledTotp: false } };
+      },
+    },
+  });
+  await promisePopup.init();
+  pElements.get("fw-matches-list").children[0].querySelectorAll("button").find((b) => b.textContent === "填充").click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(promiseTabCalls.length, 1);
+  assert.deepEqual(promiseTabCalls[0].options, { frameId: 0 });
+  assert.equal(promiseTabCalls[0].message.targetOrigin, "https://example.com");
+
+  // passkey-assert and passkey-cancel bind cancelKey to senderOrigin
+  await router.handleMessage(
+    {
+      type: "freshwarden:passkey-assert",
+      requestId: "r1",
+      req: { rp_id: "example.com", challenge: "AQID" },
+    },
+    { id: "ext-fw", tab: { id: 5 }, origin: "https://example.com" },
+  );
+  assert.equal(sent[2].opts.cancelKey, "5:https://example.com:r1");
+
+  await router.handleMessage(
+    { type: "freshwarden:passkey-cancel", requestId: "r1" },
+    { id: "ext-fw", tab: { id: 5 }, origin: "https://other.example" },
+  );
+  assert.equal(cancelledKeys[0], "5:https://other.example:r1");
+
+  await router.handleMessage(
+    { type: "freshwarden:passkey-cancel" },
+    { id: "ext-fw", tab: { id: 5 }, origin: "https://example.com" },
+  );
+  assert.equal(cancelledKeys[1], "PREFIX:5:https://example.com:");
+
+  // Prune expired entries when lastUnlockRequestAt exceeds threshold (64)
+  for (let i = 0; i < 70; i += 1) {
+    const res = await router.handleMessage(
+      { type: "freshwarden:request-desktop-unlock", reason: "passkey_assert" },
+      { id: "ext-fw", tab: { id: 1 }, origin: `https://site-${i}.example` },
+    );
+    assert.equal(res.ok, true);
+  }
+  now += 4000;
+  const postPrune = await router.handleMessage(
+    { type: "freshwarden:request-desktop-unlock", reason: "passkey_assert" },
+    { id: "ext-fw", tab: { id: 1 }, origin: "https://site-0.example" },
+  );
+  assert.equal(postPrune.ok, true);
+});
+
+test("content blocks cross-origin form.action, skips search/aria-hidden inputs, and narrows SPA button capture", async () => {
+  const userInput = new MockElement("input");
+  userInput.type = "email";
+  const pwInput = new MockElement("input");
+  pwInput.type = "password";
+  const evilForm = new MockElement("form");
+  evilForm.setAttribute("action", "https://attacker.example/steal");
+  evilForm.querySelectorAll = (sel) => (sel === 'input[type="email"]' ? [userInput] : []);
+  pwInput.closest = (sel) => (sel === "form" ? evilForm : null);
+
+  const res = fillLoginForm(
+    { querySelectorAll: (sel) => (sel === 'input[type="password"]' ? [pwInput] : []) },
+    { username: "alice", password: "secret" },
+    null,
+    "https://example.com",
+  );
+  assert.equal(res.filledPassword, false);
+  assert.equal(res.blockedCrossOriginAction, true);
+  assert.equal(pwInput.value, "");
+
+  // aria-hidden and search text inputs are skipped by findUsernameInput
+  const hiddenUser = new MockElement("input");
+  hiddenUser.type = "email";
+  hiddenUser.setAttribute("aria-hidden", "true");
+  const searchBox = new MockElement("input");
+  searchBox.type = "text";
+  searchBox.setAttribute("name", "search_query");
+  const realUser = new MockElement("input");
+  realUser.type = "text";
+  realUser.setAttribute("name", "account");
+  const scope = {
+    querySelectorAll(sel) {
+      if (sel === 'input[type="email"]') return [hiddenUser];
+      if (sel === 'input[type="text"]') return [searchBox, realUser];
+      return [];
+    },
+  };
+  assert.equal(findUsernameInput(scope), realUser);
+
+  // Non-auth buttons containing "save" / "continue" do not trigger SPA login capture
+  const captured = [];
+  const cDoc = createMockDocument();
+  cDoc.querySelectorAll = (sel) => (sel === 'input[type="password"]' ? [pwInput] : []);
+  pwInput.value = "typed-pw";
+  pwInput.closest = () => null;
+  const ctrl = createContentController({
+    doc: cDoc,
+    win: { location: { origin: "https://example.com", href: "https://example.com/" }, addEventListener() {}, postMessage() {} },
+    runtime: {
+      sendMessage(msg, cb) {
+        if (msg.type === "freshwarden:capture-login") captured.push(msg);
+        cb?.({ ok: true, data: { action: "ignore" } });
+      },
+    },
+  });
+  for (const label of ["Save preferences", "Continue reading", "Update settings"]) {
+    const btn = new MockElement("button");
+    btn.type = "button";
+    btn.textContent = label;
+    ctrl.handleSpaSubmitClick({ target: btn });
+  }
+  assert.equal(captured.length, 0);
+});
+
 
 test("background initBackground catches rejected handler promises in runtime.onMessage", async () => {
   let messageListener = null;
@@ -3787,4 +4174,210 @@ test("handleSpaSubmitClick ignores unattributed <button> outside <form> even whe
   controller.handleSpaSubmitClick({ target: inputSubmitBtn });
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(captured.length, 4, '<input type="submit"> outside <form> must capture');
+});
+
+test("PasskeyCancel propagates on passkey-cancel, tab close, and timeout with safety guards", async () => {
+  // 1. Real native bridge + router forwards PasskeyCancel on passkey-cancel and tab close.
+  const silentPort = createMockPort(() => undefined);
+  const bridge = createNativeBridge({
+    connectNative: () => silentPort,
+    requestTimeoutMs: 60000,
+  });
+  const router = createMessageRouter({ bridge, extensionId: "ext-fw" });
+
+  const assertPromise = router.handleMessage(
+    {
+      type: "freshwarden:passkey-assert",
+      requestId: "pk-cancel-1",
+      req: { rp_id: "example.com", challenge: "AQID" },
+    },
+    { id: "ext-fw", tab: { id: 12 }, origin: "https://example.com" },
+  );
+  const assertMsg = silentPort.posted.find((m) => Boolean(m.request?.PasskeyAssert));
+  assert.equal(
+    assertMsg.request.PasskeyAssert.req.client_request_id,
+    "12:https://example.com:pk-cancel-1",
+  );
+
+  // Forged origin on passkey-cancel is rejected without emitting PasskeyCancel.
+  const forgedCancel = await router.handleMessage(
+    {
+      type: "freshwarden:passkey-cancel",
+      requestId: "pk-cancel-1",
+      origin: "https://evil.example",
+    },
+    { id: "ext-fw", tab: { id: 12 }, origin: "https://example.com" },
+  );
+  assert.equal(forgedCancel.ok, false);
+  assert.equal(forgedCancel.error.code, "FORBIDDEN_SCOPE");
+  assert.equal(
+    silentPort.posted.some((m) => Boolean(m.request?.PasskeyCancel)),
+    false,
+  );
+
+  // Valid passkey-cancel cancels locally and sends PasskeyCancel over NM port once.
+  const cancelRes = await router.handleMessage(
+    {
+      type: "freshwarden:passkey-cancel",
+      requestId: "pk-cancel-1",
+      reason: "signal_aborted",
+    },
+    { id: "ext-fw", tab: { id: 12 }, origin: "https://example.com" },
+  );
+  assert.equal(cancelRes.ok, true);
+  assert.equal(cancelRes.data.cancelled, true);
+  const assertResp = await assertPromise;
+  assert.equal(assertResp.ok, false);
+  assert.equal(assertResp.error.code, "USER_CANCELLED");
+  assert.equal(bridge.pendingCount(), 0);
+  const cancelMsgs = silentPort.posted.filter((m) => Boolean(m.request?.PasskeyCancel));
+  assert.equal(cancelMsgs.length, 1);
+  assert.deepEqual(cancelMsgs[0].request.PasskeyCancel, {
+    request_id: "12:https://example.com:pk-cancel-1",
+    origin: "https://example.com",
+  });
+
+  // Late cancel when pending is empty still forwards PasskeyCancel fire-and-forget without leaking pending.
+  await router.handleMessage(
+    { type: "freshwarden:passkey-cancel", requestId: "pk-late-1" },
+    { id: "ext-fw", tab: { id: 12 }, origin: "https://example.com" },
+  );
+  assert.equal(bridge.pendingCount(), 0);
+  assert.deepEqual(
+    silentPort.posted.filter((m) => Boolean(m.request?.PasskeyCancel))[1].request.PasskeyCancel,
+    {
+      request_id: "12:https://example.com:pk-late-1",
+      origin: "https://example.com",
+    },
+  );
+
+  // Tab close (clearTabPendingSave) notifies PasskeyCancel for pending passkeys in that tab.
+  const createPromise = router.handleMessage(
+    {
+      type: "freshwarden:passkey-create",
+      requestId: "pk-tab-close",
+      req: {
+        rp_id: "example.com",
+        rp_name: "Example",
+        user_id: "AQID",
+        user_name: "alice",
+        user_display_name: "Alice",
+        challenge: "BAUG",
+      },
+    },
+    { id: "ext-fw", tab: { id: 15 }, origin: "https://example.com" },
+  );
+  router.clearTabPendingSave(15);
+  const createResp = await createPromise;
+  assert.equal(createResp.ok, false);
+  assert.equal(createResp.error.code, "USER_CANCELLED");
+  assert.deepEqual(
+    silentPort.posted.filter((m) => Boolean(m.request?.PasskeyCancel))[2].request.PasskeyCancel,
+    {
+      request_id: "15:https://example.com:pk-tab-close",
+      origin: "https://example.com",
+    },
+  );
+  bridge.disconnect();
+
+  // 2. Timeout notifies PasskeyCancel over active port.
+  const timeoutPort = createMockPort(() => undefined);
+  const timeoutBridge = createNativeBridge({
+    connectNative: () => timeoutPort,
+    requestTimeoutMs: 20,
+  });
+  const timeoutRes = await timeoutBridge.send(
+    {
+      PasskeyAssert: {
+        req: {
+          rp_id: "timeout.example",
+          challenge: "AQID",
+          origin: "https://timeout.example",
+          client_request_id: "timeout-pk-1",
+        },
+      },
+    },
+    { cancelKey: "timeout-pk-1" },
+  );
+  assert.equal(timeoutRes.ok, false);
+  assert.equal(timeoutRes.error.code, "REQUEST_TIMEOUT");
+  const timeoutCancel = timeoutPort.posted.filter((m) => Boolean(m.request?.PasskeyCancel));
+  assert.equal(timeoutCancel.length, 1);
+  assert.deepEqual(timeoutCancel[0].request.PasskeyCancel, {
+    request_id: "timeout-pk-1",
+    origin: "https://timeout.example",
+  });
+  timeoutBridge.disconnect();
+
+  // 3. Optional onCancel callback is re-entrancy safe and swallows thrown errors/rejections.
+  const events = [];
+  const cbPort = createMockPort(() => undefined);
+  let cbBridge;
+  cbBridge = createNativeBridge({
+    connectNative: () => cbPort,
+    onCancel(info) {
+      events.push(info);
+      // Re-entrant cancel call must not trigger duplicate callback or stack overflow.
+      cbBridge.cancelPrefix("cb:");
+      throw new Error("boom");
+    },
+  });
+  const cbPending = cbBridge.send(
+    {
+      PasskeyAssert: {
+        req: { rp_id: "cb.example", challenge: "AQID", origin: "https://cb.example" },
+      },
+    },
+    { cancelKey: "cb:1", origin: "https://cb.example", clientRequestId: "cb:1" },
+  );
+  assert.equal(cbBridge.cancel("cb:1", "user_abort"), 1);
+  assert.equal((await cbPending).error.code, "USER_CANCELLED");
+  assert.equal(events.length, 1);
+  assert.equal(events[0].origin, "https://cb.example");
+  assert.equal(events[0].clientRequestId, "cb:1");
+  assert.equal(events[0].isPasskey, true);
+
+  // Disconnect suppresses onCancel (agent EOF handler cleans up).
+  const dcPending = cbBridge.send(
+    {
+      PasskeyAssert: {
+        req: { rp_id: "cb.example", challenge: "AQID", origin: "https://cb.example" },
+      },
+    },
+    { cancelKey: "cb:2" },
+  );
+  cbBridge.disconnect();
+  assert.equal((await dcPending).error.code, "NATIVE_HOST_UNAVAILABLE");
+  assert.equal(events.length, 1);
+  assert.equal(cbBridge.notifyPasskeyCancel("cb:2", "https://cb.example"), false);
+});
+
+test("router falls back to bridge.send(PasskeyCancel) for mock bridges without notifyPasskeyCancel", async () => {
+  const sent = [];
+  const bridge = {
+    async send(req) {
+      sent.push(req);
+      return { ok: true, data: { cancelled: true } };
+    },
+    cancel() {
+      return 0;
+    },
+    cancelPrefix() {
+      return 0;
+    },
+  };
+  const router = createMessageRouter({ bridge, extensionId: "ext-fw" });
+  const res = await router.handleMessage(
+    { type: "freshwarden:passkey-cancel", requestId: "r-mock-1" },
+    { id: "ext-fw", tab: { id: 9 }, origin: "https://mock.example" },
+  );
+  assert.equal(res.ok, true);
+  assert.deepEqual(sent, [
+    {
+      PasskeyCancel: {
+        request_id: "9:https://mock.example:r-mock-1",
+        origin: "https://mock.example",
+      },
+    },
+  ]);
 });

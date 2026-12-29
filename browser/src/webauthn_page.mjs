@@ -683,7 +683,13 @@ export function createPostMessageTransport(
       if (
         !data ||
         data.channel !== WEBAUTHN_CHANNEL ||
-        data.direction !== "content-to-page"
+        data.direction !== "content-to-page" ||
+        typeof data.requestId !== "string" ||
+        !pending.has(data.requestId) ||
+        (data.kind !== undefined && data.kind !== "response") ||
+        typeof data.response !== "object" ||
+        data.response === null ||
+        Array.isArray(data.response)
       ) {
         return;
       }

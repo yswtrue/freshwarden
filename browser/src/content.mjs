@@ -116,7 +116,7 @@ function getInputType(el) {
 
 function isUsableInput(el) {
   if (!el) return false;
-  if (el.disabled || el.readOnly || el.hidden === true) return false;
+  if (el.disabled || el.readOnly || el.hidden === true || el.inert === true) return false;
   if (el.style?.display === "none" || el.style?.visibility === "hidden") {
     return false;
   }
@@ -124,9 +124,30 @@ function isUsableInput(el) {
     if (
       el.getAttribute("disabled") !== null ||
       el.getAttribute("readonly") !== null ||
-      el.getAttribute("hidden") !== null
+      el.getAttribute("hidden") !== null ||
+      el.getAttribute("inert") !== null ||
+      el.getAttribute("aria-hidden") === "true"
     ) {
       return false;
+    }
+  }
+  if (
+    typeof globalThis.getComputedStyle === "function" &&
+    el.nodeType === 1
+  ) {
+    try {
+      const computed = globalThis.getComputedStyle(el);
+      if (
+        computed &&
+        (computed.display === "none" ||
+          computed.visibility === "hidden" ||
+          computed.visibility === "collapse" ||
+          computed.opacity === "0")
+      ) {
+        return false;
+      }
+    } catch {
+      // Ignore detached/cross-realm elements where getComputedStyle is unavailable.
     }
   }
   const type = getInputType(el);
@@ -162,6 +183,10 @@ function isUsableUsernameInput(el) {
     return false;
   }
   if (PASSWORD_HINT_REGEX.test(nameId) && !ac.includes("username")) {
+    return false;
+  }
+  const searchHintText = `${nameId} ${readInputAttr(el, "placeholder")} ${readInputAttr(el, "aria-label")}`;
+  if (SEARCH_HINT_REGEX.test(searchHintText) && !ac.includes("username")) {
     return false;
   }
   return true;
@@ -344,7 +369,43 @@ function isLikelyTotpElement(el) {
   return TOTP_HINT_REGEX.test(nameId);
 }
 
-export function fillLoginForm(doc, credentials, preferredInput = null) {
+function isFormActionAllowed(form, expectedOrigin) {
+  if (!form || !isUsableHttpOrigin(expectedOrigin)) {
+    return true;
+  }
+  const rawAction =
+    typeof form.getAttribute === "function"
+      ? form.getAttribute("action")
+      : typeof form.action === "string"
+        ? form.action
+        : "";
+  if (typeof rawAction !== "string") {
+    return true;
+  }
+  const trimmed = rawAction.trim();
+  if (!trimmed || trimmed.startsWith("#")) {
+    return true;
+  }
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.startsWith("javascript:") ||
+    lower.startsWith("data:") ||
+    lower.startsWith("vbscript:")
+  ) {
+    return false;
+  }
+  try {
+    const resolved = new URL(trimmed, expectedOrigin);
+    return (
+      (resolved.protocol === "https:" || resolved.protocol === "http:") &&
+      resolved.origin === expectedOrigin
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function fillLoginForm(doc, credentials, preferredInput = null, expectedOrigin = null) {
   const forms = findLoginForms(doc);
   let target = forms[0] ?? null;
 
@@ -401,6 +462,15 @@ export function fillLoginForm(doc, credentials, preferredInput = null) {
 
   if (!target) {
     return { filledUsername: false, filledPassword: false, filledTotp: false };
+  }
+
+  if (!isFormActionAllowed(target.form, expectedOrigin)) {
+    return {
+      filledUsername: false,
+      filledPassword: false,
+      filledTotp: false,
+      blockedCrossOriginAction: true,
+    };
   }
 
   let filledUsername = false;
@@ -1188,6 +1258,7 @@ export function createInlineAutofillController({
   async function selectItem(item) {
     if (!item || !item.id || !activeInput) return;
     const targetInput = activeInput;
+    const requestOrigin = win.location.origin;
     const resp = await sendToBackground({
       type: "freshwarden:inline-fill",
       id: item.id,
@@ -1200,6 +1271,14 @@ export function createInlineAutofillController({
       renderPopover();
       return;
     }
+    if (
+      win.location.origin !== requestOrigin ||
+      targetInput.isConnected === false ||
+      targetInput.removed === true
+    ) {
+      hideAll();
+      return;
+    }
     fillLoginForm(
       doc,
       {
@@ -1208,6 +1287,7 @@ export function createInlineAutofillController({
         totpCode: resp.data?.totp_code ?? "",
       },
       targetInput,
+      requestOrigin,
     );
     closePopover();
   }
@@ -2200,10 +2280,22 @@ export function createContentController({
       return;
     }
     if (data.kind === "cancel") {
-      cancelPasskeyRequest(data.requestId, data.reason);
+      if (typeof data.requestId === "string" && data.requestId.length > 0) {
+        cancelPasskeyRequest(data.requestId, data.reason);
+      }
       return;
     }
     if (data.kind !== undefined && data.kind !== "request") {
+      return;
+    }
+    if (
+      typeof data.requestId !== "string" ||
+      data.requestId.length === 0 ||
+      (data.action !== "create" && data.action !== "assert") ||
+      typeof data.req !== "object" ||
+      data.req === null ||
+      Array.isArray(data.req)
+    ) {
       return;
     }
     dispatchPasskeyRequest(
@@ -2404,12 +2496,15 @@ export function createContentController({
       typeof rawExplicitType === "string" ? rawExplicitType.trim().toLowerCase() : "";
     const btnType = (readInputAttr(btn, "type") || "").trim().toLowerCase();
     if (explicitType === "reset" || btnType === "reset") return;
-    const btnText = (btn.textContent || readInputAttr(btn, "value") || "").toLowerCase();
+    const btnText = (btn.textContent || readInputAttr(btn, "value") || "").trim().toLowerCase();
     const isExplicitSubmit =
       explicitType === "submit" || (tagName === "INPUT" && btnType === "submit");
     const looksLikeSubmit =
       isExplicitSubmit ||
-      /sign\s*in|log\s*in|login|submit|continue|next|save|update|登录|登陆|提交|保存|更新|继续/.test(
+      /^(?:sign\s*in|log\s*in|login|submit|continue|next|save|update|登录|登陆|提交|保存|更新|继续)(?:\s*[→>›»]+)?$/.test(
+        btnText,
+      ) ||
+      /\b(?:sign\s*in|log\s*in|login)\b|登录|登陆/.test(
         btnText,
       );
     const hasFormOwner = Boolean(form || readInputAttr(btn, "form").trim());
@@ -2495,9 +2590,31 @@ export function createContentController({
     inlineAutofill.start({ attachInputAndKeydown: false });
     restorePendingSaveBanner();
 
-    runtime.onMessage?.addListener((message, _sender, sendResponse) => {
+    runtime.onMessage?.addListener((message, sender, sendResponse) => {
+      if (
+        sender?.id !== undefined &&
+        runtime?.id !== undefined &&
+        sender.id !== runtime.id
+      ) {
+        return false;
+      }
       if (message?.type === "freshwarden:fill") {
-        const result = fillLoginForm(doc, message.credentials);
+        const pageOrigin = win.location.origin;
+        if (
+          !isUsableHttpOrigin(message.targetOrigin) ||
+          !isUsableHttpOrigin(pageOrigin) ||
+          message.targetOrigin !== pageOrigin
+        ) {
+          sendResponse?.({
+            ok: false,
+            error: {
+              code: "ORIGIN_CHANGED",
+              message: "当前页面来源与填充请求不匹配，已阻止自动填充。",
+            },
+          });
+          return false;
+        }
+        const result = fillLoginForm(doc, message.credentials, null, pageOrigin);
         inlineAutofill.closePopover();
         sendResponse?.({ ok: true, data: result });
         return false;

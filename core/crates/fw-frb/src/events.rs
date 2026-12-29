@@ -32,6 +32,9 @@ pub enum VaultUiEvent {
         target_item_name: Option<String>,
         uv_required: bool,
     },
+    PasskeyUvCancelled {
+        request_id: String,
+    },
     DesktopUnlockRequested {
         reason: String,
     },
@@ -82,6 +85,10 @@ impl fmt::Debug for VaultUiEvent {
                 .field("persist_mode", persist_mode)
                 .field("target_item_name", target_item_name)
                 .field("uv_required", uv_required)
+                .finish(),
+            Self::PasskeyUvCancelled { request_id } => f
+                .debug_struct("PasskeyUvCancelled")
+                .field("request_id", request_id)
                 .finish(),
             Self::DesktopUnlockRequested { reason } => f
                 .debug_struct("DesktopUnlockRequested")
@@ -134,6 +141,9 @@ impl VaultUiEvent {
                 target_item_name,
                 uv_required,
             }),
+            AgentEvent::PasskeyUvCancelled { request_id } => {
+                Some(Self::PasskeyUvCancelled { request_id })
+            }
             AgentEvent::DesktopUnlockRequested { reason } => {
                 Some(Self::DesktopUnlockRequested { reason })
             }

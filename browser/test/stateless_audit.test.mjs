@@ -21,6 +21,12 @@ const FORBIDDEN_PATTERNS = [
   { name: "SubtleCrypto", regex: /\bSubtleCrypto\b/ },
   { name: "document.cookie", regex: /\bdocument\.cookie\b/ },
   { name: "console.", regex: /\bconsole\./ },
+  { name: "innerHTML", regex: /\binnerHTML\b/ },
+  { name: "outerHTML", regex: /\bouterHTML\b/ },
+  { name: "insertAdjacentHTML", regex: /\binsertAdjacentHTML\b/ },
+  { name: "document.write", regex: /\bdocument\.write\b/ },
+  { name: "eval(", regex: /\beval\s*\(/ },
+  { name: "new Function", regex: /\bnew\s+Function\b/ },
   { name: "PEM private key", regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
   { name: "AWS access key", regex: /\bAKIA[0-9A-Z]{16}\b/ },
   { name: "hardcoded secret token", regex: /\b(?:sk_live|ghp|glpat)-[A-Za-z0-9_]{16,}\b/ },
@@ -92,6 +98,11 @@ test("test_extension_is_strictly_stateless_and_handles_version_mismatch", () => 
       );
     }
     assert.ok(manifest.action?.default_popup, `${label} must define action.default_popup`);
+    const csp = manifest.content_security_policy?.extension_pages;
+    assert.equal(typeof csp, "string", `${label} must declare explicit content_security_policy.extension_pages`);
+    assert.match(csp, /script-src 'self'/, `${label} CSP must restrict script-src to 'self'`);
+    assert.match(csp, /object-src 'none'/, `${label} CSP must set object-src 'none'`);
+    assert.match(csp, /base-uri 'none'/, `${label} CSP must set base-uri 'none'`);
     assert.ok(
       Array.isArray(manifest.content_scripts) && manifest.content_scripts.length >= 3,
       `${label} must register document_start WebAuthn bridge, MAIN-world WebAuthn script, and content script`,

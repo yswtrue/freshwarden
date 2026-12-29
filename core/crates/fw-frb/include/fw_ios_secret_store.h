@@ -65,6 +65,11 @@ typedef struct FwIosSecretStoreCallbacks {
 
 /* Registers the Swift Keychain callbacks as fw-frb's synchronous mobile SecretStore.
  * Returns false if any required callback pointer is NULL.
+ *
+ * Safety / lifetime contract:
+ * - `callbacks.ctx` must remain valid for the lifetime of the process ('static) and be
+ *   safe to access concurrently from arbitrary native or blocking worker threads (Send + Sync).
+ * - `get_secret` must return at most 1 MiB (1048576 bytes) per secret entry.
  */
 bool fw_ios_register_secret_store(FwIosSecretStoreCallbacks callbacks);
 

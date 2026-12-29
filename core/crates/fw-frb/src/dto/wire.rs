@@ -17,12 +17,17 @@ pub(crate) fn profile_from_wire(value: &Value) -> Result<EncryptionProfileDto, F
     match value {
         Value::String(s) if s.eq_ignore_ascii_case("v1") => Ok(EncryptionProfileDto::V1),
         Value::String(s) if s.eq_ignore_ascii_case("v2") => Ok(EncryptionProfileDto::V2),
-        Value::Object(map) => match map.get("unknown").and_then(Value::as_str) {
-            Some(tag) => Ok(EncryptionProfileDto::Unknown {
-                tag: tag.to_string(),
-            }),
-            None => Err(invalid_wire("invalid encryption profile object")),
-        },
+        Value::Object(map) => {
+            if map.len() != 1 {
+                return Err(invalid_wire("invalid encryption profile object"));
+            }
+            match map.get("unknown").and_then(Value::as_str) {
+                Some(tag) => Ok(EncryptionProfileDto::Unknown {
+                    tag: tag.to_string(),
+                }),
+                None => Err(invalid_wire("invalid encryption profile object")),
+            }
+        }
         _ => Err(invalid_wire("invalid encryption profile value")),
     }
 }
@@ -204,6 +209,37 @@ fn invalid_wire(msg: &str) -> FrbError {
     }
 }
 
+fn opt_u8(v: &Value, key: &str, default: u8) -> Result<u8, FrbError> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(raw) => raw
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or_else(|| invalid_wire(&format!("invalid u8 field `{key}`"))),
+    }
+}
+
+fn opt_u32(v: &Value, key: &str, default: u32) -> Result<u32, FrbError> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(raw) => raw
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| invalid_wire(&format!("invalid u32 field `{key}`"))),
+    }
+}
+
+fn opt_u32_none(v: &Value, key: &str) -> Result<Option<u32>, FrbError> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => raw
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| invalid_wire(&format!("invalid optional u32 field `{key}`"))),
+    }
+}
+
 fn data_from_wire(value: &Value) -> Result<VaultItemDataDto, FrbError> {
     let kind = req_str(value, "type")?;
     match kind.as_str() {
@@ -218,7 +254,8 @@ fn data_from_wire(value: &Value) -> Result<VaultItemDataDto, FrbError> {
                             let match_type = u
                                 .get("match_type")
                                 .and_then(Value::as_u64)
-                                .map(|c| UriMatchTypeDto::from_code(c as u8));
+                                .and_then(|c| u8::try_from(c).ok())
+                                .map(UriMatchTypeDto::from_code);
                             Some(LoginUriDto { uri, match_type })
                         })
                         .collect()
@@ -238,7 +275,7 @@ fn data_from_wire(value: &Value) -> Result<VaultItemDataDto, FrbError> {
                         user_handle: req_str(c, "user_handle")?,
                         user_name: opt_str(c, "user_name"),
                         user_display_name: opt_str(c, "user_display_name"),
-                        counter: c.get("counter").and_then(Value::as_u64).unwrap_or(0) as u32,
+                        counter: opt_u32(c, "counter", 0)?,
                         discoverable: c
                             .get("discoverable")
                             .and_then(Value::as_bool)
@@ -256,7 +293,7 @@ fn data_from_wire(value: &Value) -> Result<VaultItemDataDto, FrbError> {
             }))
         }
         "secure_note" => Ok(VaultItemDataDto::SecureNote(SecureNoteDataDto {
-            note_type: value.get("note_type").and_then(Value::as_u64).unwrap_or(0) as u8,
+            note_type: opt_u8(value, "note_type", 0)?,
         })),
         "card" => Ok(VaultItemDataDto::Card(CardDataDto {
             cardholder_name: opt_str(value, "cardholder_name"),
@@ -391,13 +428,10 @@ pub(crate) fn item_from_wire(value: &Value) -> Result<VaultItemDto, FrbError> {
     if let Some(arr) = value.get("fields").and_then(Value::as_array) {
         for f in arr {
             fields.push(CustomFieldDto {
-                field_type: f.get("field_type").and_then(Value::as_u64).unwrap_or(0) as u8,
+                field_type: opt_u8(f, "field_type", 0)?,
                 name: opt_str(f, "name"),
                 value: opt_str(f, "value"),
-                linked_id: f
-                    .get("linked_id")
-                    .and_then(Value::as_u64)
-                    .map(|id| id as u32),
+                linked_id: opt_u32_none(f, "linked_id")?,
             });
         }
     }
@@ -445,7 +479,7 @@ pub(crate) fn item_from_wire(value: &Value) -> Result<VaultItemDto, FrbError> {
             .get("favorite")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        reprompt: value.get("reprompt").and_then(Value::as_u64).unwrap_or(0) as u8,
+        reprompt: opt_u8(value, "reprompt", 0)?,
         revision_date: opt_str(value, "revision_date"),
         deleted_date: opt_str(value, "deleted_date"),
         fields,
@@ -457,10 +491,12 @@ pub(crate) fn item_from_wire(value: &Value) -> Result<VaultItemDto, FrbError> {
 }
 
 pub(crate) fn summary_from_wire(value: &Value) -> Result<VaultItemSummaryDto, FrbError> {
-    let cipher_code = value
+    let cipher_code_u64 = value
         .get("cipher_type")
         .and_then(Value::as_u64)
-        .ok_or_else(|| invalid_wire("summary missing cipher_type"))? as u8;
+        .ok_or_else(|| invalid_wire("summary missing cipher_type"))?;
+    let cipher_code = u8::try_from(cipher_code_u64)
+        .map_err(|_| invalid_wire("summary cipher_type out of range"))?;
     Ok(VaultItemSummaryDto {
         id: req_str(value, "id")?,
         cipher_type: CipherTypeDto::from_code(cipher_code)?,
@@ -581,4 +617,58 @@ pub(crate) fn totp_from_wire(value: &Value) -> Result<TotpCodeDto, FrbError> {
             .and_then(Value::as_u64)
             .ok_or_else(|| invalid_wire("totp missing remaining_secs"))?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wire_rejects_truncating_integers_and_extra_profile_keys() {
+        assert!(profile_from_wire(&json!({ "unknown": "v3", "extra": true })).is_err());
+        assert_eq!(
+            profile_from_wire(&json!({ "unknown": "v3" })).expect("valid unknown"),
+            EncryptionProfileDto::Unknown {
+                tag: "v3".to_string()
+            }
+        );
+
+        let bad_summary = json!({
+            "id": "1",
+            "cipher_type": 257,
+            "name": "Test",
+            "profile": "v1",
+        });
+        assert!(summary_from_wire(&bad_summary).is_err());
+
+        let bad_item = json!({
+            "id": "1",
+            "name": "Test",
+            "reprompt": 300,
+            "data": { "type": "secure_note", "note_type": 0 },
+            "profile": "v1",
+        });
+        assert!(item_from_wire(&bad_item).is_err());
+
+        let bad_counter = json!({
+            "id": "1",
+            "name": "Test",
+            "data": {
+                "type": "login",
+                "fido2_credentials": [{
+                    "credential_id": "cid",
+                    "key_type": "public-key",
+                    "key_algorithm": "ECDSA",
+                    "key_curve": "P-256",
+                    "key_value": "kv",
+                    "rp_id": "example.com",
+                    "user_handle": "uh",
+                    "counter": u64::from(u32::MAX) + 1,
+                    "creation_date": "2026-01-01T00:00:00Z"
+                }]
+            },
+            "profile": "v2",
+        });
+        assert!(item_from_wire(&bad_counter).is_err());
+    }
 }

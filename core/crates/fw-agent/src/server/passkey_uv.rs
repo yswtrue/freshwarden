@@ -20,10 +20,18 @@ use super::{run_cancellable, snapshot_lock_cancel, ServerContext, SessionGuardSt
 const MAX_EPHEMERAL_PASSKEYS_PER_SESSION: usize = 64;
 const PASSKEY_UV_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_PENDING_UV_APPROVALS: usize = 16;
+const MAX_UV_PASSWORD_ATTEMPTS: u32 = 5;
+const MAX_CLIENT_REQUEST_ID_LEN: usize = 512;
 
 pub(crate) struct PasskeyUvDecision {
     pub(crate) approved: bool,
     pub(crate) uv_verified: bool,
+}
+
+pub(crate) struct PendingPasskeyUv {
+    pub(crate) sender: oneshot::Sender<PasskeyUvDecision>,
+    pub(crate) origin: String,
+    pub(crate) client_request_id: Option<String>,
 }
 
 fn requires_uv(user_verification: Option<&str>) -> bool {
@@ -44,14 +52,13 @@ impl Drop for PendingUvGuard {
         let request_id = std::mem::take(&mut self.request_id);
         if let Ok(mut state) = self.session_state.try_lock() {
             state.pending_uv_approvals.remove(&request_id);
+            state.pending_uv_attempts.remove(&request_id);
         } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let session_state = self.session_state.clone();
             handle.spawn(async move {
-                session_state
-                    .lock()
-                    .await
-                    .pending_uv_approvals
-                    .remove(&request_id);
+                let mut state = session_state.lock().await;
+                state.pending_uv_approvals.remove(&request_id);
+                state.pending_uv_attempts.remove(&request_id);
             });
         }
     }
@@ -89,6 +96,7 @@ struct PasskeyUvPrompt<'a> {
     persist_mode: Option<&'a str>,
     target_item_name: Option<&'a str>,
     uv_required: bool,
+    client_request_id: Option<&'a str>,
 }
 
 async fn await_passkey_uv(
@@ -114,7 +122,14 @@ async fn await_passkey_uv(
         }
         state.next_uv_request_id = state.next_uv_request_id.wrapping_add(1);
         let id = format!("pk-uv-{}", state.next_uv_request_id);
-        state.pending_uv_approvals.insert(id.clone(), tx);
+        state.pending_uv_approvals.insert(
+            id.clone(),
+            PendingPasskeyUv {
+                sender: tx,
+                origin: prompt.origin.to_string(),
+                client_request_id: prompt.client_request_id.map(ToOwned::to_owned),
+            },
+        );
         let _ = ctx.events_tx.send(AgentEvent::PasskeyUvRequested {
             request_id: id.clone(),
             rp_id: prompt.rp_id.to_string(),
@@ -159,7 +174,10 @@ async fn await_passkey_uv(
             }
         }
         read_res = stream.read(&mut probe) => {
-            ctx.session_state.lock().await.pending_uv_approvals.remove(&request_id);
+            let mut state = ctx.session_state.lock().await;
+            state.pending_uv_approvals.remove(&request_id);
+            state.pending_uv_attempts.remove(&request_id);
+            drop(state);
             guard.armed = false;
             match read_res {
                 Ok(0) | Err(_) => Err(DispatchOutcome::close(AgentResponse::err(
@@ -173,7 +191,10 @@ async fn await_passkey_uv(
             }
         }
         _ = tokio::time::sleep(PASSKEY_UV_TIMEOUT) => {
-            ctx.session_state.lock().await.pending_uv_approvals.remove(&request_id);
+            let mut state = ctx.session_state.lock().await;
+            state.pending_uv_approvals.remove(&request_id);
+            state.pending_uv_attempts.remove(&request_id);
+            drop(state);
             guard.armed = false;
             Err(DispatchOutcome::keep_open(AgentResponse::err(
                 "UV_TIMEOUT",
@@ -181,7 +202,10 @@ async fn await_passkey_uv(
             )))
         }
         _ = shutdown_rx.changed() => {
-            ctx.session_state.lock().await.pending_uv_approvals.remove(&request_id);
+            let mut state = ctx.session_state.lock().await;
+            state.pending_uv_approvals.remove(&request_id);
+            state.pending_uv_attempts.remove(&request_id);
+            drop(state);
             guard.armed = false;
             Err(DispatchOutcome::close(AgentResponse::err("LOCKED", "agent is shutting down")))
         }
@@ -306,6 +330,7 @@ pub(crate) async fn handle_passkey_create(
                     persist_mode: Some(persist_mode.as_str()),
                     target_item_name: target_item_name.as_deref(),
                     uv_required,
+                    client_request_id: parsed.client_request_id.as_deref(),
                 },
             )
             .await
@@ -415,6 +440,7 @@ pub(crate) async fn handle_passkey_create(
                 persist_mode: Some("ephemeral"),
                 target_item_name: None,
                 uv_required: true,
+                client_request_id: parsed.client_request_id.as_deref(),
             },
         )
         .await
@@ -499,6 +525,7 @@ pub(crate) async fn handle_passkey_assert(
                 persist_mode: None,
                 target_item_name: None,
                 uv_required: true,
+                client_request_id: parsed.client_request_id.as_deref(),
             },
         )
         .await
@@ -563,17 +590,44 @@ pub(crate) async fn handle_respond_passkey_uv(
                 );
             }
             let (verify_res, newly_locked) = {
-                let mut guard = ctx.core.lock().await;
+                let mut guard = ctx.core.clone().lock_owned().await;
+                let was_unlocked = guard.is_unlocked();
                 let newly_locked = guard.check_idle_timeout();
                 let mut state = ctx.session_state.lock().await;
                 if newly_locked {
                     state.reset_on_lock();
                     state.sync_activity(guard.activity_state());
                     (Err(CoreError::Locked), true)
-                } else {
-                    let res = guard.verify_master_password(pw.as_str());
+                } else if !state.pending_uv_approvals.contains_key(request_id) {
                     state.sync_activity(guard.activity_state());
-                    (res, false)
+                    return AgentResponse::err(
+                        "NOT_FOUND",
+                        "pending passkey UV request not found or expired",
+                    );
+                } else {
+                    drop(state);
+                    let pw_owned = pw.clone();
+                    let (guard, res) = match tokio::task::spawn_blocking(move || {
+                        let res = guard.verify_master_password(pw_owned.as_str());
+                        (guard, res)
+                    })
+                    .await
+                    {
+                        Ok(pair) => pair,
+                        Err(_) => {
+                            return AgentResponse::err(
+                                "INTERNAL_ERROR",
+                                "password verification task failed",
+                            );
+                        }
+                    };
+                    let newly_locked = was_unlocked && !guard.is_unlocked();
+                    let mut state = ctx.session_state.lock().await;
+                    if newly_locked {
+                        state.reset_on_lock();
+                    }
+                    state.sync_activity(guard.activity_state());
+                    (res, newly_locked)
                 }
             };
             if newly_locked {
@@ -581,15 +635,15 @@ pub(crate) async fn handle_respond_passkey_uv(
             }
             match verify_res {
                 Ok(()) => {
-                    let sender = ctx
-                        .session_state
-                        .lock()
-                        .await
-                        .pending_uv_approvals
-                        .remove(request_id);
-                    return match sender {
-                        Some(tx) => {
-                            if tx
+                    let entry = {
+                        let mut state = ctx.session_state.lock().await;
+                        state.pending_uv_attempts.remove(request_id);
+                        state.pending_uv_approvals.remove(request_id)
+                    };
+                    return match entry {
+                        Some(pending) => {
+                            if pending
+                                .sender
                                 .send(PasskeyUvDecision {
                                     approved: true,
                                     uv_verified: true,
@@ -611,6 +665,24 @@ pub(crate) async fn handle_respond_passkey_uv(
                     };
                 }
                 Err(CoreError::Crypto(_)) => {
+                    let exhausted = {
+                        let mut state = ctx.session_state.lock().await;
+                        match record_failed_uv_attempt(&mut state, request_id) {
+                            Some(exhausted) => exhausted,
+                            None => {
+                                return AgentResponse::err(
+                                    "NOT_FOUND",
+                                    "pending passkey UV request not found or expired",
+                                );
+                            }
+                        }
+                    };
+                    if exhausted {
+                        return AgentResponse::err(
+                            "TOO_MANY_ATTEMPTS",
+                            "maximum master password verification attempts exceeded",
+                        );
+                    }
                     // Keep request_id pending so the user can retry in PasskeyUvDialog.
                     return AgentResponse::err(
                         "INVALID_MASTER_PASSWORD",
@@ -621,15 +693,15 @@ pub(crate) async fn handle_respond_passkey_uv(
             }
         }
     }
-    let sender = ctx
-        .session_state
-        .lock()
-        .await
-        .pending_uv_approvals
-        .remove(request_id);
-    match sender {
-        Some(tx) => {
-            if tx
+    let entry = {
+        let mut state = ctx.session_state.lock().await;
+        state.pending_uv_attempts.remove(request_id);
+        state.pending_uv_approvals.remove(request_id)
+    };
+    match entry {
+        Some(pending) => {
+            if pending
+                .sender
                 .send(PasskeyUvDecision {
                     approved,
                     uv_verified,
@@ -648,5 +720,264 @@ pub(crate) async fn handle_respond_passkey_uv(
             "NOT_FOUND",
             "pending passkey UV request not found or expired",
         ),
+    }
+}
+
+pub(crate) async fn handle_passkey_cancel(
+    ctx: &ServerContext,
+    endpoint: EndpointKind,
+    request_id: &str,
+    origin: Option<&str>,
+) -> AgentResponse {
+    let trimmed_id = request_id.trim();
+    if trimmed_id.is_empty()
+        || trimmed_id.len() > MAX_CLIENT_REQUEST_ID_LEN
+        || trimmed_id.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return AgentResponse::err(
+            "INVALID_INPUT",
+            "passkey cancel request_id must be a valid non-empty string",
+        );
+    }
+    let normalized_origin = origin.map(str::trim).filter(|s| !s.is_empty());
+    if endpoint == EndpointKind::RestrictedNativeMessaging && normalized_origin.is_none() {
+        return AgentResponse::err(
+            "FORBIDDEN_SCOPE",
+            "restricted native messaging PasskeyCancel requires origin",
+        );
+    }
+
+    enum CancelLookup {
+        Found {
+            internal_request_id: String,
+            entry: PendingPasskeyUv,
+        },
+        ForbiddenOrigin,
+        NotFound,
+    }
+
+    let lookup = {
+        let mut state = ctx.session_state.lock().await;
+        match find_pending_uv_for_cancel(&state, endpoint, trimmed_id, normalized_origin) {
+            Ok(Some(key)) => {
+                state.pending_uv_attempts.remove(&key);
+                match state.pending_uv_approvals.remove(&key) {
+                    Some(entry) => CancelLookup::Found {
+                        internal_request_id: key,
+                        entry,
+                    },
+                    None => CancelLookup::NotFound,
+                }
+            }
+            Ok(None) => CancelLookup::NotFound,
+            Err(()) => CancelLookup::ForbiddenOrigin,
+        }
+    };
+
+    match lookup {
+        CancelLookup::Found {
+            internal_request_id,
+            entry,
+        } => {
+            if entry
+                .sender
+                .send(PasskeyUvDecision {
+                    approved: false,
+                    uv_verified: false,
+                })
+                .is_ok()
+            {
+                let _ = ctx.events_tx.send(AgentEvent::PasskeyUvCancelled {
+                    request_id: internal_request_id,
+                });
+                AgentResponse::Ok(json!({ "cancelled": true }))
+            } else {
+                AgentResponse::err(
+                    "NOT_FOUND",
+                    "pending passkey UV request not found or expired",
+                )
+            }
+        }
+        CancelLookup::ForbiddenOrigin => AgentResponse::err(
+            "FORBIDDEN_SCOPE",
+            "passkey cancel origin does not match pending request",
+        ),
+        CancelLookup::NotFound => AgentResponse::err(
+            "NOT_FOUND",
+            "pending passkey UV request not found or expired",
+        ),
+    }
+}
+
+/// Resolves the internal `pending_uv_approvals` key for a `PasskeyCancel` request.
+///
+/// Prefers exact matching by `client_request_id` (+ exact `origin` when provided).
+/// Falls back to internal `pk-uv-*` keys for `PrimaryUser`, or for
+/// `RestrictedNativeMessaging` when no `client_request_id` is bound and `origin` matches.
+/// Returns `Err(())` (fail-closed `FORBIDDEN_SCOPE`) when matching entries exist only
+/// for a different `origin`.
+fn find_pending_uv_for_cancel(
+    state: &SessionGuardState,
+    endpoint: EndpointKind,
+    request_id: &str,
+    origin: Option<&str>,
+) -> Result<Option<String>, ()> {
+    let mut saw_client_id_other_origin = false;
+    for (key, entry) in &state.pending_uv_approvals {
+        if entry.client_request_id.as_deref() == Some(request_id) {
+            if let Some(req_origin) = origin {
+                if entry.origin == req_origin {
+                    return Ok(Some(key.clone()));
+                }
+                saw_client_id_other_origin = true;
+            } else {
+                return Ok(Some(key.clone()));
+            }
+        }
+    }
+    if saw_client_id_other_origin {
+        return Err(());
+    }
+
+    if let Some(entry) = state.pending_uv_approvals.get(request_id) {
+        if endpoint == EndpointKind::RestrictedNativeMessaging && entry.client_request_id.is_some()
+        {
+            return Ok(None);
+        }
+        if let Some(req_origin) = origin {
+            if entry.origin != req_origin {
+                return Err(());
+            }
+        }
+        return Ok(Some(request_id.to_string()));
+    }
+
+    Ok(None)
+}
+
+/// Records a failed master-password attempt for a pending passkey UV request.
+/// Returns `None` if `request_id` is no longer pending, `Some(false)` if retries remain,
+/// or `Some(true)` once `MAX_UV_PASSWORD_ATTEMPTS` is reached and the request is revoked.
+fn record_failed_uv_attempt(state: &mut SessionGuardState, request_id: &str) -> Option<bool> {
+    if !state.pending_uv_approvals.contains_key(request_id) {
+        return None;
+    }
+    let attempts = state
+        .pending_uv_attempts
+        .entry(request_id.to_string())
+        .or_insert(0);
+    *attempts = attempts.saturating_add(1);
+    if *attempts >= MAX_UV_PASSWORD_ATTEMPTS {
+        state.pending_uv_attempts.remove(request_id);
+        state.pending_uv_approvals.remove(request_id);
+        Some(true)
+    } else {
+        Some(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_record_failed_uv_attempt_revokes_after_max_attempts() {
+        let mut state = SessionGuardState::default();
+        assert_eq!(record_failed_uv_attempt(&mut state, "missing"), None);
+
+        let (tx, _rx) = oneshot::channel();
+        state.pending_uv_approvals.insert(
+            "pk-uv-1".to_string(),
+            PendingPasskeyUv {
+                sender: tx,
+                origin: "https://example.com".to_string(),
+                client_request_id: None,
+            },
+        );
+        for _ in 0..(MAX_UV_PASSWORD_ATTEMPTS - 1) {
+            assert_eq!(record_failed_uv_attempt(&mut state, "pk-uv-1"), Some(false));
+            assert!(state.pending_uv_approvals.contains_key("pk-uv-1"));
+        }
+        assert_eq!(record_failed_uv_attempt(&mut state, "pk-uv-1"), Some(true));
+        assert!(!state.pending_uv_approvals.contains_key("pk-uv-1"));
+        assert!(!state.pending_uv_attempts.contains_key("pk-uv-1"));
+    }
+
+    #[test]
+    fn test_find_pending_uv_for_cancel_enforces_origin_and_client_request_id() {
+        let mut state = SessionGuardState::default();
+        let (tx1, _rx1) = oneshot::channel();
+        state.pending_uv_approvals.insert(
+            "pk-uv-1".to_string(),
+            PendingPasskeyUv {
+                sender: tx1,
+                origin: "https://a.example".to_string(),
+                client_request_id: Some("r1".to_string()),
+            },
+        );
+        let (tx2, _rx2) = oneshot::channel();
+        state.pending_uv_approvals.insert(
+            "pk-uv-2".to_string(),
+            PendingPasskeyUv {
+                sender: tx2,
+                origin: "https://b.example".to_string(),
+                client_request_id: Some("r1".to_string()),
+            },
+        );
+        let (tx3, _rx3) = oneshot::channel();
+        state.pending_uv_approvals.insert(
+            "pk-uv-3".to_string(),
+            PendingPasskeyUv {
+                sender: tx3,
+                origin: "https://legacy.example".to_string(),
+                client_request_id: None,
+            },
+        );
+
+        // Exact client_request_id + origin disambiguates identical client IDs across origins.
+        assert_eq!(
+            find_pending_uv_for_cancel(
+                &state,
+                EndpointKind::RestrictedNativeMessaging,
+                "r1",
+                Some("https://b.example"),
+            ),
+            Ok(Some("pk-uv-2".to_string()))
+        );
+        // Mismatched origin fails closed.
+        assert_eq!(
+            find_pending_uv_for_cancel(
+                &state,
+                EndpointKind::RestrictedNativeMessaging,
+                "r1",
+                Some("https://evil.example"),
+            ),
+            Err(())
+        );
+        // NM cannot bypass a bound client_request_id by guessing internal pk-uv-* id.
+        assert_eq!(
+            find_pending_uv_for_cancel(
+                &state,
+                EndpointKind::RestrictedNativeMessaging,
+                "pk-uv-1",
+                Some("https://a.example"),
+            ),
+            Ok(None)
+        );
+        // Legacy request without client_request_id still matches by pk-uv-* + exact origin.
+        assert_eq!(
+            find_pending_uv_for_cancel(
+                &state,
+                EndpointKind::RestrictedNativeMessaging,
+                "pk-uv-3",
+                Some("https://legacy.example"),
+            ),
+            Ok(Some("pk-uv-3".to_string()))
+        );
+        // PrimaryUser can cancel by internal pk-uv-* id.
+        assert_eq!(
+            find_pending_uv_for_cancel(&state, EndpointKind::PrimaryUser, "pk-uv-1", None),
+            Ok(Some("pk-uv-1".to_string()))
+        );
     }
 }

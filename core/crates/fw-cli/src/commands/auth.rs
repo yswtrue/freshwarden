@@ -188,7 +188,7 @@ pub(super) async fn run_login_command(
             email,
             password,
             two_factor,
-            new_device_otp: args.new_device_otp,
+            new_device_otp: args.new_device_otp.map(Zeroizing::new),
         }
     };
     let val = call_agent(client, req).await?;

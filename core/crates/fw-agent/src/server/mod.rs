@@ -17,8 +17,8 @@ use tokio::task::JoinSet;
 
 use crate::nm_scope::check_request_scope;
 use crate::protocol::{
-    read_frame, write_frame, AgentError, AgentEvent, AgentFrame, AgentRequest, AgentResponse,
-    EndpointKind, AGENT_PROTOCOL_VERSION,
+    read_frame, read_frame_timed, write_frame, AgentError, AgentEvent, AgentFrame, AgentRequest,
+    AgentResponse, EndpointKind, AGENT_PROTOCOL_VERSION, IPC_FRAME_READ_TIMEOUT,
 };
 use crate::ssh_agent::{self, SshApprovalDecision, SshGraceGrant, SshIdentityCache};
 use crate::ssh_transport::{self, SshAgentConfig, SshEndpointInfo, DEFAULT_SSH_APPROVAL_TIMEOUT};
@@ -26,7 +26,7 @@ use crate::transport::{self, LocalListener, LocalStream, PeerCredentials};
 
 use self::dispatch::dispatch_request;
 use self::events::{handle_subscribe_events, write_frame_timed};
-use self::passkey_uv::PasskeyUvDecision;
+use self::passkey_uv::PendingPasskeyUv;
 
 const EVENT_CHANNEL_CAPACITY: usize = 128;
 const MIN_LOCK_CHECK_INTERVAL_MS: u64 = 10;
@@ -45,7 +45,8 @@ pub(crate) struct PendingDesktopEdit {
 pub(crate) struct SessionGuardState {
     pub(crate) ephemeral_passkeys_created: usize,
     pub(crate) next_uv_request_id: u64,
-    pub(crate) pending_uv_approvals: HashMap<String, oneshot::Sender<PasskeyUvDecision>>,
+    pub(crate) pending_uv_approvals: HashMap<String, PendingPasskeyUv>,
+    pub(crate) pending_uv_attempts: HashMap<String, u32>,
     pub(crate) session_epoch: u64,
     pub(crate) next_ssh_request_id: u64,
     pub(crate) pending_ssh_approvals: HashMap<String, oneshot::Sender<SshApprovalDecision>>,
@@ -65,6 +66,7 @@ impl SessionGuardState {
     pub(crate) fn reset_on_lock(&mut self) {
         self.ephemeral_passkeys_created = 0;
         self.pending_uv_approvals.clear();
+        self.pending_uv_attempts.clear();
         self.session_epoch = self.session_epoch.wrapping_add(1);
         self.pending_ssh_approvals.clear();
         self.ssh_grace_grants.clear();
@@ -847,7 +849,7 @@ async fn handle_connection(
         }
         let next_frame = tokio::select! {
             _ = shutdown_rx.changed() => return Ok(()),
-            frame = read_frame::<_, AgentRequest>(&mut stream) => frame,
+            frame = read_frame_timed::<_, AgentRequest>(&mut stream, IPC_FRAME_READ_TIMEOUT) => frame,
         };
 
         let frame = match next_frame {

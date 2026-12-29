@@ -88,7 +88,7 @@ impl SecretStore for UnavailableSecretStore {
         &self,
         _account_id: &AccountId,
         _key: &str,
-    ) -> Result<Option<Vec<u8>>, StorageError> {
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
         Err(StorageError::SecretStore(
             "mobile SecretStore callback is not registered".to_string(),
         ))
@@ -278,7 +278,7 @@ impl EmbeddedCoreClient {
         }
     }
 
-    fn ensure_idle_watcher(&self) {
+    pub(crate) fn ensure_idle_watcher(&self) {
         let Ok(mut slot) = self.shutdown_tx.lock() else {
             return;
         };
@@ -365,12 +365,25 @@ impl EmbeddedCoreClient {
 
     async fn read_with_idle_check<T, F>(&self, f: F) -> Result<T, FrbError>
     where
-        F: FnOnce(&VaultCore) -> Result<T, CoreError>,
+        T: Send + 'static,
+        F: FnOnce(&VaultCore) -> Result<T, CoreError> + Send + 'static,
     {
+        let mut guard = self.core.clone().lock_owned().await;
         let (result, newly_locked) = {
-            let mut guard = self.core.lock().await;
-            let newly_locked = guard.check_idle_timeout();
-            (f(&guard).map_err(FrbError::from), newly_locked)
+            match tokio::task::spawn_blocking(move || {
+                let newly_locked = guard.check_idle_timeout();
+                let res = f(&guard).map_err(FrbError::from);
+                (res, newly_locked)
+            })
+            .await
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return Err(FrbError::Internal {
+                        message: format!("vault read task failed: {err}"),
+                    });
+                }
+            }
         };
         self.emit_if_locked(newly_locked);
         result
@@ -612,13 +625,20 @@ impl CoreClient for EmbeddedCoreClient {
         &self,
         account_id: &str,
     ) -> Result<SessionStatusDto, FrbError> {
-        let (was_unlocked, result, unlocked, snapshot) = {
-            let mut guard = self.core.lock().await;
+        let account = AccountId(account_id.to_string());
+        let mut guard = self.core.clone().lock_owned().await;
+        let (guard, was_unlocked, result) = tokio::task::spawn_blocking(move || {
             let was_unlocked = guard.is_unlocked();
-            let res = guard.unlock_with_biometrics(&AccountId(account_id.to_string()));
-            let unlocked = guard.is_unlocked();
-            (was_unlocked, res, unlocked, self.status_snapshot(&guard))
-        };
+            let res = guard.unlock_with_biometrics(&account);
+            (guard, was_unlocked, res)
+        })
+        .await
+        .map_err(|err| FrbError::Internal {
+            message: format!("biometric unlock task failed: {err}"),
+        })?;
+        let unlocked = guard.is_unlocked();
+        let snapshot = self.status_snapshot(&guard);
+        drop(guard);
         if let Err(err) = result {
             if was_unlocked && !unlocked {
                 self.record_debug_event("vault locked during biometric unlock attempt");
@@ -683,9 +703,10 @@ impl CoreClient for EmbeddedCoreClient {
     }
 
     async fn search_items(&self, query: &str) -> Result<Vec<VaultItemSummaryDto>, FrbError> {
-        self.read_with_idle_check(|guard| {
+        let query_owned = query.to_string();
+        self.read_with_idle_check(move |guard| {
             Ok(guard
-                .search_items(query)?
+                .search_items(&query_owned)?
                 .into_iter()
                 .map(summary_to_dto)
                 .collect())
@@ -694,9 +715,10 @@ impl CoreClient for EmbeddedCoreClient {
     }
 
     async fn match_uris(&self, url: &str) -> Result<Vec<VaultItemSummaryDto>, FrbError> {
-        self.read_with_idle_check(|guard| {
+        let url_owned = url.to_string();
+        self.read_with_idle_check(move |guard| {
             Ok(guard
-                .match_uris(url)?
+                .match_uris(&url_owned)?
                 .into_iter()
                 .map(summary_to_dto)
                 .collect())
@@ -705,15 +727,20 @@ impl CoreClient for EmbeddedCoreClient {
     }
 
     async fn record_item_use(&self, id: &str, used_at_ms: Option<i64>) -> Result<i64, FrbError> {
-        let (result, newly_locked) = {
-            let mut guard = self.core.lock().await;
+        let item_id = id.to_string();
+        let mut guard = self.core.clone().lock_owned().await;
+        let (result, newly_locked) = tokio::task::spawn_blocking(move || {
             let newly_locked = guard.check_idle_timeout();
             if newly_locked {
                 (Err(CoreError::Locked), true)
             } else {
-                (guard.record_item_use(id, used_at_ms), false)
+                (guard.record_item_use(&item_id, used_at_ms), false)
             }
-        };
+        })
+        .await
+        .map_err(|err| FrbError::Internal {
+            message: format!("record item use task failed: {err}"),
+        })?;
         self.emit_if_locked(newly_locked);
         let last_used_utc = result.map_err(FrbError::from)?;
         let _ = self.events_tx.send(VaultUiEvent::ItemUsed {
@@ -724,8 +751,11 @@ impl CoreClient for EmbeddedCoreClient {
     }
 
     async fn get_item(&self, id: &str) -> Result<VaultItemDto, FrbError> {
-        self.read_with_idle_check(|guard| Ok(item_to_dto(guard.get_item(id)?)))
-            .await
+        let item_id = id.to_string();
+        self.read_with_idle_check(move |guard| {
+            Ok(item_to_dto(guard.get_item_for_inspection(&item_id)?))
+        })
+        .await
     }
 
     async fn create_item(&self, item: NewVaultItemDto) -> Result<VaultItemDto, FrbError> {
@@ -871,8 +901,12 @@ impl CoreClient for EmbeddedCoreClient {
     }
 
     async fn biometric_status(&self) -> Result<BiometricStatusDto, FrbError> {
-        let guard = self.core.lock().await;
-        let status = guard.biometric_status();
+        let guard = self.core.clone().lock_owned().await;
+        let status = tokio::task::spawn_blocking(move || guard.biometric_status())
+            .await
+            .map_err(|err| FrbError::Internal {
+                message: format!("biometric status task failed: {err}"),
+            })?;
         Ok(BiometricStatusDto {
             available: status.available,
             enabled_by_user: status.enabled_by_user,
@@ -881,15 +915,19 @@ impl CoreClient for EmbeddedCoreClient {
     }
 
     async fn set_biometric_unlock(&self, enabled: bool) -> Result<BiometricStatusDto, FrbError> {
-        let (result, newly_locked) = {
-            let mut guard = self.core.lock().await;
+        let mut guard = self.core.clone().lock_owned().await;
+        let (result, newly_locked) = tokio::task::spawn_blocking(move || {
             let newly_locked = guard.check_idle_timeout();
             if newly_locked {
                 (Err(CoreError::Locked), true)
             } else {
                 (guard.set_biometric_unlock(enabled), false)
             }
-        };
+        })
+        .await
+        .map_err(|err| FrbError::Internal {
+            message: format!("set biometric unlock task failed: {err}"),
+        })?;
         self.emit_if_locked(newly_locked);
         let status = result.map_err(FrbError::from)?;
         Ok(BiometricStatusDto {
@@ -904,8 +942,9 @@ impl CoreClient for EmbeddedCoreClient {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        self.read_with_idle_check(|guard| {
-            let mut totp: TotpCode = guard.compute_totp(secret_or_uri, now)?;
+        let secret_owned = Zeroizing::new(secret_or_uri.to_string());
+        self.read_with_idle_check(move |guard| {
+            let mut totp: TotpCode = guard.compute_totp(secret_owned.as_str(), now)?;
             Ok(TotpCodeDto {
                 code: Zeroizing::new(std::mem::take(&mut totp.code)),
                 period: totp.period,
@@ -954,15 +993,19 @@ impl CoreClient for EmbeddedCoreClient {
             uv_verified: false,
             exclude_credential_ids: Vec::new(),
         };
-        let (result, newly_locked) = {
-            let mut guard = self.core.lock().await;
+        let mut guard = self.core.clone().lock_owned().await;
+        let (result, newly_locked) = tokio::task::spawn_blocking(move || {
             let newly_locked = guard.check_idle_timeout();
             if newly_locked {
                 (Err(CoreError::Locked), true)
             } else {
                 (guard.passkey_create(core_req), false)
             }
-        };
+        })
+        .await
+        .map_err(|err| FrbError::Internal {
+            message: format!("passkey create task failed: {err}"),
+        })?;
         if newly_locked {
             let _ = self.events_tx.send(VaultUiEvent::Locked);
         }
@@ -982,15 +1025,19 @@ impl CoreClient for EmbeddedCoreClient {
             uv_verified: false,
             allow_credential_ids: Vec::new(),
         };
-        let (result, newly_locked) = {
-            let mut guard = self.core.lock().await;
+        let mut guard = self.core.clone().lock_owned().await;
+        let (result, newly_locked) = tokio::task::spawn_blocking(move || {
             let newly_locked = guard.check_idle_timeout();
             if newly_locked {
                 (Err(CoreError::Locked), true)
             } else {
                 (guard.passkey_get_assertion_with_usage(core_req), false)
             }
-        };
+        })
+        .await
+        .map_err(|err| FrbError::Internal {
+            message: format!("passkey assert task failed: {err}"),
+        })?;
         if newly_locked {
             let _ = self.events_tx.send(VaultUiEvent::Locked);
         }
@@ -1060,8 +1107,8 @@ impl CoreClient for EmbeddedCoreClient {
             ExportFormatDto::Csv => ExportFormat::Csv,
             ExportFormatDto::EncryptedJson => ExportFormat::EncryptedJson,
         };
-        let (result, newly_locked) = {
-            let mut guard = self.core.lock().await;
+        let mut guard = self.core.clone().lock_owned().await;
+        let (result, newly_locked) = tokio::task::spawn_blocking(move || {
             let was_unlocked = guard.is_unlocked();
             let idle_locked = guard.check_idle_timeout();
             if idle_locked {
@@ -1074,7 +1121,11 @@ impl CoreClient for EmbeddedCoreClient {
                 );
                 (res, was_unlocked && !guard.is_unlocked())
             }
-        };
+        })
+        .await
+        .map_err(|err| FrbError::Internal {
+            message: format!("vault export task failed: {err}"),
+        })?;
         self.emit_if_locked(newly_locked);
         let data = result.map_err(FrbError::from)?;
         self.record_debug_event(&format!("exported vault ({})", core_fmt.as_str()));

@@ -57,6 +57,12 @@ export const requests = Object.freeze({
   }),
   passkeyCreate: (req) => ({ PasskeyCreate: { req } }),
   passkeyAssert: (req) => ({ PasskeyAssert: { req } }),
+  passkeyCancel: (requestId, origin = undefined) => ({
+    PasskeyCancel:
+      typeof origin === "string" && origin.length > 0
+        ? { request_id: requestId, origin }
+        : { request_id: requestId },
+  }),
   requestDesktopEdit: (draft) => ({ RequestDesktopEdit: { draft } }),
   requestDesktopUnlock: (reason = "browser_user_request") => ({
     RequestDesktopUnlock: { reason },
