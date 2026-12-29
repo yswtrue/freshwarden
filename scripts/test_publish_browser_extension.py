@@ -64,6 +64,27 @@ class PublishBrowserExtensionTests(unittest.TestCase):
             with self.assertRaisesRegex(pub.PublishError, "manifest.json at the ZIP root"):
                 pub.validate_extension_zip(nested_zip)
 
+    def test_validate_extension_zip_rejects_traversal_and_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            manifest = json.dumps({"manifest_version": 3, "name": "FW", "version": "0.4.2"})
+
+            traversal_zip = tmp_dir / "traversal.zip"
+            with zipfile.ZipFile(traversal_zip, "w") as zf:
+                zf.writestr("manifest.json", manifest)
+                zf.writestr("../evil.js", "// bad")
+            with self.assertRaisesRegex(pub.PublishError, "unsafe path"):
+                pub.validate_extension_zip(traversal_zip)
+
+            symlink_zip = tmp_dir / "symlink.zip"
+            with zipfile.ZipFile(symlink_zip, "w") as zf:
+                zf.writestr("manifest.json", manifest)
+                info = zipfile.ZipInfo("link.js")
+                info.external_attr = (0o120777 << 16)
+                zf.writestr(info, "/etc/passwd")
+            with self.assertRaisesRegex(pub.PublishError, "symlinks"):
+                pub.validate_extension_zip(symlink_zip)
+
     def test_chrome_skips_when_secrets_missing_and_fails_when_required(self):
         with tempfile.TemporaryDirectory() as tmp:
             zip_path = make_extension_zip(pathlib.Path(tmp))

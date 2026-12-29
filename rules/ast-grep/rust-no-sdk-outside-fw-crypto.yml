@@ -12,18 +12,18 @@ rule:
       has:
         kind: identifier
         stopBy: end
-        regex: '^bitwarden_(crypto|crypto_primitives|api_base|api_api|vault|core|encoding)$'
+        regex: '^bitwarden_[a-z0-9_]+$'
     - kind: extern_crate_declaration
       has:
         kind: identifier
         stopBy: end
-        regex: '^bitwarden_(crypto|crypto_primitives|api_base|api_api|vault|core|encoding)$'
+        regex: '^bitwarden_[a-z0-9_]+$'
     - all:
         - kind: scoped_identifier
         - has:
             kind: identifier
             stopBy: end
-            regex: '^bitwarden_(crypto|crypto_primitives|api_base|api_api|vault|core|encoding)$'
+            regex: '^bitwarden_[a-z0-9_]+$'
         - not:
             inside:
               any:
@@ -35,7 +35,7 @@ rule:
         - has:
             kind: identifier
             stopBy: end
-            regex: '^bitwarden_(crypto|crypto_primitives|api_base|api_api|vault|core|encoding)$'
+            regex: '^bitwarden_[a-z0-9_]+$'
         - not:
             inside:
               any:

@@ -17,7 +17,7 @@ param(
   [string]$OutDir = "",
   [string]$CertificatePath = "",
   [string]$CertificatePassword = "",
-  [string]$TimestampUrl = "http://timestamp.digicert.com",
+  [string]$TimestampUrl = "https://timestamp.digicert.com",
   [switch]$DryRun
 )
 
@@ -186,6 +186,7 @@ try {
   }
 
   [void]$sb.AppendLine('    <ComponentGroup Id="FlutterBundleFiles">')
+  $sha256 = [System.Security.Cryptography.SHA256]::Create()
   foreach ($f in $files) {
     $rel = $f.FullName.Substring($StageDir.Length).TrimStart('\', '/')
     if ($coreNames.Contains($rel)) { continue }
@@ -193,11 +194,16 @@ try {
     $relDir = Split-Path -Parent $rel
     $dirId = if ([string]::IsNullOrEmpty($relDir)) { 'INSTALLFOLDER' } else { $dirs[$relDir] }
     $escapedSrc = [System.Security.SecurityElement]::Escape($f.FullName)
-    $guid = [System.Guid]::NewGuid().ToString().ToUpperInvariant()
+    $normBytes = [System.Text.Encoding]::UTF8.GetBytes($rel.Replace('\', '/').ToLowerInvariant())
+    $hashBytes = $sha256.ComputeHash($normBytes)[0..15]
+    $hashBytes[6] = ($hashBytes[6] -band 0x0F) -bor 0x50
+    $hashBytes[8] = ($hashBytes[8] -band 0x3F) -bor 0x80
+    $guid = ([System.Guid]::new([byte[]]$hashBytes)).ToString().ToUpperInvariant()
     [void]$sb.AppendLine("      <Component Id=`"BundleCmp_$fileIndex`" Directory=`"$dirId`" Guid=`"$guid`">")
     [void]$sb.AppendLine("        <File Id=`"BundleFile_$fileIndex`" Source=`"$escapedSrc`" KeyPath=`"yes`" />")
     [void]$sb.AppendLine('      </Component>')
   }
+  $sha256.Dispose()
   [void]$sb.AppendLine('    </ComponentGroup>')
   [void]$sb.AppendLine('  </Fragment>')
   [void]$sb.AppendLine('</Wix>')
@@ -245,8 +251,14 @@ try {
     }
     Write-Host "==> Signing MSI with Authenticode certificate ($signtoolPath)"
     $signArgs = @('sign', '/fd', 'SHA256', '/tr', $TimestampUrl, '/td', 'SHA256', '/f', $CertificatePath)
-    if ($CertificatePassword) {
-      $signArgs += @('/p', $CertificatePassword)
+    $effectivePassword = $CertificatePassword
+    if (-not $effectivePassword -and $env:WINDOWS_SIGN_CERT_PASSWORD) {
+      $effectivePassword = $env:WINDOWS_SIGN_CERT_PASSWORD
+    } elseif ($CertificatePassword) {
+      Write-Warning 'Passing -CertificatePassword on the command line may expose it in process logs; prefer WINDOWS_SIGN_CERT_PASSWORD or a certificate store thumbprint.'
+    }
+    if ($effectivePassword) {
+      $signArgs += @('/p', $effectivePassword)
     }
     $signArgs += $MsiPath
     & $signtoolPath @signArgs

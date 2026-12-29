@@ -240,7 +240,7 @@ if command -v install_name_tool >/dev/null 2>&1; then
     if command -v codesign >/dev/null 2>&1; then
       codesign --remove-signature "${FRB_DEST}" >/dev/null 2>&1 || true
     fi
-    install_name_tool -id "@rpath/libfw_frb.dylib" "${FRB_DEST}" || true
+    install_name_tool -id "@rpath/libfw_frb.dylib" "${FRB_DEST}"
   fi
 fi
 
@@ -313,6 +313,10 @@ else
       -e "s|\$(TeamIdentifierPrefix)|${TEAM_ID}.|g" \
       -e "s|\$(AppIdentifierPrefix)|${TEAM_ID}.|g" \
       "${RUNNER_ENTITLEMENTS}" > "${RUNNER_ENTITLEMENTS_TO_SIGN}"
+    if grep -qE '\$\([^)]*\)' "${RUNNER_ENTITLEMENTS_TO_SIGN}"; then
+      echo "Unresolved entitlement token(s) remained in ${RUNNER_ENTITLEMENTS_TO_SIGN}" >&2
+      exit 1
+    fi
   fi
   codesign "${SIGN_ARGS[@]}" \
     --entitlements "${RUNNER_ENTITLEMENTS_TO_SIGN}" \

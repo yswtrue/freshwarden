@@ -15,13 +15,36 @@ rule:
     - pattern: globalThis.sessionStorage.$METHOD($$$)
     - pattern: self.localStorage.$METHOD($$$)
     - pattern: self.sessionStorage.$METHOD($$$)
-    - pattern: chrome.storage.local.set($$$)
-    - pattern: chrome.storage.sync.set($$$)
-    - pattern: chrome.storage.session.set($$$)
-    - pattern: browser.storage.local.set($$$)
-    - pattern: browser.storage.sync.set($$$)
-    - pattern: browser.storage.session.set($$$)
+    - pattern: window["localStorage"]
+    - pattern: window['localStorage']
+    - pattern: window["sessionStorage"]
+    - pattern: window['sessionStorage']
+    - pattern: globalThis["localStorage"]
+    - pattern: globalThis['localStorage']
+    - pattern: globalThis["sessionStorage"]
+    - pattern: globalThis['sessionStorage']
+    - pattern: chrome.storage.local.$METHOD($$$)
+    - pattern: chrome.storage.sync.$METHOD($$$)
+    - pattern: chrome.storage.session.$METHOD($$$)
+    - pattern: browser.storage.local.$METHOD($$$)
+    - pattern: browser.storage.sync.$METHOD($$$)
+    - pattern: browser.storage.session.$METHOD($$$)
+    - pattern: globalThis.chrome.storage.$AREA.$METHOD($$$)
+    - pattern: globalThis.browser.storage.$AREA.$METHOD($$$)
+    - pattern: self.chrome.storage.$AREA.$METHOD($$$)
+    - pattern: self.browser.storage.$AREA.$METHOD($$$)
     - pattern: indexedDB.open($$$)
     - pattern: window.indexedDB.open($$$)
     - pattern: globalThis.indexedDB.open($$$)
     - pattern: self.indexedDB.open($$$)
+    - pattern: caches.$METHOD($$$)
+    - pattern: window.caches.$METHOD($$$)
+    - pattern: globalThis.caches.$METHOD($$$)
+    - pattern: navigator.storage.$METHOD($$$)
+    - pattern: document.cookie
+    - pattern: document["cookie"]
+    - pattern: document['cookie']
+    - pattern: crypto.subtle.$METHOD($$$)
+    - pattern: globalThis.crypto.subtle.$METHOD($$$)
+    - pattern: window.crypto.subtle.$METHOD($$$)
+    - pattern: self.crypto.subtle.$METHOD($$$)

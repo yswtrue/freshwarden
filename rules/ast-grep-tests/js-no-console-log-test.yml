@@ -17,3 +17,9 @@ invalid:
     console.error('error secret');
   - |
     console.warn('warn secret');
+  - |
+    console.table([{ secret: 1 }]);
+  - |
+    globalThis.console.log('secret');
+  - |
+    window.console.warn('secret');

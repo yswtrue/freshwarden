@@ -115,6 +115,11 @@ class TestGitIntegration(unittest.TestCase):
             self.assertEqual(
                 MOD.resolve_previous_tag("v0.2.0-beta.2", "HEAD", repo), "v0.2.0-beta.1"
             )
+            # After tagging final v0.2.0, prerelease v0.2.1-beta.1 picks v0.2.0 (not v0.2.0-beta.1)
+            _git(repo, "tag", "v0.2.0")
+            self.assertEqual(
+                MOD.resolve_previous_tag("v0.2.1-beta.1", "HEAD", repo), "v0.2.0"
+            )
 
     def test_cli_end_to_end_and_empty_range(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

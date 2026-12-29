@@ -194,7 +194,7 @@ FreshWarden Post-Install Steps
 EOF
 
 INSTALLED_SIZE_KB="$(du -sk "${STAGE}/usr" | awk '{print $1}')"
-DEB_VERSION="${VERSION/-/\~}"
+DEB_VERSION="${VERSION//-/\~}"
 
 cat > "${STAGE}/DEBIAN/control" <<EOF
 Package: freshwarden
@@ -258,6 +258,10 @@ dpkg-deb --build --root-owner-group "${STAGE}" "${DEB_PATH}"
 
 if command -v sha256sum >/dev/null 2>&1; then
   (cd "${OUT_DIR}" && sha256sum "$(basename "${DEB_PATH}")" > "$(basename "${DEB_PATH}").sha256")
+elif command -v shasum >/dev/null 2>&1; then
+  (cd "${OUT_DIR}" && shasum -a 256 "$(basename "${DEB_PATH}")" > "$(basename "${DEB_PATH}").sha256")
+else
+  echo "WARNING: neither sha256sum nor shasum found; skipping .sha256 checksum." >&2
 fi
 
 echo "==> Built Debian package: ${DEB_PATH}"

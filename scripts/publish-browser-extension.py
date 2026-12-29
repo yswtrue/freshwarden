@@ -11,6 +11,8 @@ import argparse
 import json
 import os
 import pathlib
+import posixpath
+import stat
 import sys
 import time
 import urllib.error
@@ -63,7 +65,17 @@ def validate_extension_zip(zip_path: pathlib.Path) -> dict[str, Any]:
         raise PublishError(f"Extension archive not found: {zip_path}")
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
-            names = zf.namelist()
+            infos = zf.infolist()
+            names = [info.filename for info in infos]
+            for info in infos:
+                name = info.filename
+                mode = (info.external_attr >> 16) & 0o170000
+                if mode == stat.S_IFLNK:
+                    raise PublishError(f"Extension archive must not contain symlinks: {name}")
+                normalized = name.replace("\\", "/")
+                parts = normalized.split("/")
+                if normalized.startswith("/") or ".." in parts or posixpath.normpath(normalized).startswith(".."):
+                    raise PublishError(f"Extension archive contains unsafe path: {name}")
             if "manifest.json" not in names:
                 nested = [n for n in names if n.endswith("/manifest.json")]
                 hint = f" (found nested: {nested[0]})" if nested else ""
@@ -300,7 +312,7 @@ def _poll_edge_operation(
             for key in ("errorCode", "message", "errors"):
                 if payload.get(key):
                     detail_parts.append(f"{key}={payload[key]!r}")
-            detail = _redact(", ".join(detail_parts), secrets)
+            detail = _redact(", ".join(detail_parts)[:500], secrets)
             raise PublishError(f"Edge Add-ons {context} failed: {detail or 'unknown error'}")
         if time.monotonic() >= deadline:
             raise PublishError(

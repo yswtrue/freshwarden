@@ -10,3 +10,39 @@ snapshots:
       style: secondary
       start: 18
       end: 23
+  "void logStderr() {\n  stderr.write('bad');\n}\n":
+    labels:
+    - source: stderr.write('bad')
+      style: primary
+      start: 21
+      end: 40
+    - source: stderr
+      style: secondary
+      start: 21
+      end: 27
+    - source: write
+      style: secondary
+      start: 28
+      end: 33
+    - source: stderr.write
+      style: secondary
+      start: 21
+      end: 33
+  "void logStdout() {\n  stdout.writeln('bad');\n}\n":
+    labels:
+    - source: stdout.writeln('bad')
+      style: primary
+      start: 21
+      end: 42
+    - source: stdout
+      style: secondary
+      start: 21
+      end: 27
+    - source: writeln
+      style: secondary
+      start: 28
+      end: 35
+    - source: stdout.writeln
+      style: secondary
+      start: 21
+      end: 35

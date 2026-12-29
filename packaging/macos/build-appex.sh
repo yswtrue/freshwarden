@@ -68,6 +68,16 @@ validate_team_id() {
   fi
 }
 
+assert_no_unresolved_entitlement_tokens() {
+  local plist_path="$1"
+  if grep -qE '\$\([^)]*\)' "${plist_path}"; then
+    local unresolved
+    unresolved="$(grep -oE '\$\([^)]*\)' "${plist_path}" | sort -u | tr '\n' ' ' || true)"
+    echo "Unresolved entitlement token(s) in ${plist_path}: ${unresolved}" >&2
+    return 1
+  fi
+}
+
 expand_entitlements() {
   local src="$1"
   local dst="$2"
@@ -81,6 +91,10 @@ expand_entitlements() {
     -e "s|\$(TeamIdentifierPrefix)|${tid}.|g" \
     -e "s|\$(AppIdentifierPrefix)|${tid}.|g" \
     "${src}" > "${dst}"
+  if ! assert_no_unresolved_entitlement_tokens "${dst}"; then
+    rm -f "${dst}"
+    exit 1
+  fi
 }
 
 while [[ $# -gt 0 ]]; do

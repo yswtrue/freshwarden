@@ -381,8 +381,6 @@ def locate_sdk_checkout(
         head = _git_head_rev(cand)
         if head == sdk_rev:
             return cand
-    if len(candidates) == 1:
-        return candidates[0]
     return None
 
 

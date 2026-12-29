@@ -18,6 +18,18 @@ snapshots:
       style: primary
       start: 0
       end: 36
+  "caches.open('fw');\n":
+    labels:
+    - source: caches.open('fw')
+      style: primary
+      start: 0
+      end: 17
+  "chrome.storage.local.get('k');\n":
+    labels:
+    - source: chrome.storage.local.get('k')
+      style: primary
+      start: 0
+      end: 29
   "chrome.storage.local.set({ k: 'v' });\n":
     labels:
     - source: "chrome.storage.local.set({ k: 'v' })"
@@ -36,6 +48,30 @@ snapshots:
       style: primary
       start: 0
       end: 35
+  "crypto.subtle.digest('SHA-256', data);\n":
+    labels:
+    - source: crypto.subtle.digest('SHA-256', data)
+      style: primary
+      start: 0
+      end: 37
+  "document.cookie = 'k=v';\n":
+    labels:
+    - source: document.cookie
+      style: primary
+      start: 0
+      end: 15
+  "document[\"cookie\"] = 'k=v';\n":
+    labels:
+    - source: document["cookie"]
+      style: primary
+      start: 0
+      end: 18
+  "globalThis.chrome.storage.local.set({ k: 'v' });\n":
+    labels:
+    - source: "globalThis.chrome.storage.local.set({ k: 'v' })"
+      style: primary
+      start: 0
+      end: 47
   "globalThis.indexedDB.open('fw', 1);\n":
     labels:
     - source: globalThis.indexedDB.open('fw', 1)
@@ -66,12 +102,30 @@ snapshots:
       style: primary
       start: 0
       end: 30
+  "navigator.storage.getDirectory();\n":
+    labels:
+    - source: navigator.storage.getDirectory()
+      style: primary
+      start: 0
+      end: 32
+  "self.crypto.subtle.digest('SHA-256', data);\n":
+    labels:
+    - source: self.crypto.subtle.digest('SHA-256', data)
+      style: primary
+      start: 0
+      end: 42
   "sessionStorage.setItem('k', 'v');\n":
     labels:
     - source: sessionStorage.setItem('k', 'v')
       style: primary
       start: 0
       end: 32
+  "window.crypto.subtle.digest('SHA-256', data);\n":
+    labels:
+    - source: window.crypto.subtle.digest('SHA-256', data)
+      style: primary
+      start: 0
+      end: 44
   "window.indexedDB.open('fw', 1);\n":
     labels:
     - source: window.indexedDB.open('fw', 1)
@@ -90,3 +144,9 @@ snapshots:
       style: primary
       start: 0
       end: 39
+  "window[\"localStorage\"];\n":
+    labels:
+    - source: window["localStorage"]
+      style: primary
+      start: 0
+      end: 22

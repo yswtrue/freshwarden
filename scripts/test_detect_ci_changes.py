@@ -164,6 +164,25 @@ class DetectCiChangesTests(unittest.TestCase):
             },
         )
 
+    def test_mise_and_lefthook_changes_trigger_expected_jobs(self):
+        for path in ("mise.toml", "mise.lock"):
+            flags = det.classify_paths([path])
+            self.assertEqual(
+                flags,
+                {
+                    "lint": True,
+                    "rust": True,
+                    "license": True,
+                    "flutter": True,
+                    "browser": True,
+                    "nix": False,
+                },
+                msg=path,
+            )
+        lh = det.classify_paths(["lefthook.yml"])
+        self.assertTrue(lh["lint"])
+        self.assertFalse(lh["rust"])
+
     def test_all_flag_and_zero_sha_fail_safe(self):
         self.assertIsNone(det.resolve_changed_paths(det.ZERO_SHA, "HEAD"))
         self.assertIsNone(det.resolve_changed_paths("", "HEAD"))

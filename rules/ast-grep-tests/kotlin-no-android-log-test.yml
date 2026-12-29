@@ -23,3 +23,9 @@ invalid:
     fun bad8() { System.out.println("secret") }
   - |
     fun bad9() { System.err.println("secret") }
+  - |
+    fun bad10() { kotlin.io.println("secret") }
+  - |
+    fun bad11(e: Exception) { e.printStackTrace() }
+  - |
+    fun bad12() { System.out.printf("%s", "secret") }

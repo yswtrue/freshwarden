@@ -6,6 +6,24 @@ snapshots:
       style: primary
       start: 12
       end: 33
+  "fun bad10() { kotlin.io.println(\"secret\") }\n":
+    labels:
+    - source: kotlin.io.println("secret")
+      style: primary
+      start: 14
+      end: 41
+  "fun bad11(e: Exception) { e.printStackTrace() }\n":
+    labels:
+    - source: e.printStackTrace()
+      style: primary
+      start: 26
+      end: 45
+  "fun bad12() { System.out.printf(\"%s\", \"secret\") }\n":
+    labels:
+    - source: System.out.printf("%s", "secret")
+      style: primary
+      start: 14
+      end: 47
   "fun bad2() { Log.e(\"FW\", \"secret\") }\n":
     labels:
     - source: Log.e("FW", "secret")

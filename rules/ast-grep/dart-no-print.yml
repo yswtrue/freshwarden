@@ -7,8 +7,22 @@ files:
 ignores:
   - "app/lib/bridge/generated/**"
 rule:
-  kind: call_expression
-  has:
-    field: function
-    kind: identifier
-    regex: "^print$"
+  any:
+    - kind: call_expression
+      has:
+        field: function
+        kind: identifier
+        regex: "^print$"
+    - kind: call_expression
+      has:
+        field: function
+        kind: member_expression
+        all:
+          - has:
+              field: object
+              kind: identifier
+              regex: "^(stdout|stderr)$"
+          - has:
+              field: property
+              kind: identifier
+              regex: "^write(ln|All|CharCode)?$"

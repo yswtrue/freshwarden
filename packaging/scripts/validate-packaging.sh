@@ -217,7 +217,7 @@ for base in [root / "packaging", root / "scripts", root / ".github" / "workflows
     if not base.exists():
         continue
     for p in sorted(base.rglob("*")):
-        if p.is_file() and p.suffix in {".sh", ".ps1", ".py", ".wxs", ".xml", ".yml", ".yaml", ".desktop", ".service"}:
+        if p.is_file() and p.suffix in {".sh", ".ps1", ".py", ".wxs", ".xml", ".yml", ".yaml", ".desktop", ".service", ".policy", ".json", ".mjs"}:
             check_no_dev_paths(p, allow_regex_self=(p.name == "validate-packaging.sh"))
 
 # Plists & entitlements under app/macos/
@@ -473,7 +473,7 @@ for rel_str, keywords in [
 
 # GitHub workflows checks
 wf_dir = root / ".github/workflows"
-for wf_name in ("ci.yml", "release.yml"):
+for wf_name in ("ci.yml", "release.yml", "nix-cache.yml"):
     p = wf_dir / wf_name
     if not p.is_file():
         continue
@@ -543,6 +543,37 @@ for wf_name in ("ci.yml", "release.yml"):
             fail("ci.yml: must stay static-checks/unit-tests only (no flutter build)")
         else:
             ok("ci.yml: excludes full flutter build jobs")
+
+    if wf_name == "nix-cache.yml":
+        top_section = text.split("\njobs:", 1)[0]
+        if re.search(r"(?m)^permissions:\s*\n\s+contents:\s*read\s*$", top_section):
+            ok("nix-cache.yml: top-level permissions restricted to contents: read")
+        else:
+            fail("nix-cache.yml: top-level permissions must be contents: read")
+
+        expr_lines = []
+        in_run_block = False
+        run_indent = 0
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if not line.strip():
+                continue
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+            if in_run_block:
+                if indent > run_indent:
+                    if "${{" in line:
+                        expr_lines.append(lineno)
+                    continue
+                in_run_block = False
+            if re.match(r"^run:\s*[|>][+-]?\s*$", stripped):
+                in_run_block = True
+                run_indent = indent
+            elif stripped.startswith("run:") and "${{" in stripped:
+                expr_lines.append(lineno)
+        if expr_lines:
+            fail(f"nix-cache.yml: inline ${{{{ }}}} interpolation inside run: at lines {expr_lines}")
+        else:
+            ok("nix-cache.yml: zero inline ${{ }} interpolation in run: lines")
 
     if wf_name == "release.yml":
         req_rel = (
@@ -668,6 +699,14 @@ else:
                     f"browser/{manifest_name} version {m_ver!r} != expected {base_ver!r} (from Cargo.toml {cargo_ver!r})"
                 )
 
+        browser_pkg_path = root / "browser" / "package.json"
+        if browser_pkg_path.is_file():
+            bp_ver = json.loads(browser_pkg_path.read_text(encoding="utf-8")).get("version", "")
+            if bp_ver != base_ver:
+                parity_errors.append(
+                    f"browser/package.json version {bp_ver!r} != expected {base_ver!r} (from Cargo.toml {cargo_ver!r})"
+                )
+
         appx_path = root / "packaging" / "windows" / "AppxManifest.xml"
         appx_root = ET.fromstring(appx_path.read_text(encoding="utf-8"))
         appx_identity = None
@@ -744,6 +783,13 @@ if matrix_path.is_file():
         known_tests.update(
             re.findall(r"\btest(?:Widgets)?\(\s*['\"]([^'\"]+)['\"]", dart_text)
         )
+    browser_test_dir = root / "browser" / "test"
+    if browser_test_dir.is_dir():
+        for js_file in browser_test_dir.rglob("*.mjs"):
+            js_text = js_file.read_text(encoding="utf-8")
+            known_tests.update(
+                re.findall(r"\btest\(\s*['\"]([^'\"]+)['\"]", js_text)
+            )
 
     # Strip fenced code blocks before extracting backticked test names.
     prose_text = re.sub(r"```.*?```", "", matrix_text, flags=re.DOTALL)

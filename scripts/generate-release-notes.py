@@ -76,7 +76,7 @@ def resolve_end_ref(tag: str, repo_dir: pathlib.Path) -> str:
 
 def resolve_previous_tag(tag: str, end_ref: str, repo_dir: pathlib.Path) -> str | None:
     res = _run_git(
-        ["tag", "--merged", end_ref, "--list", "v*", "--sort=-v:refname"],
+        ["-c", "versionsort.suffix=-", "tag", "--merged", end_ref, "--list", "v*", "--sort=-v:refname"],
         repo_dir,
     )
     candidates = [line.strip() for line in res.stdout.splitlines() if line.strip() and line.strip() != tag]

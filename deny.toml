@@ -1,3 +1,22 @@
+[advisories]
+version = 2
+yanked = "warn"
+ignore = [
+    # chrono is pulled transitively by upstream bitwarden-logging and schemars (unmaintained advisory only, no vulnerability).
+    { id = "RUSTSEC-2026-0543", reason = "Transitive unmaintained advisory from bitwarden-logging and schemars; no drop-in upstream replacement yet." },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "warn"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/bitwarden/sdk-internal"]
+
 [licenses]
 version = 2
 confidence-threshold = 0.8

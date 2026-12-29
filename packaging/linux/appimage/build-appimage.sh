@@ -5,7 +5,7 @@ set -euo pipefail
 #   - freshwarden (Flutter Linux release bundle + libfw_frb.so)
 #   - fw-agent (background vault & SSH Agent daemon)
 #   - fw (CLI + Native Messaging host bridge)
-#   - desktop entry, icon, systemd user unit, browser/dist/{chrome,firefox}
+#   - desktop entry, icon, browser/dist/{chrome,firefox}
 #
 # Usage:
 #   packaging/linux/appimage/build-appimage.sh [--version VER] [--arch x86_64|aarch64]
@@ -96,6 +96,9 @@ if [[ -z "${FLUTTER_BUNDLE}" ]]; then
   else
     FLUTTER_BUNDLE="${REPO_ROOT}/app/build/linux/x64/release/bundle"
   fi
+fi
+if [[ "${ARCH}" == "arm64" ]]; then
+  ARCH="aarch64"
 fi
 
 DESKTOP_SRC="${REPO_ROOT}/packaging/linux/deb/freshwarden.desktop"
@@ -218,6 +221,10 @@ ARCH="${ARCH}" "${APPIMAGETOOL}" --no-appstream "${APPDIR}" "${OUT_APPIMAGE}"
 
 if command -v sha256sum >/dev/null 2>&1; then
   (cd "${OUT_DIR}" && sha256sum "$(basename "${OUT_APPIMAGE}")" > "$(basename "${OUT_APPIMAGE}").sha256")
+elif command -v shasum >/dev/null 2>&1; then
+  (cd "${OUT_DIR}" && shasum -a 256 "$(basename "${OUT_APPIMAGE}")" > "$(basename "${OUT_APPIMAGE}").sha256")
+else
+  echo "WARNING: neither sha256sum nor shasum found; skipping .sha256 checksum." >&2
 fi
 
 echo "==> Built AppImage: ${OUT_APPIMAGE}"

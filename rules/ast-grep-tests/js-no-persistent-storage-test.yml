@@ -34,3 +34,23 @@ invalid:
     window.indexedDB.open('fw', 1);
   - |
     globalThis.indexedDB.open('fw', 1);
+  - |
+    chrome.storage.local.get('k');
+  - |
+    globalThis.chrome.storage.local.set({ k: 'v' });
+  - |
+    window["localStorage"];
+  - |
+    caches.open('fw');
+  - |
+    navigator.storage.getDirectory();
+  - |
+    document.cookie = 'k=v';
+  - |
+    document["cookie"] = 'k=v';
+  - |
+    crypto.subtle.digest('SHA-256', data);
+  - |
+    window.crypto.subtle.digest('SHA-256', data);
+  - |
+    self.crypto.subtle.digest('SHA-256', data);

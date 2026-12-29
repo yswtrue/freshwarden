@@ -32,6 +32,9 @@ LINT_FILES = frozenset(
         "Cargo.toml",
         "Cargo.lock",
         "deny.toml",
+        "mise.toml",
+        "mise.lock",
+        "lefthook.yml",
         "PRIVACY.md",
         "docs/compatibility-matrix.md",
         "docs/linux-flatpak-sandbox.md",
@@ -47,6 +50,8 @@ RUST_FILES = frozenset(
         "Cargo.toml",
         "Cargo.lock",
         "rust-toolchain.toml",
+        "mise.toml",
+        "mise.lock",
         ".github/workflows/ci.yml",
         "scripts/detect-ci-changes.py",
     }
@@ -57,6 +62,8 @@ LICENSE_FILES = frozenset(
         "Cargo.toml",
         "Cargo.lock",
         "deny.toml",
+        "mise.toml",
+        "mise.lock",
         ".github/workflows/ci.yml",
         "scripts/detect-ci-changes.py",
     }
@@ -66,6 +73,7 @@ FLUTTER_PREFIXES = ("app/", "core/crates/fw-frb/")
 FLUTTER_FILES = frozenset(
     {
         "mise.toml",
+        "mise.lock",
         ".github/workflows/ci.yml",
         "scripts/detect-ci-changes.py",
     }
@@ -75,6 +83,7 @@ BROWSER_PREFIXES = ("browser/",)
 BROWSER_FILES = frozenset(
     {
         "mise.toml",
+        "mise.lock",
         ".github/workflows/ci.yml",
         "scripts/detect-ci-changes.py",
     }

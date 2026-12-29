@@ -275,6 +275,30 @@ class BitwardenToolsTests(unittest.TestCase):
             self.assertFalse(result.ok)
             self.assertTrue(any("sdk_rev mismatch" in err for err in result.errors))
 
+    def test_locate_sdk_checkout_does_not_return_mismatched_single_candidate(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cargo_home = pathlib.Path(tmp) / "cargo"
+            cand = cargo_home / "git" / "checkouts" / "sdk-internal-deadbeef" / SYNTHETIC_REV[:7]
+            cand.mkdir(parents=True)
+            old_cargo_home = os.environ.get("CARGO_HOME")
+            old_home = os.environ.get("HOME")
+            try:
+                os.environ["CARGO_HOME"] = str(cargo_home)
+                os.environ["HOME"] = str(pathlib.Path(tmp) / "home")
+                # No valid git repo HEAD matching SYNTHETIC_REV -> must return None
+                self.assertIsNone(audit_mod.locate_sdk_checkout(SYNTHETIC_REV))
+            finally:
+                if old_cargo_home is None:
+                    os.environ.pop("CARGO_HOME", None)
+                else:
+                    os.environ["CARGO_HOME"] = old_cargo_home
+                if old_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old_home
+
 
 if __name__ == "__main__":
     unittest.main()

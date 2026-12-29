@@ -29,7 +29,7 @@ jobs:
       nix: ${{ steps.detect.outputs.nix }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
 
@@ -56,11 +56,11 @@ jobs:
     steps:
       - name: Checkout repository
         if: needs.changes.outputs.lint == 'true'
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Setup Node.js 24
         if: needs.changes.outputs.lint == 'true'
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "24"
 
@@ -95,11 +95,11 @@ jobs:
     steps:
       - name: Checkout repository
         if: needs.changes.outputs.rust == 'true'
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Install Rust toolchain
         if: needs.changes.outputs.rust == 'true'
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.1"
           components: clippy, rustfmt
@@ -107,13 +107,13 @@ jobs:
 
       - name: Cache Rust build artifacts
         if: needs.changes.outputs.rust == 'true'
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ci-rust
 
       - name: Cache Android NDK 28.2.13676358
         if: needs.changes.outputs.rust == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /usr/local/lib/android/sdk/ndk/28.2.13676358
           key: android-ndk-28.2.13676358
@@ -130,9 +130,16 @@ jobs:
           NDK_DIR="${SDK_ROOT}/ndk/${TARGET_NDK}"
           if [ ! -d "${NDK_DIR}" ]; then
             SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
-            yes | "${SDKMANAGER}" --install "ndk;${TARGET_NDK}" || true
+            set +o pipefail
+            yes | "${SDKMANAGER}" --install "ndk;${TARGET_NDK}"
+            SDK_RC=$?
+            set -o pipefail
+            if [ "${SDK_RC}" -ne 0 ]; then
+              echo "sdkmanager failed to install Android NDK ${TARGET_NDK} (exit ${SDK_RC})" >&2
+              exit "${SDK_RC}"
+            fi
           fi
-          if [ ! -d "${NDK_DIR}" ]; then
+          if [ ! -f "${NDK_DIR}/source.properties" ] || [ ! -x "${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang" ]; then
             echo "Failed to install Android NDK ${TARGET_NDK} at ${NDK_DIR}" >&2
             exit 1
           fi
@@ -156,6 +163,18 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         run: cargo clippy --target aarch64-linux-android -p fw-frb -p fw-ffi -- -D warnings
 
+      - name: Compile-check Android JNI shim (fw_ffi_jni.c)
+        if: needs.changes.outputs.rust == 'true'
+        run: |
+          CLANG="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          if [ ! -x "${CLANG}" ]; then
+            echo "aarch64-linux-android26-clang not found at ${CLANG}" >&2
+            exit 1
+          fi
+          "${CLANG}" -fsyntax-only -Wall -Wextra -Werror -std=c11 \
+            -I core/crates/fw-ffi/include \
+            app/android/app/src/main/cpp/fw_ffi_jni.c
+
       - name: Run workspace unit and integration tests
         if: needs.changes.outputs.rust == 'true'
         run: cargo test --workspace --quiet
@@ -175,15 +194,15 @@ jobs:
     steps:
       - name: Checkout repository
         if: needs.changes.outputs.license == 'true'
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Check crate licenses
         if: needs.changes.outputs.license == 'true'
-        uses: EmbarkStudios/cargo-deny-action@v2
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           cargo-deny-version: "0.22.3"
           command: check
-          command-arguments: licenses
+          command-arguments: advisories bans licenses sources
 
       - name: Skip when unchanged
         if: needs.changes.outputs.license != 'true'
@@ -196,11 +215,11 @@ jobs:
     steps:
       - name: Checkout repository
         if: needs.changes.outputs.flutter == 'true'
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Setup Flutter 3.50.4
         if: needs.changes.outputs.flutter == 'true'
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: "3.50.4"
           channel: stable
@@ -247,11 +266,11 @@ jobs:
     steps:
       - name: Checkout repository
         if: needs.changes.outputs.browser == 'true'
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Setup Node.js 24
         if: needs.changes.outputs.browser == 'true'
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "24"
 

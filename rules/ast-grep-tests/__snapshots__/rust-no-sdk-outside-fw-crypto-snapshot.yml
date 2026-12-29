@@ -100,6 +100,16 @@ snapshots:
       style: secondary
       start: 4
       end: 22
+  "use bitwarden_send::Send;\n":
+    labels:
+    - source: use bitwarden_send::Send;
+      style: primary
+      start: 0
+      end: 25
+    - source: bitwarden_send
+      style: secondary
+      start: 4
+      end: 18
   "use bitwarden_vault::Cipher;\n":
     labels:
     - source: use bitwarden_vault::Cipher;

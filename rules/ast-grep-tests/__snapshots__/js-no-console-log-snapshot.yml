@@ -30,6 +30,12 @@ snapshots:
       style: primary
       start: 0
       end: 27
+  "console.table([{ secret: 1 }]);\n":
+    labels:
+    - source: "console.table([{ secret: 1 }])"
+      style: primary
+      start: 0
+      end: 30
   "console.trace('trace secret');\n":
     labels:
     - source: console.trace('trace secret')
@@ -42,3 +48,15 @@ snapshots:
       style: primary
       start: 0
       end: 27
+  "globalThis.console.log('secret');\n":
+    labels:
+    - source: globalThis.console.log('secret')
+      style: primary
+      start: 0
+      end: 32
+  "window.console.warn('secret');\n":
+    labels:
+    - source: window.console.warn('secret')
+      style: primary
+      start: 0
+      end: 29

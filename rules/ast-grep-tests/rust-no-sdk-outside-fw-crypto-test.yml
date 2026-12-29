@@ -27,3 +27,5 @@ invalid:
     pub fn leak() { let _ = bitwarden_crypto::MasterKey::new(); }
   - |
     pub fn leak_type(x: bitwarden_vault::Cipher) -> bitwarden_vault::Cipher { x }
+  - |
+    use bitwarden_send::Send;

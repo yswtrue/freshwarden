@@ -1,5 +1,17 @@
 id: rust-no-unwrap-in-ffi
 snapshots:
+  "pub fn check(x: i32) { assert_eq!(x, 1); }\n":
+    labels:
+    - source: assert_eq!(x, 1)
+      style: primary
+      start: 23
+      end: 39
+  "pub fn fail() { ::core::panic!(\"boom\"); }\n":
+    labels:
+    - source: "::core::panic!(\"boom\")"
+      style: primary
+      start: 16
+      end: 38
   "pub fn fail() { panic!(\"boom\"); }\n":
     labels:
     - source: panic!("boom")
@@ -48,3 +60,9 @@ snapshots:
       style: primary
       start: 43
       end: 57
+  "pub unsafe fn parse(x: Option<i32>) -> i32 { x.unwrap_unchecked() }\n":
+    labels:
+    - source: x.unwrap_unchecked()
+      style: primary
+      start: 45
+      end: 65

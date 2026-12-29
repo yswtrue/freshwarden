@@ -40,7 +40,7 @@ jobs:
       target_tag: ${{ steps.ver.outputs.target_tag }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Validate packaging scripts, manifests, docs, and workflows
         run: |
@@ -162,10 +162,10 @@ jobs:
     if: needs.validate.outputs.is_backfill != 'true'
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "24"
 
@@ -185,7 +185,7 @@ jobs:
           (cd dist/browser && sha256sum *.zip > browser-SHA256SUMS.txt)
 
       - name: Upload browser extension artifacts
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: freshwarden-browser
           path: |
@@ -199,10 +199,10 @@ jobs:
     if: needs.validate.outputs.is_backfill != 'true'
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Download built browser bundles
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: freshwarden-browser
           path: tmp-browser
@@ -230,17 +230,17 @@ jobs:
             libsecret-1-dev libx11-dev libxi-dev libxdo-dev xdotool
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.1"
 
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-linux
 
       - name: Setup Flutter 3.50.4
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: "3.50.4"
           channel: stable
@@ -295,7 +295,7 @@ jobs:
           fi
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: freshwarden-linux
           path: dist/linux/*
@@ -316,24 +316,24 @@ jobs:
       FW_CARGO_TARGET: aarch64-apple-darwin
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ needs.validate.outputs.target_tag }}
 
       - name: Install Rust toolchain and Apple Silicon / iOS targets
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.1"
           targets: aarch64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim
 
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-apple-arm64
           cache-on-failure: true
 
       - name: Cache Flutter Pub & CocoaPods
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.pub-cache
@@ -343,7 +343,7 @@ jobs:
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-flutter-pods-
 
       - name: Setup Flutter 3.50.4
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: "3.50.4"
           channel: stable
@@ -486,13 +486,13 @@ jobs:
           fi
 
       - name: Upload macOS artifacts
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: freshwarden-macos
           path: dist/macos/*
 
       - name: Upload iOS artifacts
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: freshwarden-ios
           path: dist/ios/*
@@ -505,10 +505,10 @@ jobs:
     if: needs.validate.outputs.is_backfill != 'true'
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Download built browser bundles
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: freshwarden-browser
           path: tmp-browser
@@ -531,17 +531,17 @@ jobs:
           }
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.1"
 
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-windows
 
       - name: Setup Flutter 3.50.4
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: "3.50.4"
           channel: stable
@@ -587,7 +587,7 @@ jobs:
           }
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: freshwarden-windows
           path: dist/windows/*
@@ -599,10 +599,10 @@ jobs:
     if: needs.validate.outputs.is_backfill != 'true'
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Setup JDK 17
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: "17"
@@ -610,25 +610,25 @@ jobs:
           cache-dependency-path: app/android/**/*.gradle*
 
       - name: Install Rust Android target
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.1"
           targets: aarch64-linux-android
 
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-android
 
       - name: Setup Flutter 3.50.4
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: "3.50.4"
           channel: stable
           cache: true
 
       - name: Cache Android NDK 28.2.13676358
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /usr/local/lib/android/sdk/ndk/28.2.13676358
           key: android-ndk-28.2.13676358
@@ -644,9 +644,16 @@ jobs:
           NDK_DIR="${SDK_ROOT}/ndk/${TARGET_NDK}"
           if [ ! -d "${NDK_DIR}" ]; then
             SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
-            yes | "${SDKMANAGER}" --install "ndk;${TARGET_NDK}" || true
+            set +o pipefail
+            yes | "${SDKMANAGER}" --install "ndk;${TARGET_NDK}"
+            SDK_RC=$?
+            set -o pipefail
+            if [ "${SDK_RC}" -ne 0 ]; then
+              echo "sdkmanager failed to install Android NDK ${TARGET_NDK} (exit ${SDK_RC})" >&2
+              exit "${SDK_RC}"
+            fi
           fi
-          if [ ! -d "${NDK_DIR}" ]; then
+          if [ ! -f "${NDK_DIR}/source.properties" ] || [ ! -x "${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang" ]; then
             echo "Failed to install Android NDK ${TARGET_NDK} at ${NDK_DIR}" >&2
             exit 1
           fi
@@ -698,7 +705,7 @@ jobs:
           (cd dist/android && sha256sum *.apk > android-SHA256SUMS.txt)
 
       - name: Upload Android artifacts
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: freshwarden-android
           path: dist/android/*
@@ -712,12 +719,12 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository (full history for release notes)
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
 
       - name: Download non-Apple release artifacts
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           path: release-assets
 
@@ -747,7 +754,7 @@ jobs:
           cat release-notes.md >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Create or update GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: publish/*
           body_path: release-notes.md
@@ -793,7 +800,7 @@ jobs:
       contents: write
     steps:
       - name: Download Apple artifacts
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           path: release-assets
 
@@ -816,7 +823,23 @@ jobs:
             exit 1
           fi
 
-          gh release download "${TARGET_TAG}" --repo "${GITHUB_REPOSITORY}" -p SHA256SUMS.txt -D existing || true
+          HAS_SUMS="$(
+            gh release view "${TARGET_TAG}" --repo "${GITHUB_REPOSITORY}" \
+              --json assets \
+              --jq 'any(.assets[]; .name == "SHA256SUMS.txt")'
+          )"
+          if [[ "${HAS_SUMS}" == "true" ]]; then
+            gh release download "${TARGET_TAG}" --repo "${GITHUB_REPOSITORY}" -p SHA256SUMS.txt -D existing
+            if [[ ! -s existing/SHA256SUMS.txt ]]; then
+              echo "ERROR: SHA256SUMS.txt exists on ${TARGET_TAG} but failed to download or was empty." >&2
+              exit 1
+            fi
+          elif [[ "${HAS_SUMS}" == "false" ]]; then
+            echo "INFO: Release ${TARGET_TAG} does not yet contain SHA256SUMS.txt; creating one from Apple artifacts."
+          else
+            echo "ERROR: Unexpected response checking SHA256SUMS.txt on ${TARGET_TAG}: ${HAS_SUMS}" >&2
+            exit 1
+          fi
 
           python3 - <<'PY'
           import hashlib
@@ -857,15 +880,15 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') && inputs.dry_run != true && needs.validate.outputs.is_backfill != 'true'
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "24"
 
       - name: Download browser extension artifacts
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: freshwarden-browser
           path: browser-artifacts
@@ -949,7 +972,7 @@ jobs:
           echo "status=submitted (${AMO_CHANNEL})" >> "${GITHUB_OUTPUT}"
 
       - name: Upload signed Firefox XPI artifact (if produced)
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: freshwarden-browser-firefox-signed
           path: dist/amo/*.xpi

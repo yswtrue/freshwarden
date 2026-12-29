@@ -9,3 +9,11 @@ invalid:
     void logBad() {
       print('bad');
     }
+  - |
+    void logStdout() {
+      stdout.writeln('bad');
+    }
+  - |
+    void logStderr() {
+      stderr.write('bad');
+    }
