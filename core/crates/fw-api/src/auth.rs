@@ -55,6 +55,9 @@ pub struct AuthTokens {
     pub encrypted_key: Option<String>,
     pub private_key: Option<String>,
     pub kdf_json: Option<String>,
+    /// Optional v2 decryption envelope metadata preserved even when `KdfIterations` is absent.
+    #[serde(default)]
+    pub v2_metadata_json: Option<String>,
 }
 
 impl fmt::Debug for AuthTokens {
@@ -69,6 +72,7 @@ impl fmt::Debug for AuthTokens {
             .field("encrypted_key", &self.encrypted_key.is_some())
             .field("private_key", &self.private_key.is_some())
             .field("kdf_json", &self.kdf_json.is_some())
+            .field("v2_metadata_json", &self.v2_metadata_json.is_some())
             .finish()
     }
 }
@@ -87,6 +91,9 @@ impl Drop for AuthTokens {
         }
         if let Some(ref mut kdf) = self.kdf_json {
             kdf.zeroize();
+        }
+        if let Some(ref mut meta) = self.v2_metadata_json {
+            meta.zeroize();
         }
     }
 }
@@ -287,6 +294,7 @@ impl BitwardenApiClient {
             .send()
             .await
             .map_err(|err| {
+                let err = err.without_url();
                 tracing::warn!(
                     method = "POST",
                     path = %path,
@@ -378,13 +386,32 @@ fn parse_auth_tokens(body: &str) -> Result<AuthTokens, ApiError> {
         .or_else(|| kdf_map.get("kdfIterations"))
         .and_then(Value::as_u64)
         .is_some_and(|v| v > 0 && u32::try_from(v).is_ok());
+    let has_v2_meta = [
+        "UserDecryptionOptions",
+        "userDecryptionOptions",
+        "MasterPasswordPolicy",
+        "masterPasswordPolicy",
+        "AccountKeys",
+        "accountKeys",
+    ]
+    .iter()
+    .any(|k| kdf_map.get(*k).is_some_and(|v| !v.is_null()));
     let kdf_json = if !has_kdf_params {
         None
     } else {
         Some(
-            serde_json::to_string(&Value::Object(kdf_map))
+            serde_json::to_string(&kdf_map)
                 .map_err(|err| ApiError::Decode(format!("failed to serialize kdf_json: {err}")))?,
         )
+    };
+    let v2_metadata_json = if !has_v2_meta {
+        None
+    } else if has_kdf_params {
+        kdf_json.clone()
+    } else {
+        Some(serde_json::to_string(&kdf_map).map_err(|err| {
+            ApiError::Decode(format!("failed to serialize v2_metadata_json: {err}"))
+        })?)
     };
 
     Ok(AuthTokens {
@@ -394,6 +421,7 @@ fn parse_auth_tokens(body: &str) -> Result<AuthTokens, ApiError> {
         encrypted_key,
         private_key,
         kdf_json,
+        v2_metadata_json,
     })
 }
 
@@ -527,5 +555,17 @@ mod tests {
 
         let valid = r#"{"access_token":"tok","expires_in":3600,"Kdf":0,"KdfIterations":600000}"#;
         assert!(parse_auth_tokens(valid).unwrap().kdf_json.is_some());
+    }
+
+    #[test]
+    fn test_parse_auth_tokens_preserves_v2_metadata_without_kdf_iterations() {
+        let body = r#"{"access_token":"tok","expires_in":3600,"UserDecryptionOptions":{"hasMasterPassword":true}}"#;
+        let parsed = parse_auth_tokens(body).expect("parse token");
+        assert_eq!(parsed.kdf_json, None);
+        let v2_meta = parsed
+            .v2_metadata_json
+            .as_deref()
+            .expect("v2 meta retained");
+        assert!(v2_meta.contains("UserDecryptionOptions"));
     }
 }

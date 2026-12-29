@@ -222,6 +222,8 @@ pub(crate) fn decrypt_cipher(
                 let mut key_profile_opt = None;
                 if let Some(ref enc_key) = key {
                     let dec_key = dec.unwrap_key(enc_key, &format!("attachments.{idx}.key"))?;
+                    // Classify during vault unlock without locking out items carrying legacy or
+                    // unusual attachment keys; attachment download/transfer paths enforce key format.
                     key_profile_opt = Some(classify_symmetric_key(dec_key.as_bytes()));
                 }
                 let size = obj
@@ -320,7 +322,10 @@ pub(super) fn ensure_object_mut<'a>(
     if !entry.is_object() {
         *entry = Value::Object(Map::new());
     }
-    entry.as_object_mut().expect("ensured JSON object")
+    match entry {
+        Value::Object(obj) => obj,
+        _ => unreachable!("entry was replaced with Value::Object"),
+    }
 }
 
 pub(super) fn get_str<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -335,7 +340,11 @@ fn looks_like_enc_string(raw: &str) -> bool {
         return rest.split('|').count() == 2;
     }
     if let Some(rest) = raw.strip_prefix("7.") {
-        return !rest.contains('.') && rest.len() >= 16;
+        return rest.len() >= 16
+            && !rest.contains('.')
+            && rest.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_' | b'|')
+            });
     }
     false
 }
@@ -355,5 +364,21 @@ fn merge_profile(current: &mut EncryptionProfile, incoming: EncryptionProfile) {
         (_, EncryptionProfile::Unknown(tag)) => *current = EncryptionProfile::Unknown(tag),
         (EncryptionProfile::V2, EncryptionProfile::V1) => {}
         (_, other) => *current = other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_looks_like_enc_string_type7_avoids_short_plaintext_false_positives() {
+        assert!(!looks_like_enc_string("7."));
+        assert!(!looks_like_enc_string("7.com"));
+        assert!(!looks_like_enc_string("7.user"));
+        assert!(!looks_like_enc_string("7.example.com"));
+        assert!(!looks_like_enc_string("7.short!invalid!chars!"));
+        assert!(looks_like_enc_string("7.g1hHpQEDA3gjYXBw"));
+        assert!(looks_like_enc_string("7.g1hHpQEDA3gjYXBw|QUJDREVGRw=="));
     }
 }

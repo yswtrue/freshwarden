@@ -236,7 +236,15 @@ impl VaultCore {
                 let encoded = Zeroizing::new(serde_json::to_vec(&content).map_err(|err| {
                     CoreError::InvalidInput(format!("failed to encode cipher blob content: {err}"))
                 })?);
-                let sealed = crypto.seal_cipher_blob(encoded.as_slice(), &field_ctx)?;
+                let blob_ctx = EncryptContext {
+                    container_profile: field_ctx.container_profile.clone(),
+                    container_key: dup_container_key(&field_ctx.container_key),
+                    existing_item_profile: field_ctx.existing_item_profile.clone(),
+                    cipher_key: field_ctx.cipher_key,
+                    signing_key: None,
+                    allow_explicit_org_v1_downgrade: field_ctx.allow_explicit_org_v1_downgrade,
+                };
+                let sealed = crypto.seal_cipher_blob(encoded.as_slice(), &blob_ctx)?;
                 clear_legacy_cipher_fields(&mut out);
                 out.extra.insert("data".to_string(), Value::String(sealed));
             } else {
@@ -281,6 +289,9 @@ impl VaultCore {
         let account_id = {
             let session = self.require_online_session()?;
             let existing = session.items.get(id).ok_or(CoreError::NotFound)?;
+            if matches!(existing.signature, SignatureStatus::Invalid(_)) {
+                return Err(CoreError::SignatureInvalid);
+            }
             check_collections_writable(
                 session,
                 existing.organization_id.as_deref(),
@@ -291,14 +302,28 @@ impl VaultCore {
 
         api_call_with_refresh!(self, |token| self.api.soft_delete_cipher(token, id))?;
 
-        let deleted_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let deleted_at = chrono::DateTime::from_timestamp_millis(self.clock.wall_now_ms())
+            .unwrap_or_else(Utc::now)
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let serialized_update = {
+            let session = self.session.as_ref().ok_or(CoreError::Locked)?;
+            if let Some(raw) = session.raw_ciphers.get(id) {
+                let mut cloned = raw.clone();
+                cloned.deleted_date = Some(deleted_at.clone());
+                let raw_json = serde_json::to_string(&cloned).map_err(|err| {
+                    CoreError::InvalidInput(format!("failed to serialize cipher: {err}"))
+                })?;
+                Some(raw_json)
+            } else {
+                None
+            }
+        };
+        if let Some(raw_json) = serialized_update {
+            self.store.upsert_raw_cipher(&account_id, id, &raw_json)?;
+        }
         let session = self.session.as_mut().ok_or(CoreError::Locked)?;
         if let Some(raw) = session.raw_ciphers.get_mut(id) {
             raw.deleted_date = Some(deleted_at.clone());
-            let raw_json = serde_json::to_string(raw).map_err(|err| {
-                CoreError::InvalidInput(format!("failed to serialize cipher: {err}"))
-            })?;
-            self.store.upsert_raw_cipher(&account_id, id, &raw_json)?;
         }
         if let Some(item) = session.items.get_mut(id) {
             item.deleted_date = Some(deleted_at);
@@ -312,6 +337,9 @@ impl VaultCore {
         let account_id = {
             let session = self.require_online_session()?;
             let existing = session.items.get(id).ok_or(CoreError::NotFound)?;
+            if matches!(existing.signature, SignatureStatus::Invalid(_)) {
+                return Err(CoreError::SignatureInvalid);
+            }
             check_collections_writable(
                 session,
                 existing.organization_id.as_deref(),
@@ -329,6 +357,9 @@ impl VaultCore {
         let account_id = {
             let session = self.require_online_session()?;
             let existing = session.items.get(id).ok_or(CoreError::NotFound)?;
+            if matches!(existing.signature, SignatureStatus::Invalid(_)) {
+                return Err(CoreError::SignatureInvalid);
+            }
             check_collections_writable(
                 session,
                 existing.organization_id.as_deref(),

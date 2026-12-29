@@ -18,7 +18,7 @@ pub trait SecretStore: Send + Sync {
         &self,
         account_id: &AccountId,
         key: &str,
-    ) -> Result<Option<Vec<u8>>, StorageError>;
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError>;
 
     fn delete_secret(&self, account_id: &AccountId, key: &str) -> Result<(), StorageError>;
 }
@@ -59,13 +59,13 @@ impl SecretStore for InMemorySecretStore {
         &self,
         account_id: &AccountId,
         key: &str,
-    ) -> Result<Option<Vec<u8>>, StorageError> {
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
         let guard = self.entries.read().map_err(|_| {
             StorageError::SecretStore("in-memory secret store lock poisoned".into())
         })?;
         Ok(guard
             .get(&(account_id.clone(), key.to_string()))
-            .map(|v| v.as_slice().to_vec()))
+            .map(|v| Zeroizing::new(v.as_slice().to_vec())))
     }
 
     fn delete_secret(&self, account_id: &AccountId, key: &str) -> Result<(), StorageError> {
@@ -91,8 +91,8 @@ pub type SecretDeleteFn = Arc<dyn Fn(&AccountId, &str) -> Result<(), StorageErro
 /// Mobile/host [`SecretStore`] backed by `Send + Sync` callbacks (e.g., Android Keystore
 /// or iOS Keychain bridges).
 ///
-/// Passes secret slices directly without creating extra plaintext copies; callers receiving
-/// `Ok(Some(bytes))` from [`Self::get_secret`] should wrap them in [`Zeroizing`].
+/// Wraps returned secret buffers in [`Zeroizing`] inside [`Self::get_secret`] without
+/// copying the backing allocation.
 #[derive(Clone)]
 pub struct CallbackSecretStore {
     get: SecretGetFn,
@@ -140,8 +140,8 @@ impl SecretStore for CallbackSecretStore {
         &self,
         account_id: &AccountId,
         key: &str,
-    ) -> Result<Option<Vec<u8>>, StorageError> {
-        (self.get)(account_id, key)
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
+        (self.get)(account_id, key).map(|opt| opt.map(Zeroizing::new))
     }
 
     fn delete_secret(&self, account_id: &AccountId, key: &str) -> Result<(), StorageError> {
@@ -198,10 +198,10 @@ impl SecretStore for OsSecretStore {
         &self,
         account_id: &AccountId,
         key: &str,
-    ) -> Result<Option<Vec<u8>>, StorageError> {
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
         let entry = self.entry_for(account_id, key)?;
         match entry.get_secret() {
-            Ok(bytes) => Ok(Some(bytes)),
+            Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(err) => Err(map_keyring_error(err)),
         }

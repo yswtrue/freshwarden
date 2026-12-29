@@ -167,6 +167,12 @@ pub(crate) fn unwrap_cipher_key_auto<E: CryptoEngine>(
         return Ok(res);
     }
     let dec = decrypt_auto(engine, blob, ctx)?;
+    if matches!(
+        v2::classify_symmetric_key(dec.plaintext.as_slice()),
+        EncryptionProfile::Unknown(_)
+    ) {
+        return Err(CryptoError::InvalidKey);
+    }
     Ok((CipherKey::new(dec.plaintext.to_vec()), dec.signature))
 }
 
@@ -183,6 +189,11 @@ pub(crate) fn seal_cipher_blob_auto(
     ctx: &EncryptContext<'_>,
 ) -> Result<String, CryptoError> {
     check_encrypt_guards(ctx)?;
+    if ctx.signing_key.is_some() {
+        return Err(CryptoError::UnsupportedEncryptionVersion(
+            "v2-cipher-blob-signature".to_string(),
+        ));
+    }
     let key = select_encrypt_key(ctx);
     blob::seal_cipher_blob(content_json, key)
 }

@@ -291,9 +291,13 @@ pub enum UsernameGenOptions {
     RandomWord { include_number: bool },
 }
 
+const MAX_PASSWORD_LEN: usize = 4096;
+const MAX_PASSPHRASE_WORDS: usize = 256;
+
 /// Generates a password honoring character-class and minimum-count constraints using a CSPRNG.
 pub fn generate_password(opts: &PasswordGenOptions) -> String {
     let rng = SystemRandom::new();
+    let capped_len = opts.length.min(MAX_PASSWORD_LEN);
 
     let upper = if opts.avoid_ambiguous {
         UPPERCASE_NO_AMBIGUOUS
@@ -314,8 +318,16 @@ pub fn generate_password(opts: &PasswordGenOptions) -> String {
     let mut pool = Vec::new();
     let mut required = Vec::new();
 
-    let num_required = if opts.numbers { opts.min_numbers } else { 0 };
-    let spec_required = if opts.special { opts.min_special } else { 0 };
+    let num_required = if opts.numbers {
+        opts.min_numbers.min(capped_len)
+    } else {
+        0
+    };
+    let spec_required = if opts.special {
+        opts.min_special.min(capped_len)
+    } else {
+        0
+    };
 
     if opts.uppercase {
         pool.extend_from_slice(upper);
@@ -327,15 +339,13 @@ pub fn generate_password(opts: &PasswordGenOptions) -> String {
     }
     if opts.numbers {
         pool.extend_from_slice(digits);
-        let count = num_required.max(1);
-        for _ in 0..count {
+        for _ in 0..num_required {
             required.push(pick_byte(&rng, digits));
         }
     }
     if opts.special {
         pool.extend_from_slice(SPECIAL);
-        let count = spec_required.max(1);
-        for _ in 0..count {
+        for _ in 0..spec_required {
             required.push(pick_byte(&rng, SPECIAL));
         }
     }
@@ -344,7 +354,7 @@ pub fn generate_password(opts: &PasswordGenOptions) -> String {
         pool.extend_from_slice(lower);
     }
 
-    let target_len = opts.length.max(required.len());
+    let target_len = capped_len.max(required.len());
     let mut out = required;
     while out.len() < target_len {
         out.push(pick_byte(&rng, &pool));
@@ -352,14 +362,14 @@ pub fn generate_password(opts: &PasswordGenOptions) -> String {
     shuffle(&rng, &mut out);
 
     // Truncate only when callers explicitly requested fewer chars than minimums summed.
-    out.truncate(opts.length);
-    String::from_utf8(out).expect("password alphabet is pure ASCII")
+    out.truncate(capped_len);
+    String::from_utf8(out).unwrap_or_default()
 }
 
 /// Generates a random passphrase drawn from the embedded clean wordlist.
 pub fn generate_passphrase(opts: &PassphraseGenOptions) -> String {
     let rng = SystemRandom::new();
-    let count = opts.num_words.max(1);
+    let count = opts.num_words.clamp(1, MAX_PASSPHRASE_WORDS);
     let mut words = Vec::with_capacity(count);
 
     for _ in 0..count {
@@ -380,7 +390,7 @@ pub fn generate_passphrase(opts: &PassphraseGenOptions) -> String {
     if opts.include_number {
         let idx = random_index(&rng, words.len());
         let num = random_index(&rng, 10);
-        words[idx].push(char::from_digit(num as u32, 10).expect("0..10 is valid digit"));
+        words[idx].push(char::from_digit(num as u32, 10).unwrap_or('0'));
     }
 
     words.join(&opts.separator)
@@ -417,7 +427,7 @@ pub fn generate_username(opts: &UsernameGenOptions) -> String {
 fn random_alnum_lower(rng: &SystemRandom, len: usize) -> String {
     const ALPH: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     let bytes: Vec<u8> = (0..len).map(|_| pick_byte(rng, ALPH)).collect();
-    String::from_utf8(bytes).expect("alphabet is ASCII")
+    String::from_utf8(bytes).unwrap_or_default()
 }
 
 fn pick_byte(rng: &SystemRandom, alphabet: &[u8]) -> u8 {
@@ -446,5 +456,38 @@ fn shuffle(rng: &SystemRandom, slice: &mut [u8]) {
     for i in (1..slice.len()).rev() {
         let j = random_index(rng, i + 1);
         slice.swap(i, j);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_generate_password_honors_zero_mins_and_length_cap() {
+        let pw = generate_password(&PasswordGenOptions {
+            length: 12,
+            uppercase: false,
+            lowercase: false,
+            numbers: true,
+            special: false,
+            min_numbers: 0,
+            min_special: 0,
+            avoid_ambiguous: false,
+        });
+        assert_eq!(pw.len(), 12);
+        assert!(pw.bytes().all(|b| b.is_ascii_digit()));
+
+        let capped = generate_password(&PasswordGenOptions {
+            length: MAX_PASSWORD_LEN + 500,
+            uppercase: true,
+            lowercase: true,
+            numbers: true,
+            special: true,
+            min_numbers: usize::MAX,
+            min_special: usize::MAX,
+            avoid_ambiguous: false,
+        });
+        assert_eq!(capped.len(), MAX_PASSWORD_LEN);
     }
 }

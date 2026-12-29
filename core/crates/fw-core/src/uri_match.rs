@@ -1,10 +1,80 @@
-use regex::Regex;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Mutex, OnceLock};
+
+use regex::{Regex, RegexBuilder};
 use url::Url;
 
 use crate::models::UriMatchType;
 
+const REGEX_MAX_SIZE_BYTES: usize = 256 * 1024;
+const REGEX_CACHE_CAPACITY: usize = 64;
+const REGEX_CACHE_MAX_PATTERN_LEN: usize = 1024;
+
+struct RegexCache {
+    map: HashMap<String, Option<Regex>>,
+    order: VecDeque<String>,
+}
+
+impl RegexCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, pattern: &str) -> Option<&Option<Regex>> {
+        self.map.get(pattern)
+    }
+
+    fn insert(&mut self, pattern: String, compiled: Option<Regex>) {
+        if self.map.contains_key(&pattern) {
+            return;
+        }
+        while self.map.len() >= REGEX_CACHE_CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(pattern.clone());
+        self.map.insert(pattern, compiled);
+    }
+}
+
+fn regex_cache() -> &'static Mutex<RegexCache> {
+    static CACHE: OnceLock<Mutex<RegexCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(RegexCache::new()))
+}
+
+fn match_regex_cached(pattern: &str, text: &str) -> bool {
+    let cacheable = pattern.len() <= REGEX_CACHE_MAX_PATTERN_LEN;
+    let cache = regex_cache();
+    if cacheable {
+        if let Ok(guard) = cache.lock() {
+            if let Some(entry) = guard.get(pattern) {
+                return entry.as_ref().is_some_and(|re| re.is_match(text));
+            }
+        }
+    }
+    let compiled = RegexBuilder::new(pattern)
+        .size_limit(REGEX_MAX_SIZE_BYTES)
+        .dfa_size_limit(REGEX_MAX_SIZE_BYTES)
+        .build()
+        .ok();
+    let matched = compiled.as_ref().is_some_and(|re| re.is_match(text));
+    if cacheable {
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(pattern.to_string(), compiled);
+        }
+    }
+    matched
+}
+
 pub(crate) const MULTI_PART_PUBLIC_SUFFIXES: &[&str] = &[
     "co.uk",
+    "net.uk",
     "org.uk",
     "ac.uk",
     "gov.uk",
@@ -13,6 +83,7 @@ pub(crate) const MULTI_PART_PUBLIC_SUFFIXES: &[&str] = &[
     "net.au",
     "org.au",
     "edu.au",
+    "gov.au",
     "co.jp",
     "ne.jp",
     "or.jp",
@@ -43,14 +114,47 @@ pub(crate) const MULTI_PART_PUBLIC_SUFFIXES: &[&str] = &[
     "com.mx",
     "com.tr",
     "com.ar",
+    "com.co",
+    "com.pe",
+    "com.eg",
+    "com.ng",
+    "com.ph",
+    "com.my",
+    "co.id",
+    "co.th",
+    "com.vn",
     "co.il",
     "com.pl",
+    "com.ru",
+    "org.ru",
+    "net.ru",
+    "com.ua",
     // Multi-tenant hosting / user-content suffixes must never collapse into one login domain.
     "github.io",
     "gitlab.io",
     "googleusercontent.com",
     "appspot.com",
     "pages.dev",
+    "vercel.app",
+    "netlify.app",
+    "workers.dev",
+    "azurewebsites.net",
+    "amazonaws.com",
+    "cloudfront.net",
+    "herokuapp.com",
+    "myshopify.com",
+    "notion.site",
+    "webflow.io",
+    "fly.dev",
+    "onrender.com",
+    "firebaseapp.com",
+    "web.app",
+    "supabase.co",
+    "r2.dev",
+    "glitch.me",
+    "repl.co",
+    "replit.app",
+    "duckdns.org",
 ];
 
 const BUILTIN_EQUIVALENT_DOMAINS: &[&[&str]] = &[
@@ -133,7 +237,7 @@ impl<'a> TargetUri<'a> {
             UriMatchType::Never => false,
             UriMatchType::Exact => self.match_exact(saved),
             UriMatchType::StartsWith => self.trimmed.starts_with(saved),
-            UriMatchType::Regex => Regex::new(saved).is_ok_and(|re| re.is_match(self.trimmed)),
+            UriMatchType::Regex => match_regex_cached(saved, self.trimmed),
             UriMatchType::Host => self.match_host(saved),
             UriMatchType::BaseDomain => self.match_base_domain(saved, extra_equivalent_domains),
         }
@@ -832,5 +936,96 @@ mod tests {
             Some(UriMatchType::Host),
             &[]
         ));
+    }
+
+    #[test]
+    fn test_multi_tenant_public_suffixes_isolate_tenants() {
+        for suffix in [
+            "vercel.app",
+            "netlify.app",
+            "workers.dev",
+            "azurewebsites.net",
+            "amazonaws.com",
+            "herokuapp.com",
+            "myshopify.com",
+            "firebaseapp.com",
+            "web.app",
+            "supabase.co",
+            "fly.dev",
+            "onrender.com",
+        ] {
+            let a = format!("https://bank.{suffix}/login");
+            let b = format!("https://evil.{suffix}/login");
+            assert!(
+                !uris_match(&a, &b, Some(UriMatchType::BaseDomain), &[]),
+                "{a} must not match {b}"
+            );
+            assert_eq!(
+                extract_base_domain(&a).as_deref(),
+                Some(format!("bank.{suffix}").as_str())
+            );
+        }
+        assert!(!uris_match(
+            "https://foo.co.id/login",
+            "https://bar.co.id/login",
+            Some(UriMatchType::BaseDomain),
+            &[]
+        ));
+        assert!(!uris_match(
+            "https://foo.net.uk/login",
+            "https://bar.net.uk/login",
+            Some(UriMatchType::BaseDomain),
+            &[]
+        ));
+    }
+
+    #[test]
+    fn test_regex_match_rejects_oversized_pattern_safely() {
+        let huge = format!("a{{100000}}{}", "b".repeat(100));
+        assert!(!uris_match(
+            "https://example.com",
+            &huge,
+            Some(UriMatchType::Regex),
+            &[]
+        ));
+        assert!(uris_match(
+            "https://app.example.com/login",
+            r"^https://app\.example\.com/",
+            Some(UriMatchType::Regex),
+            &[]
+        ));
+    }
+
+    #[test]
+    fn test_regex_cache_evicts_oldest_and_skips_long_patterns() {
+        let mut cache = RegexCache::new();
+        for i in 0..(REGEX_CACHE_CAPACITY + 5) {
+            let pat = format!("^https://host-{i}\\.example\\.com$");
+            cache.insert(pat, None);
+        }
+        assert_eq!(cache.map.len(), REGEX_CACHE_CAPACITY);
+        assert_eq!(cache.order.len(), REGEX_CACHE_CAPACITY);
+        assert!(cache.get("^https://host-0\\.example\\.com$").is_none());
+        assert!(cache
+            .get(&format!(
+                "^https://host-{}\\.example\\.com$",
+                REGEX_CACHE_CAPACITY + 4
+            ))
+            .is_some());
+
+        // Duplicate insert must not duplicate FIFO tracking entries.
+        let dup = format!(
+            "^https://host-{}\\.example\\.com$",
+            REGEX_CACHE_CAPACITY + 4
+        );
+        cache.insert(dup, None);
+        assert_eq!(cache.order.len(), REGEX_CACHE_CAPACITY);
+
+        // Patterns longer than REGEX_CACHE_MAX_PATTERN_LEN bypass the global cache.
+        let long_pat = "a".repeat(REGEX_CACHE_MAX_PATTERN_LEN + 10);
+        let _ = match_regex_cached(&long_pat, "bbb");
+        if let Ok(guard) = regex_cache().lock() {
+            assert!(guard.get(&long_pat).is_none());
+        }
     }
 }

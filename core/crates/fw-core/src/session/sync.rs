@@ -809,6 +809,16 @@ pub(super) fn get_json_str(obj: Option<&Map<String, Value>>, keys: &[&str]) -> O
         .map(ToOwned::to_owned)
 }
 
+pub(super) fn extract_user_decryption_options(kdf_json: Option<&str>) -> Option<String> {
+    let raw = kdf_json?;
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let obj = val.as_object()?;
+    obj.get("userDecryptionOptions")
+        .or_else(|| obj.get("UserDecryptionOptions"))
+        .filter(|v| !v.is_null())
+        .map(|v| v.to_string())
+}
+
 fn index_json_objects(items: &[Value], id_keys: &[&str]) -> Vec<(String, String)> {
     items
         .iter()

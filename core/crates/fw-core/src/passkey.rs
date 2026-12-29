@@ -246,7 +246,7 @@ pub(crate) fn sign_assertion(
     let client_data_hash: [u8; 32] = client_data_digest
         .as_ref()
         .try_into()
-        .expect("SHA-256 digest is 32 bytes");
+        .map_err(|_| CoreError::InvalidInput("unexpected SHA-256 digest length".into()))?;
 
     sign_assertion_digest(
         cred,
@@ -327,16 +327,24 @@ fn sign_assertion_digest(
 
 pub(crate) fn validate_rp_id(raw_rp_id: &str) -> Result<String, CoreError> {
     let rp_id = raw_rp_id.trim().to_ascii_lowercase();
-    if rp_id.is_empty()
-        || rp_id.starts_with('.')
-        || rp_id.ends_with('.')
-        || rp_id
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b':' | b'?' | b'#'))
+    if rp_id.is_empty() || rp_id.starts_with('.') || rp_id.ends_with('.') {
+        return Err(CoreError::InvalidInput("invalid WebAuthn rp_id".into()));
+    }
+    let ip_candidate = rp_id
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&rp_id);
+    let is_bracketed_ipv6 = rp_id.starts_with('[')
+        && rp_id.ends_with(']')
+        && ip_candidate.parse::<std::net::Ipv6Addr>().is_ok();
+    let is_ip = is_bracketed_ipv6 || rp_id.parse::<std::net::Ipv4Addr>().is_ok();
+    if !is_bracketed_ipv6
+        && rp_id.bytes().any(|b| {
+            b.is_ascii_whitespace() || matches!(b, b'/' | b':' | b'?' | b'#' | b'[' | b']')
+        })
     {
         return Err(CoreError::InvalidInput("invalid WebAuthn rp_id".into()));
     }
-    let is_ip = rp_id.parse::<std::net::IpAddr>().is_ok();
     if rp_id != "localhost"
         && !is_ip
         && (!rp_id.contains('.') || MULTI_PART_PUBLIC_SUFFIXES.contains(&rp_id.as_str()))
@@ -353,7 +361,14 @@ pub(crate) fn validate_rp_and_origin(
     raw_origin: &str,
 ) -> Result<String, CoreError> {
     let rp_id = validate_rp_id(raw_rp_id)?;
-    let is_ip = rp_id.parse::<std::net::IpAddr>().is_ok();
+    let ip_candidate = rp_id
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&rp_id);
+    let is_ip = (rp_id.starts_with('[')
+        && rp_id.ends_with(']')
+        && ip_candidate.parse::<std::net::Ipv6Addr>().is_ok())
+        || rp_id.parse::<std::net::Ipv4Addr>().is_ok();
 
     let origin = Url::parse(raw_origin.trim())
         .map_err(|err| CoreError::InvalidInput(format!("invalid WebAuthn origin: {err}")))?;
@@ -527,5 +542,24 @@ pub(crate) fn credential_id_to_base64url(raw: &str) -> String {
     match decode_credential_id_bytes(raw) {
         Some(bytes) => URL_SAFE_NO_PAD.encode(bytes),
         None => raw.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_rp_id_rejects_multi_tenant_suffixes_and_accepts_ipv6_loopback() {
+        assert!(validate_rp_id("vercel.app").is_err());
+        assert!(validate_rp_id("netlify.app").is_err());
+        assert!(validate_rp_id("amazonaws.com").is_err());
+        assert!(validate_rp_id("co.id").is_err());
+        assert!(validate_rp_id("[127.0.0.1]").is_err());
+        assert!(validate_rp_id("[example.com]").is_err());
+        assert_eq!(
+            validate_rp_and_origin("[::1]", "http://[::1]:8080").expect("ipv6 loopback"),
+            "[::1]"
+        );
     }
 }

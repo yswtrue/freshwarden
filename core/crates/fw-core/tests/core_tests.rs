@@ -705,8 +705,9 @@ async fn test_invalid_signature_blocks_update() {
         .await
         .expect("login");
 
+    assert_eq!(core.get_item(cipher_id), Err(CoreError::SignatureInvalid));
     let item = core
-        .get_item(cipher_id)
+        .get_item_for_inspection(cipher_id)
         .expect("read should expose warning");
     assert!(
         matches!(item.signature, SignatureStatus::Invalid(_)),
@@ -7309,12 +7310,20 @@ async fn test_refresh_on_401_sync_and_crud_persists_rotated_tokens_and_checks_id
         .await
         .expect("sync should succeed after 401 refresh");
     assert_eq!(
-        secrets.get_secret(&account_id, "access_token").unwrap(),
-        Some(b"at-2".to_vec())
+        secrets
+            .get_secret(&account_id, "access_token")
+            .unwrap()
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(b"at-2".as_slice())
     );
     assert_eq!(
-        secrets.get_secret(&account_id, "refresh_token").unwrap(),
-        Some(b"rt-2".to_vec())
+        secrets
+            .get_secret(&account_id, "refresh_token")
+            .unwrap()
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(b"rt-2".as_slice())
     );
 
     // 2. create_item() gets 401 on at-2, refreshes rt-2 -> (at-3, rt-3), persists to SecretStore, retries.
@@ -7334,12 +7343,20 @@ async fn test_refresh_on_401_sync_and_crud_persists_rotated_tokens_and_checks_id
         .expect("create_item should succeed after 401 refresh");
     assert_eq!(created.id, "created-after-401");
     assert_eq!(
-        secrets.get_secret(&account_id, "access_token").unwrap(),
-        Some(b"at-3".to_vec())
+        secrets
+            .get_secret(&account_id, "access_token")
+            .unwrap()
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(b"at-3".as_slice())
     );
     assert_eq!(
-        secrets.get_secret(&account_id, "refresh_token").unwrap(),
-        Some(b"rt-3".to_vec())
+        secrets
+            .get_secret(&account_id, "refresh_token")
+            .unwrap()
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(b"rt-3".as_slice())
     );
 }
 
@@ -8211,13 +8228,21 @@ async fn test_p0_6_change_master_password_and_delete_account_persist_rotated_ref
         .await
         .is_err());
     assert_eq!(
-        secrets.get_secret(&account_id, "refresh_token").unwrap(),
-        Some(b"ref-rotated-1".to_vec()),
+        secrets
+            .get_secret(&account_id, "refresh_token")
+            .unwrap()
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(b"ref-rotated-1".as_slice()),
         "rotated single-use refresh token must be persisted by change_master_password"
     );
     assert_eq!(
-        secrets.get_secret(&account_id, "access_token").unwrap(),
-        Some(b"tok-rotated-1".to_vec())
+        secrets
+            .get_secret(&account_id, "access_token")
+            .unwrap()
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(b"tok-rotated-1".as_slice())
     );
 
     // 2. delete_account hits 401 on tok-rotated-1 -> uses ref-rotated-1 -> retries with tok-rotated-2 -> succeeds.
@@ -8225,10 +8250,10 @@ async fn test_p0_6_change_master_password_and_delete_account_persist_rotated_ref
         .await
         .expect("delete_account must succeed after refreshing rotated token");
     assert!(!core.is_unlocked());
-    assert_eq!(
-        secrets.get_secret(&account_id, "refresh_token").unwrap(),
-        None
-    );
+    assert!(secrets
+        .get_secret(&account_id, "refresh_token")
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
@@ -8937,7 +8962,11 @@ async fn test_f8_v2_cose_key_attachment_decrypt_download_org_transfer_and_invali
         .login_password(TEST_EMAIL, TEST_PASSWORD, None, None)
         .await
         .unwrap();
-    let bad_item = bad_core.get_item(cipher_id).unwrap();
+    assert_eq!(
+        bad_core.get_item(cipher_id),
+        Err(CoreError::SignatureInvalid)
+    );
+    let bad_item = bad_core.get_item_for_inspection(cipher_id).unwrap();
     assert!(matches!(bad_item.signature, SignatureStatus::Invalid(_)));
     assert_eq!(
         bad_core.download_attachment(cipher_id, att_id).await,
@@ -8949,6 +8978,22 @@ async fn test_f8_v2_cose_key_attachment_decrypt_download_org_transfer_and_invali
             .await,
         Err(CoreError::SignatureInvalid)
     );
+    assert_eq!(
+        bad_core.trash_item(cipher_id).await,
+        Err(CoreError::SignatureInvalid)
+    );
+    assert_eq!(
+        bad_core.restore_item(cipher_id).await.unwrap_err(),
+        CoreError::SignatureInvalid
+    );
+    assert_eq!(
+        bad_core.delete_item(cipher_id).await,
+        Err(CoreError::SignatureInvalid)
+    );
+    assert!(bad_core
+        .match_uris("https://example.com")
+        .unwrap()
+        .is_empty());
 }
 
 struct OverrideRsaOrgKeyCryptoEngine {
@@ -10214,7 +10259,8 @@ async fn test_login_password_stages_before_persisting_and_blocks_existing_v2_to_
         secrets
             .get_secret(&account_id, "access_token")
             .unwrap()
-            .as_deref(),
+            .as_deref()
+            .map(Vec::as_slice),
         Some(b"tok-test-access".as_slice()),
         "failed login_password must not overwrite SecretStore tokens"
     );
@@ -10286,7 +10332,8 @@ async fn test_login_password_stages_before_persisting_and_blocks_existing_v2_to_
         secrets
             .get_secret(&account_id, "access_token")
             .unwrap()
-            .as_deref(),
+            .as_deref()
+            .map(Vec::as_slice),
         Some(b"tok-test-access".as_slice()),
         "blocked downgrade login must not overwrite SecretStore tokens"
     );
@@ -11384,7 +11431,8 @@ async fn test_type2_wrapped_v2_cose_key_omitted_hint_persists_v2_and_blocks_down
         secrets
             .get_secret(&account_id, "access_token")
             .unwrap()
-            .as_deref(),
+            .as_deref()
+            .map(Vec::as_slice),
         Some(b"tok-sync-v1".as_slice()),
         "blocked downgrade must not overwrite stored tokens"
     );
@@ -11623,7 +11671,8 @@ async fn test_login_api_key_rejects_unrecognized_profile_hint_without_overwritin
         secrets
             .get_secret(&account_id, "access_token")
             .unwrap()
-            .as_deref(),
+            .as_deref()
+            .map(Vec::as_slice),
         Some(b"tok-good-v2".as_slice())
     );
 

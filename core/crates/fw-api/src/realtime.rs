@@ -14,6 +14,7 @@ use tokio_tungstenite::{
     connect_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream,
 };
 use url::Url;
+use zeroize::Zeroizing;
 
 const SIGNALR_RECORD_SEPARATOR: char = '\x1e';
 const SIGNALR_HANDSHAKE_JSON: &str = "{\"protocol\":\"json\",\"version\":1}\x1e";
@@ -255,7 +256,7 @@ impl BitwardenApiClient {
             }
         };
         if let Some(token) = ws_bearer {
-            if let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) {
+            if let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", token.as_str())) {
                 req.headers_mut().insert(AUTHORIZATION, value);
             }
         }
@@ -302,28 +303,38 @@ impl BitwardenApiClient {
         &self,
         negotiate: &NegotiateResponse,
         vault_access_token: &str,
-    ) -> Result<(Url, Option<String>), String> {
+    ) -> Result<(Url, Option<Zeroizing<String>>), String> {
         let base_hub_url = self
             .notifications_url_for(&["hub"])
             .map_err(|err| format!("invalid notifications URL: {err}"))?;
+        let base_is_secure = matches!(base_hub_url.scheme(), "https" | "wss");
 
         let (mut url, bearer) = if let Some(redirect) = &negotiate.url {
             let parsed = Url::parse(redirect)
                 .map_err(|err| format!("invalid SignalR redirect URL: {err}"))?;
             let token = if let Some(redirect_token) = &negotiate.access_token {
-                Some(redirect_token.clone())
-            } else if origin_matches(&base_hub_url, &parsed) {
-                Some(vault_access_token.to_string())
+                Some(Zeroizing::new(redirect_token.clone()))
+            } else if hub_origin_matches(&base_hub_url, &parsed) {
+                Some(Zeroizing::new(vault_access_token.to_string()))
             } else {
                 None
             };
             (parsed, token)
         } else {
-            (base_hub_url, Some(vault_access_token.to_string()))
+            (
+                base_hub_url,
+                Some(Zeroizing::new(vault_access_token.to_string())),
+            )
         };
 
         match url.scheme() {
             "http" => {
+                if base_is_secure {
+                    return Err(
+                        "refusing insecure ws:// downgrade from https:// notifications endpoint"
+                            .to_string(),
+                    );
+                }
                 url.set_scheme("ws")
                     .map_err(|()| "failed to switch scheme to ws".to_string())?;
             }
@@ -331,7 +342,15 @@ impl BitwardenApiClient {
                 url.set_scheme("wss")
                     .map_err(|()| "failed to switch scheme to wss".to_string())?;
             }
-            "ws" | "wss" => {}
+            "ws" => {
+                if base_is_secure {
+                    return Err(
+                        "refusing insecure ws:// downgrade from https:// notifications endpoint"
+                            .to_string(),
+                    );
+                }
+            }
+            "wss" => {}
             other => return Err(format!("unsupported notification scheme: {other}")),
         }
 
@@ -347,6 +366,15 @@ impl BitwardenApiClient {
 
         Ok((url, bearer))
     }
+}
+
+fn hub_origin_matches(base_http: &Url, target: &Url) -> bool {
+    let scheme_ok = origin_matches(base_http, target)
+        || (base_http.scheme() == "https" && target.scheme() == "wss")
+        || (base_http.scheme() == "http" && target.scheme() == "ws");
+    scheme_ok
+        && base_http.host_str() == target.host_str()
+        && base_http.port_or_known_default() == target.port_or_known_default()
 }
 
 struct HandshakeState {
@@ -795,5 +823,44 @@ mod tests {
 
         let _ = release_tx.send(());
         server_task.await.expect("server task");
+    }
+
+    #[test]
+    fn test_build_ws_target_blocks_tls_downgrade_and_preserves_wss_same_origin_auth() {
+        let endpoints = ServerEndpoints::self_hosted("https://vault.example.test", None)
+            .expect("https endpoints");
+        let client =
+            BitwardenApiClient::new(endpoints, "dev-ws-tls".into(), "FreshWarden".into()).unwrap();
+
+        let neg_http = NegotiateResponse {
+            connection_token: Some("c1".into()),
+            connection_id: None,
+            available_transports: None,
+            url: Some("http://vault.example.test/notifications/hub".into()),
+            access_token: Some("redirect-secret".into()),
+        };
+        assert!(client.build_ws_target(&neg_http, "vault-tok").is_err());
+
+        let neg_ws = NegotiateResponse {
+            connection_token: Some("c1".into()),
+            connection_id: None,
+            available_transports: None,
+            url: Some("ws://vault.example.test/notifications/hub".into()),
+            access_token: Some("redirect-secret".into()),
+        };
+        assert!(client.build_ws_target(&neg_ws, "vault-tok").is_err());
+
+        let neg_wss = NegotiateResponse {
+            connection_token: Some("c1".into()),
+            connection_id: None,
+            available_transports: None,
+            url: Some("wss://vault.example.test/notifications/hub".into()),
+            access_token: None,
+        };
+        let (url, bearer) = client
+            .build_ws_target(&neg_wss, "vault-tok")
+            .expect("wss allowed");
+        assert_eq!(url.scheme(), "wss");
+        assert_eq!(bearer.as_deref().map(String::as_str), Some("vault-tok"));
     }
 }

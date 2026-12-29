@@ -500,6 +500,63 @@ mod tests {
     }
 
     #[test]
+    fn test_seal_cipher_blob_rejects_signing_key() {
+        use crate::signing::generate_signing_keypair;
+
+        let engine = DefaultCryptoEngine;
+        let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+        let (sk, _vk) = generate_signing_keypair();
+        let err = engine
+            .seal_cipher_blob(
+                br#"{"name":"demo"}"#,
+                &EncryptContext {
+                    container_profile: EncryptionProfile::V2,
+                    container_key: ContainerKey::User(&user_key),
+                    existing_item_profile: None,
+                    cipher_key: None,
+                    signing_key: Some(&sk),
+                    allow_explicit_org_v1_downgrade: false,
+                },
+            )
+            .expect_err("seal_cipher_blob must reject signing_key");
+        assert_eq!(
+            err,
+            CryptoError::UnsupportedEncryptionVersion("v2-cipher-blob-signature".to_string())
+        );
+    }
+
+    #[test]
+    fn test_unwrap_cipher_key_rejects_non_key_plaintext_on_fallback() {
+        let engine = DefaultCryptoEngine;
+        let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+        let wrapped_garbage = engine
+            .encrypt_for_container(
+                b"not-a-symmetric-key",
+                &EncryptContext {
+                    container_profile: EncryptionProfile::V2,
+                    container_key: ContainerKey::User(&user_key),
+                    existing_item_profile: None,
+                    cipher_key: None,
+                    signing_key: None,
+                    allow_explicit_org_v1_downgrade: false,
+                },
+            )
+            .expect("encrypt garbage");
+        let err = engine
+            .unwrap_cipher_key(
+                &wrapped_garbage,
+                &DecryptContext {
+                    container_key: ContainerKey::User(&user_key),
+                    cipher_key: None,
+                    verifying_key: None,
+                    require_signature_if_present: false,
+                },
+            )
+            .expect_err("unwrap_cipher_key must reject invalid key bytes");
+        assert_eq!(err, CryptoError::InvalidKey);
+    }
+
+    #[test]
     fn test_official_sdk_cbor_vectors_all_cipher_types() {
         use bitwarden_crypto::{BitwardenLegacyKeyBytes, SymmetricCryptoKey};
 

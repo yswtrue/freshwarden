@@ -1,3 +1,4 @@
+use fw_crypto::SignatureStatus;
 use zeroize::Zeroizing;
 
 use super::VaultCore;
@@ -7,6 +8,18 @@ use crate::generator::{self, PassphraseGenOptions, PasswordGenOptions, UsernameG
 use crate::models::{FolderItem, VaultItem, VaultItemData, VaultItemSummary};
 use crate::totp::{self, OtpAuthSpec, TotpCode};
 use crate::uri_match;
+
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
 
 /// Orders URI-matching summaries by most recently used first, then favorites, name, and ID.
 pub(crate) fn compare_match_summaries(
@@ -69,13 +82,13 @@ impl VaultCore {
                 if needle.is_empty() {
                     return true;
                 }
-                if item.name.to_ascii_lowercase().contains(&needle) {
+                if contains_ascii_case_insensitive(&item.name, &needle) {
                     return true;
                 }
                 if item
                     .notes
                     .as_deref()
-                    .is_some_and(|n| n.to_ascii_lowercase().contains(&needle))
+                    .is_some_and(|n| contains_ascii_case_insensitive(n, &needle))
                 {
                     return true;
                 }
@@ -84,85 +97,85 @@ impl VaultCore {
                         login
                             .username
                             .as_deref()
-                            .is_some_and(|u| u.to_ascii_lowercase().contains(&needle))
+                            .is_some_and(|u| contains_ascii_case_insensitive(u, &needle))
                             || login
                                 .uris
                                 .iter()
-                                .any(|u| u.uri.to_ascii_lowercase().contains(&needle))
+                                .any(|u| contains_ascii_case_insensitive(&u.uri, &needle))
                     }
                     VaultItemData::Card(card) => {
                         card.brand
                             .as_deref()
-                            .is_some_and(|b| b.to_ascii_lowercase().contains(&needle))
+                            .is_some_and(|b| contains_ascii_case_insensitive(b, &needle))
                             || card
                                 .cardholder_name
                                 .as_deref()
-                                .is_some_and(|c| c.to_ascii_lowercase().contains(&needle))
+                                .is_some_and(|c| contains_ascii_case_insensitive(c, &needle))
                     }
                     VaultItemData::Identity(id) => {
                         id.email
                             .as_deref()
-                            .is_some_and(|e| e.to_ascii_lowercase().contains(&needle))
+                            .is_some_and(|e| contains_ascii_case_insensitive(e, &needle))
                             || id
                                 .first_name
                                 .as_deref()
-                                .is_some_and(|f| f.to_ascii_lowercase().contains(&needle))
+                                .is_some_and(|f| contains_ascii_case_insensitive(f, &needle))
                             || id
                                 .last_name
                                 .as_deref()
-                                .is_some_and(|l| l.to_ascii_lowercase().contains(&needle))
+                                .is_some_and(|l| contains_ascii_case_insensitive(l, &needle))
                     }
                     VaultItemData::SshKey(ssh) => ssh
                         .key_fingerprint
                         .as_deref()
-                        .is_some_and(|fp| fp.to_ascii_lowercase().contains(&needle)),
+                        .is_some_and(|fp| contains_ascii_case_insensitive(fp, &needle)),
                     VaultItemData::BankAccount(bank) => {
                         bank.bank_name
                             .as_deref()
-                            .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                            .is_some_and(|v| contains_ascii_case_insensitive(v, &needle))
                             || bank
                                 .name_on_account
                                 .as_deref()
-                                .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                                .is_some_and(|v| contains_ascii_case_insensitive(v, &needle))
                             || bank
                                 .account_type
                                 .as_deref()
-                                .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                                .is_some_and(|v| contains_ascii_case_insensitive(v, &needle))
                     }
                     VaultItemData::DriversLicense(dl) => {
                         dl.first_name
                             .as_deref()
-                            .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                            .is_some_and(|v| contains_ascii_case_insensitive(v, &needle))
                             || dl
                                 .last_name
                                 .as_deref()
-                                .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                                .is_some_and(|v| contains_ascii_case_insensitive(v, &needle))
                             || dl
                                 .issuing_state
                                 .as_deref()
-                                .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                                .is_some_and(|v| contains_ascii_case_insensitive(v, &needle))
                             || dl
                                 .issuing_country
                                 .as_deref()
-                                .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                                .is_some_and(|v| contains_ascii_case_insensitive(v, &needle))
                     }
                     VaultItemData::Passport(passport) => {
                         passport
                             .given_name
                             .as_deref()
-                            .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                            .is_some_and(|v| contains_ascii_case_insensitive(v, &needle))
                             || passport
                                 .surname
                                 .as_deref()
-                                .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                                .is_some_and(|v| contains_ascii_case_insensitive(v, &needle))
                             || passport
                                 .nationality
                                 .as_deref()
-                                .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                                .is_some_and(|v| contains_ascii_case_insensitive(v, &needle))
                             || passport
                                 .issuing_country
                                 .as_deref()
-                                .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                                .is_some_and(|v| contains_ascii_case_insensitive(v, &needle))
                     }
                     VaultItemData::SecureNote(_) => false,
                 }
@@ -180,7 +193,8 @@ impl VaultCore {
         let target = uri_match::TargetUri::parse(url);
         let mut matches = Vec::new();
         for item in session.items.values() {
-            if item.deleted_date.is_some() {
+            if item.deleted_date.is_some() || matches!(item.signature, SignatureStatus::Invalid(_))
+            {
                 continue;
             }
             if let VaultItemData::Login(login) = &item.data {
@@ -200,7 +214,22 @@ impl VaultCore {
     }
 
     /// Retrieves a single decrypted vault item by ID.
+    ///
+    /// Fails closed with [`CoreError::SignatureInvalid`] if the item's signature failed
+    /// verification. Use [`Self::get_item_for_inspection`] when displaying a tampered item's
+    /// warning state and deletion controls in UI.
     pub fn get_item(&self, id: &str) -> Result<VaultItem, CoreError> {
+        let session = self.require_unlocked()?;
+        let item = session.items.get(id).ok_or(CoreError::NotFound)?;
+        if matches!(item.signature, SignatureStatus::Invalid(_)) {
+            return Err(CoreError::SignatureInvalid);
+        }
+        Ok(item.clone())
+    }
+
+    /// Retrieves a single decrypted vault item by ID for UI inspection, including items whose
+    /// signature failed verification ([`SignatureStatus::Invalid`]).
+    pub fn get_item_for_inspection(&self, id: &str) -> Result<VaultItem, CoreError> {
         let session = self.require_unlocked()?;
         session.items.get(id).cloned().ok_or(CoreError::NotFound)
     }
@@ -270,5 +299,20 @@ impl VaultCore {
         let exported = export::render_export(&folders, &items, format, export_password)?;
         self.lock_policy.touch(self.clock.as_ref());
         Ok(exported)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_contains_ascii_case_insensitive() {
+        assert!(contains_ascii_case_insensitive("Hello World", ""));
+        assert!(contains_ascii_case_insensitive("Hello World", "hello"));
+        assert!(contains_ascii_case_insensitive("Hello World", "world"));
+        assert!(!contains_ascii_case_insensitive("Hi", "hello"));
+        assert!(contains_ascii_case_insensitive("密码AbC", "密码abc"));
+        assert!(!contains_ascii_case_insensitive("密码AbC", "密码xyz"));
     }
 }

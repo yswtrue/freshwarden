@@ -268,11 +268,12 @@ fn compute_hotp(
 }
 
 fn decode_base32_secret(raw: &str) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    let normalized: String = raw
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '=' && *c != '-')
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
+    let normalized = Zeroizing::new(
+        raw.chars()
+            .filter(|c| !c.is_whitespace() && *c != '=' && *c != '-')
+            .map(|c| c.to_ascii_uppercase())
+            .collect::<String>(),
+    );
     if normalized.is_empty() {
         return Err(CoreError::InvalidInput(
             "OTP secret must not be empty".into(),

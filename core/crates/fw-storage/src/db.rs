@@ -5,7 +5,7 @@ use rusqlite::{
     params, Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
 };
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -73,6 +73,7 @@ ON CONFLICT(account_id) DO UPDATE SET
 /// `AccountId`-partitioned SQLite mirror storing ciphertext vault payloads.
 pub struct VaultStore {
     conn: Connection,
+    db_path: Option<PathBuf>,
 }
 
 impl VaultStore {
@@ -92,7 +93,7 @@ impl VaultStore {
         let mut conn = Connection::open(path)?;
         // busy_timeout must be active before WAL mode and migrations so concurrent openers wait.
         conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;")?;
         // Concurrent connections setting WAL on a fresh DB can trigger SQLITE_BUSY immediately
         // during SHARED -> EXCLUSIVE upgrade without invoking SQLite's busy handler.
         retry_on_busy(|| conn.execute_batch("PRAGMA journal_mode = WAL;"))?;
@@ -102,7 +103,10 @@ impl VaultStore {
             enforce_restrictive_permissions(path)?;
         }
 
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            db_path: (!is_memory).then(|| path.to_path_buf()),
+        })
     }
 
     /// Opens an existing SQLite mirror strictly in read-only mode without running
@@ -114,7 +118,17 @@ impl VaultStore {
         )?;
         // Enforce query_only and busy_timeout for safe concurrent WAL reads alongside a writer.
         conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            db_path: None,
+        })
+    }
+
+    fn ensure_sidecars_secured(&self) -> Result<(), StorageError> {
+        if let Some(ref path) = self.db_path {
+            enforce_restrictive_permissions(path)?;
+        }
+        Ok(())
     }
 
     /// Returns whether SQLite `PRAGMA query_only` is enabled on this connection.
@@ -154,6 +168,7 @@ impl VaultStore {
                 profile.last_sync_utc,
             ],
         )?;
+        self.ensure_sidecars_secured()?;
         Ok(())
     }
 
@@ -195,7 +210,9 @@ impl VaultStore {
     /// Atomically replaces an account's sync mirror (profile, ciphers, folders,
     /// collections, organizations) within a single SQLite transaction.
     pub fn replace_sync_snapshot(&mut self, snapshot: &SyncSnapshot) -> Result<(), StorageError> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let profile = &snapshot.profile;
 
         // ON CONFLICT DO UPDATE avoids DELETE+INSERT cascade that would wipe attachments.
@@ -259,6 +276,7 @@ impl VaultStore {
         )?;
 
         tx.commit()?;
+        self.ensure_sidecars_secured()?;
         Ok(())
     }
 
@@ -283,6 +301,7 @@ impl VaultStore {
              ON CONFLICT(account_id, cipher_id) DO UPDATE SET raw_json = excluded.raw_json",
             params![account_id.0, cipher_id, raw_json],
         )?;
+        self.ensure_sidecars_secured()?;
         Ok(())
     }
 
@@ -309,6 +328,7 @@ impl VaultStore {
             params![account_id.0, cipher_id],
         )?;
         tx.commit()?;
+        self.ensure_sidecars_secured()?;
         Ok(())
     }
 
@@ -331,6 +351,7 @@ impl VaultStore {
             params![account_id.0, cipher_id],
             |row| row.get(0),
         )?;
+        self.ensure_sidecars_secured()?;
         Ok(stored)
     }
 
@@ -342,18 +363,17 @@ impl VaultStore {
         &self,
         account_id: &AccountId,
     ) -> Result<HashMap<String, i64>, StorageError> {
-        let mut stmt = match self
+        let has_table: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cipher_usage')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_table {
+            return Ok(HashMap::new());
+        }
+        let mut stmt = self
             .conn
-            .prepare("SELECT cipher_id, last_used_utc FROM cipher_usage WHERE account_id = ?1")
-        {
-            Ok(stmt) => stmt,
-            Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
-                if msg.contains("no such table") =>
-            {
-                return Ok(HashMap::new());
-            }
-            Err(err) => return Err(err.into()),
-        };
+            .prepare("SELECT cipher_id, last_used_utc FROM cipher_usage WHERE account_id = ?1")?;
         let rows = stmt.query_map(params![account_id.0], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })?;
@@ -367,7 +387,9 @@ impl VaultStore {
 
     /// Atomically deletes an account and all of its partitioned local rows across every table.
     pub fn delete_account(&mut self, account_id: &AccountId) -> Result<(), StorageError> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = &account_id.0;
         tx.execute(
             "DELETE FROM cipher_usage WHERE account_id = ?1",
@@ -386,6 +408,7 @@ impl VaultStore {
         )?;
         tx.execute("DELETE FROM accounts WHERE account_id = ?1", params![id])?;
         tx.commit()?;
+        self.ensure_sidecars_secured()?;
         Ok(())
     }
 
@@ -423,6 +446,7 @@ impl VaultStore {
              ON CONFLICT(account_id, folder_id) DO UPDATE SET raw_json = excluded.raw_json",
             params![account_id.0, folder_id, raw_json],
         )?;
+        self.ensure_sidecars_secured()?;
         Ok(())
     }
 
@@ -436,6 +460,7 @@ impl VaultStore {
             "DELETE FROM folders WHERE account_id = ?1 AND folder_id = ?2",
             params![account_id.0, folder_id],
         )?;
+        self.ensure_sidecars_secured()?;
         Ok(())
     }
 
@@ -456,15 +481,16 @@ impl VaultStore {
         )?;
         if !updated_ciphers.is_empty() {
             let mut stmt = tx.prepare(
-                "INSERT INTO ciphers (account_id, cipher_id, raw_json)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(account_id, cipher_id) DO UPDATE SET raw_json = excluded.raw_json",
+                "UPDATE ciphers
+                 SET raw_json = ?3
+                 WHERE account_id = ?1 AND cipher_id = ?2",
             )?;
             for (cipher_id, raw_json) in updated_ciphers {
                 stmt.execute(params![account_id.0, cipher_id, raw_json])?;
             }
         }
         tx.commit()?;
+        self.ensure_sidecars_secured()?;
         Ok(())
     }
 
@@ -505,6 +531,7 @@ impl VaultStore {
                  encrypted_bytes = excluded.encrypted_bytes",
             params![account_id.0, cipher_id, attachment_id, encrypted_bytes],
         )?;
+        self.ensure_sidecars_secured()?;
         Ok(())
     }
 
@@ -562,6 +589,26 @@ fn replace_partition_items(
 }
 
 #[cfg(unix)]
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = std::ffi::OsString::from(path.as_os_str());
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+#[cfg(unix)]
+fn reject_if_symlink(path: &Path) -> Result<(), StorageError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(StorageError::Io(format!(
+            "refusing to open symlinked database file: {}",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(unix)]
 fn ensure_secure_file_before_open(path: &Path) -> Result<(), StorageError> {
     use std::fs::OpenOptions;
     use std::io::ErrorKind;
@@ -573,10 +620,15 @@ fn ensure_secure_file_before_open(path: &Path) -> Result<(), StorageError> {
         .mode(0o600)
         .open(path)
     {
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
-        Err(err) => Err(err.into()),
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            reject_if_symlink(path)?;
+        }
+        Err(err) => return Err(err.into()),
     }
+    reject_if_symlink(&sidecar_path(path, "-wal"))?;
+    reject_if_symlink(&sidecar_path(path, "-shm"))?;
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -586,30 +638,176 @@ fn ensure_secure_file_before_open(_path: &Path) -> Result<(), StorageError> {
 
 #[cfg(unix)]
 fn enforce_restrictive_permissions(path: &Path) -> Result<(), StorageError> {
-    use std::ffi::OsString;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
 
     let set_0600 = |p: &Path| -> Result<(), StorageError> {
-        if p.exists() {
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))?;
+        match std::fs::symlink_metadata(p) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(StorageError::Io(format!(
+                        "refusing to open symlinked database file: {}",
+                        p.display()
+                    )));
+                }
+                if meta.is_file() && (meta.permissions().mode() & 0o777) & !0o600 != 0 {
+                    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))?;
+                }
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
         }
-        Ok(())
-    };
-
-    let sidecar_path = |suffix: &str| -> PathBuf {
-        let mut s = OsString::from(path.as_os_str());
-        s.push(suffix);
-        PathBuf::from(s)
     };
 
     set_0600(path)?;
-    set_0600(&sidecar_path("-wal"))?;
-    set_0600(&sidecar_path("-shm"))?;
+    set_0600(&sidecar_path(path, "-wal"))?;
+    set_0600(&sidecar_path(path, "-shm"))?;
     Ok(())
 }
 
 #[cfg(not(unix))]
 fn enforce_restrictive_permissions(_path: &Path) -> Result<(), StorageError> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_profile(account_id: &str) -> StoredAccountProfile {
+        StoredAccountProfile {
+            account_id: AccountId(account_id.to_string()),
+            server_url: "https://vault.example.test/api".to_string(),
+            identity_url: "https://vault.example.test/identity".to_string(),
+            email: "alice@example.test".to_string(),
+            kdf_json: r#"{"kdf":0,"kdfIterations":600000}"#.to_string(),
+            encrypted_profile_key: "2.k".to_string(),
+            encrypted_private_key: None,
+            user_decryption_options_json: None,
+            account_revision: None,
+            encryption_profile_hint: "v1".to_string(),
+            last_sync_utc: Some(1_700_000_000),
+        }
+    }
+
+    #[test]
+    fn test_delete_raw_folder_and_update_ciphers_does_not_resurrect_deleted_cipher() {
+        let mut store = VaultStore::open(Path::new(":memory:")).expect("open memory store");
+        let acct = AccountId("acct-folder-upd".to_string());
+        store
+            .replace_sync_snapshot(&SyncSnapshot {
+                profile: sample_profile(&acct.0),
+                ciphers: vec![(
+                    "c-keep".to_string(),
+                    r#"{"id":"c-keep","folderId":"f1"}"#.to_string(),
+                )],
+                folders: vec![("f1".to_string(), r#"{"id":"f1","name":"2.f"}"#.to_string())],
+                collections: vec![],
+                organizations: vec![],
+            })
+            .expect("seed snapshot");
+
+        store
+            .delete_raw_folder_and_update_ciphers(
+                &acct,
+                "f1",
+                &[
+                    (
+                        "c-keep".to_string(),
+                        r#"{"id":"c-keep","folderId":null}"#.to_string(),
+                    ),
+                    (
+                        "c-deleted".to_string(),
+                        r#"{"id":"c-deleted","folderId":null}"#.to_string(),
+                    ),
+                ],
+            )
+            .expect("delete folder and update");
+
+        let ciphers = store.list_raw_ciphers(&acct).expect("list ciphers");
+        assert_eq!(ciphers.len(), 1);
+        assert!(ciphers[0].contains("c-keep"));
+        assert!(ciphers[0].contains(r#""folderId":null"#));
+        assert!(store
+            .list_raw_folders(&acct)
+            .expect("list folders")
+            .is_empty());
+    }
+
+    #[test]
+    fn test_migrations_reject_newer_schema_version() {
+        let mut conn = Connection::open_in_memory().expect("open memory conn");
+        conn.pragma_update(None, "user_version", 999)
+            .expect("set future user_version");
+        let err = run_migrations(&mut conn).expect_err("newer schema version must fail");
+        assert!(err.to_string().contains("newer than supported version"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_unix_open_rejects_symlink_db() {
+        let dir =
+            std::env::temp_dir().join(format!("fw-storage-symlink-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let real_db = dir.join("real.db");
+        let link_db = dir.join("link.db");
+        std::fs::write(&real_db, b"").expect("create real file");
+        std::os::unix::fs::symlink(&real_db, &link_db).expect("create symlink");
+
+        let err = match VaultStore::open(&link_db) {
+            Ok(_) => panic!("symlink db must be rejected"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, StorageError::Io(_)));
+
+        for suffix in ["-wal", "-shm"] {
+            let db_path = dir.join(format!("with-link{suffix}.db"));
+            std::fs::write(&db_path, b"").expect("create db file");
+            let sidecar_link = sidecar_path(&db_path, suffix);
+            std::os::unix::fs::symlink(&real_db, &sidecar_link).expect("create sidecar symlink");
+            let err = match VaultStore::open(&db_path) {
+                Ok(_) => panic!("symlink sidecar {suffix} must be rejected"),
+                Err(err) => err,
+            };
+            assert!(matches!(err, StorageError::Io(_)));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_unix_sidecar_permissions_rechecked_on_writes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("fw-storage-sidecar-perms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("vault.db");
+        let mut store = VaultStore::open(&db_path).expect("open db");
+        let acct = AccountId("acct-perms".to_string());
+        store
+            .upsert_account_profile(&sample_profile(&acct.0))
+            .expect("upsert profile");
+
+        let wal = sidecar_path(&db_path, "-wal");
+        if wal.exists() {
+            std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o644))
+                .expect("loosen wal perms");
+        }
+        store
+            .record_cipher_use(&acct, "c1", 100)
+            .expect("record cipher use");
+        if wal.exists() {
+            let mode = std::fs::metadata(&wal)
+                .expect("wal meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode & !0o600, 0);
+        }
+        store.delete_account(&acct).expect("delete account");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

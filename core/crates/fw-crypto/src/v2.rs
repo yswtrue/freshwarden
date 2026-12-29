@@ -326,12 +326,19 @@ fn decrypt_private_key_if_encrypted(
     }
 
     if let Ok(as_str) = std::str::from_utf8(private_key_bytes) {
-        if let Ok(enc) = EncString::parse_strict(as_str) {
-            let sym_user_key = symmetric_key_from_any_bytes(user_key.as_bytes())?;
-            let dec: Vec<u8> = enc
-                .decrypt_with_key(&sym_user_key)
-                .map_err(|_| CryptoError::DecryptionFailed)?;
-            return Ok(Zeroizing::new(dec));
+        if let Some((prefix, _)) = as_str.split_once('.') {
+            if prefix == "0" && as_str.contains('|') {
+                return Err(CryptoError::UnsupportedEncryptionVersion("0.".to_string()));
+            }
+            if matches!(prefix, "2" | "7") {
+                let enc =
+                    EncString::parse_strict(as_str).map_err(|_| CryptoError::DecryptionFailed)?;
+                let sym_user_key = symmetric_key_from_any_bytes(user_key.as_bytes())?;
+                let dec: Vec<u8> = enc
+                    .decrypt_with_key(&sym_user_key)
+                    .map_err(|_| CryptoError::DecryptionFailed)?;
+                return Ok(Zeroizing::new(dec));
+            }
         }
     }
 
@@ -451,6 +458,24 @@ mod tests {
         assert_eq!(
             encrypt_attachment_v2(b"nope", &v1_key_bytes).unwrap_err(),
             CryptoError::InvalidKey
+        );
+    }
+
+    #[test]
+    fn test_decrypt_private_key_rejects_type0_and_malformed_type2_or_type7() {
+        let user_key = UserKey::new(generate_xaes256_gcm_key().as_bytes().to_vec());
+        let type0 = b"0.tn/heK4HLbbEe+yEkC+kvw==|8QM94f7aVTtjm/bmvRdVxOxiLiiZtHYYO7+oBdjFCkilncesx0iVrXPl+tMKqW+Jo7+FtZdPNsTrL6RdoG7i5QbCRVwK+9010+xm7MTQY8s=";
+        assert_eq!(
+            decrypt_private_key_if_encrypted(&user_key, type0).unwrap_err(),
+            CryptoError::UnsupportedEncryptionVersion("0.".to_string())
+        );
+        assert_eq!(
+            decrypt_private_key_if_encrypted(&user_key, b"7.not-valid-cose").unwrap_err(),
+            CryptoError::DecryptionFailed
+        );
+        assert_eq!(
+            decrypt_private_key_if_encrypted(&user_key, b"2.broken").unwrap_err(),
+            CryptoError::DecryptionFailed
         );
     }
 }

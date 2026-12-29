@@ -82,5 +82,5 @@ pub(crate) fn map_status_error(status: u16, body: &str) -> ApiError {
 }
 
 pub(crate) fn map_reqwest_error(err: reqwest::Error) -> ApiError {
-    ApiError::NetworkUnavailable(err.to_string())
+    ApiError::NetworkUnavailable(err.without_url().to_string())
 }

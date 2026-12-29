@@ -82,7 +82,21 @@ pub fn write_atomic_0600(path: &Path, data: &[u8]) -> io::Result<()> {
 
     replace_file(&tmp_path, path)?;
     guard.disarm();
+    #[cfg(unix)]
+    sync_parent_dir(parent_dir)?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(dir: &Path) -> io::Result<()> {
+    let dir_file = fs::File::open(dir)?;
+    match dir_file.sync_all() {
+        Ok(()) => Ok(()),
+        Err(err) if matches!(err.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn create_unique_temp_file(

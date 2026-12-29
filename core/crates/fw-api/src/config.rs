@@ -25,7 +25,10 @@ const DEFAULT_CLIENT_VERSION: &str = DEFAULT_BITWARDEN_CLIENT_VERSION;
 pub fn effective_client_version() -> String {
     if let Ok(raw) = std::env::var("FW_BITWARDEN_CLIENT_VERSION") {
         let trimmed = raw.trim();
-        if !trimmed.is_empty() && reqwest::header::HeaderValue::from_str(trimmed).is_ok() {
+        if !trimmed.is_empty()
+            && trimmed.len() <= 64
+            && reqwest::header::HeaderValue::from_str(trimmed).is_ok()
+        {
             return trimmed.to_string();
         }
     }
@@ -84,6 +87,11 @@ impl ServerEndpoints {
         if parsed.host_str().is_none() {
             return Err(ApiError::Decode("base_url must include a host".to_string()));
         }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(ApiError::Decode(
+                "base_url must not contain embedded credentials".to_string(),
+            ));
+        }
         if parsed.query().is_some() || parsed.fragment().is_some() {
             return Err(ApiError::Decode(
                 "base_url must not contain query parameters or fragments".to_string(),
@@ -124,8 +132,6 @@ impl ServerEndpoints {
     }
 
     pub(crate) fn build_http_client(&self) -> Result<reqwest::Client, ApiError> {
-        install_rustls_ring_provider();
-
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::HeaderName::from_static("bitwarden-client-name"),
@@ -135,13 +141,50 @@ impl ServerEndpoints {
             reqwest::header::HeaderName::from_static("bitwarden-client-version"),
             resolved_client_version(),
         );
+        self.build_reqwest_client(Some(headers), false)
+    }
+
+    pub(crate) fn build_external_http_client(&self) -> Result<reqwest::Client, ApiError> {
+        self.build_reqwest_client(None, true)
+    }
+
+    fn build_reqwest_client(
+        &self,
+        default_headers: Option<reqwest::header::HeaderMap>,
+        allow_cross_origin_redirects: bool,
+    ) -> Result<reqwest::Client, ApiError> {
+        install_rustls_ring_provider();
+
+        let allow_http = self.api_url.starts_with("http://");
+        let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            let next = attempt.url();
+            if next.scheme() != "https" && !(allow_http && next.scheme() == "http") {
+                return attempt.error("disallowed redirect scheme or TLS downgrade");
+            }
+            if let Some(prev) = attempt.previous().last() {
+                if prev.scheme() == "https" && next.scheme() != "https" {
+                    return attempt.error("TLS downgrade redirect blocked");
+                }
+                if !allow_cross_origin_redirects && !origin_matches(prev, next) {
+                    return attempt.error("cross-origin redirect blocked");
+                }
+            }
+            attempt.follow()
+        });
 
         let mut builder = reqwest::Client::builder()
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
             .timeout(DEFAULT_REQUEST_TIMEOUT)
             .pool_idle_timeout(Duration::from_secs(5))
             .user_agent(DEFAULT_USER_AGENT)
-            .default_headers(headers);
+            .redirect(redirect_policy);
+
+        if let Some(headers) = default_headers {
+            builder = builder.default_headers(headers);
+        }
 
         if let Some(pem) = &self.custom_ca_pem {
             let certs = reqwest::Certificate::from_pem_bundle(pem)
@@ -220,6 +263,7 @@ fn parse_ca_bundle(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, ApiError>
 #[derive(Debug, Clone)]
 pub struct BitwardenApiClient {
     pub(crate) http: reqwest::Client,
+    pub(crate) external_http: reqwest::Client,
     pub(crate) endpoints: ServerEndpoints,
     pub(crate) device_id: String,
     pub(crate) device_name: String,
@@ -233,8 +277,10 @@ impl BitwardenApiClient {
         device_name: String,
     ) -> Result<Self, ApiError> {
         let http = endpoints.build_http_client()?;
+        let external_http = endpoints.build_external_http_client()?;
         Ok(Self {
             http,
+            external_http,
             endpoints,
             device_id,
             device_name,
@@ -266,9 +312,6 @@ impl BitwardenApiClient {
     }
 
     pub(crate) fn resolve_api_relative(&self, raw: &str) -> Result<Url, ApiError> {
-        if let Ok(abs) = Url::parse(raw) {
-            return Ok(abs);
-        }
         if raw.starts_with("//") {
             return Err(ApiError::Decode(format!(
                 "protocol-relative URL not allowed: '{raw}'"
@@ -279,12 +322,31 @@ impl BitwardenApiClient {
             self.endpoints.api_url().trim_end_matches('/')
         ))
         .map_err(|err| ApiError::Decode(format!("invalid api_url: {err}")))?;
+        let allow_http = base.scheme() == "http";
+        if let Ok(abs) = Url::parse(raw) {
+            if !abs.username().is_empty() || abs.password().is_some() {
+                return Err(ApiError::Decode(
+                    "URL must not contain embedded credentials".to_string(),
+                ));
+            }
+            return match abs.scheme() {
+                "https" => Ok(abs),
+                "http" if allow_http => Ok(abs),
+                other => Err(ApiError::Decode(format!(
+                    "disallowed URL scheme or TLS downgrade: '{other}'"
+                ))),
+            };
+        }
         let api_path = base.path().trim_end_matches('/');
         let target = if raw.starts_with('/') {
             let already_prefixed = !api_path.is_empty()
                 && (raw == api_path || raw.starts_with(&format!("{api_path}/")));
             if already_prefixed {
                 raw
+            } else if api_path.ends_with("/api") && (raw == "/api" || raw.starts_with("/api/")) {
+                raw.strip_prefix("/api")
+                    .unwrap_or(raw)
+                    .trim_start_matches('/')
             } else {
                 // Bitwarden and Vaultwarden return direct-upload URLs such as
                 // `/ciphers/{id}/attachment/{att}` relative to `api_url`, not the origin root.
@@ -314,6 +376,7 @@ impl BitwardenApiClient {
         let path = built.url().path().to_string();
         tracing::debug!(method = %method, path = %path, "http request start");
         let resp = self.http.execute(built).await.map_err(|err| {
+            let err = err.without_url();
             tracing::warn!(
                 method = %method,
                 path = %path,
@@ -354,6 +417,7 @@ impl BitwardenApiClient {
         let path = built.url().path().to_string();
         tracing::debug!(method = %method, path = %path, "http request start");
         let resp = self.http.execute(built).await.map_err(|err| {
+            let err = err.without_url();
             tracing::warn!(
                 method = %method,
                 path = %path,
@@ -385,6 +449,48 @@ impl BitwardenApiClient {
         );
         Ok(())
     }
+
+    pub(crate) async fn send_empty_external(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<(), ApiError> {
+        let start = std::time::Instant::now();
+        let built = req.build().map_err(map_reqwest_error)?;
+        let method = built.method().clone();
+        let path = built.url().path().to_string();
+        tracing::debug!(method = %method, path = %path, "http external request start");
+        let resp = self.external_http.execute(built).await.map_err(|err| {
+            let err = err.without_url();
+            tracing::warn!(
+                method = %method,
+                path = %path,
+                elapsed_ms = start.elapsed().as_millis() as u64,
+                error = %err,
+                "http external request failed"
+            );
+            map_reqwest_error(err)
+        })?;
+        let status = resp.status();
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            tracing::warn!(
+                method = %method,
+                path = %path,
+                status = status.as_u16(),
+                elapsed_ms,
+                "http external request error status"
+            );
+            if status.as_u16() == 401 {
+                return Err(ApiError::HttpStatus(
+                    401,
+                    crate::error::sanitize_error_body(&body),
+                ));
+            }
+            return Err(map_status_error(status.as_u16(), &body));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn origin_matches(a: &Url, b: &Url) -> bool {
@@ -406,4 +512,144 @@ fn build_url(base: &str, segments: &[&str]) -> Result<Url, ApiError> {
         }
     }
     Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_self_hosted_rejects_embedded_credentials() {
+        let err = ServerEndpoints::self_hosted("https://user:pass@vault.example.test", None)
+            .expect_err("embedded credentials must be rejected");
+        assert!(matches!(err, ApiError::Decode(_)));
+
+        let err_user_only = ServerEndpoints::self_hosted("https://token@vault.example.test", None)
+            .expect_err("embedded username must be rejected");
+        assert!(matches!(err_user_only, ApiError::Decode(_)));
+    }
+
+    #[test]
+    fn test_resolve_api_relative_blocks_downgrade_and_non_web_schemes_and_dedups_subpath() {
+        let endpoints =
+            ServerEndpoints::self_hosted("https://vault.example.test/vw", None).expect("endpoints");
+        let client =
+            BitwardenApiClient::new(endpoints, "dev-1".into(), "FreshWarden".into()).expect("cli");
+
+        assert!(client
+            .resolve_api_relative("http://vault.example.test/blob")
+            .is_err());
+        assert!(client.resolve_api_relative("file:///etc/passwd").is_err());
+        assert!(client
+            .resolve_api_relative("//evil.example.test/att")
+            .is_err());
+        assert!(client
+            .resolve_api_relative("https://user:pass@blob.example.test/att")
+            .is_err());
+        assert!(client
+            .resolve_api_relative("https://token@blob.example.test/att")
+            .is_err());
+
+        let resolved_abs = client
+            .resolve_api_relative("https://blob.example.test/att?sig=abc")
+            .expect("https absolute allowed");
+        assert_eq!(
+            resolved_abs.as_str(),
+            "https://blob.example.test/att?sig=abc"
+        );
+
+        let resolved_sub = client
+            .resolve_api_relative("/api/ciphers/c1/attachment/a1")
+            .expect("subpath /api dedup");
+        assert_eq!(
+            resolved_sub.as_str(),
+            "https://vault.example.test/vw/api/ciphers/c1/attachment/a1"
+        );
+
+        let resolved_already = client
+            .resolve_api_relative("/vw/api/ciphers/c1/attachment/a1")
+            .expect("already prefixed");
+        assert_eq!(
+            resolved_already.as_str(),
+            "https://vault.example.test/vw/api/ciphers/c1/attachment/a1"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_external_401_maps_to_http_status_not_unauthorized() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/blob"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("expired sas"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let endpoints = ServerEndpoints::self_hosted(&server.uri(), None).expect("endpoints");
+        let client =
+            BitwardenApiClient::new(endpoints, "dev-ext".into(), "FreshWarden".into()).unwrap();
+        let err = client
+            .send_empty_external(client.external_http.put(format!("{}/blob", server.uri())))
+            .await
+            .expect_err("external 401 must error");
+        assert!(matches!(err, ApiError::HttpStatus(401, _)));
+    }
+
+    #[tokio::test]
+    async fn test_http_blocks_cross_origin_redirect_while_external_http_allows_without_auth() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let origin_server = MockServer::start().await;
+        let target_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/redir"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/final", target_server.uri())),
+            )
+            .mount(&origin_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/final"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&target_server)
+            .await;
+
+        let endpoints =
+            ServerEndpoints::self_hosted(&origin_server.uri(), None).expect("endpoints");
+        let client =
+            BitwardenApiClient::new(endpoints, "dev-redir".into(), "FreshWarden".into()).unwrap();
+
+        let err = client
+            .send_empty(
+                client
+                    .http
+                    .get(format!("{}/redir", origin_server.uri()))
+                    .bearer_auth("secret-tok"),
+            )
+            .await
+            .expect_err("shared http must block cross-origin redirect");
+        assert!(matches!(err, ApiError::NetworkUnavailable(_)));
+
+        client
+            .send_empty_external(
+                client
+                    .external_http
+                    .get(format!("{}/redir", origin_server.uri())),
+            )
+            .await
+            .expect("external_http must follow cross-origin redirect");
+
+        let reqs = target_server
+            .received_requests()
+            .await
+            .expect("target requests");
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].headers.get("authorization").is_none());
+    }
 }

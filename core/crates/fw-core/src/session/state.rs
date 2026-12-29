@@ -177,11 +177,26 @@ impl VaultCore {
             SECRET_BIOMETRIC_USER_KEY,
             SECRET_BIOMETRIC_WRAP_KEY,
         ] {
-            let _ = self.secrets.delete_secret(account_id, key);
+            if let Err(err) = self.secrets.delete_secret(account_id, key) {
+                tracing::warn!(
+                    account_id = %account_id.0,
+                    key,
+                    error = %err,
+                    "failed to delete account secret from secret store"
+                );
+            }
         }
         if include_signing_keys {
-            let _ = self.secrets.delete_secret(account_id, SECRET_SIGNING_KEY);
-            let _ = self.secrets.delete_secret(account_id, SECRET_VERIFYING_KEY);
+            for key in [SECRET_SIGNING_KEY, SECRET_VERIFYING_KEY] {
+                if let Err(err) = self.secrets.delete_secret(account_id, key) {
+                    tracing::warn!(
+                        account_id = %account_id.0,
+                        key,
+                        error = %err,
+                        "failed to delete account signing key from secret store"
+                    );
+                }
+            }
         }
     }
 
@@ -269,7 +284,7 @@ pub(super) fn load_signing_key(
 ) -> Result<Option<SigningKeyHandle>, CoreError> {
     Ok(secrets
         .get_secret(account_id, SECRET_SIGNING_KEY)?
-        .map(SigningKeyHandle::new))
+        .map(|mut bytes| SigningKeyHandle::new(std::mem::take(&mut *bytes))))
 }
 
 pub(crate) fn load_verifying_key_from_options(
@@ -293,8 +308,8 @@ pub(super) fn load_verifying_key(
     account_id: &AccountId,
     user_decryption_options_json: Option<&str>,
 ) -> Result<Option<VerifyingKeyHandle>, CoreError> {
-    if let Some(bytes) = secrets.get_secret(account_id, SECRET_VERIFYING_KEY)? {
-        return Ok(Some(VerifyingKeyHandle::new(bytes)));
+    if let Some(mut bytes) = secrets.get_secret(account_id, SECRET_VERIFYING_KEY)? {
+        return Ok(Some(VerifyingKeyHandle::new(std::mem::take(&mut *bytes))));
     }
     load_verifying_key_from_options(user_decryption_options_json)
 }

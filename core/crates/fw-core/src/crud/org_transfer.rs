@@ -1,5 +1,6 @@
 use fw_crypto::{
-    ContainerKey, CryptoError, DecryptContext, EncryptContext, EncryptionProfile, SignatureStatus,
+    classify_symmetric_key, ContainerKey, CryptoError, DecryptContext, EncryptContext,
+    EncryptionProfile, SignatureStatus,
 };
 use serde_json::{Map, Value};
 
@@ -167,7 +168,7 @@ impl VaultCore {
             if let Some(blob_str) = orig_blob_str {
                 let (old_container, old_vk, old_ck) = old_key_state
                     .as_ref()
-                    .expect("old_key_state populated when orig_blob_str is Some");
+                    .ok_or(CoreError::Crypto(CryptoError::InvalidKey))?;
                 let old_dec_ctx = DecryptContext {
                     container_key: dup_container_key(old_container),
                     cipher_key: old_ck.as_ref(),
@@ -175,7 +176,15 @@ impl VaultCore {
                     require_signature_if_present: false,
                 };
                 let unsealed = crypto.unseal_cipher_blob(&blob_str, &old_dec_ctx)?;
-                let sealed = crypto.seal_cipher_blob(unsealed.as_slice(), &field_ctx)?;
+                let blob_ctx = EncryptContext {
+                    container_profile: field_ctx.container_profile.clone(),
+                    container_key: dup_container_key(&field_ctx.container_key),
+                    existing_item_profile: field_ctx.existing_item_profile.clone(),
+                    cipher_key: field_ctx.cipher_key,
+                    signing_key: None,
+                    allow_explicit_org_v1_downgrade: field_ctx.allow_explicit_org_v1_downgrade,
+                };
+                let sealed = crypto.seal_cipher_blob(unsealed.as_slice(), &blob_ctx)?;
                 clear_legacy_cipher_fields(&mut out);
                 out.extra.insert("data".to_string(), Value::String(sealed));
             } else {
@@ -194,7 +203,7 @@ impl VaultCore {
                     if !arr.is_empty() {
                         let (old_container, old_vk, old_ck) = old_key_state
                             .as_ref()
-                            .expect("old_key_state populated when passwordHistory non-empty");
+                            .ok_or(CoreError::Crypto(CryptoError::InvalidKey))?;
                         let old_dec_ctx = DecryptContext {
                             container_key: dup_container_key(old_container),
                             cipher_key: old_ck.as_ref(),
@@ -236,7 +245,7 @@ impl VaultCore {
             if !existing.attachments.is_empty() {
                 let (old_container, old_vk, old_ck) = old_key_state
                     .as_ref()
-                    .expect("old_key_state populated when attachments non-empty");
+                    .ok_or(CoreError::Crypto(CryptoError::InvalidKey))?;
                 let old_dec_ctx = DecryptContext {
                     container_key: dup_container_key(old_container),
                     cipher_key: old_ck.as_ref(),
@@ -276,6 +285,12 @@ impl VaultCore {
                                 crypto.unwrap_cipher_key(&att_key_blob, &old_dec_ctx)?;
                             if matches!(sig_status, SignatureStatus::Invalid(_)) {
                                 return Err(CoreError::SignatureInvalid);
+                            }
+                            if matches!(
+                                classify_symmetric_key(att_key.as_bytes()),
+                                EncryptionProfile::Unknown(_)
+                            ) {
+                                return Err(CoreError::Crypto(CryptoError::InvalidKey));
                             }
                             let reenc_key = encrypt_wire_field(
                                 crypto,

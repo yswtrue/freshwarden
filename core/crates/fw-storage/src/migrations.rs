@@ -72,10 +72,22 @@ CREATE INDEX IF NOT EXISTS idx_cipher_usage_account_last_used
     ON cipher_usage (account_id, last_used_utc DESC);
 ";
 
+fn unsupported_schema_version(version: i32) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "database schema version {version} is newer than supported version {CURRENT_SCHEMA_VERSION}"
+        ),
+    )))
+}
+
 /// Applies all pending SQLite schema migrations inside an `IMMEDIATE` transaction.
 pub fn run_migrations(conn: &mut Connection) -> Result<(), rusqlite::Error> {
     let version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
-    if version >= CURRENT_SCHEMA_VERSION {
+    if version > CURRENT_SCHEMA_VERSION {
+        return Err(unsupported_schema_version(version));
+    }
+    if version == CURRENT_SCHEMA_VERSION {
         return Ok(());
     }
 
@@ -83,7 +95,10 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), rusqlite::Error> {
     // Re-check user_version after acquiring the IMMEDIATE write lock in case a concurrent
     // connection completed migrations while we were waiting.
     let current_version: i32 = tx.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
-    if current_version >= CURRENT_SCHEMA_VERSION {
+    if current_version > CURRENT_SCHEMA_VERSION {
+        return Err(unsupported_schema_version(current_version));
+    }
+    if current_version == CURRENT_SCHEMA_VERSION {
         tx.commit()?;
         return Ok(());
     }

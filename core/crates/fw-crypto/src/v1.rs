@@ -213,10 +213,10 @@ impl AsyncWrite for SharedSink {
         _cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.0
-            .lock()
-            .expect("attachment sink mutex poisoned")
-            .extend_from_slice(buf);
+        let Ok(mut guard) = self.0.lock() else {
+            return Poll::Ready(Err(io::Error::other("attachment sink mutex poisoned")));
+        };
+        guard.extend_from_slice(buf);
         Poll::Ready(Ok(buf.len()))
     }
 
@@ -401,9 +401,9 @@ impl CryptoEngine for DefaultCryptoEngine {
 
         drop(encryptor);
         let out = Arc::try_unwrap(shared)
-            .expect("encryptor dropped")
+            .map_err(|_| CryptoError::InvalidKey)?
             .into_inner()
-            .expect("attachment sink mutex poisoned");
+            .map_err(|_| CryptoError::InvalidKey)?;
         Ok(out)
     }
 

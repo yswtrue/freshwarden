@@ -313,30 +313,34 @@ fn test_in_memory_secret_store_account_scoping() {
     assert_eq!(
         secret_store
             .get_secret(&acc_a, "refresh_token")
-            .expect("get A"),
-        Some(b"token-for-a".to_vec())
+            .expect("get A")
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(b"token-for-a".as_slice())
     );
     assert_eq!(
         secret_store
             .get_secret(&acc_b, "refresh_token")
-            .expect("get B"),
-        Some(b"token-for-b".to_vec())
+            .expect("get B")
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(b"token-for-b".as_slice())
     );
 
     secret_store
         .delete_secret(&acc_a, "refresh_token")
         .expect("delete A");
-    assert_eq!(
-        secret_store
-            .get_secret(&acc_a, "refresh_token")
-            .expect("get A after delete"),
-        None
-    );
+    assert!(secret_store
+        .get_secret(&acc_a, "refresh_token")
+        .expect("get A after delete")
+        .is_none());
     assert_eq!(
         secret_store
             .get_secret(&acc_b, "refresh_token")
-            .expect("B remains intact"),
-        Some(b"token-for-b".to_vec())
+            .expect("B remains intact")
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(b"token-for-b".as_slice())
     );
 }
 
@@ -518,24 +522,36 @@ fn test_callback_secret_store_roundtrip_and_error_propagation() {
     let acc_a = AccountId("acct-cb-a".to_string());
     let acc_b = AccountId("acct-cb-b".to_string());
 
-    assert_eq!(store.get_secret(&acc_a, "k").unwrap(), None);
+    assert!(store.get_secret(&acc_a, "k").unwrap().is_none());
     store.set_secret(&acc_a, "k", b"secret-a").unwrap();
     store.set_secret(&acc_b, "k", b"secret-b").unwrap();
 
     assert_eq!(
-        store.get_secret(&acc_a, "k").unwrap(),
-        Some(b"secret-a".to_vec())
+        store
+            .get_secret(&acc_a, "k")
+            .unwrap()
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(b"secret-a".as_slice())
     );
     assert_eq!(
-        store.get_secret(&acc_b, "k").unwrap(),
-        Some(b"secret-b".to_vec())
+        store
+            .get_secret(&acc_b, "k")
+            .unwrap()
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(b"secret-b".as_slice())
     );
 
     store.delete_secret(&acc_a, "k").unwrap();
-    assert_eq!(store.get_secret(&acc_a, "k").unwrap(), None);
+    assert!(store.get_secret(&acc_a, "k").unwrap().is_none());
     assert_eq!(
-        store.get_secret(&acc_b, "k").unwrap(),
-        Some(b"secret-b".to_vec())
+        store
+            .get_secret(&acc_b, "k")
+            .unwrap()
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(b"secret-b".as_slice())
     );
 
     let failing = CallbackSecretStore::new(

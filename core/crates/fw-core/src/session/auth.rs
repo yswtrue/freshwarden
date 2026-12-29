@@ -49,7 +49,7 @@ impl VaultCore {
             self.crypto
                 .hash_master_password(master_password, &master_key)?,
         );
-        let tokens = self
+        let mut tokens = self
             .api
             .login_password(email, password_hash.as_str(), two_factor, new_device_otp)
             .await?;
@@ -63,6 +63,15 @@ impl VaultCore {
             tokens.encrypted_key.as_deref(),
             tokens.private_key.as_deref(),
         )?;
+        if snapshot.profile.user_decryption_options_json.is_none() {
+            snapshot.profile.user_decryption_options_json =
+                super::sync::extract_user_decryption_options(
+                    tokens
+                        .v2_metadata_json
+                        .as_deref()
+                        .or(tokens.kdf_json.as_deref()),
+                );
+        }
         let account_id = snapshot.profile.account_id.clone();
 
         let existing = self.store.get_account_profile(&account_id)?;
@@ -120,6 +129,14 @@ impl VaultCore {
         if existing_was_v2 && session.user_profile == EncryptionProfile::V1 {
             return Err(CoreError::Crypto(CryptoError::DowngradeBlocked));
         }
+        if existing.is_some() {
+            check_stored_orgs_downgrade(
+                &self.store,
+                &account_id,
+                &snapshot.organizations,
+                Some(&session.org_profiles),
+            )?;
+        }
         promote_profile_hint(&mut snapshot.profile, &session.user_profile);
 
         self.store.replace_sync_snapshot(&snapshot)?;
@@ -130,8 +147,8 @@ impl VaultCore {
             tokens.refresh_token.as_deref(),
         )?;
 
-        session.access_token = Some(Zeroizing::new(tokens.access_token.clone()));
-        session.refresh_token = tokens.refresh_token.clone().map(Zeroizing::new);
+        session.access_token = Some(Zeroizing::new(std::mem::take(&mut tokens.access_token)));
+        session.refresh_token = tokens.refresh_token.take().map(Zeroizing::new);
         session.online = true;
 
         tracing::info!(
@@ -178,6 +195,15 @@ impl VaultCore {
             tokens.encrypted_key.as_deref(),
             tokens.private_key.as_deref(),
         )?;
+        if snapshot.profile.user_decryption_options_json.is_none() {
+            snapshot.profile.user_decryption_options_json =
+                super::sync::extract_user_decryption_options(
+                    tokens
+                        .v2_metadata_json
+                        .as_deref()
+                        .or(tokens.kdf_json.as_deref()),
+                );
+        }
         let account_id = snapshot.profile.account_id.clone();
 
         let existing = self.store.get_account_profile(&account_id)?;
@@ -201,6 +227,9 @@ impl VaultCore {
             &snapshot.profile.encryption_profile_hint,
             &snapshot.profile.encrypted_profile_key,
         )?;
+        if existing.is_some() {
+            check_stored_orgs_downgrade(&self.store, &account_id, &snapshot.organizations, None)?;
+        }
 
         self.store.replace_sync_snapshot(&snapshot)?;
         self.persist_tokens(
@@ -230,7 +259,13 @@ impl VaultCore {
         tracing::info!(accounts = targets.len(), "logout requested");
         for account_id in targets {
             self.clear_account_secrets(&account_id, false);
-            let _ = self.store.delete_account(&account_id);
+            if let Err(err) = self.store.delete_account(&account_id) {
+                tracing::warn!(
+                    account_id = %account_id.0,
+                    error = %err,
+                    "failed to delete account from local mirror during logout"
+                );
+            }
         }
         self.last_account_id = None;
         self.lock();
@@ -318,7 +353,7 @@ impl VaultCore {
             Ok(h) => Zeroizing::new(h),
             Err(_) => return Ok(()),
         };
-        let tokens = match self
+        let mut tokens = match self
             .api
             .login_password(&email, password_hash.as_str(), None, None)
             .await
@@ -368,6 +403,15 @@ impl VaultCore {
                 return Ok(());
             }
         };
+        if snapshot.profile.user_decryption_options_json.is_none() {
+            snapshot.profile.user_decryption_options_json =
+                super::sync::extract_user_decryption_options(
+                    tokens
+                        .v2_metadata_json
+                        .as_deref()
+                        .or(tokens.kdf_json.as_deref()),
+                );
+        }
 
         let explicit_incoming_hint = get_json_str(
             sync_resp.profile.as_object(),
@@ -385,19 +429,32 @@ impl VaultCore {
             }
         };
 
-        let _ = self.store.replace_sync_snapshot(&snapshot);
+        if let Err(err) = self.store.replace_sync_snapshot(&snapshot) {
+            tracing::warn!(
+                account_id = %account_id.0,
+                error = %err,
+                "failed to persist sync snapshot after re-auth; staying offline"
+            );
+            return Ok(());
+        }
         let refreshed_usage = self.store.list_cipher_usage(account_id).unwrap_or_default();
-        let _ = self.persist_tokens(
+        if let Err(err) = self.persist_tokens(
             account_id,
             &tokens.access_token,
             tokens.refresh_token.as_deref(),
-        );
+        ) {
+            tracing::warn!(
+                account_id = %account_id.0,
+                error = %err,
+                "failed to persist refreshed tokens after re-auth"
+            );
+        }
 
         if let Some(session) = self.session.as_mut() {
             staged.apply_to(session);
             session.item_usage = refreshed_usage;
-            session.access_token = Some(Zeroizing::new(tokens.access_token.clone()));
-            session.refresh_token = tokens.refresh_token.clone().map(Zeroizing::new);
+            session.access_token = Some(Zeroizing::new(std::mem::take(&mut tokens.access_token)));
+            session.refresh_token = tokens.refresh_token.take().map(Zeroizing::new);
             session.online = true;
             tracing::info!(
                 account_id = %account_id.0,
@@ -442,17 +499,27 @@ impl VaultCore {
             .get_secret(&account_id, SECRET_ACCESS_TOKEN)
             .ok()
             .flatten()
-            .and_then(|b| String::from_utf8(b).ok())
-            .filter(|s| !s.is_empty())
-            .map(Zeroizing::new);
+            .and_then(|mut b| {
+                if b.is_empty() || std::str::from_utf8(b.as_slice()).is_err() {
+                    return None;
+                }
+                String::from_utf8(std::mem::take(&mut *b))
+                    .ok()
+                    .map(Zeroizing::new)
+            });
         let refresh_token = self
             .secrets
             .get_secret(&account_id, SECRET_REFRESH_TOKEN)
             .ok()
             .flatten()
-            .and_then(|b| String::from_utf8(b).ok())
-            .filter(|s| !s.is_empty())
-            .map(Zeroizing::new);
+            .and_then(|mut b| {
+                if b.is_empty() || std::str::from_utf8(b.as_slice()).is_err() {
+                    return None;
+                }
+                String::from_utf8(std::mem::take(&mut *b))
+                    .ok()
+                    .map(Zeroizing::new)
+            });
 
         if access_token.is_none() && refresh_token.is_none() {
             tracing::debug!(
@@ -502,7 +569,7 @@ impl VaultCore {
                     );
                     return false;
                 };
-                let refreshed = match self.api.refresh_token(rt.as_str()).await {
+                let mut refreshed = match self.api.refresh_token(rt.as_str()).await {
                     Ok(toks) => toks,
                     Err(err) => {
                         let _ = self.check_idle_timeout();
@@ -514,17 +581,23 @@ impl VaultCore {
                         return false;
                     }
                 };
-                let new_at = Zeroizing::new(refreshed.access_token.clone());
+                let new_at = Zeroizing::new(std::mem::take(&mut refreshed.access_token));
                 let new_rt = refreshed
                     .refresh_token
-                    .clone()
+                    .take()
                     .map(Zeroizing::new)
                     .or_else(|| active_refresh.clone());
-                let _ = self.persist_tokens(
+                if let Err(err) = self.persist_tokens(
                     &account_id,
                     new_at.as_str(),
                     new_rt.as_ref().map(|z| z.as_str()),
-                );
+                ) {
+                    tracing::warn!(
+                        account_id = %account_id.0,
+                        error = %err,
+                        "failed to persist rotated tokens during reconnect"
+                    );
+                }
                 if self.check_idle_timeout() {
                     return false;
                 }
@@ -580,7 +653,14 @@ impl VaultCore {
             }
         };
 
-        let _ = self.store.replace_sync_snapshot(&snapshot);
+        if let Err(err) = self.store.replace_sync_snapshot(&snapshot) {
+            tracing::warn!(
+                account_id = %account_id.0,
+                error = %err,
+                "failed to persist sync snapshot on reconnect; staying offline"
+            );
+            return false;
+        }
         let refreshed_usage = self
             .store
             .list_cipher_usage(&account_id)
@@ -618,7 +698,20 @@ impl VaultCore {
             ServerEndpoints::official_eu()
         } else {
             let base = base_url_from_api_url(desired_api_url);
-            match ServerEndpoints::self_hosted(&base, None) {
+            let preserved_ca = match (
+                url::Url::parse(self.api.endpoints().api_url()),
+                url::Url::parse(desired_api_url),
+            ) {
+                (Ok(cur), Ok(des))
+                    if cur.scheme() == des.scheme()
+                        && cur.host_str() == des.host_str()
+                        && cur.port_or_known_default() == des.port_or_known_default() =>
+                {
+                    self.api.endpoints().custom_ca_pem()
+                }
+                _ => None,
+            };
+            match ServerEndpoints::self_hosted(&base, preserved_ca) {
                 Ok(ep) => ep,
                 Err(err) => {
                     tracing::warn!(
@@ -808,25 +901,31 @@ impl VaultCore {
         let Some(rt) = refresh_token else {
             return Err(map_write_api_error(ApiError::Unauthorized));
         };
-        let refreshed = self
+        let mut refreshed = self
             .api
             .refresh_token(rt.as_str())
             .await
             .map_err(map_write_api_error)?;
-        let new_at = Zeroizing::new(refreshed.access_token.clone());
+        let new_at = Zeroizing::new(std::mem::take(&mut refreshed.access_token));
         let new_rt = refreshed
             .refresh_token
-            .clone()
+            .take()
             .map(Zeroizing::new)
             .or(Some(rt));
 
         // Persist rotated tokens immediately so single-use refresh tokens are not lost even if
         // idle timeout fires while awaiting the refresh HTTP call.
-        let _ = self.persist_tokens(
+        if let Err(err) = self.persist_tokens(
             account_id,
             new_at.as_str(),
             new_rt.as_ref().map(|z| z.as_str()),
-        );
+        ) {
+            tracing::warn!(
+                account_id = %account_id.0,
+                error = %err,
+                "failed to persist rotated tokens after HTTP 401 refresh"
+            );
+        }
 
         if self.check_idle_timeout() {
             return Err(CoreError::Locked);
@@ -839,6 +938,61 @@ impl VaultCore {
         session.refresh_token = new_rt;
         Ok(new_at)
     }
+}
+
+fn check_stored_orgs_downgrade(
+    store: &fw_storage::VaultStore,
+    account_id: &AccountId,
+    incoming_orgs: &[(String, String)],
+    staged_org_profiles: Option<&std::collections::HashMap<String, EncryptionProfile>>,
+) -> Result<(), CoreError> {
+    let old_orgs = store.list_raw_organizations(account_id)?;
+    let incoming_map: Option<std::collections::HashMap<&str, &str>> =
+        staged_org_profiles.is_none().then(|| {
+            incoming_orgs
+                .iter()
+                .map(|(id, raw)| (id.as_str(), raw.as_str()))
+                .collect()
+        });
+    for raw_org in old_orgs {
+        let Ok(val) = serde_json::from_str::<Value>(&raw_org) else {
+            continue;
+        };
+        let obj = val.as_object();
+        let Some(org_id) = get_json_str(obj, &["id", "Id"]) else {
+            continue;
+        };
+        let old_hint = get_json_str(obj, &["encryptionProfile", "encryption_profile"])
+            .and_then(|h| parse_profile_hint(&h));
+        let old_key_profile = get_json_str(obj, &["key", "Key"]).map(|k| detect_profile(&k));
+        let old_was_v2 = old_hint == Some(EncryptionProfile::V2)
+            || old_key_profile == Some(EncryptionProfile::V2);
+        if !old_was_v2 {
+            continue;
+        }
+        if let Some(profiles) = staged_org_profiles {
+            if profiles.get(&org_id) == Some(&EncryptionProfile::V1) {
+                return Err(CoreError::Crypto(CryptoError::DowngradeBlocked));
+            }
+        } else if let Some(raw_incoming) = incoming_map
+            .as_ref()
+            .and_then(|m| m.get(org_id.as_str()).copied())
+        {
+            if let Ok(in_val) = serde_json::from_str::<Value>(raw_incoming) {
+                let in_obj = in_val.as_object();
+                let in_hint = get_json_str(in_obj, &["encryptionProfile", "encryption_profile"])
+                    .and_then(|h| parse_profile_hint(&h));
+                let in_key_profile =
+                    get_json_str(in_obj, &["key", "Key"]).map(|k| detect_profile(&k));
+                if in_hint == Some(EncryptionProfile::V1)
+                    || in_key_profile == Some(EncryptionProfile::V1)
+                {
+                    return Err(CoreError::Crypto(CryptoError::DowngradeBlocked));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn kdf_from_prelogin(prelogin: &PreloginResponse) -> Result<KdfConfig, CoreError> {
@@ -968,5 +1122,73 @@ mod tests {
                 parallelism: 4,
             }
         );
+    }
+
+    #[test]
+    fn test_check_stored_orgs_downgrade_covers_api_key_and_password_paths() {
+        use fw_storage::{SyncSnapshot, VaultStore};
+        use std::path::Path;
+
+        let mut store = VaultStore::open(Path::new(":memory:")).expect("open memory store");
+        let account_id = AccountId("acct-org-dg".to_string());
+        store
+            .replace_sync_snapshot(&SyncSnapshot {
+                profile: StoredAccountProfile {
+                    account_id: account_id.clone(),
+                    server_url: "https://vault.example.test/api".to_string(),
+                    identity_url: "https://vault.example.test/identity".to_string(),
+                    email: "alice@example.test".to_string(),
+                    kdf_json: r#"{"kdf":0,"kdfIterations":600000}"#.to_string(),
+                    encrypted_profile_key: "2.k".to_string(),
+                    encrypted_private_key: None,
+                    user_decryption_options_json: None,
+                    account_revision: None,
+                    encryption_profile_hint: "v2".to_string(),
+                    last_sync_utc: Some(1_700_000_000),
+                },
+                ciphers: vec![],
+                folders: vec![],
+                collections: vec![],
+                organizations: vec![(
+                    "org-v2".to_string(),
+                    r#"{"id":"org-v2","encryptionProfile":"v2","key":"7.abcdef"}"#.to_string(),
+                )],
+            })
+            .expect("seed v2 org");
+
+        // login_api_key path (staged_org_profiles == None): explicit v1 hint or 3./4. key must fail.
+        let err_api_key = check_stored_orgs_downgrade(
+            &store,
+            &account_id,
+            &[(
+                "org-v2".to_string(),
+                r#"{"id":"org-v2","encryptionProfile":"v1","key":"3.legacy"}"#.to_string(),
+            )],
+            None,
+        )
+        .expect_err("api key org downgrade must be blocked");
+        assert_eq!(
+            err_api_key,
+            CoreError::Crypto(CryptoError::DowngradeBlocked)
+        );
+
+        // login_api_key path: staying V2 is allowed.
+        check_stored_orgs_downgrade(
+            &store,
+            &account_id,
+            &[(
+                "org-v2".to_string(),
+                r#"{"id":"org-v2","encryptionProfile":"v2","key":"7.abcdef"}"#.to_string(),
+            )],
+            None,
+        )
+        .expect("v2 org staying v2 must succeed");
+
+        // login_password path (staged_org_profiles == Some): downgraded staged profile must fail.
+        let mut staged = std::collections::HashMap::new();
+        staged.insert("org-v2".to_string(), EncryptionProfile::V1);
+        let err_pw = check_stored_orgs_downgrade(&store, &account_id, &[], Some(&staged))
+            .expect_err("password login org downgrade must be blocked");
+        assert_eq!(err_pw, CoreError::Crypto(CryptoError::DowngradeBlocked));
     }
 }

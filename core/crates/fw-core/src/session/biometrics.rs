@@ -213,30 +213,24 @@ impl VaultCore {
         let enabled = self
             .secrets
             .get_secret(account_id, SECRET_BIOMETRIC_ENABLED)?;
-        if enabled.as_deref() != Some(b"1") {
+        if enabled.as_deref().map(Vec::as_slice) != Some(b"1".as_slice()) {
             return Err(CoreError::InvalidInput(
                 "biometric unlock is not enabled for this account".into(),
             ));
         }
 
-        let wrap_bytes = Zeroizing::new(
-            self.secrets
-                .get_secret(account_id, SECRET_BIOMETRIC_WRAP_KEY)?
-                .ok_or_else(|| {
-                    CoreError::InvalidInput(
-                        "biometric wrap key is missing from secret store".into(),
-                    )
-                })?,
-        );
-        let env_bytes = Zeroizing::new(
-            self.secrets
-                .get_secret(account_id, SECRET_BIOMETRIC_USER_KEY)?
-                .ok_or_else(|| {
-                    CoreError::InvalidInput(
-                        "biometric user key is missing from secret store".into(),
-                    )
-                })?,
-        );
+        let mut wrap_bytes = self
+            .secrets
+            .get_secret(account_id, SECRET_BIOMETRIC_WRAP_KEY)?
+            .ok_or_else(|| {
+                CoreError::InvalidInput("biometric wrap key is missing from secret store".into())
+            })?;
+        let env_bytes = self
+            .secrets
+            .get_secret(account_id, SECRET_BIOMETRIC_USER_KEY)?
+            .ok_or_else(|| {
+                CoreError::InvalidInput("biometric user key is missing from secret store".into())
+            })?;
 
         let mut profile_row = self
             .store
@@ -269,7 +263,7 @@ impl VaultCore {
             .and_then(Value::as_str)
             .ok_or_else(|| CoreError::InvalidInput("biometric envelope missing blob".into()))?;
 
-        let wrap_key = UserKey::new(wrap_bytes.to_vec());
+        let wrap_key = UserKey::new(std::mem::take(&mut *wrap_bytes));
         let dec = decrypt_strict(
             self.crypto.as_ref(),
             &EncryptedBlob(blob_str.to_string()),

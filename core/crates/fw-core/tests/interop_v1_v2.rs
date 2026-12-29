@@ -948,7 +948,7 @@ async fn run_official_bitwarden_v2_interop(
     let offline_verifying_key = secrets
         .get_secret(&account_id, "verifying_key")
         .map_err(|err| format!("read verifying_key for offline check: {err}"))?
-        .map(|b| b.to_vec());
+        .map(|mut b| std::mem::take(&mut *b));
     assert_offline_readonly(OfflineReadonlyCheck {
         endpoints,
         db_path,
@@ -1115,12 +1115,14 @@ async fn run_vaultwarden_blob_cipher_roundtrip(
 
     let api = BitwardenApiClient::new(endpoints, "fw-interop-blob".into(), "FreshWarden".into())
         .map_err(|err| format!("api: {err}"))?;
-    let access_bytes = secrets
+    let mut access_bytes = secrets
         .get_secret(&account_id, "access_token")
         .map_err(|err| format!("get access_token: {err}"))?
         .ok_or("access_token present")?;
-    let access_token =
-        String::from_utf8(access_bytes.to_vec()).map_err(|err| format!("utf8 token: {err}"))?;
+    let access_token = zeroize::Zeroizing::new(
+        String::from_utf8(std::mem::take(&mut *access_bytes))
+            .map_err(|err| format!("utf8 token: {err}"))?,
+    );
 
     let engine = DefaultCryptoEngine;
     let store = VaultStore::open(temp_db.path()).map_err(|err| format!("reopen store: {err}"))?;
