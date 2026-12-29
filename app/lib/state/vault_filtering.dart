@@ -203,17 +203,16 @@ List<VaultItemSummary> filterAndRankVaultItems(
     );
 
 int _scoreItem(VaultItemSummary item, String query) {
-  final nameScore = _fuzzyScore(item.name.toLowerCase(), query, weight: 3);
-  final subtitleScore = item.subtitle != null
-      ? _fuzzyScore(item.subtitle!.toLowerCase(), query, weight: 2)
-      : -1;
-  var uriScore = -1;
+  var best = _fuzzyScore(item.name.toLowerCase(), query, weight: 3);
+  final subtitle = item.subtitle;
+  if (subtitle != null && subtitle.isNotEmpty) {
+    final s = _fuzzyScore(subtitle.toLowerCase(), query, weight: 2);
+    if (s > best) best = s;
+  }
   for (final uri in item.uris) {
     final s = _fuzzyScore(uri.toLowerCase(), query, weight: 1);
-    if (s > uriScore) uriScore = s;
+    if (s > best) best = s;
   }
-  final best =
-      [nameScore, subtitleScore, uriScore].reduce((a, b) => a > b ? a : b);
   return best;
 }
 

@@ -212,7 +212,7 @@ class TrayManagerHost implements TrayHost {
 
 /// Manages the FreshWarden system tray icon and context menu actions.
 ///
-/// The `"退出 FreshWarden"` action gracefully stops `fw-agent` and exits the app.
+/// The `Quit FreshWarden` action gracefully stops `fw-agent` and exits the app.
 class TrayController {
   TrayController({
     required this.trayHost,
@@ -236,13 +236,13 @@ class TrayController {
   final String iconAssetPath;
 
   static const List<TrayMenuEntry> defaultMenuEntries = [
-    TrayMenuEntry(id: TrayActionId.openWindow, label: '打开 FreshWarden'),
+    TrayMenuEntry(id: TrayActionId.openWindow, label: 'Open FreshWarden'),
     TrayMenuEntry(id: TrayActionId.quickAccess, label: 'Quick Access'),
-    TrayMenuEntry(id: TrayActionId.lockNow, label: '立即锁定'),
+    TrayMenuEntry(id: TrayActionId.lockNow, label: 'Lock Vault'),
     TrayMenuEntry.separator(),
     TrayMenuEntry(
       id: TrayActionId.quitApp,
-      label: '退出 FreshWarden',
+      label: 'Quit FreshWarden',
     ),
   ];
 

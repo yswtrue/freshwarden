@@ -399,6 +399,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                               obscureText: _obscurePassword,
                               enableSuggestions: false,
                               autocorrect: false,
+                              enableIMEPersonalizedLearning: false,
                               decoration: InputDecoration(
                                 labelText: l10n.masterPassword,
                                 suffixIcon: IconButton(
@@ -439,6 +440,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                               obscureText: _obscureApiSecret,
                               enableSuggestions: false,
                               autocorrect: false,
+                              enableIMEPersonalizedLearning: false,
                               decoration: InputDecoration(
                                 labelText: l10n.clientSecretLabel,
                                 suffixIcon: IconButton(

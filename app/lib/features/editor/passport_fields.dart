@@ -94,10 +94,14 @@ class _PassportFieldsState extends State<PassportFields> {
           obscureText: widget.hidePasswords || !_revealPassportNumber,
           enableSuggestions: false,
           autocorrect: false,
+          enableIMEPersonalizedLearning: false,
           style: FreshWardenTheme.monospace(context),
           decoration: InputDecoration(
             labelText: l10n.passportNumber,
             suffixIcon: IconButton(
+              tooltip: revealPassportNumber
+                  ? l10n.hidePassportNumber
+                  : l10n.showPassportNumber,
               onPressed: widget.hidePasswords
                   ? null
                   : () => setState(
@@ -120,10 +124,14 @@ class _PassportFieldsState extends State<PassportFields> {
           obscureText: widget.hidePasswords || !_revealNationalId,
           enableSuggestions: false,
           autocorrect: false,
+          enableIMEPersonalizedLearning: false,
           style: FreshWardenTheme.monospace(context),
           decoration: InputDecoration(
             labelText: l10n.nationalIdNumber,
             suffixIcon: IconButton(
+              tooltip: revealNationalId
+                  ? l10n.hideNationalIdNumber
+                  : l10n.showNationalIdNumber,
               onPressed: widget.hidePasswords
                   ? null
                   : () => setState(

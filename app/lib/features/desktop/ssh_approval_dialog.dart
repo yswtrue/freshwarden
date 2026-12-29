@@ -65,15 +65,17 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
   Future<void> _handleTimeout() async {
     if (!mounted || _responded) return;
     _requestExpiredOrGone = true;
-    if (!_busy) {
-      try {
-        await ref.read(bridgeProvider).respondSshApproval(
-              requestId: widget.event.requestId,
-              approved: false,
-              graceSeconds: 0,
-              untilLock: false,
-            );
-      } catch (_) {}
+    // Wait for any in-flight user response RPC to finish rather than closing out from under it.
+    if (_busy) return;
+    try {
+      await ref.read(bridgeProvider).respondSshApproval(
+            requestId: widget.event.requestId,
+            approved: false,
+            graceSeconds: 0,
+            untilLock: false,
+          );
+    } catch (_) {
+      // Fail-closed: proceed to dismiss locally if timeout rejection fails.
     }
     _dismissSelf();
   }
@@ -125,6 +127,10 @@ class _SshApprovalDialogState extends ConsumerState<SshApprovalDialog> {
       _dismissSelf();
     } on FreshWardenException catch (e) {
       if (!mounted) return;
+      if (_requestExpiredOrGone && !_responded) {
+        _dismissSelf();
+        return;
+      }
       if (isApprovalExpiredOrNotFound(e)) {
         _requestExpiredOrGone = true;
       }

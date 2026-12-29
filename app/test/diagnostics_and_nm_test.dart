@@ -7,12 +7,14 @@ import 'package:freshwarden_app/features/desktop/settings_screen.dart';
 import 'package:freshwarden_app/features/editor/item_editor_pane.dart';
 import 'package:freshwarden_app/l10n/app_localizations.dart';
 import 'package:freshwarden_app/state/providers.dart';
+import 'package:freshwarden_app/state/settings_notifier.dart';
 import 'package:material_ui/material_ui.dart';
 
 Widget _buildSettings(FakeFreshWardenBridge bridge) {
   return ProviderScope(
     overrides: [
       bridgeProvider.overrideWithValue(bridge),
+      settingsStorageProvider.overrideWithValue(InMemorySettingsStorage()),
     ],
     child: const MaterialApp(
       locale: Locale('en'),
@@ -149,4 +151,54 @@ void main() {
     expect(login.password, 'new-secret-value');
     expect(login.uris.single.uri, 'https://auth.example.com/login');
   });
+
+  testWidgets('Diagnostics and NM sections surface IPC errors visibly',
+      (tester) async {
+    final bridge = _FailingDiagnosticsBridge();
+    addTearDown(bridge.dispose);
+    await tester.pumpWidget(_buildSettings(bridge));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('nm_status_error_text')), findsOneWidget);
+    expect(find.byKey(const Key('settings_logs_error_text')), findsOneWidget);
+
+    final toggle = find.byKey(const Key('settings_debug_mode_toggle'));
+    await tester.ensureVisible(toggle);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+
+    expect(
+      find.textContaining('failed to sync with agent: Agent unreachable'),
+      findsOneWidget,
+    );
+    expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
+  });
+}
+
+class _FailingDiagnosticsBridge extends FakeFreshWardenBridge {
+  _FailingDiagnosticsBridge() : super(initialAuthState: SessionAuthState.unlocked);
+
+  @override
+  Future<NativeMessagingStatus> getNativeMessagingStatus() async {
+    throw const FreshWardenException(
+      code: FreshWardenErrorCode.internal,
+      message: 'NM unavailable',
+    );
+  }
+
+  @override
+  Future<DebugLogsInfo> getDebugLogs({int limit = 200}) async {
+    throw const FreshWardenException(
+      code: FreshWardenErrorCode.internal,
+      message: 'Logs unavailable',
+    );
+  }
+
+  @override
+  Future<DebugLogsInfo> setDebugMode(bool enabled) async {
+    throw const FreshWardenException(
+      code: FreshWardenErrorCode.internal,
+      message: 'Agent unreachable',
+    );
+  }
 }

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -11,6 +13,7 @@ import 'package:freshwarden_app/features/desktop/ssh_approval_dialog.dart';
 import 'package:freshwarden_app/features/desktop/tray_controller.dart';
 import 'package:freshwarden_app/features/desktop/window_lifecycle.dart';
 import 'package:freshwarden_app/features/vault/sidebar_nav.dart';
+import 'package:freshwarden_app/l10n/app_localizations.dart';
 import 'package:freshwarden_app/state/providers.dart';
 import 'package:freshwarden_app/state/settings_notifier.dart';
 import 'package:material_ui/material_ui.dart';
@@ -1112,6 +1115,74 @@ void main() {
           find.text('macOS Accessibility permission: Granted'),
           findsOneWidget,
         );
+      },
+    );
+
+    testWidgets(
+      'PasskeyUvCancelledEvent dismisses active PasskeyUvDialog without sending response RPC',
+      (tester) async {
+        final bridge = FakeFreshWardenBridge.seeded(
+          initialAuthState: SessionAuthState.unlocked,
+        );
+        addTearDown(bridge.dispose);
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              bridgeProvider.overrideWithValue(bridge),
+              settingsStorageProvider.overrideWithValue(
+                InMemorySettingsStorage(),
+              ),
+            ],
+            child: MaterialApp(
+              locale: const Locale('en'),
+              supportedLocales: AppLocalizations.supportedLocales,
+              localizationsDelegates: const [
+                AppLocalizations.delegate,
+                ...GlobalMaterialLocalizations.delegates,
+              ],
+              home: Builder(
+                builder: (context) => Scaffold(
+                  body: ElevatedButton(
+                    onPressed: () {
+                      unawaited(
+                        showPasskeyUvDialog(
+                          context,
+                          event: const PasskeyUvRequestedEvent(
+                            requestId: 'uv-cancel-test-1',
+                            rpId: 'example.com',
+                            origin: 'https://example.com',
+                            action: 'assert',
+                          ),
+                        ),
+                      );
+                    },
+                    child: const Text('Open'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Open'));
+        await tester.pumpAndSettle();
+        expect(find.byType(PasskeyUvDialog), findsOneWidget);
+
+        // Unrelated request ID must not dismiss active dialog.
+        bridge.emitEvent(
+          const VaultUiEvent.passkeyUvCancelled(requestId: 'other-id'),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(PasskeyUvDialog), findsOneWidget);
+
+        // Matching request ID immediately dismisses dialog without calling respondPasskeyUv.
+        bridge.emitEvent(
+          const VaultUiEvent.passkeyUvCancelled(requestId: 'uv-cancel-test-1'),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(PasskeyUvDialog), findsNothing);
+        expect(bridge.passkeyUvResponses, isEmpty);
       },
     );
   });

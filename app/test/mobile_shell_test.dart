@@ -15,6 +15,7 @@ import 'package:freshwarden_app/features/mobile/mobile_qr_scanner_sheet.dart';
 import 'package:freshwarden_app/features/mobile/mobile_shell.dart';
 import 'package:freshwarden_app/features/vault/desktop_shell.dart';
 import 'package:freshwarden_app/features/vault/item_detail_pane.dart';
+import 'package:freshwarden_app/l10n/app_localizations.dart';
 import 'package:freshwarden_app/state/providers.dart';
 import 'package:freshwarden_app/state/settings_notifier.dart';
 import 'package:material_ui/material_ui.dart';
@@ -794,6 +795,44 @@ void main() {
       final ok = await bridge.authenticateBiometrics(reason: 'Unlock vault');
       expect(ok, isFalse);
       expect(host.authReasons, ['Unlock vault']);
+    },
+  );
+
+  testWidgets(
+    'MobileQrScannerSheet localizes OTP errors in zh and disables IME learning',
+    (tester) async {
+      _setViewport(tester, const Size(390, 844));
+      final mobileHost = _FakeMobilePlatformHost();
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            mobilePlatformHostProvider.overrideWithValue(mobileHost),
+          ],
+          child: const MaterialApp(
+            locale: Locale('zh'),
+            supportedLocales: AppLocalizations.supportedLocales,
+            localizationsDelegates: [
+              AppLocalizations.delegate,
+              ...GlobalMaterialLocalizations.delegates,
+            ],
+            home: Scaffold(body: MobileQrScannerSheet()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final inputFinder = find.byKey(const Key('mobile_qr_manual_input'));
+      final field = tester.widget<TextField>(inputFinder);
+      expect(field.autocorrect, isFalse);
+      expect(field.enableSuggestions, isFalse);
+      expect(field.enableIMEPersonalizedLearning, isFalse);
+
+      await tester.enterText(inputFinder, 'https://example.com/not-otp');
+      await tester.tap(find.byKey(const Key('mobile_qr_apply_button')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('请输入 otpauth:// 格式的链接。'), findsOneWidget);
     },
   );
 }

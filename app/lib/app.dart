@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'bridge/frb_bridge.dart';
+import 'bridge/bridge.dart';
 import 'bridge/models.dart';
 import 'features/auth/lock_screen.dart';
 import 'features/auth/login_screen.dart';
@@ -72,6 +74,8 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
   QuickAccessWindowHandle? _quickAccessHandle;
   final ListQueue<_PendingApproval> _approvalQueue = ListQueue();
   final Set<String> _knownApprovalKeys = {};
+  StreamSubscription<VaultUiEvent>? _approvalCancelSub;
+  FreshWardenBridge? _subscribedBridge;
   bool _approvalDialogShowing = false;
   int _approvalEpoch = 0;
   bool _desktopUnlockDialogOpen = false;
@@ -97,6 +101,7 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     HardwareKeyboard.instance.addHandler(_handleHardwareKeyEvent);
+    _ensureApprovalCancelSubscription();
     _idleTimer = IdleAutoLockTimer(
       timeoutReader: () => ref.read(settingsProvider).autoLockTimeoutDuration,
       isUnlockedReader: () => ref.read(sessionProvider).isUnlocked,
@@ -156,11 +161,23 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
     if (!mounted) return;
     await settingsFuture;
     if (!mounted) return;
+    _syncLocalizedBiometricPrompts();
     unawaited(ref.read(settingsProvider.notifier).syncAutoLockTimeout());
     if (_shouldInitDesktopHosts) {
       await _initDesktopHosts();
     }
     _idleTimer?.recordActivity();
+  }
+
+  void _syncLocalizedBiometricPrompts([AppLocalizations? l10n]) {
+    final bridge = ref.read(bridgeProvider);
+    if (bridge is FrbFreshWardenBridge) {
+      final effective = l10n ?? _currentL10n();
+      bridge.setLocalizedBiometricReasons(
+        unlockReason: effective.biometricUnlockPromptReason,
+        enrollReason: effective.biometricEnrollPromptReason,
+      );
+    }
   }
 
   Future<void> _initDesktopHosts() async {
@@ -442,6 +459,25 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
     _enqueueApproval(_PendingSshApproval(event), epoch: epoch);
   }
 
+  void _handlePasskeyUvCancelled(String requestId) {
+    final key = 'uv:$requestId';
+    _approvalQueue.removeWhere((item) => item.dedupKey == key);
+    _knownApprovalKeys.remove(key);
+  }
+
+  void _ensureApprovalCancelSubscription() {
+    final bridge = ref.read(bridgeProvider);
+    if (identical(_subscribedBridge, bridge)) return;
+    final prev = _approvalCancelSub;
+    if (prev != null) unawaited(prev.cancel());
+    _subscribedBridge = bridge;
+    _approvalCancelSub = bridge.events.listen((event) {
+      if (event is PasskeyUvCancelledEvent && mounted) {
+        _handlePasskeyUvCancelled(event.requestId);
+      }
+    });
+  }
+
   void _handlePasskeyUvRequested(
     PasskeyUvRequestedEvent event, {
     required int epoch,
@@ -593,6 +629,9 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
 
   @override
   void dispose() {
+    _approvalCancelSub?.cancel();
+    _approvalCancelSub = null;
+    _subscribedBridge = null;
     HardwareKeyboard.instance.removeHandler(_handleHardwareKeyEvent);
     WidgetsBinding.instance.removeObserver(this);
     _idleTimer?.dispose();
@@ -626,7 +665,9 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
         final resolvedLocale = targetLocale.languageCode == 'zh'
             ? const Locale('zh')
             : const Locale('en');
-        unawaited(_tray?.updateLocalization(AppLocalizations(resolvedLocale)));
+        final resolvedL10n = AppLocalizations(resolvedLocale);
+        _syncLocalizedBiometricPrompts(resolvedL10n);
+        unawaited(_tray?.updateLocalization(resolvedL10n));
       }
     });
 
@@ -745,8 +786,8 @@ class _FreshWardenAppState extends ConsumerState<FreshWardenApp>
             AppLocalizations.delegate,
             ...GlobalMaterialLocalizations.delegates,
           ],
-          theme: FreshWardenTheme.light(),
-          darkTheme: FreshWardenTheme.dark(),
+          theme: FreshWardenTheme.light(isMobile: _isMobilePlatformMode),
+          darkTheme: FreshWardenTheme.dark(isMobile: _isMobilePlatformMode),
           themeMode: themeMode,
           home: switch (authState) {
             SessionAuthState.loggedOut => const LoginScreen(),

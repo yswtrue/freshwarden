@@ -1193,6 +1193,102 @@ class AppLocalizations {
         'Request timed out and was denied.',
         '请求已超时并自动拒绝。',
       );
+
+  // Sensitive field reveal/hide tooltips
+  String get showAccountNumber => _t('Show account number', '显示账号');
+  String get hideAccountNumber => _t('Hide account number', '隐藏账号');
+  String get showRoutingNumber => _t('Show routing number', '显示银行路由号');
+  String get hideRoutingNumber => _t('Hide routing number', '隐藏银行路由号');
+  String get showPin => _t('Show PIN', '显示 PIN 码');
+  String get hidePin => _t('Hide PIN', '隐藏 PIN 码');
+  String get showIban => _t('Show IBAN', '显示 IBAN');
+  String get hideIban => _t('Hide IBAN', '隐藏 IBAN');
+  String get showLicenseNumber => _t('Show license number', '显示驾驶证号');
+  String get hideLicenseNumber => _t('Hide license number', '隐藏驾驶证号');
+  String get showPassportNumber => _t('Show passport number', '显示护照号');
+  String get hidePassportNumber => _t('Hide passport number', '隐藏护照号');
+  String get showNationalIdNumber =>
+      _t('Show national ID number', '显示身份证号');
+  String get hideNationalIdNumber =>
+      _t('Hide national ID number', '隐藏身份证号');
+
+  // Export, biometric prompt, and diagnostic error copy
+  String get exportPlaintextClipboardWarning => _t(
+        'Warning: No output file path is set. The entire vault will be copied to the clipboard in plaintext (unencrypted) and auto-cleared after the configured timeout.',
+        '警告：未指定输出文件路径，整个密码库将以明文（未加密）形式复制到剪贴板，并在设定时间后自动清空。',
+      );
+  String get exportUnexpectedError => _t(
+        'Export failed due to an unexpected error.',
+        '导出失败：发生意外错误。',
+      );
+  String get unexpectedActionError => _t(
+        'Operation failed due to an unexpected error.',
+        '操作失败：发生意外错误。',
+      );
+  String get biometricUnlockPromptReason =>
+      _t('Unlock FreshWarden vault', '解锁 FreshWarden 密码库');
+  String get biometricEnrollPromptReason => _t(
+        'Enable biometric unlock for FreshWarden',
+        '为 FreshWarden 启用生物识别解锁',
+      );
+  String debugModeSyncError(String error) => _t(
+        'Debug mode was not changed; failed to sync with agent: $error',
+        '调试模式未更改；同步至后台服务失败：$error',
+      );
+  String nmStatusLoadError(String error) => _t(
+        'Failed to load Native Messaging status: $error',
+        '加载 Native Messaging 状态失败：$error',
+      );
+  String debugLogsLoadError(String error) => _t(
+        'Failed to load diagnostic logs: $error',
+        '加载诊断日志失败：$error',
+      );
+
+  // Localized otpauth:// URI validation errors
+  String get otpUriEmptyError =>
+      _t('OTP URI cannot be empty.', 'OTP 链接不能为空。');
+  String get otpUriInvalidPercentError => _t(
+        'Invalid percent-encoding in OTP URI.',
+        'OTP 链接包含无效的百分号编码。',
+      );
+  String get otpUriExpectedSchemeError =>
+      _t('Expected an otpauth:// URI.', '请输入 otpauth:// 格式的链接。');
+  String get otpUriUnsupportedTypeError => _t(
+        'Unsupported OTP type. Expected otpauth://totp/... or otpauth://hotp/...',
+        '不支持的 OTP 类型，仅支持 otpauth://totp/... 或 otpauth://hotp/...。',
+      );
+  String get otpUriInvalidParamEncodingError => _t(
+        'Invalid percent-encoding in OTP URI parameters.',
+        'OTP 链接参数包含无效的百分号编码。',
+      );
+  String get otpUriMissingSecretError => _t(
+        'Missing required "secret" parameter.',
+        '缺少必需的 "secret" 参数。',
+      );
+  String get otpUriInvalidSecretError => _t(
+        'OTP secret must be valid Base32 text.',
+        'OTP 密钥必须是有效的 Base32 字符串。',
+      );
+  String otpUriUnsupportedAlgorithmError(String algorithm) => _t(
+        'Unsupported OTP algorithm "$algorithm".',
+        '不支持的 OTP 算法 "$algorithm"。',
+      );
+  String get otpUriInvalidDigitsError => _t(
+        'OTP digits must be 6, 7, or 8.',
+        'OTP 位数必须为 6、7 或 8。',
+      );
+  String get otpUriInvalidPeriodError => _t(
+        'OTP period must be a positive integer.',
+        'OTP 周期必须为正整数。',
+      );
+  String get otpUriInvalidCounterError => _t(
+        'HOTP counter must be a non-negative integer.',
+        'HOTP 计数器必须为非负整数。',
+      );
+  String get otpUriInvalidLabelEncodingError => _t(
+        'Invalid percent-encoding in OTP label.',
+        'OTP 标签包含无效的百分号编码。',
+      );
 }
 
 class _AppLocalizationsDelegate

@@ -46,7 +46,7 @@ class DesktopShell extends ConsumerStatefulWidget {
 class _DesktopShellState extends ConsumerState<DesktopShell> {
   static const double _minSidebarWidth = 150;
   static const double _maxSidebarWidth = 340;
-  static const double _minListWidth = 200;
+  static const double _minListWidth = 240;
   static const double _maxListWidth = 440;
   static const double _minDetailWidth = 240;
   static const double _dividerHitWidth = 8;

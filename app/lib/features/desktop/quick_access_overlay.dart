@@ -9,6 +9,7 @@ import '../../bridge/models.dart';
 import '../../l10n/app_localizations.dart';
 import '../../l10n/platform_copy.dart';
 import '../../state/providers.dart';
+import '../../state/settings_notifier.dart';
 import '../../state/vault_notifier.dart';
 import '../vault/sidebar_nav.dart';
 import 'approval_dialog_scaffold.dart';
@@ -90,6 +91,10 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
   bool _toastIsError = false;
   String? _waylandFallbackMessage;
   VaultItemSummary? _waylandFallbackItem;
+  List<VaultItemSummary>? _cachedSourceItems;
+  String? _cachedQuery;
+  VaultSortOrder? _cachedSortOrder;
+  List<VaultItemSummary> _cachedRankedItems = const [];
 
   @override
   void initState() {
@@ -127,13 +132,66 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
     });
   }
 
-  List<VaultItemSummary> _rankedItems() {
-    final items = ref.read(vaultProvider).items;
-    return filterAndRankItems(
+  List<VaultItemSummary> _rankedItemsFor({
+    required List<VaultItemSummary> items,
+    required VaultSortOrder sortOrder,
+  }) {
+    if (identical(_cachedSourceItems, items) &&
+        _cachedQuery == _query &&
+        _cachedSortOrder == sortOrder) {
+      return _cachedRankedItems;
+    }
+    _cachedSourceItems = items;
+    _cachedQuery = _query;
+    _cachedSortOrder = sortOrder;
+    return _cachedRankedItems = filterAndRankItems(
       items: items,
       filter: VaultFilter(searchQuery: _query),
+      sortOrder: sortOrder,
+    );
+  }
+
+  List<VaultItemSummary> _rankedItems() {
+    return _rankedItemsFor(
+      items: ref.read(vaultProvider).items,
       sortOrder: ref.read(settingsProvider).vaultSortOrder,
     );
+  }
+
+  /// Fetches [summary]'s full payload while enforcing `hidePasswords` both
+  /// before and after the async bridge call. Returns `null` (and surfaces the
+  /// toast) when blocked or when the overlay is unmounted.
+  Future<VaultItem?> _loadVerifiedItem(
+    VaultItemSummary summary,
+    AppLocalizations l10n,
+  ) async {
+    final collections = ref.read(vaultProvider).collections;
+    if (isItemPasswordsHidden(
+      organizationId: summary.organizationId,
+      collectionIds: summary.collectionIds,
+      collections: collections,
+    )) {
+      _showToast(l10n.passwordsHiddenCopyDisabled, isError: true);
+      return null;
+    }
+    final item = await ref.read(bridgeProvider).getItem(summary.id);
+    if (!mounted) return null;
+    final liveCollections = ref.read(vaultProvider).collections;
+    if (isItemPasswordsHidden(
+          organizationId: item.organizationId,
+          collectionIds: item.collectionIds,
+          collections: liveCollections,
+        ) ||
+        isItemPasswordsHidden(
+          organizationId: summary.organizationId,
+          collectionIds: summary.collectionIds,
+          collections: liveCollections,
+        )) {
+      setState(() => _busy = false);
+      _showToast(l10n.passwordsHiddenCopyDisabled, isError: true);
+      return null;
+    }
+    return item;
   }
 
   VaultItemSummary? _currentSelected(List<VaultItemSummary> items) {
@@ -211,37 +269,16 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
   Future<void> _copyPassword(VaultItemSummary summary) async {
     if (_busy) return;
     final l10n = AppLocalizations.of(context);
-    final collections = ref.read(vaultProvider).collections;
-    if (isItemPasswordsHidden(
-      organizationId: summary.organizationId,
-      collectionIds: summary.collectionIds,
-      collections: collections,
-    )) {
-      _showToast(l10n.passwordsHiddenCopyDisabled, isError: true);
-      return;
-    }
     final bridge = ref.read(bridgeProvider);
     final vaultNotifier = ref.read(vaultProvider.notifier);
     final clearAfter = ref.read(settingsProvider).clipboardClearDuration;
-    setState(() {
-      _busy = true;
-    });
+    setState(() => _busy = true);
     try {
-      final item = await bridge.getItem(summary.id);
-      if (!mounted) return;
-      final liveCollections = ref.read(vaultProvider).collections;
-      if (isItemPasswordsHidden(
-            organizationId: item.organizationId,
-            collectionIds: item.collectionIds,
-            collections: liveCollections,
-          ) ||
-          isItemPasswordsHidden(
-            organizationId: summary.organizationId,
-            collectionIds: summary.collectionIds,
-            collections: liveCollections,
-          )) {
-        setState(() => _busy = false);
-        _showToast(l10n.passwordsHiddenCopyDisabled, isError: true);
+      final item = await _loadVerifiedItem(summary, l10n);
+      if (item == null) {
+        if (mounted && _busy) {
+          setState(() => _busy = false);
+        }
         return;
       }
       final secret = switch (item.data) {
@@ -284,37 +321,16 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
   Future<void> _copyTotp(VaultItemSummary summary) async {
     if (_busy) return;
     final l10n = AppLocalizations.of(context);
-    final collections = ref.read(vaultProvider).collections;
-    if (isItemPasswordsHidden(
-      organizationId: summary.organizationId,
-      collectionIds: summary.collectionIds,
-      collections: collections,
-    )) {
-      _showToast(l10n.passwordsHiddenCopyDisabled, isError: true);
-      return;
-    }
     final bridge = ref.read(bridgeProvider);
     final vaultNotifier = ref.read(vaultProvider.notifier);
     final clearAfter = ref.read(settingsProvider).clipboardClearDuration;
-    setState(() {
-      _busy = true;
-    });
+    setState(() => _busy = true);
     try {
-      final item = await bridge.getItem(summary.id);
-      if (!mounted) return;
-      final liveCollections = ref.read(vaultProvider).collections;
-      if (isItemPasswordsHidden(
-            organizationId: item.organizationId,
-            collectionIds: item.collectionIds,
-            collections: liveCollections,
-          ) ||
-          isItemPasswordsHidden(
-            organizationId: summary.organizationId,
-            collectionIds: summary.collectionIds,
-            collections: liveCollections,
-          )) {
-        setState(() => _busy = false);
-        _showToast(l10n.passwordsHiddenCopyDisabled, isError: true);
+      final item = await _loadVerifiedItem(summary, l10n);
+      if (item == null) {
+        if (mounted && _busy) {
+          setState(() => _busy = false);
+        }
         return;
       }
       final totpSecret = switch (item.data) {
@@ -363,11 +379,10 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
   Future<void> _triggerAutoType(VaultItemSummary summary) async {
     if (_busy) return;
     final l10n = AppLocalizations.of(context);
-    final collections = ref.read(vaultProvider).collections;
     if (isItemPasswordsHidden(
       organizationId: summary.organizationId,
       collectionIds: summary.collectionIds,
-      collections: collections,
+      collections: ref.read(vaultProvider).collections,
     )) {
       _showToast(l10n.passwordsHiddenCopyDisabled, isError: true);
       return;
@@ -403,21 +418,11 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
     final beforeAutoType = widget.onBeforeAutoType;
     final onAutoTypeFailure = widget.onAutoTypeFailure;
     try {
-      final item = await bridge.getItem(summary.id);
-      if (!mounted) return;
-      final liveCollections = ref.read(vaultProvider).collections;
-      if (isItemPasswordsHidden(
-            organizationId: item.organizationId,
-            collectionIds: item.collectionIds,
-            collections: liveCollections,
-          ) ||
-          isItemPasswordsHidden(
-            organizationId: summary.organizationId,
-            collectionIds: summary.collectionIds,
-            collections: liveCollections,
-          )) {
-        setState(() => _busy = false);
-        _showToast(l10n.passwordsHiddenCopyDisabled, isError: true);
+      final item = await _loadVerifiedItem(summary, l10n);
+      if (item == null) {
+        if (mounted && _busy) {
+          setState(() => _busy = false);
+        }
         return;
       }
       final login = item.data;
@@ -575,9 +580,8 @@ class _QuickAccessOverlayState extends ConsumerState<QuickAccessOverlay> {
     final vaultItems = ref.watch(vaultProvider.select((v) => v.items));
     final sortOrder =
         ref.watch(settingsProvider.select((s) => s.vaultSortOrder));
-    final items = filterAndRankItems(
+    final items = _rankedItemsFor(
       items: vaultItems,
-      filter: VaultFilter(searchQuery: _query),
       sortOrder: sortOrder,
     );
     final selected = _currentSelected(items);

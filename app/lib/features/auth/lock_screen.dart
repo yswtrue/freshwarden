@@ -266,6 +266,7 @@ class _LockScreenState extends ConsumerState<LockScreen> {
                             obscureText: _obscurePassword,
                             enableSuggestions: false,
                             autocorrect: false,
+                            enableIMEPersonalizedLearning: false,
                             decoration: InputDecoration(
                               labelText: l10n.masterPassword,
                               suffixIcon: IconButton(

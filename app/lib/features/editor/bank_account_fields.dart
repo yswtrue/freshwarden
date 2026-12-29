@@ -96,10 +96,14 @@ class _BankAccountFieldsState extends State<BankAccountFields> {
           obscureText: widget.hidePasswords || !_revealAccountNumber,
           enableSuggestions: false,
           autocorrect: false,
+          enableIMEPersonalizedLearning: false,
           style: FreshWardenTheme.monospace(context),
           decoration: InputDecoration(
             labelText: l10n.accountNumber,
             suffixIcon: IconButton(
+              tooltip: revealAccountNumber
+                  ? l10n.hideAccountNumber
+                  : l10n.showAccountNumber,
               onPressed: widget.hidePasswords
                   ? null
                   : () => setState(
@@ -122,10 +126,14 @@ class _BankAccountFieldsState extends State<BankAccountFields> {
           obscureText: widget.hidePasswords || !_revealRoutingNumber,
           enableSuggestions: false,
           autocorrect: false,
+          enableIMEPersonalizedLearning: false,
           style: FreshWardenTheme.monospace(context),
           decoration: InputDecoration(
             labelText: l10n.routingNumber,
             suffixIcon: IconButton(
+              tooltip: revealRoutingNumber
+                  ? l10n.hideRoutingNumber
+                  : l10n.showRoutingNumber,
               onPressed: widget.hidePasswords
                   ? null
                   : () => setState(
@@ -160,10 +168,12 @@ class _BankAccountFieldsState extends State<BankAccountFields> {
                 obscureText: widget.hidePasswords || !_revealPin,
                 enableSuggestions: false,
                 autocorrect: false,
+                enableIMEPersonalizedLearning: false,
                 style: FreshWardenTheme.monospace(context),
                 decoration: InputDecoration(
                   labelText: l10n.pinLabel,
                   suffixIcon: IconButton(
+                    tooltip: revealPin ? l10n.hidePin : l10n.showPin,
                     onPressed: widget.hidePasswords
                         ? null
                         : () => setState(() => _revealPin = !_revealPin),
@@ -194,10 +204,12 @@ class _BankAccountFieldsState extends State<BankAccountFields> {
           obscureText: widget.hidePasswords || !_revealIban,
           enableSuggestions: false,
           autocorrect: false,
+          enableIMEPersonalizedLearning: false,
           style: FreshWardenTheme.monospace(context),
           decoration: InputDecoration(
             labelText: l10n.ibanLabel,
             suffixIcon: IconButton(
+              tooltip: revealIban ? l10n.hideIban : l10n.showIban,
               onPressed: widget.hidePasswords
                   ? null
                   : () => setState(() => _revealIban = !_revealIban),

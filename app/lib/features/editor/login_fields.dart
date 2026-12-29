@@ -101,6 +101,7 @@ class _LoginFieldsState extends State<LoginFields> {
                 obscureText: widget.hidePasswords || !_revealPassword,
                 enableSuggestions: false,
                 autocorrect: false,
+                enableIMEPersonalizedLearning: false,
                 style: FreshWardenTheme.monospace(context),
                 decoration: InputDecoration(
                   labelText: l10n.password,
@@ -151,6 +152,7 @@ class _LoginFieldsState extends State<LoginFields> {
                 obscureText: widget.hidePasswords || !_revealTotp,
                 enableSuggestions: false,
                 autocorrect: false,
+                enableIMEPersonalizedLearning: false,
                 style: FreshWardenTheme.monospace(context),
                 decoration: InputDecoration(
                   labelText: l10n.totpKeyField,

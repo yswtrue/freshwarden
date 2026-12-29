@@ -130,20 +130,25 @@ class _MobileShellState extends ConsumerState<MobileShell> {
     final nav = Navigator.of(navigatorContext ?? context);
     nav.push(
       MaterialPageRoute<void>(
-        builder: (editorContext) => Scaffold(
-          appBar: AppBar(
-            title: Text(editingItem == null ? l10n.newItem : l10n.editItem),
-          ),
-          body: ItemEditorPane(
-            editingItem: editingItem,
-            draft: draft,
-            isMobile: widget.forceMobileMode ?? isMobilePlatform,
-            onCancel: () => safeDismissRoute(editorContext),
-            onSaved: (_) => safeDismissRoute(editorContext),
-            pickAttachmentFile: widget.pickAttachmentFile,
-            saveAttachmentFile: widget.saveAttachmentFile,
-          ),
-        ),
+        builder: (editorContext) {
+          final editorL10n = AppLocalizations.of(editorContext);
+          return Scaffold(
+            appBar: AppBar(
+              title: Text(
+                editingItem == null ? editorL10n.newItem : editorL10n.editItem,
+              ),
+            ),
+            body: ItemEditorPane(
+              editingItem: editingItem,
+              draft: draft,
+              isMobile: widget.forceMobileMode ?? isMobilePlatform,
+              onCancel: () => safeDismissRoute(editorContext),
+              onSaved: (_) => safeDismissRoute(editorContext),
+              pickAttachmentFile: widget.pickAttachmentFile,
+              saveAttachmentFile: widget.saveAttachmentFile,
+            ),
+          );
+        },
       ),
     );
   }

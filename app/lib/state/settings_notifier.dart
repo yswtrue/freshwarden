@@ -93,12 +93,7 @@ class JsonFileSettingsStorage implements SettingsStorage {
               : dir.trim();
           return _cachedFile = File('$normalized/settings.json');
         }
-        if (Platform.isIOS) {
-          final home = env['HOME'];
-          if (home != null && home.isNotEmpty) {
-            return _cachedFile = File('$home/Documents/settings.json');
-          }
-        }
+        // Fail closed rather than writing preferences to iOS Documents/ (iCloud backed up).
         return null;
       }
     } catch (_) {
@@ -469,15 +464,11 @@ class SettingsNotifier extends Notifier<AppSettings> {
   }
 
   Future<void> setDebugMode(bool enabled) async {
+    await ref.read(bridgeProvider).setDebugMode(enabled);
     _dirtyFields.add('debugMode');
     AppDebugLog.debugMode.value = enabled;
     AppDebugLog.record('settings', 'debug mode set to $enabled');
     state = state.copyWith(debugMode: enabled);
     await _persist();
-    try {
-      await ref.read(bridgeProvider).setDebugMode(enabled);
-    } catch (_) {
-      // Surfacing agent IPC errors is handled directly inside SettingsScreen.
-    }
   }
 }

@@ -109,159 +109,182 @@ class CustomFieldsSection extends StatelessWidget {
     int index,
   ) {
     final l10n = AppLocalizations.of(context);
+    final isHidden = field.fieldType == CustomFieldType.hidden;
+
+    final typeDropdown = InputDecorator(
+      decoration: InputDecoration(
+        labelText: l10n.fieldTypeShort,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      ),
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<int>(
+          key: Key('editor_custom_field_type_$index'),
+          isExpanded: true,
+          isDense: true,
+          value: field.fieldType,
+          onChanged: canEdit
+              ? (value) {
+                  if (value != null) {
+                    onFieldTypeChanged(index, value);
+                  }
+                }
+              : null,
+          items: [
+            DropdownMenuItem<int>(
+              key: const Key('custom_field_type_option_0'),
+              value: CustomFieldType.text,
+              child: Text(l10n.customFieldText),
+            ),
+            DropdownMenuItem<int>(
+              key: const Key('custom_field_type_option_1'),
+              value: CustomFieldType.hidden,
+              child: Text(l10n.customFieldHidden),
+            ),
+            DropdownMenuItem<int>(
+              key: const Key('custom_field_type_option_2'),
+              value: CustomFieldType.boolean,
+              child: Text(l10n.customFieldBoolean),
+            ),
+            DropdownMenuItem<int>(
+              key: const Key('custom_field_type_option_3'),
+              value: CustomFieldType.linked,
+              child: Text(l10n.customFieldLinked),
+            ),
+            if (field.fieldType < CustomFieldType.text ||
+                field.fieldType > CustomFieldType.linked)
+              DropdownMenuItem<int>(
+                key: Key('custom_field_type_option_${field.fieldType}'),
+                value: field.fieldType,
+                child: Text(l10n.customFieldUnknown(field.fieldType)),
+              ),
+          ],
+        ),
+      ),
+    );
+
+    final nameField = TextField(
+      key: Key('editor_custom_field_name_$index'),
+      controller: field.nameController,
+      enabled: canEdit,
+      decoration: InputDecoration(labelText: l10n.fieldNameShort),
+    );
+
+    final valueField = switch (field.fieldType) {
+      CustomFieldType.boolean => SwitchListTile(
+          key: Key('editor_custom_field_value_$index'),
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          title: Text(
+            field.valueController.text == 'true'
+                ? l10n.trueLabel
+                : l10n.falseLabel,
+          ),
+          value: field.valueController.text == 'true',
+          onChanged: canEdit ? (v) => onBooleanChanged(index, v) : null,
+        ),
+      CustomFieldType.linked => TextField(
+          key: Key('editor_custom_field_value_$index'),
+          controller: field.linkedIdController,
+          enabled: canEdit,
+          keyboardType: TextInputType.number,
+          decoration: InputDecoration(labelText: l10n.linkedIdLabel),
+        ),
+      _ => TextField(
+          key: Key('editor_custom_field_value_$index'),
+          controller: field.valueController,
+          enabled: canEdit,
+          obscureText: isHidden && (hidePasswords || !field.revealed),
+          enableSuggestions: !isHidden,
+          autocorrect: !isHidden,
+          enableIMEPersonalizedLearning: !isHidden,
+          style: isHidden ? FreshWardenTheme.monospace(context) : null,
+          decoration: InputDecoration(
+            labelText: l10n.editorCustomFieldValue,
+            suffixIcon: isHidden
+                ? IconButton(
+                    tooltip: (!hidePasswords && field.revealed)
+                        ? l10n.hideValue
+                        : l10n.showValue,
+                    onPressed:
+                        hidePasswords ? null : () => onToggleReveal(index),
+                    icon: Icon(
+                      (!hidePasswords && field.revealed)
+                          ? Icons.visibility_off_outlined
+                          : Icons.visibility_outlined,
+                      size: 16,
+                    ),
+                  )
+                : null,
+          ),
+        ),
+    };
+
+    final actionButtons = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        IconButton(
+          key: Key('editor_custom_field_move_up_$index'),
+          tooltip: l10n.moveUp,
+          constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+          padding: EdgeInsets.zero,
+          onPressed:
+              canEdit && index > 0 ? () => onMoveField(index, index - 1) : null,
+          icon: const Icon(Icons.arrow_upward, size: 16),
+        ),
+        IconButton(
+          key: Key('editor_custom_field_move_down_$index'),
+          tooltip: l10n.moveDown,
+          constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+          padding: EdgeInsets.zero,
+          onPressed: canEdit && index < fields.length - 1
+              ? () => onMoveField(index, index + 1)
+              : null,
+          icon: const Icon(Icons.arrow_downward, size: 16),
+        ),
+        IconButton(
+          key: Key('editor_custom_field_remove_$index'),
+          tooltip: l10n.removeField,
+          constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+          padding: EdgeInsets.zero,
+          onPressed: canEdit ? () => onRemoveField(index) : null,
+          icon: const Icon(Icons.delete_outline, size: 16),
+        ),
+      ],
+    );
+
     return Padding(
       padding: const EdgeInsets.only(top: 8),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          SizedBox(
-            width: 112,
-            child: InputDecorator(
-              decoration: InputDecoration(
-                labelText: l10n.fieldTypeShort,
-                contentPadding:
-                    const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-              ),
-              child: DropdownButtonHideUnderline(
-                child: DropdownButton<int>(
-                  key: Key('editor_custom_field_type_$index'),
-                  isExpanded: true,
-                  isDense: true,
-                  value: field.fieldType,
-                  onChanged: canEdit
-                      ? (value) {
-                          if (value != null) {
-                            onFieldTypeChanged(index, value);
-                          }
-                        }
-                      : null,
-                  items: [
-                    DropdownMenuItem<int>(
-                      key: const Key('custom_field_type_option_0'),
-                      value: CustomFieldType.text,
-                      child: Text(l10n.customFieldText),
-                    ),
-                    DropdownMenuItem<int>(
-                      key: const Key('custom_field_type_option_1'),
-                      value: CustomFieldType.hidden,
-                      child: Text(l10n.customFieldHidden),
-                    ),
-                    DropdownMenuItem<int>(
-                      key: const Key('custom_field_type_option_2'),
-                      value: CustomFieldType.boolean,
-                      child: Text(l10n.customFieldBoolean),
-                    ),
-                    DropdownMenuItem<int>(
-                      key: const Key('custom_field_type_option_3'),
-                      value: CustomFieldType.linked,
-                      child: Text(l10n.customFieldLinked),
-                    ),
-                    if (field.fieldType < CustomFieldType.text ||
-                        field.fieldType > CustomFieldType.linked)
-                      DropdownMenuItem<int>(
-                        key: Key('custom_field_type_option_${field.fieldType}'),
-                        value: field.fieldType,
-                        child: Text(l10n.customFieldUnknown(field.fieldType)),
-                      ),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          if (constraints.maxWidth < 460) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    SizedBox(width: 112, child: typeDropdown),
+                    const SizedBox(width: 8),
+                    Expanded(child: nameField),
+                    actionButtons,
                   ],
                 ),
-              ),
-            ),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            flex: 2,
-            child: TextField(
-              key: Key('editor_custom_field_name_$index'),
-              controller: field.nameController,
-              enabled: canEdit,
-              decoration: InputDecoration(labelText: l10n.fieldNameShort),
-            ),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            flex: 3,
-            child: switch (field.fieldType) {
-              CustomFieldType.boolean => SwitchListTile(
-                  key: Key('editor_custom_field_value_$index'),
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(
-                    field.valueController.text == 'true'
-                        ? l10n.trueLabel
-                        : l10n.falseLabel,
-                  ),
-                  value: field.valueController.text == 'true',
-                  onChanged: canEdit ? (v) => onBooleanChanged(index, v) : null,
-                ),
-              CustomFieldType.linked => TextField(
-                  key: Key('editor_custom_field_value_$index'),
-                  controller: field.linkedIdController,
-                  enabled: canEdit,
-                  keyboardType: TextInputType.number,
-                  decoration: InputDecoration(labelText: l10n.linkedIdLabel),
-                ),
-              _ => TextField(
-                  key: Key('editor_custom_field_value_$index'),
-                  controller: field.valueController,
-                  enabled: canEdit,
-                  obscureText: field.fieldType == CustomFieldType.hidden &&
-                      (hidePasswords || !field.revealed),
-                  enableSuggestions: field.fieldType != CustomFieldType.hidden,
-                  autocorrect: field.fieldType != CustomFieldType.hidden,
-                  style: field.fieldType == CustomFieldType.hidden
-                      ? FreshWardenTheme.monospace(context)
-                      : null,
-                  decoration: InputDecoration(
-                    labelText: l10n.editorCustomFieldValue,
-                    suffixIcon: field.fieldType == CustomFieldType.hidden
-                        ? IconButton(
-                            tooltip: (!hidePasswords && field.revealed)
-                                ? l10n.hideValue
-                                : l10n.showValue,
-                            onPressed: hidePasswords
-                                ? null
-                                : () => onToggleReveal(index),
-                            icon: Icon(
-                              (!hidePasswords && field.revealed)
-                                  ? Icons.visibility_off_outlined
-                                  : Icons.visibility_outlined,
-                              size: 16,
-                            ),
-                          )
-                        : null,
-                  ),
-                ),
-            },
-          ),
-          IconButton(
-            key: Key('editor_custom_field_move_up_$index'),
-            tooltip: l10n.moveUp,
-            constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-            padding: EdgeInsets.zero,
-            onPressed:
-                canEdit && index > 0 ? () => onMoveField(index, index - 1) : null,
-            icon: const Icon(Icons.arrow_upward, size: 16),
-          ),
-          IconButton(
-            key: Key('editor_custom_field_move_down_$index'),
-            tooltip: l10n.moveDown,
-            constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-            padding: EdgeInsets.zero,
-            onPressed: canEdit && index < fields.length - 1
-                ? () => onMoveField(index, index + 1)
-                : null,
-            icon: const Icon(Icons.arrow_downward, size: 16),
-          ),
-          IconButton(
-            key: Key('editor_custom_field_remove_$index'),
-            tooltip: l10n.removeField,
-            constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-            padding: EdgeInsets.zero,
-            onPressed: canEdit ? () => onRemoveField(index) : null,
-            icon: const Icon(Icons.delete_outline, size: 16),
-          ),
-        ],
+                const SizedBox(height: 8),
+                valueField,
+              ],
+            );
+          }
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              SizedBox(width: 112, child: typeDropdown),
+              const SizedBox(width: 8),
+              Expanded(flex: 2, child: nameField),
+              const SizedBox(width: 8),
+              Expanded(flex: 3, child: valueField),
+              actionButtons,
+            ],
+          );
+        },
       ),
     );
   }

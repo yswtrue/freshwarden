@@ -373,7 +373,7 @@ class _ItemDetailPaneState extends ConsumerState<ItemDetailPane> {
     final sigLabel = switch (item.signature) {
       SignatureStatus.verified => l10n.verified,
       SignatureStatus.missing => l10n.unsigned,
-      SignatureStatus.invalid => 'SignatureInvalid',
+      SignatureStatus.invalid => l10n.invalidSignature,
     };
 
     return Column(

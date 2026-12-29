@@ -425,6 +425,9 @@ void main() {
       final lockPwField = tester.widget<TextField>(
         find.byKey(const Key('lock_password_field')),
       );
+      expect(lockPwField.autocorrect, isFalse);
+      expect(lockPwField.enableSuggestions, isFalse);
+      expect(lockPwField.enableIMEPersonalizedLearning, isFalse);
       await tester.tap(find.byKey(const Key('lock_unlock_button')));
       await tester.pumpAndSettle();
 

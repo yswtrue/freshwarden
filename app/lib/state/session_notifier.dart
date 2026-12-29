@@ -197,6 +197,10 @@ class SessionNotifier extends Notifier<SessionState> {
         if (state.isUnlocked) {
           state = state.copyWith(pendingPasskeyUv: event);
         }
+      case PasskeyUvCancelledEvent(:final requestId):
+        if (state.pendingPasskeyUv?.requestId == requestId) {
+          state = state.copyWith(clearPendingPasskeyUv: true);
+        }
       case DesktopUnlockRequestedEvent(:final reason):
         _stateActionSeq++;
         state = state.copyWith(

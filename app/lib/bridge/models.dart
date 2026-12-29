@@ -1197,6 +1197,9 @@ sealed class VaultUiEvent {
     String? targetItemName,
     bool uvRequired,
   }) = PasskeyUvRequestedEvent;
+  const factory VaultUiEvent.passkeyUvCancelled({
+    required String requestId,
+  }) = PasskeyUvCancelledEvent;
   const factory VaultUiEvent.desktopUnlockRequested({
     required String reason,
   }) = DesktopUnlockRequestedEvent;
@@ -1263,6 +1266,14 @@ final class PasskeyUvRequestedEvent extends VaultUiEvent {
   final String? persistMode;
   final String? targetItemName;
   final bool uvRequired;
+}
+
+final class PasskeyUvCancelledEvent extends VaultUiEvent {
+  const PasskeyUvCancelledEvent({
+    required this.requestId,
+  });
+
+  final String requestId;
 }
 
 final class DesktopUnlockRequestedEvent extends VaultUiEvent {

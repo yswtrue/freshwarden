@@ -36,6 +36,8 @@ sealed class VaultUiEvent with _$VaultUiEvent {
     String? targetItemName,
     required bool uvRequired,
   }) = VaultUiEvent_PasskeyUvRequested;
+  const factory VaultUiEvent.passkeyUvCancelled({required String requestId}) =
+      VaultUiEvent_PasskeyUvCancelled;
   const factory VaultUiEvent.desktopUnlockRequested({required String reason}) =
       VaultUiEvent_DesktopUnlockRequested;
   const factory VaultUiEvent.disconnected() = VaultUiEvent_Disconnected;

@@ -10,6 +10,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
 
 import '../features/desktop/desktop_notification.dart' show desktopNativeChannel;
 import '../features/mobile/mobile_platform_channel.dart';
+import '../state/debug_log.dart';
 import '../state/settings_notifier.dart';
 import 'bridge.dart';
 import 'frb_mappers.dart';
@@ -35,6 +36,8 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
     this.forceMacOsMode,
     this.embeddedDbPath,
     this.embeddedIdleTimeoutSecs = 900,
+    String biometricUnlockReason = 'Unlock FreshWarden vault',
+    String biometricEnrollReason = 'Enable biometric unlock for FreshWarden',
     Future<void> Function({
       required String dbPath,
       String? serverUrl,
@@ -66,7 +69,9 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
             unlockWithHostVerifiedBiometricsFn ??
                 ffi_api.unlockWithHostVerifiedBiometrics,
         _changeMasterPasswordFn =
-            changeMasterPasswordFn ?? ffi_api.changeMasterPassword;
+            changeMasterPasswordFn ?? ffi_api.changeMasterPassword,
+        _biometricUnlockReason = biometricUnlockReason,
+        _biometricEnrollReason = biometricEnrollReason;
 
   /// Optional override for the `fw-agent` IPC socket / named-pipe endpoint.
   final String? endpoint;
@@ -82,6 +87,18 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
 
   /// Idle lock timeout in seconds for the embedded mobile client (`>= 1`).
   final int embeddedIdleTimeoutSecs;
+
+  String _biometricUnlockReason;
+  String _biometricEnrollReason;
+
+  /// Updates the localized OS prompt strings shown during biometric unlock and enrollment.
+  void setLocalizedBiometricReasons({
+    required String unlockReason,
+    required String enrollReason,
+  }) {
+    _biometricUnlockReason = unlockReason;
+    _biometricEnrollReason = enrollReason;
+  }
 
   final MobilePlatformHost _mobilePlatformHost;
   final MacOsBiometricHost _macOsBiometricHost;
@@ -173,13 +190,7 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
           : noBackupDir.trim();
       return '$normalized/vault.db';
     }
-    final home = Platform.environment['HOME']?.trim();
-    if (home != null && home.isNotEmpty) {
-      final normalized = home == '/'
-          ? ''
-          : (home.endsWith('/') ? home.substring(0, home.length - 1) : home);
-      return '$normalized/Documents/vault.db';
-    }
+    // Fail closed rather than falling back to iOS Documents/, which is included in iCloud Backup.
     throw const FreshWardenException(
       code: FreshWardenErrorCode.platformUnavailable,
       message: 'Unable to resolve mobile no-backup storage directory.',
@@ -402,7 +413,7 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
         );
       }
       final verified = await authenticateBiometrics(
-        reason: 'Unlock FreshWarden vault',
+        reason: _biometricUnlockReason,
       );
       if (!verified) {
         throw const FreshWardenException(
@@ -852,14 +863,34 @@ class FrbFreshWardenBridge implements FreshWardenBridge {
     final accountId = status.accountId ?? _lastAccountId;
     if (_isMobileMode && accountId != null && accountId.isNotEmpty) {
       if (enabled) {
-        final enrolled = await _mobilePlatformHost.enrollBiometricUserKey(
-          accountId: accountId,
-          reason: 'Enable biometric unlock for FreshWarden',
-        );
+        bool enrolled;
+        try {
+          enrolled = await _mobilePlatformHost.enrollBiometricUserKey(
+            accountId: accountId,
+            reason: _biometricEnrollReason,
+          );
+        } catch (err) {
+          try {
+            await _guard(() => _setBiometricUnlockFn(enabled: false));
+          } catch (rollbackErr) {
+            AppDebugLog.record(
+              'biometrics',
+              'rollback failed after enroll exception: ${rollbackErr.runtimeType}',
+              isDebug: true,
+            );
+          }
+          throw mapFrbError(err);
+        }
         if (!enrolled) {
           try {
             await _guard(() => _setBiometricUnlockFn(enabled: false));
-          } catch (_) {}
+          } catch (rollbackErr) {
+            AppDebugLog.record(
+              'biometrics',
+              'rollback failed after cancelled enroll: ${rollbackErr.runtimeType}',
+              isDebug: true,
+            );
+          }
           throw const FreshWardenException(
             code: FreshWardenErrorCode.platformUnavailable,
             message: 'Biometric key enrollment was cancelled or failed.',

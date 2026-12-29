@@ -86,6 +86,7 @@ class _NewDeviceOtpDialogState extends State<NewDeviceOtpDialog> {
               autofocus: true,
               enableSuggestions: false,
               autocorrect: false,
+              enableIMEPersonalizedLearning: false,
               decoration: InputDecoration(
                 labelText: l10n.newDeviceEmailCodeLabel,
                 hintText: '654321',

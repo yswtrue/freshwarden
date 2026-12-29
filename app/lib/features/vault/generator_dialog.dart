@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -83,6 +85,7 @@ class _GeneratorBodyState extends ConsumerState<GeneratorBody> {
   bool _usernameIncludeNumber = true;
   final _baseEmailController = TextEditingController();
   final _catchAllDomainController = TextEditingController(text: 'example.com');
+  Timer? _debounceTimer;
 
   String _output = '';
   bool _isGenerating = false;
@@ -101,12 +104,23 @@ class _GeneratorBodyState extends ConsumerState<GeneratorBody> {
 
   @override
   void dispose() {
+    _debounceTimer?.cancel();
     _baseEmailController.dispose();
     _catchAllDomainController.dispose();
     super.dispose();
   }
 
+  void _scheduleDebouncedRegenerate() {
+    _debounceTimer?.cancel();
+    _debounceTimer = Timer(const Duration(milliseconds: 250), () {
+      if (mounted) {
+        unawaited(_regenerate());
+      }
+    });
+  }
+
   Future<void> _regenerate() async {
+    _debounceTimer?.cancel();
     final requestId = ++_genRequestId;
     setState(() {
       _isGenerating = true;
@@ -542,7 +556,7 @@ class _GeneratorBodyState extends ConsumerState<GeneratorBody> {
             decoration: InputDecoration(
               labelText: l10n.baseEmailLabel,
             ),
-            onChanged: (_) => _regenerate(),
+            onChanged: (_) => _scheduleDebouncedRegenerate(),
             onSubmitted: (_) => _regenerate(),
           )
         else
@@ -551,7 +565,7 @@ class _GeneratorBodyState extends ConsumerState<GeneratorBody> {
             decoration: InputDecoration(
               labelText: l10n.catchAllDomainLabel,
             ),
-            onChanged: (_) => _regenerate(),
+            onChanged: (_) => _scheduleDebouncedRegenerate(),
             onSubmitted: (_) => _regenerate(),
           ),
       ],

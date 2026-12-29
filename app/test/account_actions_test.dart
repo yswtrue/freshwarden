@@ -47,6 +47,36 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const Key('export_vault_dialog')), findsOneWidget);
+    expect(
+      find.byKey(const Key('export_plaintext_clipboard_warning')),
+      findsOneWidget,
+    );
+
+    final exportPwField = tester.widget<TextField>(
+      find.byKey(const Key('export_master_password_field')),
+    );
+    expect(exportPwField.autocorrect, isFalse);
+    expect(exportPwField.enableSuggestions, isFalse);
+    expect(exportPwField.enableIMEPersonalizedLearning, isFalse);
+
+    await tester.enterText(
+      find.byKey(const Key('export_output_path_field')),
+      '/tmp/vault.json',
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const Key('export_plaintext_clipboard_warning')),
+      findsNothing,
+    );
+    await tester.enterText(
+      find.byKey(const Key('export_output_path_field')),
+      '',
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const Key('export_plaintext_clipboard_warning')),
+      findsOneWidget,
+    );
 
     // Submitting without master password shows validation error.
     await tester.tap(find.byKey(const Key('export_confirm_button')));

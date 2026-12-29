@@ -9,25 +9,83 @@ import '../../state/providers.dart';
 final RegExp _base32Regex = RegExp(r'^[A-Z2-7]+=*$');
 final RegExp _invalidPercentEscapeRegex = RegExp(r'%(?![0-9A-Fa-f]{2})');
 
+/// Typed validation error codes for [parseOtpAuthUri].
+enum OtpUriErrorCode {
+  empty,
+  invalidPercentEncoding,
+  expectedScheme,
+  unsupportedType,
+  invalidParamEncoding,
+  missingSecret,
+  invalidSecret,
+  unsupportedAlgorithm,
+  invalidDigits,
+  invalidPeriod,
+  invalidCounter,
+  invalidLabelEncoding,
+}
+
+/// [FormatException] subclass carrying a typed [OtpUriErrorCode] for localization.
+class OtpUriParseException extends FormatException {
+  const OtpUriParseException(
+    this.code,
+    String message, {
+    this.detail,
+  }) : super(message);
+
+  final OtpUriErrorCode code;
+  final String? detail;
+
+  String localizedMessage(AppLocalizations l10n) => switch (code) {
+        OtpUriErrorCode.empty => l10n.otpUriEmptyError,
+        OtpUriErrorCode.invalidPercentEncoding =>
+          l10n.otpUriInvalidPercentError,
+        OtpUriErrorCode.expectedScheme => l10n.otpUriExpectedSchemeError,
+        OtpUriErrorCode.unsupportedType => l10n.otpUriUnsupportedTypeError,
+        OtpUriErrorCode.invalidParamEncoding =>
+          l10n.otpUriInvalidParamEncodingError,
+        OtpUriErrorCode.missingSecret => l10n.otpUriMissingSecretError,
+        OtpUriErrorCode.invalidSecret => l10n.otpUriInvalidSecretError,
+        OtpUriErrorCode.unsupportedAlgorithm =>
+          l10n.otpUriUnsupportedAlgorithmError(detail ?? ''),
+        OtpUriErrorCode.invalidDigits => l10n.otpUriInvalidDigitsError,
+        OtpUriErrorCode.invalidPeriod => l10n.otpUriInvalidPeriodError,
+        OtpUriErrorCode.invalidCounter => l10n.otpUriInvalidCounterError,
+        OtpUriErrorCode.invalidLabelEncoding =>
+          l10n.otpUriInvalidLabelEncodingError,
+      };
+}
+
 /// Parses and validates an `otpauth://` provisioning URI into an [OtpAuthSpecDto].
 ///
-/// Throws a [FormatException] describing the problem when the payload is invalid.
+/// Throws an [OtpUriParseException] (a [FormatException]) describing the problem
+/// when the payload is invalid.
 OtpAuthSpecDto parseOtpAuthUri(String raw) {
   final trimmed = raw.trim();
   if (trimmed.isEmpty) {
-    throw const FormatException('OTP URI cannot be empty.');
+    throw const OtpUriParseException(
+      OtpUriErrorCode.empty,
+      'OTP URI cannot be empty.',
+    );
   }
   if (_invalidPercentEscapeRegex.hasMatch(trimmed)) {
-    throw const FormatException('Invalid percent-encoding in OTP URI.');
+    throw const OtpUriParseException(
+      OtpUriErrorCode.invalidPercentEncoding,
+      'Invalid percent-encoding in OTP URI.',
+    );
   }
   final uri = Uri.tryParse(trimmed);
   if (uri == null || uri.scheme.toLowerCase() != 'otpauth') {
-    throw const FormatException('Expected an otpauth:// URI.');
+    throw const OtpUriParseException(
+      OtpUriErrorCode.expectedScheme,
+      'Expected an otpauth:// URI.',
+    );
   }
 
   final type = uri.host.toLowerCase();
   if (type != 'totp' && type != 'hotp') {
-    throw const FormatException(
+    throw const OtpUriParseException(
+      OtpUriErrorCode.unsupportedType,
       'Unsupported OTP type. Expected otpauth://totp/... or otpauth://hotp/...',
     );
   }
@@ -37,19 +95,28 @@ OtpAuthSpecDto parseOtpAuthUri(String raw) {
   try {
     params = uri.queryParameters;
   } on ArgumentError {
-    throw const FormatException('Invalid percent-encoding in OTP URI parameters.');
+    throw const OtpUriParseException(
+      OtpUriErrorCode.invalidParamEncoding,
+      'Invalid percent-encoding in OTP URI parameters.',
+    );
   }
 
   final secretRaw = params['secret'];
   if (secretRaw == null || secretRaw.trim().isEmpty) {
-    throw const FormatException('Missing required "secret" parameter.');
+    throw const OtpUriParseException(
+      OtpUriErrorCode.missingSecret,
+      'Missing required "secret" parameter.',
+    );
   }
   final normalizedSecret = secretRaw
       .toUpperCase()
       .replaceAll(' ', '')
       .replaceAll('-', '');
   if (normalizedSecret.isEmpty || !_base32Regex.hasMatch(normalizedSecret)) {
-    throw const FormatException('OTP secret must be valid Base32 text.');
+    throw const OtpUriParseException(
+      OtpUriErrorCode.invalidSecret,
+      'OTP secret must be valid Base32 text.',
+    );
   }
 
   final algorithmRaw = params['algorithm']?.toUpperCase();
@@ -57,7 +124,11 @@ OtpAuthSpecDto parseOtpAuthUri(String raw) {
     null || '' || 'SHA1' => OtpAlgorithm.sha1,
     'SHA256' => OtpAlgorithm.sha256,
     'SHA512' => OtpAlgorithm.sha512,
-    _ => throw FormatException('Unsupported OTP algorithm "$algorithmRaw".'),
+    _ => throw OtpUriParseException(
+        OtpUriErrorCode.unsupportedAlgorithm,
+        'Unsupported OTP algorithm "$algorithmRaw".',
+        detail: algorithmRaw,
+      ),
   };
 
   var digits = 6;
@@ -65,7 +136,10 @@ OtpAuthSpecDto parseOtpAuthUri(String raw) {
   if (digitsRaw != null && digitsRaw.isNotEmpty) {
     final parsedDigits = int.tryParse(digitsRaw);
     if (parsedDigits == null || (parsedDigits != 6 && parsedDigits != 7 && parsedDigits != 8)) {
-      throw const FormatException('OTP digits must be 6, 7, or 8.');
+      throw const OtpUriParseException(
+        OtpUriErrorCode.invalidDigits,
+        'OTP digits must be 6, 7, or 8.',
+      );
     }
     digits = parsedDigits;
   }
@@ -75,7 +149,10 @@ OtpAuthSpecDto parseOtpAuthUri(String raw) {
   if (periodRaw != null && periodRaw.isNotEmpty) {
     final parsedPeriod = int.tryParse(periodRaw);
     if (parsedPeriod == null || parsedPeriod <= 0) {
-      throw const FormatException('OTP period must be a positive integer.');
+      throw const OtpUriParseException(
+        OtpUriErrorCode.invalidPeriod,
+        'OTP period must be a positive integer.',
+      );
     }
     period = parsedPeriod;
   }
@@ -88,7 +165,10 @@ OtpAuthSpecDto parseOtpAuthUri(String raw) {
     } else {
       final parsedCounter = int.tryParse(counterRaw);
       if (parsedCounter == null || parsedCounter < 0) {
-        throw const FormatException('HOTP counter must be a non-negative integer.');
+        throw const OtpUriParseException(
+          OtpUriErrorCode.invalidCounter,
+          'HOTP counter must be a non-negative integer.',
+        );
       }
       counter = parsedCounter;
     }
@@ -100,7 +180,10 @@ OtpAuthSpecDto parseOtpAuthUri(String raw) {
       uri.path.startsWith('/') ? uri.path.substring(1) : uri.path,
     ).trim();
   } on ArgumentError {
-    throw const FormatException('Invalid percent-encoding in OTP label.');
+    throw const OtpUriParseException(
+      OtpUriErrorCode.invalidLabelEncoding,
+      'Invalid percent-encoding in OTP label.',
+    );
   }
   String? labelIssuer;
   String? accountName;
@@ -168,8 +251,13 @@ class _MobileQrScannerSheetState extends ConsumerState<MobileQrScannerSheet> {
   void _validateAndReturn(String raw) {
     try {
       final spec = parseOtpAuthUri(raw);
+      _manualController.clear();
       if (!mounted) return;
       Navigator.of(context).pop(spec);
+    } on OtpUriParseException catch (e) {
+      if (!mounted) return;
+      final l10n = AppLocalizations.of(context);
+      setState(() => _errorText = e.localizedMessage(l10n));
     } on FormatException catch (e) {
       if (!mounted) return;
       setState(() => _errorText = e.message);
@@ -239,7 +327,10 @@ class _MobileQrScannerSheetState extends ConsumerState<MobileQrScannerSheet> {
                 ),
                 IconButton(
                   tooltip: l10n.close,
-                  onPressed: () => Navigator.of(context).pop(),
+                  onPressed: () {
+                    _manualController.clear();
+                    Navigator.of(context).pop();
+                  },
                   icon: const Icon(Icons.close),
                 ),
               ],
@@ -272,6 +363,7 @@ class _MobileQrScannerSheetState extends ConsumerState<MobileQrScannerSheet> {
               controller: _manualController,
               autocorrect: false,
               enableSuggestions: false,
+              enableIMEPersonalizedLearning: false,
               decoration: InputDecoration(
                 labelText: l10n.pasteOtpUriLabel,
                 hintText: 'otpauth://totp/Issuer:account?secret=...',
@@ -294,7 +386,10 @@ class _MobileQrScannerSheetState extends ConsumerState<MobileQrScannerSheet> {
               mainAxisAlignment: MainAxisAlignment.end,
               children: [
                 TextButton(
-                  onPressed: () => Navigator.of(context).pop(),
+                  onPressed: () {
+                    _manualController.clear();
+                    Navigator.of(context).pop();
+                  },
                   child: Text(l10n.cancel),
                 ),
                 const SizedBox(width: 8),

@@ -7,18 +7,15 @@ import '../../state/providers.dart';
 import '../../state/vault_notifier.dart';
 import '../mobile/mobile_platform_channel.dart';
 import '../mobile/mobile_qr_scanner_sheet.dart';
-import '../vault/sidebar_nav.dart';
 import 'attachments_section.dart';
-import 'bank_account_fields.dart';
-import 'card_fields.dart';
 import 'custom_fields_section.dart';
 import 'desktop_edit_draft.dart';
-import 'drivers_license_fields.dart';
-import 'identity_fields.dart';
+import 'item_editor_draft_helpers.dart';
+import 'item_editor_metadata_section.dart';
+import 'item_editor_payload_builder.dart';
+import 'item_editor_type_fields_card.dart';
 import 'login_fields.dart';
 import 'move_to_org_dialog.dart';
-import 'passport_fields.dart';
-import 'ssh_key_fields.dart';
 
 export 'desktop_edit_draft.dart'
     show
@@ -211,157 +208,6 @@ class ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
     _untrackController(draft.linkedIdController);
   }
 
-  String? _preferNonEmpty(String? patch, String? base) {
-    if (patch != null && patch.isNotEmpty) return patch;
-    return base;
-  }
-
-  List<CustomField> _mergeDraftFields(
-    List<CustomField> existing,
-    List<CustomField> draftFields,
-  ) {
-    if (draftFields.isEmpty) return existing;
-    if (existing.isEmpty) return draftFields;
-    final merged = List<CustomField>.of(existing);
-    for (final df in draftFields) {
-      final idx = merged.indexWhere(
-        (f) => f.fieldType == df.fieldType && f.name == df.name,
-      );
-      if (idx >= 0) {
-        merged[idx] = df;
-      } else {
-        merged.add(df);
-      }
-    }
-    return merged;
-  }
-
-  VaultItemData _overlayDraftData(
-    VaultItem existing,
-    DesktopEditDraft? draft,
-  ) {
-    if (draft == null || draft.cipherType != existing.cipherType) {
-      return existing.data;
-    }
-    return switch ((existing.data, draft.data)) {
-      (LoginData base, LoginData patch) => LoginData(
-          username: (patch.username != null && patch.username!.trim().isNotEmpty)
-              ? patch.username
-              : base.username,
-          password: (patch.password != null && patch.password!.isNotEmpty)
-              ? patch.password
-              : base.password,
-          totp: (patch.totp != null && patch.totp!.trim().isNotEmpty)
-              ? patch.totp
-              : base.totp,
-          uris: [
-            ...base.uris,
-            for (final u in patch.uris)
-              if (!base.uris.any((existingUri) => existingUri.uri == u.uri)) u,
-          ],
-          fido2Credentials: base.fido2Credentials,
-        ),
-      (CardData base, CardData patch) => CardData(
-          cardholderName:
-              _preferNonBlank(patch.cardholderName, base.cardholderName),
-          brand: _preferNonBlank(patch.brand, base.brand),
-          number: _preferNonBlank(patch.number, base.number),
-          expMonth: _preferNonBlank(patch.expMonth, base.expMonth),
-          expYear: _preferNonBlank(patch.expYear, base.expYear),
-          code: _preferNonEmpty(patch.code, base.code),
-        ),
-      (IdentityData base, IdentityData patch) => IdentityData(
-          title: _preferNonBlank(patch.title, base.title),
-          firstName: _preferNonBlank(patch.firstName, base.firstName),
-          middleName: _preferNonBlank(patch.middleName, base.middleName),
-          lastName: _preferNonBlank(patch.lastName, base.lastName),
-          address1: _preferNonBlank(patch.address1, base.address1),
-          address2: _preferNonBlank(patch.address2, base.address2),
-          address3: _preferNonBlank(patch.address3, base.address3),
-          city: _preferNonBlank(patch.city, base.city),
-          state: _preferNonBlank(patch.state, base.state),
-          postalCode: _preferNonBlank(patch.postalCode, base.postalCode),
-          country: _preferNonBlank(patch.country, base.country),
-          company: _preferNonBlank(patch.company, base.company),
-          email: _preferNonBlank(patch.email, base.email),
-          phone: _preferNonBlank(patch.phone, base.phone),
-          ssn: _preferNonBlank(patch.ssn, base.ssn),
-          username: _preferNonBlank(patch.username, base.username),
-          passportNumber:
-              _preferNonBlank(patch.passportNumber, base.passportNumber),
-          licenseNumber:
-              _preferNonBlank(patch.licenseNumber, base.licenseNumber),
-        ),
-      (SshKeyData base, SshKeyData patch) => SshKeyData(
-          publicKey: _preferNonBlank(patch.publicKey, base.publicKey),
-          privateKey: _preferNonEmpty(patch.privateKey, base.privateKey),
-          keyFingerprint:
-              _preferNonBlank(patch.keyFingerprint, base.keyFingerprint),
-        ),
-      (BankAccountData base, BankAccountData patch) => BankAccountData(
-          bankName: _preferNonBlank(patch.bankName, base.bankName),
-          nameOnAccount:
-              _preferNonBlank(patch.nameOnAccount, base.nameOnAccount),
-          accountType: _preferNonBlank(patch.accountType, base.accountType),
-          accountNumber:
-              _preferNonEmpty(patch.accountNumber, base.accountNumber),
-          routingNumber:
-              _preferNonEmpty(patch.routingNumber, base.routingNumber),
-          branchNumber: _preferNonBlank(patch.branchNumber, base.branchNumber),
-          pin: _preferNonEmpty(patch.pin, base.pin),
-          swiftCode: _preferNonBlank(patch.swiftCode, base.swiftCode),
-          iban: _preferNonEmpty(patch.iban, base.iban),
-          bankContactPhone:
-              _preferNonBlank(patch.bankContactPhone, base.bankContactPhone),
-        ),
-      (DriversLicenseData base, DriversLicenseData patch) => DriversLicenseData(
-          firstName: _preferNonBlank(patch.firstName, base.firstName),
-          middleName: _preferNonBlank(patch.middleName, base.middleName),
-          lastName: _preferNonBlank(patch.lastName, base.lastName),
-          dateOfBirth: _preferNonBlank(patch.dateOfBirth, base.dateOfBirth),
-          licenseNumber:
-              _preferNonEmpty(patch.licenseNumber, base.licenseNumber),
-          issuingCountry:
-              _preferNonBlank(patch.issuingCountry, base.issuingCountry),
-          issuingState: _preferNonBlank(patch.issuingState, base.issuingState),
-          issueDate: _preferNonBlank(patch.issueDate, base.issueDate),
-          expirationDate:
-              _preferNonBlank(patch.expirationDate, base.expirationDate),
-          issuingAuthority:
-              _preferNonBlank(patch.issuingAuthority, base.issuingAuthority),
-          licenseClass: _preferNonBlank(patch.licenseClass, base.licenseClass),
-        ),
-      (PassportData base, PassportData patch) => PassportData(
-          surname: _preferNonBlank(patch.surname, base.surname),
-          givenName: _preferNonBlank(patch.givenName, base.givenName),
-          dateOfBirth: _preferNonBlank(patch.dateOfBirth, base.dateOfBirth),
-          sex: _preferNonBlank(patch.sex, base.sex),
-          birthPlace: _preferNonBlank(patch.birthPlace, base.birthPlace),
-          nationality: _preferNonBlank(patch.nationality, base.nationality),
-          issuingCountry:
-              _preferNonBlank(patch.issuingCountry, base.issuingCountry),
-          passportNumber:
-              _preferNonEmpty(patch.passportNumber, base.passportNumber),
-          passportType: _preferNonBlank(patch.passportType, base.passportType),
-          nationalIdentificationNumber: _preferNonEmpty(
-            patch.nationalIdentificationNumber,
-            base.nationalIdentificationNumber,
-          ),
-          issuingAuthority:
-              _preferNonBlank(patch.issuingAuthority, base.issuingAuthority),
-          issueDate: _preferNonBlank(patch.issueDate, base.issueDate),
-          expirationDate:
-              _preferNonBlank(patch.expirationDate, base.expirationDate),
-        ),
-      _ => existing.data,
-    };
-  }
-
-  String? _preferNonBlank(String? patch, String? base) {
-    if (patch != null && patch.trim().isNotEmpty) return patch;
-    return base;
-  }
-
   @override
   void initState() {
     super.initState();
@@ -386,7 +232,7 @@ class ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
     _reprompt = (item?.reprompt ?? draft?.reprompt ?? 0).clamp(0, 1);
 
     final seedData =
-        item != null ? _overlayDraftData(item, draft) : draft?.data;
+        item != null ? overlayDraftData(item, draft) : draft?.data;
     final login = seedData is LoginData ? seedData : const LoginData();
     final card = seedData is CardData ? seedData : const CardData();
     final identity = seedData is IdentityData ? seedData : const IdentityData();
@@ -514,7 +360,7 @@ class ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
         TextEditingController(text: passport.expirationDate ?? '');
 
     final initialFields = item != null
-        ? _mergeDraftFields(item.fields, draft?.fields ?? const [])
+        ? mergeDraftFields(item.fields, draft?.fields ?? const [])
         : (draft?.fields ?? const []);
     for (final field in initialFields) {
       final fieldDraft = CustomFieldDraft(
@@ -618,13 +464,6 @@ class ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
     }
     super.dispose();
   }
-
-  String? _nullIfBlank(String value) {
-    final trimmed = value.trim();
-    return trimmed.isEmpty ? null : trimmed;
-  }
-
-  String? _nullIfEmpty(String value) => value.isEmpty ? null : value;
 
   ({VaultItem? liveItem, VaultItemSafety safety}) _evaluateLiveSafety({
     required List<CollectionDto> collections,
@@ -744,125 +583,88 @@ class ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
 
   VaultItemData _buildPayload() {
     return switch (_cipherType) {
-      CipherType.login => LoginData(
-          username: _nullIfBlank(_loginUsernameController.text),
-          password: _nullIfEmpty(_loginPasswordController.text),
-          totp: _nullIfBlank(_loginTotpController.text),
-          uris: _uris
-              .where((u) => u.controller.text.trim().isNotEmpty)
-              .map(
-                (u) => LoginUri(
-                  uri: u.controller.text.trim(),
-                  matchType: u.matchType,
-                ),
-              )
-              .toList(growable: false),
+      CipherType.login => buildLoginPayload(
+          username: _loginUsernameController.text,
+          password: _loginPasswordController.text,
+          totp: _loginTotpController.text,
+          uris: _uris,
           fido2Credentials: _preservedPasskeys,
         ),
-      CipherType.card => CardData(
-          cardholderName: _nullIfBlank(_cardHolderController.text),
-          brand: _nullIfBlank(_cardBrandController.text),
-          number: _nullIfBlank(_cardNumberController.text),
-          expMonth: _nullIfBlank(_cardExpMonthController.text),
-          expYear: _nullIfBlank(_cardExpYearController.text),
-          code: _nullIfEmpty(_cardCodeController.text),
+      CipherType.card => buildCardPayload(
+          cardholderName: _cardHolderController.text,
+          brand: _cardBrandController.text,
+          number: _cardNumberController.text,
+          expMonth: _cardExpMonthController.text,
+          expYear: _cardExpYearController.text,
+          code: _cardCodeController.text,
         ),
-      CipherType.identity => IdentityData(
-          title: _nullIfBlank(_idTitleController.text),
-          firstName: _nullIfBlank(_idFirstNameController.text),
-          middleName: _nullIfBlank(_idMiddleNameController.text),
-          lastName: _nullIfBlank(_idLastNameController.text),
-          username: _nullIfBlank(_idUsernameController.text),
-          company: _nullIfBlank(_idCompanyController.text),
-          email: _nullIfBlank(_idEmailController.text),
-          phone: _nullIfBlank(_idPhoneController.text),
-          address1: _nullIfBlank(_idAddress1Controller.text),
-          address2: _nullIfBlank(_idAddress2Controller.text),
-          address3: _nullIfBlank(_idAddress3Controller.text),
-          city: _nullIfBlank(_idCityController.text),
-          state: _nullIfBlank(_idStateController.text),
-          postalCode: _nullIfBlank(_idPostalCodeController.text),
-          country: _nullIfBlank(_idCountryController.text),
-          ssn: _nullIfBlank(_idSsnController.text),
-          passportNumber: _nullIfBlank(_idPassportController.text),
-          licenseNumber: _nullIfBlank(_idLicenseController.text),
+      CipherType.identity => buildIdentityPayload(
+          title: _idTitleController.text,
+          firstName: _idFirstNameController.text,
+          middleName: _idMiddleNameController.text,
+          lastName: _idLastNameController.text,
+          username: _idUsernameController.text,
+          company: _idCompanyController.text,
+          email: _idEmailController.text,
+          phone: _idPhoneController.text,
+          address1: _idAddress1Controller.text,
+          address2: _idAddress2Controller.text,
+          address3: _idAddress3Controller.text,
+          city: _idCityController.text,
+          state: _idStateController.text,
+          postalCode: _idPostalCodeController.text,
+          country: _idCountryController.text,
+          ssn: _idSsnController.text,
+          passportNumber: _idPassportController.text,
+          licenseNumber: _idLicenseController.text,
         ),
       CipherType.secureNote => SecureNoteData(noteType: _secureNoteType),
-      CipherType.sshKey => SshKeyData(
-          publicKey: _nullIfBlank(_sshPublicKeyController.text),
-          privateKey: _nullIfEmpty(_sshPrivateKeyController.text),
-          keyFingerprint: _nullIfBlank(_sshFingerprintController.text),
+      CipherType.sshKey => buildSshKeyPayload(
+          publicKey: _sshPublicKeyController.text,
+          privateKey: _sshPrivateKeyController.text,
+          keyFingerprint: _sshFingerprintController.text,
         ),
-      CipherType.bankAccount => BankAccountData(
-          bankName: _nullIfBlank(_bankNameController.text),
-          nameOnAccount: _nullIfBlank(_bankHolderController.text),
-          accountType: _nullIfBlank(_bankTypeController.text),
-          accountNumber: _nullIfEmpty(_bankAccountNumberController.text),
-          routingNumber: _nullIfEmpty(_bankRoutingNumberController.text),
-          branchNumber: _nullIfBlank(_bankBranchNumberController.text),
-          pin: _nullIfEmpty(_bankPinController.text),
-          swiftCode: _nullIfBlank(_bankSwiftController.text),
-          iban: _nullIfEmpty(_bankIbanController.text),
-          bankContactPhone: _nullIfBlank(_bankPhoneController.text),
+      CipherType.bankAccount => buildBankAccountPayload(
+          bankName: _bankNameController.text,
+          nameOnAccount: _bankHolderController.text,
+          accountType: _bankTypeController.text,
+          accountNumber: _bankAccountNumberController.text,
+          routingNumber: _bankRoutingNumberController.text,
+          branchNumber: _bankBranchNumberController.text,
+          pin: _bankPinController.text,
+          swiftCode: _bankSwiftController.text,
+          iban: _bankIbanController.text,
+          bankContactPhone: _bankPhoneController.text,
         ),
-      CipherType.driversLicense => DriversLicenseData(
-          firstName: _nullIfBlank(_dlFirstNameController.text),
-          middleName: _nullIfBlank(_dlMiddleNameController.text),
-          lastName: _nullIfBlank(_dlLastNameController.text),
-          dateOfBirth: _nullIfBlank(_dlDobController.text),
-          licenseNumber: _nullIfEmpty(_dlNumberController.text),
-          issuingCountry: _nullIfBlank(_dlCountryController.text),
-          issuingState: _nullIfBlank(_dlStateController.text),
-          issueDate: _nullIfBlank(_dlIssueDateController.text),
-          expirationDate: _nullIfBlank(_dlExpirationDateController.text),
-          issuingAuthority: _nullIfBlank(_dlAuthorityController.text),
-          licenseClass: _nullIfBlank(_dlClassController.text),
+      CipherType.driversLicense => buildDriversLicensePayload(
+          firstName: _dlFirstNameController.text,
+          middleName: _dlMiddleNameController.text,
+          lastName: _dlLastNameController.text,
+          dateOfBirth: _dlDobController.text,
+          licenseNumber: _dlNumberController.text,
+          issuingCountry: _dlCountryController.text,
+          issuingState: _dlStateController.text,
+          issueDate: _dlIssueDateController.text,
+          expirationDate: _dlExpirationDateController.text,
+          issuingAuthority: _dlAuthorityController.text,
+          licenseClass: _dlClassController.text,
         ),
-      CipherType.passport => PassportData(
-          surname: _nullIfBlank(_passportSurnameController.text),
-          givenName: _nullIfBlank(_passportGivenNameController.text),
-          dateOfBirth: _nullIfBlank(_passportDobController.text),
-          sex: _nullIfBlank(_passportSexController.text),
-          birthPlace: _nullIfBlank(_passportBirthPlaceController.text),
-          nationality: _nullIfBlank(_passportNationalityController.text),
-          issuingCountry: _nullIfBlank(_passportCountryController.text),
-          passportNumber: _nullIfEmpty(_passportNumberController.text),
-          passportType: _nullIfBlank(_passportTypeController.text),
-          nationalIdentificationNumber:
-              _nullIfEmpty(_passportNationalIdController.text),
-          issuingAuthority: _nullIfBlank(_passportAuthorityController.text),
-          issueDate: _nullIfBlank(_passportIssueDateController.text),
-          expirationDate: _nullIfBlank(_passportExpirationDateController.text),
+      CipherType.passport => buildPassportPayload(
+          surname: _passportSurnameController.text,
+          givenName: _passportGivenNameController.text,
+          dateOfBirth: _passportDobController.text,
+          sex: _passportSexController.text,
+          birthPlace: _passportBirthPlaceController.text,
+          nationality: _passportNationalityController.text,
+          issuingCountry: _passportCountryController.text,
+          passportNumber: _passportNumberController.text,
+          passportType: _passportTypeController.text,
+          nationalIdentificationNumber: _passportNationalIdController.text,
+          issuingAuthority: _passportAuthorityController.text,
+          issueDate: _passportIssueDateController.text,
+          expirationDate: _passportExpirationDateController.text,
         ),
     };
-  }
-
-  List<CustomField>? _buildValidatedCustomFields() {
-    final result = <CustomField>[];
-    for (final f in _customFields) {
-      int? linkedId;
-      if (f.fieldType == CustomFieldType.linked) {
-        final raw = f.linkedIdController.text.trim();
-        if (raw.isNotEmpty) {
-          final parsed = int.tryParse(raw);
-          if (parsed == null || parsed < 0 || parsed > 0xFFFFFFFF) {
-            return null;
-          }
-          linkedId = parsed;
-        }
-      }
-      result.add(
-        CustomField(
-          fieldType: f.fieldType,
-          name: _nullIfBlank(f.nameController.text),
-          value: f.fieldType == CustomFieldType.linked
-              ? null
-              : _nullIfEmpty(f.valueController.text),
-          linkedId: linkedId,
-        ),
-      );
-    }
-    return List.unmodifiable(result);
   }
 
   Future<VaultItem?> _saveItem() async {
@@ -882,7 +684,7 @@ class ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
       return null;
     }
 
-    final fields = _buildValidatedCustomFields();
+    final fields = buildValidatedCustomFields(_customFields);
     if (fields == null) {
       setState(() => _error = l10n.linkedIdInvalidError);
       return null;
@@ -897,7 +699,7 @@ class ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
     final baseItem = widget.editingItem;
     final payload = NewVaultItem(
       name: name,
-      notes: _nullIfEmpty(_notesController.text),
+      notes: editorNullIfEmpty(_notesController.text),
       folderId: validFolderId,
       organizationId: baseItem?.organizationId,
       collectionIds: baseItem?.collectionIds ?? const [],
@@ -1069,7 +871,6 @@ class ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
               (v) => v.items.where((i) => i.id == editingId).firstOrNull,
             ),
           );
-    final scheme = Theme.of(context).colorScheme;
 
     final resolved = _evaluateLiveSafety(
       collections: collections,
@@ -1096,352 +897,136 @@ class ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (safety.isInvalidSig)
-              _GuardBanner(
-                key: const Key('editor_signature_invalid_banner'),
-                icon: Icons.gpp_bad_outlined,
-                color: scheme.errorContainer,
-                borderColor: scheme.error,
-                foregroundColor: scheme.onErrorContainer,
-                title: l10n.signatureInvalidBannerTitle,
-                message: l10n.editorSigInvalidSaveMsg,
-              ),
-            if (safety.isReadOnly)
-              _GuardBanner(
-                key: const Key('editor_readonly_banner'),
-                icon: Icons.lock_outline,
-                color: scheme.secondaryContainer,
-                borderColor: scheme.outlineVariant,
-                foregroundColor: scheme.onSecondaryContainer,
-                title: l10n.editorReadOnlyBannerTitle,
-                message: l10n.editorReadOnlySaveMsg,
-              ),
-            if (safety.isTrashed)
-              _GuardBanner(
-                key: const Key('editor_trashed_banner'),
-                icon: Icons.delete_outline,
-                color: scheme.secondaryContainer,
-                borderColor: scheme.outlineVariant,
-                foregroundColor: scheme.onSecondaryContainer,
-                title: l10n.editorTrashedBannerTitle,
-                message: l10n.editorTrashedSaveMsg,
-              ),
-            if (safety.isPasswordsHidden)
-              _GuardBanner(
-                key: const Key('editor_hide_passwords_banner'),
-                icon: Icons.visibility_off_outlined,
-                color: scheme.tertiaryContainer,
-                borderColor: scheme.outlineVariant,
-                foregroundColor: scheme.onTertiaryContainer,
-                title: l10n.editorHidePasswordsTitle,
-                message: l10n.editorHidePasswordsMsg,
-              ),
-            if (isOffline)
-              _GuardBanner(
-                key: const Key('editor_offline_banner'),
-                icon: Icons.cloud_off_outlined,
-                color: scheme.tertiaryContainer,
-                borderColor: scheme.outlineVariant,
-                foregroundColor: scheme.onTertiaryContainer,
-                title: l10n.offlineBannerTitle,
-                message: l10n.editorOfflineSaveMsg,
-              ),
-            Row(
-              children: [
-                Icon(
-                  cipherTypeIcon(_cipherType),
-                  size: 24,
-                  color: scheme.primary,
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    _isEditing ? l10n.editItem : l10n.newItem,
-                    style: Theme.of(context).textTheme.headlineSmall,
-                  ),
-                ),
-                if (existing != null)
-                  EncryptionProfileBadge(profile: existing.profile),
-                if (existing != null &&
-                    existing.organizationId == null &&
-                    !existing.isTrashed) ...[
-                  const SizedBox(width: 8),
-                  OutlinedButton.icon(
-                    key: const Key('editor_move_to_org_button'),
-                    onPressed:
-                        canEdit ? () => _handleMoveToOrg(existing) : null,
-                    icon: const Icon(Icons.drive_file_move_outlined, size: 16),
-                    label: Text(l10n.moveToOrg),
-                  ),
-                ],
-              ],
+            ItemEditorGuardBanners(safety: safety, isOffline: isOffline),
+            ItemEditorHeaderRow(
+              cipherType: _cipherType,
+              isEditing: _isEditing,
+              existing: existing,
+              canEdit: canEdit,
+              onMoveToOrg: _handleMoveToOrg,
             ),
             const SizedBox(height: 16),
-            Card(
-              margin: EdgeInsets.zero,
-              child: Padding(
-                padding: const EdgeInsets.all(14),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          flex: 2,
-                          child: InputDecorator(
-                            decoration: InputDecoration(
-                              labelText: l10n.itemType,
-                              contentPadding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 2,
-                              ),
-                            ),
-                            child: DropdownButtonHideUnderline(
-                              child: DropdownButton<CipherType>(
-                                key: const Key('editor_type_dropdown'),
-                                isExpanded: true,
-                                isDense: true,
-                                value: _cipherType,
-                                onChanged: !_isEditing && canEdit
-                                    ? (value) {
-                                        if (value != null) {
-                                          setState(() {
-                                            _cipherType = value;
-                                            _isDirty = true;
-                                          });
-                                        }
-                                      }
-                                    : null,
-                                items: [
-                                  for (final type in CipherType.values)
-                                    DropdownMenuItem<CipherType>(
-                                      key: Key(
-                                        'editor_type_option_${type.name}',
-                                      ),
-                                      value: type,
-                                      child:
-                                          Text(l10n.cipherTypeName(type.name)),
-                                    ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          flex: 3,
-                          child: TextField(
-                            key: const Key('editor_name_field'),
-                            controller: _nameController,
-                            enabled: canEdit,
-                            decoration: InputDecoration(
-                              labelText: l10n.nameRequired,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: InputDecorator(
-                            decoration: InputDecoration(
-                              labelText: l10n.folder,
-                              contentPadding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 2,
-                              ),
-                            ),
-                            child: DropdownButtonHideUnderline(
-                              child: DropdownButton<String?>(
-                                key: const Key('editor_folder_dropdown'),
-                                isExpanded: true,
-                                isDense: true,
-                                value: validFolderId,
-                                onChanged: canEdit
-                                    ? (value) => setState(() {
-                                          _folderId = value;
-                                          _isDirty = true;
-                                        })
-                                    : null,
-                                items: [
-                                  DropdownMenuItem<String?>(
-                                    key: const Key('editor_folder_option_none'),
-                                    value: null,
-                                    child: Text(l10n.noFolder),
-                                  ),
-                                  for (final folder in folders)
-                                    DropdownMenuItem<String?>(
-                                      key: Key(
-                                        'editor_folder_option_${folder.id}',
-                                      ),
-                                      value: folder.id,
-                                      child: Text(folder.name),
-                                    ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(l10n.favorite),
-                            Switch(
-                              key: const Key('editor_favorite_switch'),
-                              value: _favorite,
-                              onChanged: canEdit
-                                  ? (value) => setState(() {
-                                        _favorite = value;
-                                        _isDirty = true;
-                                      })
-                                  : null,
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
+            ItemEditorMetadataCard(
+              cipherType: _cipherType,
+              isEditing: _isEditing,
+              canEdit: canEdit,
+              nameController: _nameController,
+              folders: folders,
+              validFolderId: validFolderId,
+              favorite: _favorite,
+              onCipherTypeChanged: (value) {
+                setState(() {
+                  _cipherType = value;
+                  _isDirty = true;
+                });
+              },
+              onFolderChanged: (value) => setState(() {
+                _folderId = value;
+                _isDirty = true;
+              }),
+              onFavoriteChanged: (value) => setState(() {
+                _favorite = value;
+                _isDirty = true;
+              }),
             ),
             const SizedBox(height: 16),
-            Card(
-              margin: EdgeInsets.zero,
-              child: Padding(
-                padding: const EdgeInsets.all(14),
-                child: switch (_cipherType) {
-                  CipherType.login => LoginFields(
-                      usernameController: _loginUsernameController,
-                      passwordController: _loginPasswordController,
-                      totpController: _loginTotpController,
-                      uris: _uris,
-                      enabled: canEdit,
-                      hidePasswords: safety.isPasswordsHidden,
-                      isGeneratingPassword: _isGeneratingPassword,
-                      isScanningQr: _isScanningQr,
-                      passkeyCount: _preservedPasskeys.length,
-                      onAddUri: () => setState(() {
-                        final added = LoginUriDraft();
-                        _attachUriListeners(added);
-                        _uris.add(added);
-                        _isDirty = true;
-                      }),
-                      onRemoveUri: (index) {
-                        setState(() {
-                          final removed = _uris.removeAt(index);
-                          _detachUriListeners(removed);
-                          _isDirty = true;
-                          WidgetsBinding.instance.addPostFrameCallback(
-                            (_) => removed.dispose(),
-                          );
-                        });
-                      },
-                      onUriMatchTypeChanged: (index, matchType) {
-                        setState(() {
-                          _uris[index].matchType = matchType;
-                          _isDirty = true;
-                        });
-                      },
-                      onGeneratePassword: _generatePassword,
-                      onScanQr: _scanQr,
-                    ),
-                  CipherType.card => CardFields(
-                      cardholderNameController: _cardHolderController,
-                      brandController: _cardBrandController,
-                      numberController: _cardNumberController,
-                      expMonthController: _cardExpMonthController,
-                      expYearController: _cardExpYearController,
-                      codeController: _cardCodeController,
-                      enabled: canEdit,
-                      hidePasswords: safety.isPasswordsHidden,
-                    ),
-                  CipherType.identity => IdentityFields(
-                      titleController: _idTitleController,
-                      firstNameController: _idFirstNameController,
-                      middleNameController: _idMiddleNameController,
-                      lastNameController: _idLastNameController,
-                      usernameController: _idUsernameController,
-                      companyController: _idCompanyController,
-                      emailController: _idEmailController,
-                      phoneController: _idPhoneController,
-                      address1Controller: _idAddress1Controller,
-                      address2Controller: _idAddress2Controller,
-                      address3Controller: _idAddress3Controller,
-                      cityController: _idCityController,
-                      stateController: _idStateController,
-                      postalCodeController: _idPostalCodeController,
-                      countryController: _idCountryController,
-                      ssnController: _idSsnController,
-                      passportNumberController: _idPassportController,
-                      licenseNumberController: _idLicenseController,
-                      enabled: canEdit,
-                      hidePasswords: safety.isPasswordsHidden,
-                    ),
-                  CipherType.secureNote => Text(
-                      l10n.editorSecureNoteInfo,
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                          ),
-                    ),
-                  CipherType.sshKey => SshKeyFields(
-                      publicKeyController: _sshPublicKeyController,
-                      privateKeyController: _sshPrivateKeyController,
-                      fingerprintController: _sshFingerprintController,
-                      enabled: canEdit,
-                      hidePasswords: safety.isPasswordsHidden,
-                    ),
-                  CipherType.bankAccount => BankAccountFields(
-                      bankNameController: _bankNameController,
-                      nameOnAccountController: _bankHolderController,
-                      accountTypeController: _bankTypeController,
-                      accountNumberController: _bankAccountNumberController,
-                      routingNumberController: _bankRoutingNumberController,
-                      branchNumberController: _bankBranchNumberController,
-                      pinController: _bankPinController,
-                      swiftCodeController: _bankSwiftController,
-                      ibanController: _bankIbanController,
-                      bankContactPhoneController: _bankPhoneController,
-                      enabled: canEdit,
-                      hidePasswords: safety.isPasswordsHidden,
-                    ),
-                  CipherType.driversLicense => DriversLicenseFields(
-                      firstNameController: _dlFirstNameController,
-                      middleNameController: _dlMiddleNameController,
-                      lastNameController: _dlLastNameController,
-                      dateOfBirthController: _dlDobController,
-                      licenseNumberController: _dlNumberController,
-                      issuingCountryController: _dlCountryController,
-                      issuingStateController: _dlStateController,
-                      issueDateController: _dlIssueDateController,
-                      expirationDateController: _dlExpirationDateController,
-                      issuingAuthorityController: _dlAuthorityController,
-                      licenseClassController: _dlClassController,
-                      enabled: canEdit,
-                      hidePasswords: safety.isPasswordsHidden,
-                    ),
-                  CipherType.passport => PassportFields(
-                      surnameController: _passportSurnameController,
-                      givenNameController: _passportGivenNameController,
-                      dateOfBirthController: _passportDobController,
-                      sexController: _passportSexController,
-                      birthPlaceController: _passportBirthPlaceController,
-                      nationalityController: _passportNationalityController,
-                      issuingCountryController: _passportCountryController,
-                      passportNumberController: _passportNumberController,
-                      passportTypeController: _passportTypeController,
-                      nationalIdController: _passportNationalIdController,
-                      issuingAuthorityController: _passportAuthorityController,
-                      issueDateController: _passportIssueDateController,
-                      expirationDateController:
-                          _passportExpirationDateController,
-                      enabled: canEdit,
-                      hidePasswords: safety.isPasswordsHidden,
-                    ),
-                },
-              ),
+            ItemEditorTypeFieldsCard(
+              cipherType: _cipherType,
+              canEdit: canEdit,
+              hidePasswords: safety.isPasswordsHidden,
+              loginUsernameController: _loginUsernameController,
+              loginPasswordController: _loginPasswordController,
+              loginTotpController: _loginTotpController,
+              uris: _uris,
+              isGeneratingPassword: _isGeneratingPassword,
+              isScanningQr: _isScanningQr,
+              passkeyCount: _preservedPasskeys.length,
+              onAddUri: () => setState(() {
+                final added = LoginUriDraft();
+                _attachUriListeners(added);
+                _uris.add(added);
+                _isDirty = true;
+              }),
+              onRemoveUri: (index) {
+                setState(() {
+                  final removed = _uris.removeAt(index);
+                  _detachUriListeners(removed);
+                  _isDirty = true;
+                  WidgetsBinding.instance.addPostFrameCallback(
+                    (_) => removed.dispose(),
+                  );
+                });
+              },
+              onUriMatchTypeChanged: (index, matchType) {
+                setState(() {
+                  _uris[index].matchType = matchType;
+                  _isDirty = true;
+                });
+              },
+              onGeneratePassword: _generatePassword,
+              onScanQr: _scanQr,
+              cardHolderController: _cardHolderController,
+              cardBrandController: _cardBrandController,
+              cardNumberController: _cardNumberController,
+              cardExpMonthController: _cardExpMonthController,
+              cardExpYearController: _cardExpYearController,
+              cardCodeController: _cardCodeController,
+              idTitleController: _idTitleController,
+              idFirstNameController: _idFirstNameController,
+              idMiddleNameController: _idMiddleNameController,
+              idLastNameController: _idLastNameController,
+              idUsernameController: _idUsernameController,
+              idCompanyController: _idCompanyController,
+              idEmailController: _idEmailController,
+              idPhoneController: _idPhoneController,
+              idAddress1Controller: _idAddress1Controller,
+              idAddress2Controller: _idAddress2Controller,
+              idAddress3Controller: _idAddress3Controller,
+              idCityController: _idCityController,
+              idStateController: _idStateController,
+              idPostalCodeController: _idPostalCodeController,
+              idCountryController: _idCountryController,
+              idSsnController: _idSsnController,
+              idPassportController: _idPassportController,
+              idLicenseController: _idLicenseController,
+              sshPublicKeyController: _sshPublicKeyController,
+              sshPrivateKeyController: _sshPrivateKeyController,
+              sshFingerprintController: _sshFingerprintController,
+              bankNameController: _bankNameController,
+              bankHolderController: _bankHolderController,
+              bankTypeController: _bankTypeController,
+              bankAccountNumberController: _bankAccountNumberController,
+              bankRoutingNumberController: _bankRoutingNumberController,
+              bankBranchNumberController: _bankBranchNumberController,
+              bankPinController: _bankPinController,
+              bankSwiftController: _bankSwiftController,
+              bankIbanController: _bankIbanController,
+              bankPhoneController: _bankPhoneController,
+              dlFirstNameController: _dlFirstNameController,
+              dlMiddleNameController: _dlMiddleNameController,
+              dlLastNameController: _dlLastNameController,
+              dlDobController: _dlDobController,
+              dlNumberController: _dlNumberController,
+              dlCountryController: _dlCountryController,
+              dlStateController: _dlStateController,
+              dlIssueDateController: _dlIssueDateController,
+              dlExpirationDateController: _dlExpirationDateController,
+              dlAuthorityController: _dlAuthorityController,
+              dlClassController: _dlClassController,
+              passportSurnameController: _passportSurnameController,
+              passportGivenNameController: _passportGivenNameController,
+              passportDobController: _passportDobController,
+              passportSexController: _passportSexController,
+              passportBirthPlaceController: _passportBirthPlaceController,
+              passportNationalityController: _passportNationalityController,
+              passportCountryController: _passportCountryController,
+              passportNumberController: _passportNumberController,
+              passportTypeController: _passportTypeController,
+              passportNationalIdController: _passportNationalIdController,
+              passportAuthorityController: _passportAuthorityController,
+              passportIssueDateController: _passportIssueDateController,
+              passportExpirationDateController:
+                  _passportExpirationDateController,
             ),
             const SizedBox(height: 16),
             Card(
@@ -1514,117 +1099,22 @@ class ItemEditorPaneState extends ConsumerState<ItemEditorPane> {
               },
             ),
             const SizedBox(height: 16),
-            if (existing != null)
-              AttachmentsSection(
-                item: existing,
-                canUpload: canEdit && !safety.isTrashed,
-                pickAttachmentFile: widget.pickAttachmentFile,
-                saveAttachmentFile: widget.saveAttachmentFile,
-              )
-            else
-              Card(
-                margin: EdgeInsets.zero,
-                child: Padding(
-                  padding: const EdgeInsets.all(14),
-                  child: Text(
-                    l10n.saveItemFirstForAttachments,
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                        ),
-                  ),
-                ),
-              ),
-            if (_error != null) ...[
-              const SizedBox(height: 12),
-              Text(
-                _error!,
-                key: const Key('editor_error_text'),
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: scheme.error,
-                      fontWeight: FontWeight.w600,
-                    ),
-              ),
-            ],
-            const SizedBox(height: 20),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                TextButton(
-                  key: const Key('editor_cancel_button'),
-                  onPressed: _isSaving ? null : _confirmDiscardAndCancel,
-                  child: Text(l10n.cancel),
-                ),
-                const SizedBox(width: 8),
-                FilledButton.icon(
-                  key: const Key('editor_save_button'),
-                  onPressed: canEdit ? _handleSave : null,
-                  icon: const Icon(Icons.save_outlined, size: 16),
-                  label: Text(_isEditing ? l10n.saveChanges : l10n.createItem),
-                ),
-              ],
+            ItemEditorAttachmentsOrPlaceholder(
+              existing: existing,
+              canUpload: canEdit && !safety.isTrashed,
+              pickAttachmentFile: widget.pickAttachmentFile,
+              saveAttachmentFile: widget.saveAttachmentFile,
+            ),
+            ItemEditorActionBar(
+              error: _error,
+              isSaving: _isSaving,
+              canEdit: canEdit,
+              isEditing: _isEditing,
+              onCancel: _confirmDiscardAndCancel,
+              onSave: _handleSave,
             ),
           ],
         ),
-      ),
-    );
-  }
-}
-
-class _GuardBanner extends StatelessWidget {
-  const _GuardBanner({
-    super.key,
-    required this.icon,
-    required this.color,
-    required this.borderColor,
-    required this.foregroundColor,
-    required this.title,
-    required this.message,
-  });
-
-  final IconData icon;
-  final Color color;
-  final Color borderColor;
-  final Color foregroundColor;
-  final String title;
-  final String message;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(12),
-      margin: const EdgeInsets.only(bottom: 16),
-      decoration: BoxDecoration(
-        color: color,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: borderColor),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Icon(icon, color: foregroundColor, size: 22),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  title,
-                  style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                        color: foregroundColor,
-                        fontWeight: FontWeight.w700,
-                      ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  message,
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: foregroundColor,
-                      ),
-                ),
-              ],
-            ),
-          ),
-        ],
       ),
     );
   }

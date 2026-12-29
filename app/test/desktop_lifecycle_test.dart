@@ -320,10 +320,10 @@ void main() {
       final labels =
           trayHost.entries.where((e) => !e.isSeparator).map((e) => e.label).toList();
       expect(labels, [
-        '打开 FreshWarden',
+        'Open FreshWarden',
         'Quick Access',
-        '立即锁定',
-        '退出 FreshWarden',
+        'Lock Vault',
+        'Quit FreshWarden',
       ]);
 
       // Clicking window [X] hides to tray without exiting or stopping fw-agent.
@@ -341,18 +341,18 @@ void main() {
       trayHost.clickMenuByLabel('Quick Access');
       expect(quickAccessOpened, 1);
 
-      trayHost.clickMenuByLabel('打开 FreshWarden');
+      trayHost.clickMenuByLabel('Open FreshWarden');
       await Future<void>.delayed(Duration.zero);
       expect(windowHost.showCalls, 1);
       expect(windowHost.focusCalls, 1);
       expect(windowHost.visible, isTrue);
 
-      trayHost.clickMenuByLabel('立即锁定');
+      trayHost.clickMenuByLabel('Lock Vault');
       await Future<void>.delayed(Duration.zero);
       expect(bridge.lockCalls, 1);
 
-      // Tray "退出 FreshWarden" shuts down fw-agent BEFORE exiting Flutter UI, without logging out.
-      trayHost.clickMenuByLabel('退出 FreshWarden');
+      // Tray "Quit FreshWarden" shuts down fw-agent BEFORE exiting Flutter UI, without logging out.
+      trayHost.clickMenuByLabel('Quit FreshWarden');
       await Future<void>.delayed(const Duration(milliseconds: 10));
       expect(events, ['shutdownAgent']);
       expect(bridge.stopAgentCalls, 1);

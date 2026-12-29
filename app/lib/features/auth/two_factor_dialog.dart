@@ -142,6 +142,7 @@ class _TwoFactorDialogState extends State<TwoFactorDialog> {
               autofocus: true,
               enableSuggestions: false,
               autocorrect: false,
+              enableIMEPersonalizedLearning: false,
               decoration: InputDecoration(
                 labelText: l10n.verificationCode,
                 hintText: '123456',

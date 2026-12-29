@@ -234,6 +234,7 @@ class _IdentityFieldsState extends State<IdentityFields> {
           obscureText: widget.hidePasswords || !_revealSsn,
           enableSuggestions: false,
           autocorrect: false,
+          enableIMEPersonalizedLearning: false,
           style: FreshWardenTheme.monospace(context),
           decoration: InputDecoration(
             labelText: l10n.ssnNationalIdLabel,
@@ -263,6 +264,7 @@ class _IdentityFieldsState extends State<IdentityFields> {
                 obscureText: widget.hidePasswords || !_revealPassport,
                 enableSuggestions: false,
                 autocorrect: false,
+                enableIMEPersonalizedLearning: false,
                 style: FreshWardenTheme.monospace(context),
                 decoration: InputDecoration(
                   labelText: l10n.passportNumberLabel,
@@ -295,6 +297,7 @@ class _IdentityFieldsState extends State<IdentityFields> {
                 obscureText: widget.hidePasswords || !_revealLicense,
                 enableSuggestions: false,
                 autocorrect: false,
+                enableIMEPersonalizedLearning: false,
                 style: FreshWardenTheme.monospace(context),
                 decoration: InputDecoration(
                   labelText: l10n.licenseNumberLabel,

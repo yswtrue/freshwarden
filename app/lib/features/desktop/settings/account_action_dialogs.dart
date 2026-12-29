@@ -30,6 +30,12 @@ class _ExportVaultDialogState extends ConsumerState<ExportVaultDialog> {
   String? _dialogError;
   bool _submitting = false;
 
+  void _clearPasswordControllers() {
+    _masterCtrl.clear();
+    _exportPwCtrl.clear();
+    _confirmExportPwCtrl.clear();
+  }
+
   @override
   void dispose() {
     _masterCtrl.dispose();
@@ -82,6 +88,7 @@ class _ExportVaultDialogState extends ConsumerState<ExportVaultDialog> {
         );
         if (!mounted || !ref.read(sessionProvider).isUnlocked) {
           if (mounted) {
+            _clearPasswordControllers();
             safeDismissRoute(context);
           }
           return;
@@ -90,9 +97,17 @@ class _ExportVaultDialogState extends ConsumerState<ExportVaultDialog> {
           exported.data,
           autoClearAfter: widget.clipboardClearDuration,
         );
+        if (!mounted || !ref.read(sessionProvider).isUnlocked) {
+          if (mounted) {
+            _clearPasswordControllers();
+            safeDismissRoute(context);
+          }
+          return;
+        }
         msg = l10n.exportCopiedStatus(exported.format);
       }
       if (mounted) {
+        _clearPasswordControllers();
         widget.onCompleted?.call(msg);
         safeDismissRoute(context, msg);
       }
@@ -103,11 +118,11 @@ class _ExportVaultDialogState extends ConsumerState<ExportVaultDialog> {
           _dialogError = e.message;
         });
       }
-    } catch (e) {
+    } catch (_) {
       if (mounted) {
         setState(() {
           _submitting = false;
-          _dialogError = e.toString();
+          _dialogError = l10n.exportUnexpectedError;
         });
       }
     }
@@ -116,6 +131,10 @@ class _ExportVaultDialogState extends ConsumerState<ExportVaultDialog> {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
+    final scheme = Theme.of(context).colorScheme;
+    final showPlaintextClipboardWarning =
+        _format != ExportFormat.encryptedJson &&
+            _outputPathCtrl.text.trim().isEmpty;
     return AlertDialog(
       key: const Key('export_vault_dialog'),
       title: Text(l10n.exportVaultDialogTitle),
@@ -161,6 +180,9 @@ class _ExportVaultDialogState extends ConsumerState<ExportVaultDialog> {
                 key: const Key('export_master_password_field'),
                 controller: _masterCtrl,
                 obscureText: true,
+                autocorrect: false,
+                enableSuggestions: false,
+                enableIMEPersonalizedLearning: false,
                 enabled: !_submitting,
                 decoration: InputDecoration(
                   labelText: l10n.masterPasswordLabel,
@@ -172,6 +194,9 @@ class _ExportVaultDialogState extends ConsumerState<ExportVaultDialog> {
                   key: const Key('export_password_field'),
                   controller: _exportPwCtrl,
                   obscureText: true,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  enableIMEPersonalizedLearning: false,
                   enabled: !_submitting,
                   decoration: InputDecoration(
                     labelText: l10n.exportPasswordLabel,
@@ -182,6 +207,9 @@ class _ExportVaultDialogState extends ConsumerState<ExportVaultDialog> {
                   key: const Key('export_confirm_password_field'),
                   controller: _confirmExportPwCtrl,
                   obscureText: true,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  enableIMEPersonalizedLearning: false,
                   enabled: !_submitting,
                   decoration: InputDecoration(
                     labelText: l10n.confirmExportPasswordLabel,
@@ -193,11 +221,47 @@ class _ExportVaultDialogState extends ConsumerState<ExportVaultDialog> {
                 key: const Key('export_output_path_field'),
                 controller: _outputPathCtrl,
                 enabled: !_submitting,
+                autocorrect: false,
+                enableSuggestions: false,
+                enableIMEPersonalizedLearning: false,
                 decoration: InputDecoration(
                   labelText: l10n.exportOutputPathLabel,
                   helperText: l10n.exportOutputPathHelper,
                 ),
+                onChanged: (_) => setState(() {}),
               ),
+              if (showPlaintextClipboardWarning) ...[
+                const SizedBox(height: 12),
+                Container(
+                  key: const Key('export_plaintext_clipboard_warning'),
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: scheme.errorContainer,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: scheme.error),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        Icons.warning_amber_rounded,
+                        size: 18,
+                        color: scheme.onErrorContainer,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          l10n.exportPlaintextClipboardWarning,
+                          style: Theme.of(context)
+                              .textTheme
+                              .bodySmall
+                              ?.copyWith(color: scheme.onErrorContainer),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
               if (_dialogError != null) ...[
                 const SizedBox(height: 12),
                 Text(
@@ -211,7 +275,12 @@ class _ExportVaultDialogState extends ConsumerState<ExportVaultDialog> {
       ),
       actions: [
         TextButton(
-          onPressed: _submitting ? null : () => Navigator.of(context).pop(),
+          onPressed: _submitting
+              ? null
+              : () {
+                  _clearPasswordControllers();
+                  Navigator.of(context).pop();
+                },
           child: Text(l10n.cancelAction),
         ),
         FilledButton(
@@ -240,6 +309,12 @@ class _ChangePasswordDialogState extends ConsumerState<ChangePasswordDialog> {
   final _hintCtrl = TextEditingController();
   String? _dialogError;
   bool _submitting = false;
+
+  void _clearPasswordControllers() {
+    _currentCtrl.clear();
+    _newCtrl.clear();
+    _confirmCtrl.clear();
+  }
 
   @override
   void dispose() {
@@ -274,6 +349,7 @@ class _ChangePasswordDialogState extends ConsumerState<ChangePasswordDialog> {
             newHint: hint.isEmpty ? null : hint,
           );
       if (mounted) {
+        _clearPasswordControllers();
         safeDismissRoute(context, true);
       }
     } on FreshWardenException catch (e) {
@@ -281,6 +357,13 @@ class _ChangePasswordDialogState extends ConsumerState<ChangePasswordDialog> {
         setState(() {
           _submitting = false;
           _dialogError = e.message;
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _submitting = false;
+          _dialogError = l10n.unexpectedActionError;
         });
       }
     }
@@ -303,6 +386,9 @@ class _ChangePasswordDialogState extends ConsumerState<ChangePasswordDialog> {
                 key: const Key('change_password_current_field'),
                 controller: _currentCtrl,
                 obscureText: true,
+                autocorrect: false,
+                enableSuggestions: false,
+                enableIMEPersonalizedLearning: false,
                 enabled: !_submitting,
                 decoration: InputDecoration(
                   labelText: l10n.currentPasswordLabel,
@@ -313,6 +399,9 @@ class _ChangePasswordDialogState extends ConsumerState<ChangePasswordDialog> {
                 key: const Key('change_password_new_field'),
                 controller: _newCtrl,
                 obscureText: true,
+                autocorrect: false,
+                enableSuggestions: false,
+                enableIMEPersonalizedLearning: false,
                 enabled: !_submitting,
                 decoration: InputDecoration(labelText: l10n.newPasswordLabel),
               ),
@@ -321,6 +410,9 @@ class _ChangePasswordDialogState extends ConsumerState<ChangePasswordDialog> {
                 key: const Key('change_password_confirm_field'),
                 controller: _confirmCtrl,
                 obscureText: true,
+                autocorrect: false,
+                enableSuggestions: false,
+                enableIMEPersonalizedLearning: false,
                 enabled: !_submitting,
                 decoration: InputDecoration(
                   labelText: l10n.confirmNewPasswordLabel,
@@ -348,7 +440,12 @@ class _ChangePasswordDialogState extends ConsumerState<ChangePasswordDialog> {
       ),
       actions: [
         TextButton(
-          onPressed: _submitting ? null : () => Navigator.of(context).pop(),
+          onPressed: _submitting
+              ? null
+              : () {
+                  _clearPasswordControllers();
+                  Navigator.of(context).pop();
+                },
           child: Text(l10n.cancelAction),
         ),
         FilledButton(
@@ -385,7 +482,8 @@ class _DeleteAccountDialogState extends ConsumerState<DeleteAccountDialog> {
 
   Future<void> _submit() async {
     final l10n = AppLocalizations.of(context);
-    if (_passwordCtrl.text.isEmpty) {
+    final masterPw = _passwordCtrl.text;
+    if (masterPw.isEmpty) {
       setState(() => _dialogError = l10n.masterPasswordRequired);
       return;
     }
@@ -400,8 +498,9 @@ class _DeleteAccountDialogState extends ConsumerState<DeleteAccountDialog> {
     try {
       await ref
           .read(sessionProvider.notifier)
-          .deleteAccount(masterPassword: _passwordCtrl.text);
+          .deleteAccount(masterPassword: masterPw);
       if (mounted) {
+        _passwordCtrl.clear();
         safeDismissRoute(context, true);
       }
     } on FreshWardenException catch (e) {
@@ -409,6 +508,13 @@ class _DeleteAccountDialogState extends ConsumerState<DeleteAccountDialog> {
         setState(() {
           _submitting = false;
           _dialogError = e.message;
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _submitting = false;
+          _dialogError = l10n.unexpectedActionError;
         });
       }
     }
@@ -436,6 +542,9 @@ class _DeleteAccountDialogState extends ConsumerState<DeleteAccountDialog> {
                 key: const Key('delete_account_password_field'),
                 controller: _passwordCtrl,
                 obscureText: true,
+                autocorrect: false,
+                enableSuggestions: false,
+                enableIMEPersonalizedLearning: false,
                 enabled: !_submitting,
                 decoration: InputDecoration(
                   labelText: l10n.masterPasswordLabel,
@@ -463,7 +572,12 @@ class _DeleteAccountDialogState extends ConsumerState<DeleteAccountDialog> {
       ),
       actions: [
         TextButton(
-          onPressed: _submitting ? null : () => Navigator.of(context).pop(),
+          onPressed: _submitting
+              ? null
+              : () {
+                  _passwordCtrl.clear();
+                  Navigator.of(context).pop();
+                },
           child: Text(l10n.cancelAction),
         ),
         FilledButton(

@@ -4,12 +4,12 @@ import 'package:material_ui/material_ui.dart';
 abstract final class FreshWardenTheme {
   static const Color _seedBlue = Color(0xFF175DDC);
 
-  static ThemeData light() {
+  static ThemeData light({bool isMobile = false}) {
     final scheme = ColorScheme.fromSeed(
       seedColor: _seedBlue,
       brightness: Brightness.light,
     );
-    return _baseTheme(scheme).copyWith(
+    return _baseTheme(scheme, isMobile: isMobile).copyWith(
       scaffoldBackgroundColor: const Color(0xFFF6F7F9),
       dividerTheme: DividerThemeData(
         color: scheme.outlineVariant.withValues(alpha: 0.6),
@@ -19,12 +19,12 @@ abstract final class FreshWardenTheme {
     );
   }
 
-  static ThemeData dark() {
+  static ThemeData dark({bool isMobile = false}) {
     final scheme = ColorScheme.fromSeed(
       seedColor: _seedBlue,
       brightness: Brightness.dark,
     );
-    return _baseTheme(scheme).copyWith(
+    return _baseTheme(scheme, isMobile: isMobile).copyWith(
       scaffoldBackgroundColor: const Color(0xFF111317),
       dividerTheme: DividerThemeData(
         color: scheme.outlineVariant.withValues(alpha: 0.45),
@@ -34,12 +34,15 @@ abstract final class FreshWardenTheme {
     );
   }
 
-  static ThemeData _baseTheme(ColorScheme scheme) {
+  static ThemeData _baseTheme(ColorScheme scheme, {required bool isMobile}) {
     return ThemeData(
       useMaterial3: true,
       colorScheme: scheme,
-      visualDensity: VisualDensity.compact,
-      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      visualDensity:
+          isMobile ? VisualDensity.standard : VisualDensity.compact,
+      materialTapTargetSize: isMobile
+          ? MaterialTapTargetSize.padded
+          : MaterialTapTargetSize.shrinkWrap,
       cardTheme: CardThemeData(
         elevation: 0,
         shape: RoundedRectangleBorder(

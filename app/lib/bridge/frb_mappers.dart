@@ -474,6 +474,8 @@ VaultUiEvent fromFfiEvent(ffi_events.VaultUiEvent event) => switch (event) {
           targetItemName: targetItemName,
           uvRequired: uvRequired,
         ),
+      ffi_events.VaultUiEvent_PasskeyUvCancelled(:final requestId) =>
+        VaultUiEvent.passkeyUvCancelled(requestId: requestId),
       ffi_events.VaultUiEvent_DesktopUnlockRequested(:final reason) =>
         VaultUiEvent.desktopUnlockRequested(reason: reason),
       ffi_events.VaultUiEvent_Disconnected() =>

@@ -78,6 +78,7 @@ class _CardFieldsState extends State<CardFields> {
           obscureText: widget.hidePasswords || !_revealNumber,
           enableSuggestions: false,
           autocorrect: false,
+          enableIMEPersonalizedLearning: false,
           style: FreshWardenTheme.monospace(context),
           decoration: InputDecoration(
             labelText: l10n.cardNumber,
@@ -131,6 +132,7 @@ class _CardFieldsState extends State<CardFields> {
                 obscureText: widget.hidePasswords || !_revealCode,
                 enableSuggestions: false,
                 autocorrect: false,
+                enableIMEPersonalizedLearning: false,
                 style: FreshWardenTheme.monospace(context),
                 decoration: InputDecoration(
                   labelText: l10n.securityCode,

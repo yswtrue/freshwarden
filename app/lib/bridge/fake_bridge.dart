@@ -300,6 +300,7 @@ class FakeFreshWardenBridge implements FreshWardenBridge {
       case DesktopEditRequestedEvent():
       case SshApprovalRequestedEvent():
       case PasskeyUvRequestedEvent():
+      case PasskeyUvCancelledEvent():
       case DesktopUnlockRequestedEvent():
         break;
     }

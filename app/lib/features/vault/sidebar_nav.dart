@@ -212,7 +212,7 @@ class SidebarNav extends ConsumerWidget {
                                     context,
                                     folder,
                                   );
-                                  if (!confirmed) return;
+                                  if (!confirmed || !context.mounted) return;
                                   try {
                                     await notifier.deleteFolder(folder.id);
                                   } on FreshWardenException catch (e) {

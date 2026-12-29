@@ -51,6 +51,7 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
   bool _showMasterPasswordFallback = false;
   String? _errorMessage;
   Timer? _timeoutTimer;
+  StreamSubscription<VaultUiEvent>? _cancelSub;
   final TextEditingController _passwordController = TextEditingController();
 
   @override
@@ -60,26 +61,44 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
     if (widget.timeout > Duration.zero) {
       _timeoutTimer = Timer(widget.timeout, _handleTimeout);
     }
+    _cancelSub = ref.read(bridgeProvider).events.listen((event) {
+      if (event is PasskeyUvCancelledEvent &&
+          event.requestId == widget.event.requestId) {
+        _handleRemoteCancelled();
+      }
+    });
   }
 
   @override
   void dispose() {
     _timeoutTimer?.cancel();
+    unawaited(_cancelSub?.cancel());
+    _cancelSub = null;
     _passwordController.dispose();
     super.dispose();
+  }
+
+  void _handleRemoteCancelled() {
+    if (!mounted || _responded) return;
+    _timeoutTimer?.cancel();
+    _requestExpiredOrGone = true;
+    _passwordController.clear();
+    _dismissSelf();
   }
 
   Future<void> _handleTimeout() async {
     if (!mounted || _responded) return;
     _requestExpiredOrGone = true;
-    if (!_busy) {
-      try {
-        await ref.read(bridgeProvider).respondPasskeyUv(
-              requestId: widget.event.requestId,
-              approved: false,
-              uvVerified: false,
-            );
-      } catch (_) {}
+    // Wait for any in-flight user response RPC to finish rather than closing out from under it.
+    if (_busy) return;
+    try {
+      await ref.read(bridgeProvider).respondPasskeyUv(
+            requestId: widget.event.requestId,
+            approved: false,
+            uvVerified: false,
+          );
+    } catch (_) {
+      // Fail-closed: proceed to dismiss locally if timeout rejection fails.
     }
     _dismissSelf();
   }
@@ -127,6 +146,10 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
       );
     } on FreshWardenException catch (e) {
       if (!mounted) return;
+      if (_requestExpiredOrGone && !_responded) {
+        _dismissSelf();
+        return;
+      }
       setState(() {
         _busy = false;
         _errorMessage = l10n.passkeyBioFailedWithError(e.message);
@@ -135,6 +158,10 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
     }
 
     if (!mounted) return;
+    if (_requestExpiredOrGone && !_responded) {
+      _dismissSelf();
+      return;
+    }
     if (!verified) {
       setState(() {
         _busy = false;
@@ -213,6 +240,10 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
           masterPassword != null && e.code == FreshWardenErrorCode.unauthorized;
       if (isInvalidPw) {
         _passwordController.clear();
+      }
+      if (_requestExpiredOrGone && !_responded) {
+        _dismissSelf();
+        return;
       }
       if (isApprovalExpiredOrNotFound(e)) {
         _requestExpiredOrGone = true;
@@ -327,6 +358,9 @@ class _PasskeyUvDialogState extends ConsumerState<PasskeyUvDialog> {
               key: const Key('passkey_uv_master_password_field'),
               controller: _passwordController,
               obscureText: true,
+              autocorrect: false,
+              enableSuggestions: false,
+              enableIMEPersonalizedLearning: false,
               enabled: !_busy,
               autofocus: true,
               decoration: InputDecoration(

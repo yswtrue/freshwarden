@@ -3347,10 +3347,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           uvRequired: dco_decode_bool(raw[8]),
         );
       case 7:
+        return VaultUiEvent_PasskeyUvCancelled(
+          requestId: dco_decode_String(raw[1]),
+        );
+      case 8:
         return VaultUiEvent_DesktopUnlockRequested(
           reason: dco_decode_String(raw[1]),
         );
-      case 8:
+      case 9:
         return const VaultUiEvent_Disconnected();
       default:
         throw Exception("unreachable");
@@ -4843,9 +4847,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           uvRequired: var_uvRequired,
         );
       case 7:
+        var var_requestId = sse_decode_String(deserializer);
+        return VaultUiEvent_PasskeyUvCancelled(requestId: var_requestId);
+      case 8:
         var var_reason = sse_decode_String(deserializer);
         return VaultUiEvent_DesktopUnlockRequested(reason: var_reason);
-      case 8:
+      case 9:
         return const VaultUiEvent_Disconnected();
       default:
         throw UnimplementedError('');
@@ -6079,11 +6086,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         sse_encode_opt_String(persistMode, serializer);
         sse_encode_opt_String(targetItemName, serializer);
         sse_encode_bool(uvRequired, serializer);
-      case VaultUiEvent_DesktopUnlockRequested(reason: final reason):
+      case VaultUiEvent_PasskeyUvCancelled(requestId: final requestId):
         sse_encode_i_32(7, serializer);
+        sse_encode_String(requestId, serializer);
+      case VaultUiEvent_DesktopUnlockRequested(reason: final reason):
+        sse_encode_i_32(8, serializer);
         sse_encode_String(reason, serializer);
       case VaultUiEvent_Disconnected():
-        sse_encode_i_32(8, serializer);
+        sse_encode_i_32(9, serializer);
     }
   }
 }

@@ -46,7 +46,7 @@ class VaultItemListTile extends StatelessWidget {
       size: 16,
     );
     if (showTooltips) {
-      sigIcon = Tooltip(message: 'SignatureInvalid', child: sigIcon);
+      sigIcon = Tooltip(message: l10n.invalidSignature, child: sigIcon);
     }
 
     Widget readOnlyIcon = Icon(

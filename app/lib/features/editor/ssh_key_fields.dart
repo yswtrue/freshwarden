@@ -112,6 +112,7 @@ class _SshKeyFieldsState extends State<SshKeyFields> {
             maxLines: 8,
             enableSuggestions: false,
             autocorrect: false,
+            enableIMEPersonalizedLearning: false,
             style: FreshWardenTheme.monospace(context),
             decoration: const InputDecoration(
               hintText: '-----BEGIN OPENSSH PRIVATE KEY-----',

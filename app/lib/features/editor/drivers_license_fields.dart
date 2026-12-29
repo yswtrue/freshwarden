@@ -94,10 +94,14 @@ class _DriversLicenseFieldsState extends State<DriversLicenseFields> {
           obscureText: widget.hidePasswords || !_revealNumber,
           enableSuggestions: false,
           autocorrect: false,
+          enableIMEPersonalizedLearning: false,
           style: FreshWardenTheme.monospace(context),
           decoration: InputDecoration(
             labelText: l10n.licenseNumber,
             suffixIcon: IconButton(
+              tooltip: revealNumber
+                  ? l10n.hideLicenseNumber
+                  : l10n.showLicenseNumber,
               onPressed: widget.hidePasswords
                   ? null
                   : () => setState(() => _revealNumber = !_revealNumber),

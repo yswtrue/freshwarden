@@ -288,4 +288,78 @@ void main() {
       'allowDevicePasscode': true,
     });
   });
+
+  test('mobile setBiometricEnabled rolls back Rust opt-in when enrollment throws',
+      () async {
+    final mobileHost = _ThrowingEnrollMobileHost();
+    var rustStatus = const ffi_dto.BiometricStatusDto(
+      available: true,
+      enabledByUser: false,
+      accountId: 'acct-throw',
+    );
+    final bridge = FrbFreshWardenBridge(
+      forceMobileMode: true,
+      forceMacOsMode: false,
+      mobilePlatformHost: mobileHost,
+      initRustLibFn: () async {},
+      configureEmbeddedClientFn: ({
+        required String dbPath,
+        String? serverUrl,
+        required BigInt idleTimeoutSecs,
+      }) async {},
+      getBiometricStatusFn: () async => rustStatus,
+      setBiometricUnlockFn: ({required bool enabled}) async {
+        rustStatus = ffi_dto.BiometricStatusDto(
+          available: true,
+          enabledByUser: enabled,
+          accountId: 'acct-throw',
+        );
+        return rustStatus;
+      },
+    );
+    addTearDown(bridge.dispose);
+
+    await expectLater(
+      bridge.setBiometricEnabled(true),
+      throwsA(isA<FreshWardenException>()),
+    );
+    expect(rustStatus.enabledByUser, isFalse);
+  });
+
+  test('mobile bridge fails closed when getNoBackupDir returns null', () async {
+    final mobileHost = _FakeMobileHost()..noBackupDir = null;
+    final bridge = FrbFreshWardenBridge(
+      forceMobileMode: true,
+      forceMacOsMode: false,
+      mobilePlatformHost: mobileHost,
+      initRustLibFn: () async {},
+      configureEmbeddedClientFn: ({
+        required String dbPath,
+        String? serverUrl,
+        required BigInt idleTimeoutSecs,
+      }) async {},
+    );
+    addTearDown(bridge.dispose);
+
+    await expectLater(
+      bridge.getStatus(),
+      throwsA(
+        isA<FreshWardenException>().having(
+          (e) => e.code,
+          'code',
+          FreshWardenErrorCode.platformUnavailable,
+        ),
+      ),
+    );
+  });
+}
+
+class _ThrowingEnrollMobileHost extends _FakeMobileHost {
+  @override
+  Future<bool> enrollBiometricUserKey({
+    required String accountId,
+    required String reason,
+  }) async {
+    throw PlatformException(code: 'KEYSTORE_ERROR', message: 'boom');
+  }
 }
