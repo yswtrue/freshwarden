@@ -33,6 +33,11 @@ pub const LINUX_SOFTWARE_GATED_NOTICE: &str =
 /// Preferred Polkit action ID installed by FreshWarden Linux packages (`auth_self`).
 pub const LINUX_POLKIT_ACTION_ID: &str = "com.freshwarden.unlock";
 
+/// Built-in fallback Polkit action ID used when FreshWarden's policy file is not registered.
+/// Checking this action never executes a privileged command; it only asks Polkit to prompt
+/// for authentication of the calling process.
+pub const LINUX_POLKIT_FALLBACK_ACTION_ID: &str = "org.freedesktop.policykit.exec";
+
 /// Honest unavailability notice while macOS `LocalAuthentication` native plugin verification is pending.
 pub const MACOS_NATIVE_BRIDGE_PENDING_NOTICE: &str =
     "macOS LocalAuthentication native bridge is not yet enabled. Unlock with your master password \
@@ -81,17 +86,24 @@ pub fn linux_biometric_capability(
     }
 }
 
-/// Requires the installed FreshWarden `auth_self` Polkit action (`com.freshwarden.unlock`).
+/// Selects the preferred `auth_self` Polkit action when registered, else falls back to the
+/// built-in `org.freedesktop.policykit.exec` action (packaged builds install
+/// `com.freshwarden.unlock`, but AppImage/dev/user-profile runs cannot register system actions).
 ///
-/// Fails closed with [`FrbError::PlatformUnavailable`] when the policy is not installed;
-/// never falls back to `org.freedesktop.policykit.exec`.
-pub fn resolve_linux_polkit_action(has_custom_action: bool) -> Result<&'static str, FrbError> {
+/// Fails closed with [`FrbError::PlatformUnavailable`] when neither action is registered.
+pub fn resolve_linux_polkit_action(
+    has_custom_action: bool,
+    has_fallback_action: bool,
+) -> Result<&'static str, FrbError> {
     if has_custom_action {
         Ok(LINUX_POLKIT_ACTION_ID)
+    } else if has_fallback_action {
+        Ok(LINUX_POLKIT_FALLBACK_ACTION_ID)
     } else {
         Err(FrbError::PlatformUnavailable {
             message: format!(
-                "Polkit action `{LINUX_POLKIT_ACTION_ID}` (auth_self) is not installed"
+                "No usable Polkit authentication action is registered (`{LINUX_POLKIT_ACTION_ID}` \
+                 or `{LINUX_POLKIT_FALLBACK_ACTION_ID}`)"
             ),
         })
     }
@@ -148,12 +160,16 @@ pub fn classify_linux_pkcheck_output(success: bool, stderr: &str) -> Result<bool
     let lower = stderr.to_ascii_lowercase();
     const UNAVAILABLE_MARKERS: &[&str] = &[
         "no authentication agent",
+        "no agent is available",
         "serviceunknown",
         "could not connect",
         "failed to open connection",
         "cannot determine",
         "polkitd",
         "not running",
+        "error getting authority",
+        "error checking for authorization",
+        "is not registered",
     ];
     if UNAVAILABLE_MARKERS.iter().any(|m| lower.contains(m)) {
         let trimmed = stderr.trim();
@@ -249,10 +265,10 @@ pub fn combine_biometric_capability(
 pub struct SystemBiometricProvider;
 
 #[cfg(target_os = "linux")]
-fn has_linux_polkit_unlock_action() -> bool {
+fn has_linux_polkit_action(action_id: &str) -> bool {
     super::command_exists("pkaction")
         && std::process::Command::new("pkaction")
-            .args(["--action-id", LINUX_POLKIT_ACTION_ID])
+            .args(["--action-id", action_id])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -271,7 +287,8 @@ impl BiometricProvider for SystemBiometricProvider {
                 .and_then(parse_linux_proc_status_uid);
             let has_polkit = validate_linux_polkit_uid(uid).is_ok()
                 && super::command_exists("pkcheck")
-                && has_linux_polkit_unlock_action();
+                && (has_linux_polkit_action(LINUX_POLKIT_ACTION_ID)
+                    || has_linux_polkit_action(LINUX_POLKIT_FALLBACK_ACTION_ID));
             let has_fprintd = super::command_exists("fprintd-verify");
             linux_biometric_capability(has_fprintd, has_polkit)
         }
@@ -326,7 +343,10 @@ impl BiometricProvider for SystemBiometricProvider {
             let uid = status.as_deref().and_then(parse_linux_proc_status_uid);
             validate_linux_polkit_uid(uid)?;
 
-            let action = resolve_linux_polkit_action(has_linux_polkit_unlock_action())?;
+            let action = resolve_linux_polkit_action(
+                has_linux_polkit_action(LINUX_POLKIT_ACTION_ID),
+                has_linux_polkit_action(LINUX_POLKIT_FALLBACK_ACTION_ID),
+            )?;
             let process_arg = build_linux_pkcheck_process_arg(std::process::id(), start_time, uid);
 
             // Never pass --enable-internal-agent; fail closed when no desktop Polkit agent exists.

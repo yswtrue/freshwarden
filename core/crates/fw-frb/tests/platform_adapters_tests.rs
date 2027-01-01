@@ -13,7 +13,8 @@ use fw_frb::platform::{
     scan_qr_from_screenshot, validate_linux_polkit_uid, AutoTypeError, AutoTypeProvider,
     BiometricAssurance, BiometricCapability, BiometricProvider, ClipboardGuard, ClipboardProvider,
     LinuxAutoTypeBackend, LinuxAutoTypeProvider, LinuxSessionType, ScreenshotProvider,
-    LINUX_POLKIT_ACTION_ID, LINUX_SOFTWARE_GATED_NOTICE, MACOS_NATIVE_BRIDGE_PENDING_NOTICE,
+    LINUX_POLKIT_ACTION_ID, LINUX_POLKIT_FALLBACK_ACTION_ID, LINUX_SOFTWARE_GATED_NOTICE,
+    MACOS_NATIVE_BRIDGE_PENDING_NOTICE,
 };
 use fw_frb::{
     BiometricStatusDto, CollectionDto, CoreClient, DownloadedAttachmentDto, FolderDto, FrbError,
@@ -256,11 +257,15 @@ fn test_linux_biometric_defaults_off_and_marks_software_gated() {
 #[test]
 fn test_linux_polkit_helpers_parse_proc_and_classify_output() {
     assert_eq!(
-        resolve_linux_polkit_action(true).expect("custom action should succeed"),
+        resolve_linux_polkit_action(true, true).expect("custom action should succeed"),
         LINUX_POLKIT_ACTION_ID
     );
+    assert_eq!(
+        resolve_linux_polkit_action(false, true).expect("fallback action should succeed"),
+        LINUX_POLKIT_FALLBACK_ACTION_ID
+    );
     assert!(matches!(
-        resolve_linux_polkit_action(false),
+        resolve_linux_polkit_action(false, false),
         Err(FrbError::PlatformUnavailable { .. })
     ));
 
@@ -310,6 +315,22 @@ fn test_linux_polkit_helpers_parse_proc_and_classify_output() {
     )
     .expect_err("missing agent must return PlatformUnavailable");
     assert!(matches!(err, FrbError::PlatformUnavailable { .. }));
+    let err = classify_linux_pkcheck_output(
+        false,
+        "Authorization requires authentication but no agent is available.\n",
+    )
+    .expect_err("pkcheck no-agent stderr must return PlatformUnavailable");
+    assert!(matches!(err, FrbError::PlatformUnavailable { .. }));
+    let err = classify_linux_pkcheck_output(
+        false,
+        "Error checking for authorization com.freshwarden.unlock: \
+         GDBus.Error:org.freedesktop.PolicyKit1.Error.Failed: Action is not registered",
+    )
+    .expect_err("unregistered action error must return PlatformUnavailable");
+    assert!(matches!(err, FrbError::PlatformUnavailable { .. }));
+    assert!(
+        !classify_linux_pkcheck_output(false, "Authentication request was dismissed.").unwrap()
+    );
 }
 
 #[test]

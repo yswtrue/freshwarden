@@ -51,6 +51,6 @@ pub use platform::{
     ClipboardProvider, LinuxAutoTypeBackend, LinuxAutoTypeProvider, LinuxSessionType,
     ScreenshotProvider, SystemAutoTypeProvider, SystemBiometricProvider, SystemClipboardProvider,
     SystemScreenshotProvider, DEFAULT_CLIPBOARD_CLEAR_SECS, LINUX_POLKIT_ACTION_ID,
-    LINUX_SOFTWARE_GATED_NOTICE,
+    LINUX_POLKIT_FALLBACK_ACTION_ID, LINUX_SOFTWARE_GATED_NOTICE,
 };
 pub use qr::{decode_otpauth_qr_png, MAX_QR_DIMENSION, MAX_QR_PIXELS, MAX_QR_PNG_BYTES};

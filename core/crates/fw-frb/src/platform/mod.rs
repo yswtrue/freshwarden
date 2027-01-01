@@ -17,7 +17,8 @@ pub use biometrics::{
     parse_linux_proc_stat_start_time, parse_linux_proc_status_uid, resolve_linux_polkit_action,
     validate_linux_polkit_uid, windows_biometric_capability, BiometricAssurance,
     BiometricCapability, BiometricProvider, SystemBiometricProvider, LINUX_POLKIT_ACTION_ID,
-    LINUX_SOFTWARE_GATED_NOTICE, MACOS_NATIVE_BRIDGE_PENDING_NOTICE,
+    LINUX_POLKIT_FALLBACK_ACTION_ID, LINUX_SOFTWARE_GATED_NOTICE,
+    MACOS_NATIVE_BRIDGE_PENDING_NOTICE,
 };
 pub use clipboard::{
     is_wl_paste_empty_stderr, ClipboardGuard, ClipboardProvider, SystemClipboardProvider,
